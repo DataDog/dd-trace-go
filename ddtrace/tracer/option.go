@@ -410,21 +410,16 @@ func apmTracingDisabled(c *config) {
 // Warn only when v1.0 was explicitly requested (as opposed to left at its
 // default), since the default is v1.0 and an unconditional Warn would fire for
 // every user still on a pre-v1 Agent — a fully supported configuration.
+// It inspects c.protocolState so that a 404 on /info (protoV04) is treated as
+// an affirmative denial, whereas an unreachable agent (protoUnknown) stays silent.
 func logTraceProtocolDowngrade(c *config, agentURL *url.URL, agentDisabled bool) {
 	if agentDisabled {
 		// No agent in this mode (Lambda, agentless, tracing disabled); a
 		// capability warning would be misleading.
 		return
 	}
-	af := c.agent.load()
-	if c.internalConfig.RequestedTraceProtocol() != traceProtocolV1 || af.v1ProtocolAvailable {
-		return // v0.4 was requested, or the agent supports v1: nothing denied.
-	}
-	if !af.reachable {
-		// /info never answered, so v1ProtocolAvailable is "unknown", not
-		// "denied". Telling the user their agent lacks /v1.0/traces — and to
-		// upgrade it — would be wrong when the agent simply is not running.
-		return
+	if c.internalConfig.RequestedTraceProtocol() != traceProtocolV1 || traceProtocolState(c.protocolState.Load()) != protoV04 {
+		return // v0.4 was requested, v1 is supported, or support is still unknown.
 	}
 	// DD_TRACE_AGENT_URL may carry credentials for an authenticated proxy, and
 	// unlike the startup log this diagnostic is not gated on
