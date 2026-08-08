@@ -88,12 +88,51 @@ type startupInfo struct {
 	DogstatsdAddr               string                       `json:"dogstatsd_address"`            // Destination of statsd payloads
 	DataStreamsEnabled          bool                         `json:"data_streams_enabled"`         // Whether Data Streams is enabled
 
+	// Effective OpenTelemetry configuration, keyed by the configuration name it
+	// describes. Fields tagged omitempty are omitted when the setting does not
+	// apply to an effective pipeline or has no faithful equivalent.
+	OTelEnabled               bool `json:"OTEL_ENABLED"`                    // Whether any OTel pipeline or semantics is effective
+	MetricsOTelEnabled        bool `json:"DD_METRICS_OTEL_ENABLED"`         // Resolved OTel metrics feature flag
+	LogsOTelEnabled           bool `json:"DD_LOGS_OTEL_ENABLED"`            // Resolved OTel logs feature flag
+	TraceOTelSemanticsEnabled bool `json:"DD_TRACE_OTEL_SEMANTICS_ENABLED"` // Resolved OTel semantics feature flag
+	TraceOTelEnabled          bool `json:"DD_TRACE_OTEL_ENABLED"`           // Resolved OTel API bridge feature flag
+
+	OTelTracesExporter  string            `json:"OTEL_TRACES_EXPORTER,omitempty"`                // "otlp" when traces are exported over OTLP
+	OTLPTracesEndpoint  string            `json:"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,omitempty"`  // Sanitized OTLP traces URL
+	OTLPTracesProtocol  string            `json:"OTEL_EXPORTER_OTLP_TRACES_PROTOCOL,omitempty"`  // OTLP traces transport
+	OTLPTracesHeaders   map[string]string `json:"OTEL_EXPORTER_OTLP_TRACES_HEADERS,omitzero"`    // OTLP traces header names, values redacted
+	OTLPMetricsEndpoint string            `json:"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,omitempty"` // Sanitized OTLP metrics URL
+	OTLPMetricsProtocol string            `json:"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL,omitempty"` // OTLP metrics transport
+	OTLPMetricsHeaders  map[string]string `json:"OTEL_EXPORTER_OTLP_METRICS_HEADERS,omitzero"`   // OTLP metrics header names, values redacted
+
+	OTelMetricExportInterval         int64  `json:"OTEL_METRIC_EXPORT_INTERVAL,omitempty"`                       // MeterProvider export interval, in milliseconds
+	OTLPMetricsTemporalityPreference string `json:"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE,omitempty"` // MeterProvider temporality preference
+
+	OTelLogsExporter       string            `json:"OTEL_LOGS_EXPORTER,omitempty"`               // "otlp", the only logs exporter, when DD_LOGS_OTEL_ENABLED is set
+	OTLPLogsEndpoint       string            `json:"OTEL_EXPORTER_OTLP_LOGS_ENDPOINT,omitempty"` // Sanitized OTLP logs URL
+	OTLPLogsProtocol       string            `json:"OTEL_EXPORTER_OTLP_LOGS_PROTOCOL,omitempty"` // OTLP logs transport
+	OTLPLogsHeaders        map[string]string `json:"OTEL_EXPORTER_OTLP_LOGS_HEADERS,omitzero"`   // OTLP logs header names, values redacted
+	BLRPScheduleDelay      int64             `json:"OTEL_BLRP_SCHEDULE_DELAY,omitempty"`         // Logs batch processor export interval, in milliseconds
+	BLRPExportTimeout      int64             `json:"OTEL_BLRP_EXPORT_TIMEOUT,omitempty"`         // Logs batch processor export timeout, in milliseconds
+	BLRPMaxQueueSize       int               `json:"OTEL_BLRP_MAX_QUEUE_SIZE,omitempty"`         // Logs batch processor queue size
+	BLRPMaxExportBatchSize int               `json:"OTEL_BLRP_MAX_EXPORT_BATCH_SIZE,omitempty"`  // Logs batch processor export batch size
+
+	OTelLogLevel           string            `json:"OTEL_LOG_LEVEL,omitempty"`           // Minimum level of the tracer logger
+	OTelServiceName        string            `json:"OTEL_SERVICE_NAME,omitempty"`        // Finalized service name
+	OTelResourceAttributes map[string]string `json:"OTEL_RESOURCE_ATTRIBUTES,omitempty"` // Resource exported with OTLP traces
+	OTelPropagators        string            `json:"OTEL_PROPAGATORS,omitempty"`         // Propagators, when inject and extract match
 	OTelTracesSampler      string            `json:"OTEL_TRACES_SAMPLER,omitempty"`      // OTel equivalent of the trace sampler, or a datadog_* name
 	OTelTracesSamplerArg   string            `json:"OTEL_TRACES_SAMPLER_ARG,omitempty"`  // Ratio of a traceidratio sampler
 
-	TraceProtocol       string `json:"trace_protocol"`        // Datadog trace protocol in use ("0.4" or "1.0")
+	TraceProtocol       string `json:"trace_protocol"`        // Datadog trace protocol in use ("0.4" or "1.0"), or traceProtocolNotApplicable when no Datadog trace payload is ever sent
 	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Whether the agent advertises /v1.0/traces
 }
+
+// traceProtocolNotApplicable is reported in startupInfo.TraceProtocol when the
+// selected trace writer (OTLP export, CI Visibility, log-to-stdout) never
+// sends a Datadog v0.4/v1.0 trace payload, so there is no wire protocol "in
+// use" to derive from the agent's /info response.
+const traceProtocolNotApplicable = "n/a"
 
 // checkEndpoint tries to connect to the URL specified by endpoint.
 // If the endpoint is not reachable, checkEndpoint returns an error
@@ -159,6 +198,14 @@ func logStartup(t *tracer) {
 	}
 	af := t.config.agent.load()
 	proto := t.config.effectiveTraceProtocol()
+	// No Datadog trace payload is ever sent in OTLP export/CI Visibility/
+	// log-to-stdout mode, so the protocol derived above from an unrelated
+	// /info snapshot would misreport a value that's never in use (e.g. "0.4"
+	// with no reachable agent at all, while every trace goes out over OTLP).
+	traceProtocolStr := traceProtocolNotApplicable
+	if t.config.usesAgentTraceWriter() {
+		traceProtocolStr = internalconfig.TraceProtocolVersionString(proto)
+	}
 
 	// Determine the agent URL to use in the logs.
 	// Use the source URL from internalConfig for unix sockets (before UDS rewriting).
@@ -207,8 +254,8 @@ func logStartup(t *tracer) {
 		TracingAsTransport:          t.config.tracingAsTransport,
 		DogstatsdAddr:               t.config.internalConfig.DogstatsdAddr(),
 		DataStreamsEnabled:          t.config.internalConfig.DataStreamsMonitoringEnabled(),
-		TraceProtocol:               internalconfig.TraceProtocolVersionString(proto),
-		V1ProtocolAvailable:         af.v1ProtocolAvailable,
+		TraceProtocol:               traceProtocolStr,
+		V1ProtocolAvailable:         af.v1TracesAdvertised,
 	}
 	if limit, ok := t.rulesSampling.TraceRateLimit(); ok {
 		info.SampleRateLimit = fmt.Sprintf("%v", limit)
