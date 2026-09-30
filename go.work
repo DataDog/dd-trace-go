@@ -5,6 +5,7 @@ use (
 	./.github/workflows/apps
 	./contrib/99designs/gqlgen
 	./contrib/99designs/gqlgen/otelc
+	./contrib/ClickHouse/clickhouse-go.v2
 	./contrib/aerospike/aerospike-client-go.v7
 	./contrib/aerospike/aerospike-client-go.v7/otelc
 	./contrib/IBM/sarama
