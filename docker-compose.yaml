@@ -1,16 +1,4 @@
 services:
-  clickhouse:
-    image: clickhouse/clickhouse-server:25.8@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77
-    environment:
-      CLICKHOUSE_SKIP_USER_SETUP: "1"
-    ports:
-      - "9000:9000"
-      - "8123:8123"
-    healthcheck:
-      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
-      interval: 2s
-      timeout: 5s
-      retries: 30
   aerospike:
     image: aerospike:ce-8.2.0.2_1@sha256:b49af45cbb3e0e1324f49f82674f43385dd9186d613bd101d37b7a82bb218425
     healthcheck:

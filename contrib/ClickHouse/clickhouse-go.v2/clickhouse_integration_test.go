@@ -3,11 +3,13 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026 Datadog, Inc.
 
+//go:build linux || !githubci
+
 package clickhouse
 
 import (
 	"io"
-	"os"
+	"net"
 	"testing"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -17,26 +19,32 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+
+	"github.com/DataDog/dd-trace-go/instrumentation/testutils/containers/v2"
 )
 
 func TestIntegration(t *testing.T) {
-	if _, ok := os.LookupEnv("INTEGRATION"); !ok {
-		t.Skip("set INTEGRATION to run against the ClickHouse docker-compose service")
-	}
+	containers.SkipIfProviderIsNotHealthy(t)
+	container, nativeAddr, httpAddr := containers.StartClickHouseTestContainer(t)
 	for _, protocol := range []clickhouse.Protocol{clickhouse.Native, clickhouse.HTTP} {
 		t.Run(protocol.String(), func(t *testing.T) {
-			addr := "localhost:9000"
+			addr := nativeAddr
 			if protocol == clickhouse.HTTP {
-				addr = "localhost:8123"
+				addr = httpAddr
 			}
-			raw, err := clickhouse.Open(&clickhouse.Options{Addr: []string{addr}, Protocol: protocol})
+			conn, err := Open(&clickhouse.Options{
+				Addr:     []string{addr},
+				Protocol: protocol,
+				Auth:     clickhouse.Auth{Database: container.DbName, Username: container.User, Password: container.Password},
+			})
 			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, raw.Close()) })
+			t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+			host, port, err := net.SplitHostPort(addr)
+			require.NoError(t, err)
 			mt := mocktracer.Start()
 			defer mt.Stop()
 			parent, ctx := tracer.StartSpanFromContext(t.Context(), "request")
 			defer parent.Finish()
-			conn := Wrap(raw)
 			require.NoError(t, conn.Ping(ctx))
 			var value uint8
 			require.NoError(t, conn.QueryRow(ctx, "SELECT toUInt8(?)", 42).Scan(&value))
@@ -59,8 +67,12 @@ func TestIntegration(t *testing.T) {
 			require.Len(t, spans, 6)
 			for _, span := range spans {
 				assert.Equal(t, parent.Context().SpanID(), span.ParentID())
-				assert.Equal(t, OperationName, span.OperationName())
-				assert.Equal(t, DBSystemName, span.Tag(ext.DBSystem))
+				assert.Equal(t, "clickhouse.query", span.OperationName())
+				assert.Equal(t, "clickhouse", span.Tag(ext.DBSystem))
+				assert.Equal(t, host, span.Tag(ext.TargetHost))
+				assert.Equal(t, port, span.Tag(ext.TargetPort))
+				assert.Equal(t, container.DbName, span.Tag(ext.DBName))
+				assert.Equal(t, container.User, span.Tag(ext.DBUser))
 			}
 			assert.NotNil(t, spans[5].Tag(ext.ErrorMsg))
 			if protocol == clickhouse.HTTP {
