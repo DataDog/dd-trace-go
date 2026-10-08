@@ -5,36 +5,66 @@
 
 package clickhouse
 
-import "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+import (
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+)
 
 // config holds metadata applied to every span from one wrapped connection.
 type config struct {
-	spanConfig   *tracer.StartSpanConfig
-	serviceName  string
-	peerService  string
-	resourceName string
-	host         string
-	port         string
-	database     string
-	user         string
-	errCheck     func(error) bool
+	spanConfig    *tracer.StartSpanConfig
+	serviceName   string
+	serviceSource string
+	peerService   string
+	resourceName  string
+	host          string
+	port          string
+	database      string
+	user          string
+	errCheck      func(error) bool
+	customTags    map[string]any
 }
 
-// Option configures spans from [Wrap]. Pass options to Wrap when constructing
-// the connection. Options never change the underlying ClickHouse connection.
-type Option func(*config)
+// Option configures spans from [Open] and [Wrap]. Options never change the
+// underlying ClickHouse connection.
+type Option interface {
+	apply(*config)
+}
 
-// WithService sets the service name on ClickHouse spans. Without it, spans
-// inherit the application's service name. An empty name keeps that default.
-func WithService(name string) Option {
+// OptionFn is a functional option for the ClickHouse integration.
+type OptionFn func(*config)
+
+func (fn OptionFn) apply(cfg *config) { fn(cfg) }
+
+func defaults(cfg *config) {
+	cfg.serviceName = instr.ServiceName(instrumentation.ComponentDefault, nil)
+	cfg.serviceSource = string(instrumentation.PackageClickHouseV2)
+}
+
+func newConfig(opts ...Option) *config {
+	cfg := new(config)
+	defaults(cfg)
+	for _, opt := range opts {
+		opt.apply(cfg)
+	}
+	return cfg
+}
+
+// WithService sets the service name on ClickHouse spans. Without it, spans use
+// the global service name (DD_SERVICE). An empty name keeps that default.
+func WithService(name string) OptionFn {
 	return func(cfg *config) {
+		if name == "" {
+			return
+		}
 		cfg.serviceName = name
+		cfg.serviceSource = instrumentation.ServiceSourceWithServiceOption
 	}
 }
 
 // WithPeerService sets the peer.service tag on ClickHouse spans. Use it to name
 // the remote ClickHouse service in Datadog. An empty name omits the tag.
-func WithPeerService(name string) Option {
+func WithPeerService(name string) OptionFn {
 	return func(cfg *config) {
 		cfg.peerService = name
 	}
@@ -43,39 +73,41 @@ func WithPeerService(name string) Option {
 // WithResourceName replaces the span resource with a fixed name. Use it if
 // query text may contain secrets or many distinct values. An empty name uses
 // the SQL query, or "Ping" for Ping.
-func WithResourceName(name string) Option {
+func WithResourceName(name string) OptionFn {
 	return func(cfg *config) {
 		cfg.resourceName = name
 	}
 }
 
-// WithHost sets the server hostname tag on spans. Supply the host from your
-// ClickHouse connection options; it is not read from the connection.
-func WithHost(host string) Option {
+// WithHost sets the server hostname tag on spans. [Open] sets it from
+// [clickhouse.Options] when there is exactly one address; [Wrap] does not
+// read it from the connection.
+func WithHost(host string) OptionFn {
 	return func(cfg *config) {
 		cfg.host = host
 	}
 }
 
-// WithPort sets the server port tag on spans. Supply the port from your
-// ClickHouse connection options; it is not read from the connection.
-func WithPort(port string) Option {
+// WithPort sets the server port tag on spans. [Open] sets it from
+// [clickhouse.Options] when there is exactly one address; [Wrap] does not
+// read it from the connection.
+func WithPort(port string) OptionFn {
 	return func(cfg *config) {
 		cfg.port = port
 	}
 }
 
-// WithDatabase sets the database name tag on spans. Supply the database from
-// your ClickHouse connection options; it is not read from the connection.
-func WithDatabase(database string) Option {
+// WithDatabase sets the database name tag on spans. [Open] sets it from
+// [clickhouse.Options]; [Wrap] does not read it from the connection.
+func WithDatabase(database string) OptionFn {
 	return func(cfg *config) {
 		cfg.database = database
 	}
 }
 
-// WithUser sets the database username tag on spans. Supply the user from your
-// ClickHouse connection options; it is not read from the connection.
-func WithUser(user string) Option {
+// WithUser sets the database username tag on spans. [Open] sets it from
+// [clickhouse.Options]; [Wrap] does not read it from the connection.
+func WithUser(user string) OptionFn {
 	return func(cfg *config) {
 		cfg.user = user
 	}
@@ -85,8 +117,19 @@ func WithUser(user string) Option {
 // callback runs only for non-nil errors. Return false to suppress the error on
 // the span; callers still receive the original error. A nil callback reports
 // every non-nil error.
-func WithErrorCheck(fn func(error) bool) Option {
+func WithErrorCheck(fn func(error) bool) OptionFn {
 	return func(cfg *config) {
 		cfg.errCheck = fn
+	}
+}
+
+// WithCustomTag adds a tag to spans created by the integration. It takes
+// precedence over a connection tag with the same key, such as db.name.
+func WithCustomTag(key string, value any) OptionFn {
+	return func(cfg *config) {
+		if cfg.customTags == nil {
+			cfg.customTags = make(map[string]any)
+		}
+		cfg.customTags[key] = value
 	}
 }

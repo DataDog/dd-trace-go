@@ -8,6 +8,7 @@ package clickhouse
 import (
 	"context"
 	"io"
+	"net"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -18,20 +19,40 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
+var instr *instrumentation.Instrumentation
+
 func init() {
-	instrumentation.Load(instrumentation.PackageClickHouseV2)
+	instr = instrumentation.Load(instrumentation.PackageClickHouseV2)
 }
 
-const (
-	// ComponentName is the component tag on spans created by this package.
-	ComponentName = "ClickHouse/clickhouse-go.v2"
+// Open is equivalent to [clickhouse.Open], returning a connection augmented
+// with tracing. It sets the db.name and db.user tags from opt, and the
+// out.host and out.port tags when opt has exactly one address. Options passed
+// to Open take precedence over those values.
+func Open(opt *clickhouse.Options, opts ...Option) (clickhouse.Conn, error) {
+	conn, err := clickhouse.Open(opt)
+	if err != nil {
+		return nil, err
+	}
+	return Wrap(conn, append(optionsFrom(opt), opts...)...), nil
+}
 
-	// DBSystemName is the db.system tag on spans created by this package.
-	DBSystemName = "clickhouse"
-
-	// OperationName is the Datadog operation name for traced ClickHouse calls.
-	OperationName = "clickhouse.query"
-)
+// optionsFrom returns options for the connection tags available in opt.
+func optionsFrom(opt *clickhouse.Options) []Option {
+	if opt == nil {
+		return nil
+	}
+	opts := []Option{WithDatabase(opt.Auth.Database), WithUser(opt.Auth.Username)}
+	// With several addresses, the driver chooses one per connection.
+	if len(opt.Addr) == 1 {
+		host, port, err := net.SplitHostPort(opt.Addr[0])
+		if err != nil {
+			host, port = opt.Addr[0], ""
+		}
+		opts = append(opts, WithHost(host), WithPort(port))
+	}
+	return opts
+}
 
 // Wrap traces calls on a ClickHouse connection:
 //
@@ -40,26 +61,19 @@ const (
 //
 // Use the wrapped connection in place of conn, and pass request contexts to
 // its methods to attach spans to a parent. Options set span metadata without
-// changing the underlying connection. Spans inherit the application's service
-// name unless [WithService] is set. Wrap(nil) returns nil.
+// changing the underlying connection. Prefer [Open] when you construct the
+// connection, since it also sets connection tags. Wrap(nil) returns nil.
 func Wrap(conn clickhouse.Conn, opts ...Option) clickhouse.Conn {
 	if conn == nil {
 		return nil
 	}
-	cfg := &config{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
+	cfg := newConfig(opts...)
 	spanOpts := []tracer.StartSpanOption{
 		tracer.SpanType(ext.SpanTypeSQL),
-		tracer.Tag(ext.Component, ComponentName),
+		tracer.Tag(ext.Component, string(instrumentation.PackageClickHouseV2)),
 		tracer.Tag(ext.SpanKind, ext.SpanKindClient),
-		tracer.Tag(ext.DBSystem, DBSystemName),
-	}
-	if cfg.serviceName != "" {
-		spanOpts = append(spanOpts, instrumentation.ServiceNameWithSource(
-			cfg.serviceName, instrumentation.ServiceSourceWithServiceOption,
-		))
+		tracer.Tag(ext.DBSystem, "clickhouse"),
+		instrumentation.ServiceNameWithSource(cfg.serviceName, cfg.serviceSource),
 	}
 	for key, value := range map[string]string{
 		ext.PeerService: cfg.peerService,
@@ -71,6 +85,10 @@ func Wrap(conn clickhouse.Conn, opts ...Option) clickhouse.Conn {
 		if value != "" {
 			spanOpts = append(spanOpts, tracer.Tag(key, value))
 		}
+	}
+	// Custom tags come last so they win over connection tags with the same key.
+	for key, value := range cfg.customTags {
+		spanOpts = append(spanOpts, tracer.Tag(key, value))
 	}
 	cfg.spanConfig = tracer.NewStartSpanConfig(spanOpts...)
 	return &tracedConn{Conn: conn, cfg: cfg}
@@ -91,7 +109,7 @@ func trace(ctx context.Context, cfg *config, queryType, query string, startTime 
 		resource = queryType
 	}
 
-	span, _ := tracer.StartSpanFromContext(ctx, OperationName,
+	span, _ := tracer.StartSpanFromContext(ctx, "clickhouse.query",
 		tracer.WithTags(map[string]any{
 			ext.ResourceName: resource,
 			"sql.query_type": queryType,

@@ -16,6 +16,27 @@ import (
 	clickhousetrace "github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/v2"
 )
 
+func Example() {
+	if err := tracer.Start(); err != nil {
+		log.Print(err)
+		return
+	}
+	defer tracer.Stop()
+
+	conn, err := clickhousetrace.Open(&clickhouse.Options{Addr: []string{"localhost:9000"}},
+		clickhousetrace.WithService("analytics-api"))
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	defer conn.Close()
+
+	var version string
+	if err := conn.QueryRow(context.Background(), "SELECT version()").Scan(&version); err != nil {
+		log.Print(err)
+	}
+}
+
 func ExampleWrap() {
 	if err := tracer.Start(); err != nil {
 		log.Print(err)
@@ -28,11 +49,10 @@ func ExampleWrap() {
 		log.Print(err)
 		return
 	}
-	conn = clickhousetrace.Wrap(conn, clickhousetrace.WithService("analytics-api"))
+	conn = clickhousetrace.Wrap(conn, clickhousetrace.WithHost("localhost"), clickhousetrace.WithPort("9000"))
 	defer conn.Close()
 
-	var version string
-	if err := conn.QueryRow(context.Background(), "SELECT version()").Scan(&version); err != nil {
+	if err := conn.Ping(context.Background()); err != nil {
 		log.Print(err)
 	}
 }

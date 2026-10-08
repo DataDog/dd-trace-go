@@ -22,6 +22,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
 type mockConn struct {
@@ -105,42 +107,133 @@ func (b *mockBatch) Abort() error {
 }
 
 func TestSpanMetadata(t *testing.T) {
-	for _, service := range []string{"", "custom-service"} {
-		t.Run("override="+service, func(t *testing.T) {
-			mt := mocktracer.Start()
-			defer mt.Stop()
-			parent, ctx := tracer.StartSpanFromContext(t.Context(), "request", tracer.ServiceName("application"))
-			defer parent.Finish()
-			conn := Wrap(&mockConn{}, WithService(service), WithPeerService("analytics-prod"),
-				WithHost("ch.example.com"), WithPort("9440"), WithDatabase("analytics"), WithUser("reader"))
-			require.NoError(t, conn.Select(ctx, nil, "SELECT 1"))
-
-			spans := mt.FinishedSpans()
-			require.Equal(t, 1, len(spans))
-			s := spans[0]
-			assert.Equal(t, parent.Context().SpanID(), s.ParentID())
-			if service == "" {
-				assert.Equal(t, "application", s.Tag(ext.ServiceName))
-			} else {
-				assert.Equal(t, service, s.Tag(ext.ServiceName))
-				assert.Equal(t, "opt.with_service", s.Tag(ext.KeyServiceSource))
-			}
-			for key, value := range map[string]string{
-				ext.SpanType:              ext.SpanTypeSQL,
-				ext.SpanKind:              ext.SpanKindClient,
-				ext.Component:             "ClickHouse/clickhouse-go.v2",
-				ext.DBSystem:              "clickhouse",
+	testutils.SetGlobalServiceName(t, "global-service")
+	tests := []struct {
+		name          string
+		opts          []Option
+		service       string
+		serviceSource any
+		tags          map[string]any
+	}{
+		{
+			name:    "defaults",
+			service: "global-service",
+			// The tracer omits the source when the service is the global one.
+			serviceSource: nil,
+			tags:          map[string]any{ext.PeerService: nil, ext.TargetHost: nil, ext.DBName: nil, ext.DBUser: nil},
+		},
+		{
+			name:    "empty service",
+			opts:    []Option{WithService("")},
+			service: "global-service",
+		},
+		{
+			name: "options",
+			opts: []Option{WithService("custom-service"), WithPeerService("analytics-prod"),
+				WithHost("ch.example.com"), WithPort("9440"), WithDatabase("analytics"), WithUser("reader")},
+			service:       "custom-service",
+			serviceSource: instrumentation.ServiceSourceWithServiceOption,
+			tags: map[string]any{
 				ext.PeerService:           "analytics-prod",
 				"_dd.peer.service.source": ext.PeerService,
 				ext.TargetHost:            "ch.example.com",
 				ext.TargetPort:            "9440",
 				ext.DBName:                "analytics",
 				ext.DBUser:                "reader",
+			},
+		},
+		{
+			name: "custom tags",
+			opts: []Option{WithDatabase("analytics"), WithCustomTag("custom.tag", "custom-value"),
+				WithCustomTag(ext.DBName, "override")},
+			service: "global-service",
+			tags:    map[string]any{"custom.tag": "custom-value", ext.DBName: "override"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			parent, ctx := tracer.StartSpanFromContext(t.Context(), "request", tracer.ServiceName("parent-service"))
+			defer parent.Finish()
+			require.NoError(t, Wrap(&mockConn{}, tt.opts...).Select(ctx, nil, "SELECT 1"))
+
+			spans := mt.FinishedSpans()
+			require.Equal(t, 1, len(spans))
+			s := spans[0]
+			assert.Equal(t, parent.Context().SpanID(), s.ParentID())
+			assert.Equal(t, "clickhouse.query", s.OperationName())
+			assert.Equal(t, tt.service, s.Tag(ext.ServiceName))
+			assert.Equal(t, tt.serviceSource, s.Tag(ext.KeyServiceSource))
+			for key, value := range map[string]string{
+				ext.SpanType:  ext.SpanTypeSQL,
+				ext.SpanKind:  ext.SpanKindClient,
+				ext.Component: "ClickHouse/clickhouse-go.v2",
+				ext.DBSystem:  "clickhouse",
 			} {
 				assert.Equal(t, value, s.Tag(key))
 			}
+			for key, value := range tt.tags {
+				assert.Equal(t, value, s.Tag(key), key)
+			}
+			assert.Equal(t, string(instrumentation.PackageClickHouseV2), s.Integration())
 			assert.Nil(t, s.Tag(ext.DBStatement))
 			assert.Nil(t, s.Tag(ext.DBType))
+		})
+	}
+}
+
+func TestOpen(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  *clickhouse.Options
+		opts []Option
+		tags map[string]any
+	}{
+		{
+			name: "nil options",
+			tags: map[string]any{ext.TargetHost: nil, ext.TargetPort: nil, ext.DBName: nil, ext.DBUser: nil},
+		},
+		{
+			name: "single address",
+			opt: &clickhouse.Options{Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"}},
+			tags: map[string]any{ext.TargetHost: "ch.example.com", ext.TargetPort: "9440",
+				ext.DBName: "analytics", ext.DBUser: "reader"},
+		},
+		{
+			name: "address without port",
+			opt:  &clickhouse.Options{Addr: []string{"ch.example.com"}},
+			tags: map[string]any{ext.TargetHost: "ch.example.com", ext.TargetPort: nil},
+		},
+		{
+			name: "several addresses",
+			opt:  &clickhouse.Options{Addr: []string{"ch1.example.com:9000", "ch2.example.com:9000"}},
+			tags: map[string]any{ext.TargetHost: nil, ext.TargetPort: nil},
+		},
+		{
+			name: "options take precedence",
+			opt: &clickhouse.Options{Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"}},
+			opts: []Option{WithHost("proxy"), WithPort("9000"), WithDatabase("other"), WithUser("writer")},
+			tags: map[string]any{ext.TargetHost: "proxy", ext.TargetPort: "9000",
+				ext.DBName: "other", ext.DBUser: "writer"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := Open(tt.opt, tt.opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+			traced, ok := conn.(*tracedConn)
+			require.True(t, ok)
+			for key, value := range tt.tags {
+				if value == nil {
+					assert.NotContains(t, traced.cfg.spanConfig.Tags, key)
+				} else {
+					assert.Equal(t, value, traced.cfg.spanConfig.Tags[key], key)
+				}
+			}
 		})
 	}
 }
