@@ -55,7 +55,7 @@ require (
 	github.com/DataDog/dd-trace-go/contrib/valkey-io/valkey-go/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/valyala/fasthttp/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/v2 v2.14.0-dev
-	github.com/DataDog/orchestrion v1.14.1-0.20261020101934-9e483f3a0319
+	github.com/DataDog/orchestrion v1.15.0
 )
 
 require (
