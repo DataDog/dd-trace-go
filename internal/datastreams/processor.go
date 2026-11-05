@@ -47,17 +47,20 @@ type statsPoint struct {
 	payloadSize    int64
 	serviceName    string
 	processTags    []string
+	upstream       upstreamHops
 }
 
 type statsGroup struct {
-	service        string
-	edgeTags       []string
-	processTags    []string
-	hash           uint64
-	parentHash     uint64
-	pathwayLatency *ddsketch.DDSketch
-	edgeLatency    *ddsketch.DDSketch
-	payloadSize    *ddsketch.DDSketch
+	service            string
+	edgeTags           []string
+	processTags        []string
+	hash               uint64
+	parentHash         uint64
+	pathwayLatency     *ddsketch.DDSketch
+	edgeLatency        *ddsketch.DDSketch
+	payloadSize        *ddsketch.DDSketch
+	upstreamHops       [maxUpstreamHops]*ddsketch.DDSketch
+	upstreamCumulative [maxUpstreamHops]*ddsketch.DDSketch
 }
 
 type bucket struct {
@@ -142,14 +145,18 @@ func (b bucket) exportWithMarshaler(timestampType TimestampType, marshal func(pr
 			}
 			continue
 		}
+		upstreamHops := exportUpstreamSketches(s.upstreamHops, marshal)
+		upstreamCumulative := exportUpstreamSketches(s.upstreamCumulative, marshal)
 		stats = append(stats, StatsPoint{
-			PathwayLatency: pathwayLatency,
-			EdgeLatency:    edgeLatency,
-			EdgeTags:       s.edgeTags,
-			Hash:           s.hash,
-			ParentHash:     s.parentHash,
-			TimestampType:  timestampType,
-			PayloadSize:    payloadSize,
+			PathwayLatency:     pathwayLatency,
+			EdgeLatency:        edgeLatency,
+			EdgeTags:           s.edgeTags,
+			Hash:               s.hash,
+			ParentHash:         s.parentHash,
+			TimestampType:      timestampType,
+			PayloadSize:        payloadSize,
+			UpstreamHops:       upstreamHops,
+			UpstreamCumulative: upstreamCumulative,
 		})
 	}
 	// Transactions and TransactionCheckpointIds are intentionally left unset:
@@ -276,6 +283,7 @@ type Processor struct {
 	primaryTag           string
 	service              string
 	version              string
+	upstreamHopsEnabled  bool
 	// used for tests
 	timeSource func() time.Time
 }
@@ -297,6 +305,14 @@ func WithQueueSize(size int) ProcessorOption {
 		if size > 0 {
 			p.in = newFastQueue(size)
 		}
+	}
+}
+
+// WithUpstreamHops enables propagating recent hop latencies in the pathway context and reporting
+// their distributions at each downstream checkpoint.
+func WithUpstreamHops(enabled bool) ProcessorOption {
+	return func(p *Processor) {
+		p.upstreamHopsEnabled = enabled
 	}
 }
 
@@ -336,7 +352,7 @@ func (p *Processor) getBucket(btime int64, service string, buckets map[bucketKey
 	}
 	return b
 }
-func (p *Processor) addToBuckets(point statsPoint, btime int64, buckets map[bucketKey]bucket) {
+func (p *Processor) addToBuckets(point statsPoint, btime int64, buckets map[bucketKey]bucket, withUpstream bool) {
 	b := p.getBucket(btime, point.serviceName, buckets)
 	group, ok := b.points[point.hash]
 	if !ok {
@@ -359,14 +375,49 @@ func (p *Processor) addToBuckets(point statsPoint, btime int64, buckets map[buck
 	if err := group.payloadSize.Add(float64(point.payloadSize)); err != nil {
 		log.Error("failed to add payload size. Ignoring %v.", err.Error()) //errtrack:ignore per-checkpoint customer data; reporting here would be per-request
 	}
+	if !withUpstream {
+		return
+	}
+	cumulative := math.Max(float64(point.edgeLatency)/float64(time.Second), 0)
+	for i := range int(point.upstream.count) {
+		hop := hopLatencySeconds[point.upstream.latencies[i]]
+		cumulative += hop
+		if group.upstreamHops[i] == nil {
+			group.upstreamHops[i] = ddsketch.NewDDSketch(sketchMapping, store.DenseStoreConstructor(), store.DenseStoreConstructor())
+			group.upstreamCumulative[i] = ddsketch.NewDDSketch(sketchMapping, store.DenseStoreConstructor(), store.DenseStoreConstructor())
+			b.points[point.hash] = group
+		}
+		if err := group.upstreamHops[i].Add(hop); err != nil {
+			log.Error("failed to add upstream hop latency. Ignoring %v.", err.Error()) //errtrack:ignore per-checkpoint customer data; reporting here would be per-request
+		}
+		if err := group.upstreamCumulative[i].Add(cumulative); err != nil {
+			log.Error("failed to add upstream cumulative latency. Ignoring %v.", err.Error()) //errtrack:ignore per-checkpoint customer data; reporting here would be per-request
+		}
+	}
+}
+
+func exportUpstreamSketches(sketches [maxUpstreamHops]*ddsketch.DDSketch, marshal func(proto.Message) ([]byte, error)) []UpstreamHop {
+	var out []UpstreamHop
+	for i, sketch := range sketches {
+		if sketch == nil {
+			continue
+		}
+		b, err := marshal(sketch.ToProto())
+		if err != nil {
+			log.Error("can't serialize upstream latency. Ignoring: %s", err.Error())
+			continue
+		}
+		out = append(out, UpstreamHop{HopsBack: uint8(i + 1), Sketch: b})
+	}
+	return out
 }
 
 func (p *Processor) add(point statsPoint) {
 	currentBucketTime := alignTs(point.timestamp, bucketDuration.Nanoseconds())
-	p.addToBuckets(point, currentBucketTime, p.tsTypeCurrentBuckets)
+	p.addToBuckets(point, currentBucketTime, p.tsTypeCurrentBuckets, true)
 	originTimestamp := point.timestamp - point.pathwayLatency
 	originBucketTime := alignTs(originTimestamp, bucketDuration.Nanoseconds())
-	p.addToBuckets(point, originBucketTime, p.tsTypeOriginBuckets)
+	p.addToBuckets(point, originBucketTime, p.tsTypeOriginBuckets, false)
 }
 
 func (p *Processor) addKafkaOffset(o kafkaOffset) {
@@ -624,6 +675,14 @@ func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.
 		pathwayStart: pathwayStart,
 		edgeStart:    now,
 	}
+	edgeLatency := now.Sub(edgeStart)
+	var upstream upstreamHops
+	if p.upstreamHopsEnabled {
+		if hasParent {
+			upstream = parent.upstream
+		}
+		child.upstream = upstream.push(edgeLatency)
+	}
 	dropped := p.in.push(&processorInput{typ: pointTypeStats, point: statsPoint{
 		serviceName:    service,
 		edgeTags:       edgeTags,
@@ -631,8 +690,9 @@ func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.
 		hash:           child.hash,
 		timestamp:      now.UnixNano(),
 		pathwayLatency: now.Sub(pathwayStart).Nanoseconds(),
-		edgeLatency:    now.Sub(edgeStart).Nanoseconds(),
+		edgeLatency:    edgeLatency.Nanoseconds(),
 		payloadSize:    params.PayloadSize,
+		upstream:       upstream,
 	}})
 	if dropped {
 		p.recordDrop()
