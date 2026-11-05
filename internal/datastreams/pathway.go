@@ -91,6 +91,7 @@ type Pathway struct {
 	pathwayStart time.Time
 	// edgeStart is the start of the previous node.
 	edgeStart time.Time
+	upstream  upstreamHops
 
 	// The fields below implement loop protection, as in the Java and Python tracers. They are not
 	// encoded, so a pathway decoded from a carrier has no direction and never collapses.
@@ -98,10 +99,12 @@ type Pathway struct {
 	// direction is the "direction:" edge tag of the checkpoint that made this pathway, or "" if it had none.
 	direction string
 	// closestOppositeHash and closestOppositeEdgeStart are the hash and edge start of the pathway the
-	// current run of same-direction checkpoints was set on. hasClosestOpposite is false when that run
-	// started from a context with no pathway.
+	// current run of same-direction checkpoints was set on, and closestOppositeUpstream the hop list
+	// that pathway carried when the run started. hasClosestOpposite is false when that run started
+	// from a context with no pathway.
 	closestOppositeHash      uint64
 	closestOppositeEdgeStart time.Time
+	closestOppositeUpstream  upstreamHops
 	hasClosestOpposite       bool
 }
 
@@ -115,6 +118,7 @@ func (p Pathway) closestOpposite() (Pathway, bool) {
 		hash:         p.closestOppositeHash,
 		pathwayStart: p.pathwayStart,
 		edgeStart:    p.closestOppositeEdgeStart,
+		upstream:     p.closestOppositeUpstream,
 	}, true
 }
 
