@@ -80,20 +80,8 @@ var updateGolden = flag.Bool("update", false, "rewrite the crashtracker golden f
 //     register dump that directly follows the last frame of four of those
 //     blocks is read as a function line without a location, so those four
 //     threads are marked Incomplete although all their frames were parsed.
-//   - real_tracebackancestors: "[originating from goroutine N]:" blocks are
-//     not understood. The rest of that goroutine's block is dropped, and the
-//     three goroutines that have ancestors are marked Incomplete. The crashed
-//     goroutine keeps only the frames before its "created by" line.
-//   - real_goroutine_labels: the header ends with "] {key: value}:", which
-//     goroutineHeaderRe does not match. The labeled goroutine is dropped, with
-//     no Incomplete flag.
-//   - real_cgo_symbolizer: the C frame keeps its function and file, but its
-//     location ends in " pc=0x..." and not " +0x...", so its line is 0.
 //   - synthetic_windows_paths: SigInfo stays nil, because the line is
 //     "[signal 0xc0000005 ...]" and not "[signal SIGSEGV ...]".
-//   - synthetic_truncated_location_line: the cut location line still starts
-//     with a tab, so it becomes a frame with a truncated file and line 0. The
-//     stack is not marked Incomplete.
 func TestParseCrashDumpGolden(t *testing.T) {
 	fixtures, err := filepath.Glob(filepath.Join("testdata", "*.txt"))
 	if err != nil {
