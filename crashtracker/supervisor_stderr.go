@@ -22,8 +22,18 @@ const (
 	maxStderrLineSize      = 4 * 1024
 	maxFatalMessageSize    = 256
 	stderrFatalPrefix      = "fatal error: "
+	stderrPanicPrefix      = "panic: "
 	stderrStackLimitPrefix = "runtime: goroutine stack exceeds "
 )
+
+var qualifyingSignalHeaderPrefixes = [][]byte{
+	[]byte("SIGSEGV: "),
+	[]byte("SIGBUS: "),
+	[]byte("SIGILL: "),
+	[]byte("SIGFPE: "),
+	[]byte("SIGTRAP: "),
+	[]byte("SIGABRT: "),
+}
 
 type stderrFatalState uint8
 
@@ -37,6 +47,8 @@ const (
 type stderrCrashLines struct {
 	fatal        string
 	stackLimit   string
+	signalHeader string
+	panicked     bool
 	pendingFatal string
 	fatalState   stderrFatalState
 }
@@ -56,6 +68,18 @@ func (l *stderrCrashLines) remember(line []byte) {
 			l.pendingFatal = ""
 			l.fatalState = stderrFatalNone
 		}
+		return
+	}
+	if bytes.HasPrefix(line, []byte(stderrPanicPrefix)) {
+		l.panicked = true
+		l.pendingFatal = ""
+		l.fatalState = stderrFatalNone
+		return
+	}
+	if isQualifyingSignalHeader(line) {
+		l.signalHeader = string(line)
+		l.pendingFatal = ""
+		l.fatalState = stderrFatalNone
 		return
 	}
 	if bytes.HasPrefix(line, []byte(stderrStackLimitPrefix)) {
@@ -83,6 +107,15 @@ func (l *stderrCrashLines) remember(line []byte) {
 		l.pendingFatal = ""
 		l.fatalState = stderrFatalNone
 	}
+}
+
+func isQualifyingSignalHeader(line []byte) bool {
+	for _, prefix := range qualifyingSignalHeaderPrefixes {
+		if bytes.HasPrefix(line, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isValidFatalMessage(msg []byte) bool {
@@ -135,8 +168,10 @@ func (s *stderrLineScanner) snapshot() stderrCrashLines {
 		lines.remember(s.line[:s.size])
 	}
 	return stderrCrashLines{
-		fatal:      lines.fatal,
-		stackLimit: lines.stackLimit,
+		fatal:        lines.fatal,
+		stackLimit:   lines.stackLimit,
+		signalHeader: lines.signalHeader,
+		panicked:     lines.panicked,
 	}
 }
 

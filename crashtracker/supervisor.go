@@ -56,6 +56,7 @@ const (
 	// descendant of the application can hold the write end open.
 	pipeEOFTimeout          = 2 * time.Second
 	normalExitStderrTimeout = 100 * time.Millisecond
+	goRuntimePanicExitCode  = 2
 )
 
 // crashDump is the result of reading the crash pipe.
@@ -171,12 +172,12 @@ func supervise(cfg *config) error {
 		}
 		log.Warn("crashtracker: wait for application process failed: %s", reason)
 		// The child status is unknown, but a crash dump can already be in the pipe.
-		finishCrashReport(cfg, r, dumps, tee)
+		finishCrashReport(cfg, r, dumps, tee, nil)
 		stopReaping()
 		stopForwarding()
 		os.Exit(1)
 	}
-	finishCrashReport(cfg, r, dumps, tee)
+	finishCrashReport(cfg, r, dumps, tee, cmd.ProcessState)
 	stopReaping()
 	stopForwarding()
 	exitWithChildStatus(cmd.ProcessState)
@@ -186,7 +187,7 @@ func supervise(cfg *config) error {
 
 // finishCrashReport waits for the crash pipe and the stderr tee to reach EOF, then uploads the dump it read.
 // The upload ignores stop signals: the child is gone and the report is what the supervisor is for.
-func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump, tee *stderrTee) {
+func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump, tee *stderrTee, state *os.ProcessState) {
 	var dump crashDump
 	select {
 	case dump = <-dumps:
@@ -203,6 +204,9 @@ func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump, tee *std
 			}
 		case <-time.After(100 * time.Millisecond):
 			log.Warn("crashtracker: discarded crash report: the reader did not return after closing the pipe")
+			// Flush the tee so its captured stderr lines are not lost on exit.
+			_ = tee.finish(normalExitStderrTimeout)
+			return
 		}
 	}
 	_ = r.Close()
@@ -220,6 +224,10 @@ func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump, tee *std
 		return
 	}
 	if len(dump.data) == 0 {
+		if state != nil && (crashedBySignal(state) ||
+			(state.ExitCode() == goRuntimePanicExitCode && (dump.stderr.panicked || dump.stderr.fatal != "" || dump.stderr.signalHeader != ""))) {
+			log.Warn("crashtracker: the application crashed with empty crash output: another component may have called debug.SetCrashOutput, or the crash occurred outside the Go runtime") //errtrack:ignore customer-environment diagnostic, not an SDK defect
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), uploadDeadline)
