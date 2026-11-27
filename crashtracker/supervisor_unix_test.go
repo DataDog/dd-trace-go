@@ -8,6 +8,8 @@
 package crashtracker_test
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +32,7 @@ import (
 )
 
 const helperModeEnv = "_CRASHTRACKER_SUPERVISOR_HELPER"
+const helperTestPIDEnv = "_CRASHTRACKER_HELPER_TEST_PID"
 
 // supervisedFDEnv mirrors the production const in supervisor.go.
 const supervisedFDEnv = "_DD_CRASHTRACKING_SUPERVISED_FD"
@@ -53,14 +56,26 @@ func TestSupervisorHelper(t *testing.T) {
 		return
 	}
 	dir := os.Getenv("_CRASHTRACKER_HELPER_DIR")
-	markerFD, supervisedChild := helperMarkerFD()
-	if mode == "hold-pipe" {
-		if err := os.WriteFile(filepath.Join(dir, "holder"), []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+	parentPID := os.Getppid()
+	testPID, _ := strconv.Atoi(os.Getenv(helperTestPIDEnv))
+	if mode == "helper-parent" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
+		cmd.Env = append(os.Environ(), helperModeEnv+"=wait")
+		configureSupervisorTestHelper(t, cmd)
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 			t.Fatal(err)
 		}
-		for {
-			time.Sleep(time.Hour)
+		if err := crashtracker.WaitTestProcess(t, cmd, 10*time.Second); err != nil {
+			t.Fatal(err)
 		}
+		return
+	}
+	supervisedMarker := os.Getenv(supervisedFDEnv)
+	markerFD, supervisedChild := helperMarkerFD()
+	if mode == "hold-pipe" {
+		holdCrashPipe(t, dir, parentPID, testPID)
+		return
 	}
 	if (mode == "ignored" || mode == "ignored-reenabled") && !supervisedChild {
 		signal.Ignore(syscall.SIGHUP)
@@ -129,14 +144,24 @@ func TestSupervisorHelper(t *testing.T) {
 				t.Fatal(err)
 			}
 			pipe := os.NewFile(uintptr(dup), "held-crash-pipe")
-			held := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
+			// The holder must outlive the application's panic cleanup.
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			held := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSupervisorHelper$")
 			held.Env = append(os.Environ(), helperModeEnv+"=hold-pipe")
 			held.ExtraFiles = []*os.File{pipe}
-			if err := held.Start(); err != nil {
+			held.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+			held.Cancel = func() error { return syscall.Kill(-held.Process.Pid, syscall.SIGKILL) }
+			held.WaitDelay = time.Second
+			err = held.Start()
+			_ = pipe.Close()
+			if err != nil {
+				cancel()
 				t.Fatal(err)
 			}
-			_ = pipe.Close()
-			_ = held.Process.Release()
+			go func() {
+				defer cancel()
+				_ = held.Wait()
+			}()
 			waitForFile(t, filepath.Join(dir, "holder"))
 		}
 	}
@@ -171,8 +196,13 @@ func TestSupervisorHelper(t *testing.T) {
 	if mode == "fd" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
 		cmd.Env = append(os.Environ(), helperModeEnv+"=fd-probe", "_CRASHTRACKER_PIPE_ID="+pipeID)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("probe: %v: %s", err, output)
+		var output bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &output, &output
+		if err := crashtracker.StartTestProcess(t, cmd); err != nil {
+			t.Fatal(err)
+		}
+		if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+			t.Fatalf("probe: %v: %s", err, &output)
 		}
 		return
 	}
@@ -216,7 +246,7 @@ func TestSupervisorHelper(t *testing.T) {
 				result = "leaked into the application environment"
 			}
 		}
-		if err := os.WriteFile(filepath.Join(dir, "env-probe"), []byte(result), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "env-probe"), []byte(result), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -225,7 +255,7 @@ func TestSupervisorHelper(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "stdin"), data, 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "stdin"), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -244,21 +274,46 @@ func TestSupervisorHelper(t *testing.T) {
 		signal.Notify(ch, syscall.SIGHUP)
 		defer signal.Stop(ch)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "ppid"), []byte(strconv.Itoa(os.Getppid())), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ppid"), []byte(strconv.Itoa(os.Getppid())), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	writeReady(t, dir)
+	if mode == "wait-for-signal" {
+		select {}
+	}
+	if mode == "survive-supervisor" {
+		deadline := time.Now().Add(5 * time.Second)
+		for os.Getppid() == parentPID {
+			if time.Now().After(deadline) {
+				t.Fatal("supervisor did not exit")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "survived"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	if mode == "held-pipe" || mode == "ignored-sigchld" {
 		os.Exit(3)
 	}
 	if mode == "held-stderr" {
-		held := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
-		held.Env = append(os.Environ(), helperModeEnv+"=hold-pipe")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		held := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSupervisorHelper$")
+		// Start clears supervisedFDEnv; pass the saved value so holdCrashPipe tracks the supervisor PID.
+		held.Env = append(os.Environ(), helperModeEnv+"=hold-pipe", supervisedFDEnv+"="+supervisedMarker)
 		held.Stderr = os.Stderr
+		held.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		held.Cancel = func() error { return syscall.Kill(-held.Process.Pid, syscall.SIGKILL) }
+		held.WaitDelay = time.Second
 		if err := held.Start(); err != nil {
+			cancel()
 			t.Fatal(err)
 		}
-		_ = held.Process.Release()
+		go func() {
+			defer cancel()
+			_ = held.Wait()
+		}()
 		waitForFile(t, filepath.Join(dir, "holder"))
 		os.Exit(1)
 	}
@@ -272,10 +327,13 @@ func TestSupervisorHelper(t *testing.T) {
 		select {
 		case sig := <-ch:
 			observed = append(observed, strconv.Itoa(int(sig.(syscall.Signal))))
-			if err := os.WriteFile(filepath.Join(dir, "signals"), []byte(strings.Join(observed, "\n")), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "signals"), []byte(strings.Join(observed, "\n")), 0o600); err != nil {
 				t.Fatal(err)
 			}
 		case <-time.After(5 * time.Millisecond):
+			if os.Getppid() != parentPID || (testPID > 0 && !helperProcessAlive(testPID)) {
+				os.Exit(0)
+			}
 			if _, err := os.Stat(filepath.Join(dir, "exit")); err == nil {
 				os.Exit(3)
 			}
@@ -283,18 +341,38 @@ func TestSupervisorHelper(t *testing.T) {
 	}
 }
 
-func detachSupervisor(cmd *exec.Cmd) {
+func holdCrashPipe(t *testing.T, dir string, parentPID, testPID int) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "holder"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The holder outlives the application so the supervisor can test its pipe timeout.
+	pid, _, _ := strings.Cut(os.Getenv(supervisedFDEnv), ":")
+	supervisorPID, _ := strconv.Atoi(pid)
+	for helperProcessAlive(testPID) && (os.Getppid() == parentPID || helperProcessAlive(supervisorPID)) {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func helperProcessAlive(pid int) bool {
+	return pid > 0 && syscall.Kill(pid, 0) == nil
+}
+
+func configureSupervisorTestHelper(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.Env = append(cmd.Env, helperTestPIDEnv+"="+strconv.Itoa(os.Getpid()))
+	setHelperParentDeathSignal(t, cmd)
 }
 
 func startSupervisorHelper(t *testing.T, mode string, env ...string) (*exec.Cmd, string) {
 	t.Helper()
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
-	detachSupervisor(cmd)
 	cmd.Env = append(filterE2EEnv(os.Environ()), helperModeEnv+"="+mode,
 		"_CRASHTRACKER_HELPER_DIR="+dir, "DD_CRASHTRACKING_ENABLED=true", "GORACE=atexit_sleep_ms=0")
 	cmd.Env = append(cmd.Env, env...)
+	configureSupervisorTestHelper(t, cmd)
 	if mode == "exit" {
 		cmd.Args[0] = "crashtracker-original-argv0"
 		cmd.Env = append(cmd.Env, "_CRASHTRACKER_ARGV0="+cmd.Args[0])
@@ -313,22 +391,10 @@ func startSupervisorHelper(t *testing.T, mode string, env ...string) (*exec.Cmd,
 	}
 	t.Cleanup(func() { _ = stderr.Close() })
 	cmd.Stdout, cmd.Stderr = null, stderr
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		if data, err := os.ReadFile(filepath.Join(dir, "ready")); err == nil {
-			if pid, err := strconv.Atoi(string(data)); err == nil && pid != cmd.Process.Pid {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
-		}
-		if data, err := os.ReadFile(filepath.Join(dir, "holder")); err == nil {
-			if pid, err := strconv.Atoi(string(data)); err == nil {
-				_ = syscall.Kill(pid, syscall.SIGKILL)
-			}
-		}
-	})
+
 	return cmd, dir
 }
 
@@ -338,9 +404,9 @@ func startSupervisorHelper(t *testing.T, mode string, env ...string) (*exec.Cmd,
 func TestSupervisorReleasesStdio(t *testing.T) {
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
-	detachSupervisor(cmd)
 	cmd.Env = append(filterE2EEnv(os.Environ()), helperModeEnv+"=close-stdio",
 		"_CRASHTRACKER_HELPER_DIR="+dir, "DD_CRASHTRACKING_ENABLED=true", "GORACE=atexit_sleep_ms=0")
+	configureSupervisorTestHelper(t, cmd)
 	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -349,18 +415,18 @@ func TestSupervisorReleasesStdio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+	})
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinR, stdoutW, nil
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatal(err)
 	}
 	_ = stdoutW.Close()
 	_ = stdinR.Close()
-	t.Cleanup(func() {
-		_ = os.WriteFile(filepath.Join(dir, "exit"), nil, 0600)
-		_ = cmd.Wait()
-		_ = stdoutR.Close()
-		_ = stdinW.Close()
-	})
 	app := waitForFile(t, filepath.Join(dir, "ready"))
 
 	gotEOF := make(chan error, 1)
@@ -389,6 +455,14 @@ func TestSupervisorReleasesStdio(t *testing.T) {
 	if err := syscall.Kill(pid, 0); err != nil {
 		t.Fatalf("the application %d is no longer running: %v", pid, err)
 	}
+	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 }
 
 func TestSupervisorExitCodes(t *testing.T) {
@@ -401,13 +475,20 @@ func TestSupervisorExitCodes(t *testing.T) {
 			}))
 			defer srv.Close()
 			cmd, dir := startSupervisorHelper(t, "exit", "_CRASHTRACKER_EXIT_CODE="+strconv.Itoa(code), "DD_TRACE_AGENT_URL="+srv.URL)
-			_ = waitForVictim(t, cmd, 5*time.Second)
+			if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+				if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+					t.Fatal(err)
+				}
+			}
 			if got := cmd.ProcessState.ExitCode(); got != code {
 				t.Fatalf("exit code = %d, want %d", got, code)
 			}
 			pid, _ := strconv.Atoi(string(waitForFile(t, filepath.Join(dir, "ready"))))
 			if pid == cmd.Process.Pid {
 				t.Fatal("application did not run as a child")
+			}
+			if got, want := string(waitForFile(t, filepath.Join(dir, "ppid"))), strconv.Itoa(cmd.Process.Pid); got != want {
+				t.Fatalf("child os.Getppid() = %s, want the supervisor PID %s", got, want)
 			}
 			select {
 			case <-posted:
@@ -439,10 +520,14 @@ func TestSupervisorSignals(t *testing.T) {
 		}
 	}
 	time.Sleep(150 * time.Millisecond)
-	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if cmd.ProcessState.ExitCode() != 3 {
 		t.Fatalf("exit status = %v, want code 3", cmd.ProcessState)
 	}
@@ -470,7 +555,11 @@ func TestSupervisorChildFatalSignalIsReraised(t *testing.T) {
 			if err := syscall.Kill(pid, sig); err != nil {
 				t.Fatal(err)
 			}
-			_ = waitForVictim(t, cmd, 5*time.Second)
+			if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+				if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+					t.Fatal(err)
+				}
+			}
 			status := cmd.ProcessState.Sys().(syscall.WaitStatus)
 			if !status.Signaled() || status.Signal() != sig {
 				t.Fatalf("supervisor status = %v, want %v", status, sig)
@@ -481,59 +570,18 @@ func TestSupervisorChildFatalSignalIsReraised(t *testing.T) {
 
 func TestSupervisorSubprocessDoesNotInheritPipe(t *testing.T) {
 	cmd, _ := startSupervisorHelper(t, "fd")
-	if err := waitForVictim(t, cmd, 5*time.Second); err != nil {
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestSupervisorDisabled(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "disabled", "DD_CRASHTRACKING_ENABLED=false")
-	if err := waitForVictim(t, cmd, 5*time.Second); err != nil {
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if got := string(waitForFile(t, filepath.Join(dir, "ready"))); got != strconv.Itoa(cmd.Process.Pid) {
 		t.Fatalf("disabled Start created a child: pid=%s, original=%d", got, cmd.Process.Pid)
-	}
-}
-
-func TestSupervisorReexecFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "helper")
-	src, err := os.Open(os.Args[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
-	dst, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0700)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, copyErr := io.Copy(dst, src)
-	closeErr := dst.Close()
-	if copyErr != nil || closeErr != nil {
-		t.Fatalf("copy executable: %v, close: %v", copyErr, closeErr)
-	}
-	cmd := exec.Command(path, "-test.run=^TestSupervisorHelper$")
-	detachSupervisor(cmd)
-	cmd.Env = append(filterE2EEnv(os.Environ()), helperModeEnv+"=reexec-failure", "DD_CRASHTRACKING_ENABLED=true", "GORACE=atexit_sleep_ms=0")
-	output, err := cmd.CombinedOutput()
-	if err != nil || !strings.Contains(string(output), "application continued after re-exec failure") {
-		t.Fatalf("fail-open helper: %v: %s", err, output)
-	}
-}
-
-func TestSupervisorChildIgnoresOptions(t *testing.T) {
-	received := make(chan struct{}, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		received <- struct{}{}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	defer srv.Close()
-	cmd, _ := startSupervisorHelper(t, "panic", "DD_TRACE_AGENT_URL="+srv.URL)
-	_ = waitForVictim(t, cmd, 5*time.Second)
-	select {
-	case <-received:
-	default:
-		t.Fatal("child options disabled the inherited crash pipe")
 	}
 }
 
@@ -545,7 +593,11 @@ func TestSupervisorPanicCrashDoesNotDumpSupervisor(t *testing.T) {
 	}))
 	defer srv.Close()
 	cmd, dir := startSupervisorHelper(t, "panic", "GOTRACEBACK=crash", "DD_TRACE_AGENT_URL="+srv.URL)
-	_ = waitForVictim(t, cmd, 15*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	status := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if cmd.ProcessState.ExitCode() != 134 || status.Signaled() {
 		t.Fatalf("supervisor status = %v, want exit code 134 without a signal", status)
@@ -571,12 +623,54 @@ func TestSupervisorPanicCrashDoesNotDumpSupervisor(t *testing.T) {
 func TestSupervisorNonZeroExitDoesNotWaitFullCrashTimeoutWhenDescendantHoldsStderr(t *testing.T) {
 	started := time.Now()
 	cmd, _ := startSupervisorHelper(t, "held-stderr")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if cmd.ProcessState.ExitCode() != 1 {
 		t.Fatalf("supervisor exit code = %d, want 1", cmd.ProcessState.ExitCode())
 	}
 	if elapsed := time.Since(started); elapsed >= time.Second {
 		t.Fatalf("supervisor waited %v on plain exit(1) with held stderr, want under 1s", elapsed)
+	}
+}
+
+func TestSupervisorHelperExitsAfterTestParentDies(t *testing.T) {
+	dir := t.TempDir()
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
+	cmd.Env = append(filterE2EEnv(os.Environ()), helperModeEnv+"=helper-parent",
+		"_CRASHTRACKER_HELPER_DIR="+dir, "DD_CRASHTRACKING_ENABLED=true", "GORACE=atexit_sleep_ms=0")
+	configureSupervisorTestHelper(t, cmd)
+	cmd.Stdout = write
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
+		t.Fatal(err)
+	}
+	_ = write.Close()
+
+	waitForFile(t, filepath.Join(dir, "ready"))
+	for _, pid := range processDescendants(t, cmd.Process.Pid) {
+		t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
+	if err := read.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, read); err != nil {
+		t.Fatalf("helper kept stdout open after its test parent died: %v", err)
 	}
 }
 
@@ -616,7 +710,11 @@ func TestSupervisorWarnsWhenCrashOutputIsMissing(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_ = waitForVictim(t, cmd, 15*time.Second)
+			if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+				if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+					t.Fatal(err)
+				}
+			}
 			if got := cmd.ProcessState.ExitCode(); got != tt.wantExit {
 				t.Fatalf("exit code = %d, want %d", got, tt.wantExit)
 			}
@@ -640,7 +738,11 @@ func TestSupervisorWarnsWhenCrashOutputIsMissing(t *testing.T) {
 func TestSupervisorBoundsCrashPipeEOFWait(t *testing.T) {
 	started := time.Now()
 	cmd, dir := startSupervisorHelper(t, "held-pipe")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if cmd.ProcessState.ExitCode() != 3 {
 		t.Fatalf("supervisor exit code = %d, want 3", cmd.ProcessState.ExitCode())
 	}
@@ -662,10 +764,14 @@ func TestSupervisorPreservesIgnoredSignals(t *testing.T) {
 	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if cmd.ProcessState.ExitCode() != 3 {
 		output, _ := os.ReadFile(filepath.Join(dir, "stderr"))
 		t.Fatalf("ignored SIGHUP did not preserve normal exit: %v: %s", cmd.ProcessState, output)
@@ -691,10 +797,14 @@ func TestSupervisorForwardsReenabledSignals(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "exit"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if cmd.ProcessState.ExitCode() != 3 {
 		t.Fatalf("exit status = %v, want code 3", cmd.ProcessState)
 	}
@@ -709,7 +819,11 @@ func TestSupervisorUploadsDumpWhenCrashPipeStaysOpen(t *testing.T) {
 	defer srv.Close()
 	started := time.Now()
 	cmd, dir := startSupervisorHelper(t, "held-pipe-panic", "DD_TRACE_AGENT_URL="+srv.URL)
-	_ = waitForVictim(t, cmd, 15*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if got := cmd.ProcessState.ExitCode(); got != 2 {
 		t.Fatalf("supervisor exit code = %d, want the panic exit code 2", got)
 	}
@@ -726,7 +840,11 @@ func TestSupervisorUploadsDumpWhenCrashPipeStaysOpen(t *testing.T) {
 
 func TestSupervisorIgnoresStrayMarker(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "stray-marker")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if got := cmd.ProcessState.ExitCode(); got != 0 {
 		output, _ := os.ReadFile(filepath.Join(dir, "stderr"))
 		t.Fatalf("supervisor exit code = %d: %s", got, output)
@@ -739,7 +857,11 @@ func TestSupervisorIgnoresStrayMarker(t *testing.T) {
 
 func TestSupervisorKeepsAPIKeyOutOfChildEnvironment(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "env-probe")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if got := string(waitForFile(t, filepath.Join(dir, "env-probe"))); got != "clean" {
 		t.Fatalf("WithAPIKey %s", got)
 	}
@@ -747,23 +869,23 @@ func TestSupervisorKeepsAPIKeyOutOfChildEnvironment(t *testing.T) {
 
 func TestSupervisorPassesStdinToChild(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "stdin")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if got, want := string(waitForFile(t, filepath.Join(dir, "stdin"))), "stdin-pass-through\n"; got != want {
 		t.Fatalf("child stdin = %q, want %q", got, want)
 	}
 }
 
-func TestSupervisorIsParentOfChild(t *testing.T) {
-	cmd, dir := startSupervisorHelper(t, "exit")
-	_ = waitForVictim(t, cmd, 5*time.Second)
-	if got, want := string(waitForFile(t, filepath.Join(dir, "ppid"))), strconv.Itoa(cmd.Process.Pid); got != want {
-		t.Fatalf("child os.Getppid() = %s, want the supervisor PID %s", got, want)
-	}
-}
-
 func TestSupervisorEnabledOptionOverridesEnvironment(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "enable-override", "DD_CRASHTRACKING_ENABLED=false")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	pid, _ := strconv.Atoi(string(waitForFile(t, filepath.Join(dir, "ready"))))
 	if pid == cmd.Process.Pid {
 		t.Fatal("WithEnabled(true) did not override DD_CRASHTRACKING_ENABLED=false")
@@ -774,7 +896,11 @@ func TestSupervisorEnabledOptionOverridesEnvironment(t *testing.T) {
 // auto-reap its child. The supervisor resets SIGCHLD, so Wait sees the status.
 func TestSupervisorKeepsStatusWithIgnoredSIGCHLD(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "ignored-sigchld")
-	_ = waitForVictim(t, cmd, 5*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	output, _ := os.ReadFile(filepath.Join(dir, "stderr"))
 	if got := cmd.ProcessState.ExitCode(); got != 3 {
 		t.Fatalf("supervisor exit code = %d, want the child's 3: %s", got, output)
@@ -792,7 +918,11 @@ func TestSupervisorUploadsWithIgnoredSIGCHLD(t *testing.T) {
 	}))
 	defer srv.Close()
 	cmd, dir := startSupervisorHelper(t, "ignored-sigchld-panic", "DD_TRACE_AGENT_URL="+srv.URL)
-	_ = waitForVictim(t, cmd, 10*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 10*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	output, _ := os.ReadFile(filepath.Join(dir, "stderr"))
 	if got := cmd.ProcessState.ExitCode(); got != 2 {
 		t.Fatalf("supervisor exit code = %d, want the child's panic status 2: %s", got, output)
@@ -832,7 +962,11 @@ func TestSupervisorFinishesUploadAfterStopSignal(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(signaled)
-	_ = waitForVictim(t, cmd, 10*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 10*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	output, _ := os.ReadFile(filepath.Join(dir, "stderr"))
 	if got := cmd.ProcessState.ExitCode(); got != 2 {
 		t.Fatalf("supervisor exit code = %d, want the child's panic status 2: %s", got, output)

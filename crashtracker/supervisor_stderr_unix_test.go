@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/DataDog/dd-trace-go/v2/crashtracker"
 )
 
 // startStderrVictim starts the application role under a supervisor. The caller
@@ -28,7 +31,6 @@ import (
 func startStderrVictim(t *testing.T, role, agentURL string, stderr *os.File, env ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.v=false")
-	detachSupervisor(cmd)
 	cmd.Env = append(filterE2EEnv(os.Environ()),
 		e2eRoleEnv+"="+role,
 		"DD_TRACE_AGENT_URL="+agentURL,
@@ -36,7 +38,7 @@ func startStderrVictim(t *testing.T, role, agentURL string, stderr *os.File, env
 	)
 	cmd.Env = append(cmd.Env, env...)
 	cmd.Stdout, cmd.Stderr = nil, stderr
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatalf("spawn %s: %v", role, err)
 	}
 	return cmd
@@ -51,7 +53,11 @@ func TestSupervisorTeeKeepsStderrBytes(t *testing.T) {
 	defer stderr.Close()
 	const size = 1 << 20
 	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", stderr, e2eStderrBytesEnv+"="+strconv.Itoa(size))
-	_ = waitForVictim(t, cmd, 30*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 30*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	if code := cmd.ProcessState.ExitCode(); code != stderrPatternExitCode {
 		t.Fatalf("exit code = %d, want %d", code, stderrPatternExitCode)
 	}
@@ -80,7 +86,11 @@ func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
 	if err := os.WriteFile(goFile, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 30*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 30*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	status := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	if status.Signaled() || status.ExitStatus() != stderrPatternExitCode {
 		t.Fatalf("supervisor status = %v, want exit status %d", status, stderrPatternExitCode)
@@ -122,7 +132,11 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 			}
 			defer stderr.Close()
 			cmd := startStderrVictim(t, tt.role, srv.URL, stderr)
-			_ = waitForVictim(t, cmd, 30*time.Second)
+			if err := crashtracker.WaitTestProcess(t, cmd, 30*time.Second); err != nil {
+				if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+					t.Fatal(err)
+				}
+			}
 			select {
 			case raw := <-received:
 				gz, err := gzip.NewReader(bytes.NewReader(raw))

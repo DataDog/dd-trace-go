@@ -149,7 +149,7 @@ func TestOtelcCrashtrackerSupervisorDoesNotStartTracer(t *testing.T) {
 		"DD_REMOTE_CONFIGURATION_ENABLED=false",
 		"DD_SERVICE=crashtracker-supervisor-start-count",
 	)
-	out, err := cmd.CombinedOutput()
+	out, err := runCrashtrackerCombinedOutput(t, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("run idlevictim: timeout\n%s", out)
 	}
@@ -216,7 +216,7 @@ func otelcBuild(t *testing.T, workDir, pkg string) string {
 	// analyzes.
 	cmd.Env = append(os.Environ(), "GOWORK=off")
 	t.Log("building (slow with otelc: it recompiles the dependency closure)")
-	out, err := cmd.CombinedOutput()
+	out, err := runCrashtrackerCombinedOutput(t, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("otelc build %s: timeout", pkg)
 	}

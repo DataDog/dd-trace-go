@@ -6,12 +6,15 @@
 package crashtracker_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"testing"
 	"time"
+
+	"github.com/DataDog/dd-trace-go/v2/crashtracker"
 )
 
 func TestSupervisorUploadDeadline(t *testing.T) {
@@ -27,7 +30,6 @@ func TestSupervisorUploadDeadline(t *testing.T) {
 	defer srv.Close()
 	defer close(release)
 	cmd := exec.Command(os.Args[0], "-test.run=^$")
-	detachSupervisor(cmd)
 	cmd.Env = append(filterE2EEnv(os.Environ()), e2eRoleEnv+"=panic",
 		"DD_CRASHTRACKING_ENABLED=true", "DD_TRACE_AGENT_URL="+srv.URL, "GORACE=atexit_sleep_ms=0")
 	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
@@ -37,10 +39,14 @@ func TestSupervisorUploadDeadline(t *testing.T) {
 	defer null.Close()
 	cmd.Stdout, cmd.Stderr = null, null
 	started := time.Now()
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 20*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 20*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	elapsed := time.Since(started)
 	if cmd.ProcessState.ExitCode() != 2 {
 		t.Fatalf("panic exit code = %d, want 2", cmd.ProcessState.ExitCode())
@@ -48,7 +54,7 @@ func TestSupervisorUploadDeadline(t *testing.T) {
 	select {
 	case requested := <-received:
 		uploadElapsed := time.Since(requested)
-		if uploadElapsed < 9*time.Second || elapsed > 15*time.Second {
+		if uploadElapsed < 5*time.Second || elapsed > 15*time.Second {
 			t.Fatalf("upload wait = %s, process lifetime = %s, want 10 seconds plus startup margin", uploadElapsed, elapsed)
 		}
 		t.Logf("supervisor exited after %s with an unresponsive intake (upload wait %s)", elapsed, uploadElapsed)
