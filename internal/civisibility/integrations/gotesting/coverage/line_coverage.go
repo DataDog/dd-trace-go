@@ -67,6 +67,8 @@ type (
 		// requests are the in-flight requests that goroutines of open windows
 		// sent, by the span ID they carry; see line_coverage_propagation.go.
 		requests map[uint64]sentRequest
+		// exposure is set in a counting collector; see line_coverage_exposure.go.
+		exposure *exposureCounter
 	}
 
 	// lineCoveragePackage is the counter array of one instrumented package.
@@ -137,6 +139,7 @@ func StartLineCoverage(sessionID uint64) (started bool) {
 		return false
 	}
 	c.writer = newCoverageWriter()
+	c.enableExposureFromEnv()
 	lineCoverage.Store(c)
 	coveragepropagation.Set(c)
 	integrations.PushCiVisibilityCloseAction(c.stop)
@@ -489,9 +492,13 @@ func (w *LineCoverageWindow) Close(suiteID, testID uint64) {
 		if runtimeLineCoverageSlot() == slot {
 			runtimeLineCoverageSetSlot(0)
 		}
-		dirty, detached := detachSlot(slot)
-		w.blocks = c.collect(slot, true, w.blocks)
-		c.release(slot, dirty, detached)
+		if x := c.exposure; x != nil {
+			x.close(c, w, slot, suiteID, testID)
+		} else {
+			dirty, detached := detachSlot(slot)
+			w.blocks = c.collect(slot, true, w.blocks)
+			c.release(slot, dirty, detached)
+		}
 	}
 	if w.missed {
 		// A partial record would claim the test does not need lines it ran.
@@ -528,10 +535,14 @@ func detachSlot(slot uint32) (dirty, detached bool) {
 func (c *lineCoverageCollector) lease(w *LineCoverageWindow) uint32 {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.stopped {
+		return 0
+	}
+	if c.exposure != nil {
+		c.exposure.releaseExited(c)
+	}
 	var slot uint32
 	switch {
-	case c.stopped:
-		return 0
 	case len(c.free) > 0:
 		slot = c.free[len(c.free)-1]
 		c.free = c.free[:len(c.free)-1]
@@ -540,7 +551,10 @@ func (c *lineCoverageCollector) lease(w *LineCoverageWindow) uint32 {
 		c.dirty = c.dirty[1:]
 		// What the slot got after its window closed belongs to no test.
 		c.late = c.collect(slot, true, c.late)
-	default:
+	case c.exposure != nil:
+		slot = c.exposure.evict(c)
+	}
+	if slot == 0 {
 		c.missed++
 		return 0
 	}
@@ -773,8 +787,13 @@ func (c *lineCoverageCollector) stop() {
 	coveragepropagation.Set(nil)
 
 	c.mu.Lock()
+	var kept []blockRef
+	if c.exposure != nil {
+		kept = c.exposure.stop(c)
+	}
 	unowned := c.collect(0, false, nil)
 	unowned = append(unowned, c.late...)
+	unowned = append(unowned, kept...)
 	for _, slot := range c.dirty {
 		unowned = c.collect(slot, false, unowned)
 	}
@@ -782,7 +801,15 @@ func (c *lineCoverageCollector) stop() {
 		unowned = c.collect(slot, false, unowned)
 	}
 	missed := c.missed
+	var report *exposureReport
+	if c.exposure != nil {
+		r := c.exposure.report(c)
+		report = &r
+	}
 	c.mu.Unlock()
+	if report != nil {
+		report.write(c.exposure.dir)
+	}
 	if missed > 0 {
 		log.Warn("civisibility.linecov: %d test executions ran without a coverage slot, and have no coverage record", missed)
 	}
