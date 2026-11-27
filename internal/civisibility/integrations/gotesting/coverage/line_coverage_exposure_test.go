@@ -85,13 +85,8 @@ func TestLineCoverageExposure(t *testing.T) {
 	assert.Equal(t, "unowned", records[5]["shared"])
 	assert.Equal(t, map[string][]int32{"a.go": {1, 2, 3}}, recordLines(t, records[5]))
 
-	files, err := os.ReadDir(dir)
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	data, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
-	require.NoError(t, err)
-	var report exposureReport
-	require.NoError(t, json.Unmarshal(data, &report))
+	report := readExposureReport(t, dir, c.exposure.file)
+	assert.True(t, report.Final)
 	assert.Equal(t, 1, report.Evicted)
 	assert.Equal(t, 1, report.MaxKept)
 	assert.Equal(t, 1, report.KeptAtEnd)
@@ -113,4 +108,66 @@ func TestLineCoverageExposure(t *testing.T) {
 	assert.False(t, byTest[14].Released || byTest[14].Evicted)
 	assert.EqualValues(t, 1, byTest[14].CarriersAtEnd)
 	assert.Equal(t, []exposureReportFile{{File: "a.go", Lines: []int32{1}}}, byTest[14].Files)
+}
+
+func TestLineCoverageExposureSnapshot(t *testing.T) {
+	workspace := setTestWorkspace(t)
+	file := filepath.Join(workspace, "a.go")
+	rt := &fakeRuntime{packages: []fakePackage{
+		newFakePackage("example/a", []string{file}, []testBlock{{0, 1, 1, false}, {0, 2, 2, false}, {0, 3, 3, false}}, false),
+	}}
+	c, sent := startTestCollector(t, rt)
+	dir := t.TempDir()
+	c.enableExposure(dir)
+
+	// A goroutine of the test outlives it and runs block 1 after the window
+	// closed. A snapshot shows the slot still kept, with that line, and
+	// leaves the slot's rows to the final report.
+	w := OpenLineCoverageWindow()
+	slot := rt.slot
+	rt.startGoroutine()
+	rt.probe(0, 0)
+	w.Close(1, 10)
+	rt.packages[0].store(slot, 3, 1)
+	require.True(t, c.exposure.snapshot(c))
+	report := readExposureReport(t, dir, c.exposure.file)
+	assert.False(t, report.Final)
+	assert.NotEmpty(t, report.WrittenAt)
+	assert.Equal(t, 1, report.MaxKept)
+	assert.Equal(t, 1, report.KeptAtEnd)
+	require.Len(t, report.Entries, 1)
+	assert.False(t, report.Entries[0].Released || report.Entries[0].Evicted)
+	assert.EqualValues(t, 1, report.Entries[0].CarriersAtEnd)
+	assert.Positive(t, report.Entries[0].HeldNanos)
+	assert.Equal(t, []exposureReportFile{{File: "a.go", Lines: []int32{2}}}, report.Entries[0].Files)
+
+	// The final report replaces the snapshot, and no later snapshot replaces
+	// it.
+	c.stop()
+	report = readExposureReport(t, dir, c.exposure.file)
+	assert.True(t, report.Final)
+	require.Len(t, report.Entries, 1)
+	assert.Equal(t, []exposureReportFile{{File: "a.go", Lines: []int32{2}}}, report.Entries[0].Files)
+	assert.False(t, c.exposure.snapshot(c))
+	assert.True(t, readExposureReport(t, dir, c.exposure.file).Final)
+	records := (*sent)[0]
+	require.Len(t, records, 2)
+	assert.Equal(t, map[string][]int32{"a.go": {1}}, recordLines(t, records[0]))
+	assert.Equal(t, "unowned", records[1]["shared"])
+	assert.Equal(t, map[string][]int32{"a.go": {2}}, recordLines(t, records[1]))
+}
+
+// readExposureReport reads the report file name, which must be the only file
+// in dir.
+func readExposureReport(t *testing.T, dir, name string) exposureReport {
+	t.Helper()
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, name, files[0].Name())
+	data, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err)
+	var report exposureReport
+	require.NoError(t, json.Unmarshal(data, &report))
+	return report
 }

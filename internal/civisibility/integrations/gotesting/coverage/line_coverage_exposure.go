@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
+	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 )
 
@@ -37,11 +38,17 @@ const lineCoverageExposureDirEnv = "LINECOV_EXPOSURE_DIR"
 // goroutines still carry.
 const walkProbeSlot = lineCoverageSlotCount - 1
 
+// exposureSnapshotInterval is how often a counting collector rewrites its
+// report while the process runs, so that a process killed before it stops
+// still leaves a recent report.
+const exposureSnapshotInterval = 3 * time.Minute
+
 type (
 	// exposureCounter is the state of a counting collector, guarded by the
-	// collector's mutex.
+	// collector's mutex, except for the fields below fileMu.
 	exposureCounter struct {
 		dir     string
+		file    string           // name of the report in dir, rewritten by each snapshot
 		kept    []*exposureEntry // oldest first
 		entries []*exposureEntry
 		maxKept int
@@ -51,6 +58,12 @@ type (
 		walkNanos    []int64 // retargeting walkProbeSlot, once per kept slot
 		closeNanos   []int64 // detaching, collecting and releasing a slot no goroutine carries
 		releaseNanos []int64 // collecting a kept slot once no goroutine carries it
+
+		// fileMu orders the writes of the report file. final is set once the
+		// report written when the process stops is in place; no snapshot
+		// overwrites it.
+		fileMu locking.Mutex
+		final  bool
 	}
 
 	// exposureEntry is a slot kept for the test of a closed window.
@@ -70,6 +83,10 @@ type (
 	}
 
 	exposureReport struct {
+		// Final is false in a snapshot written while the process runs: there,
+		// the entries of slots still kept carry what landed in them so far.
+		Final             bool                  `json:"final"`
+		WrittenAt         string                `json:"writtenAt"`
 		Executable        string                `json:"executable"`
 		PID               int                   `json:"pid"`
 		Slots             int                   `json:"slots"`
@@ -111,6 +128,7 @@ type (
 func (c *lineCoverageCollector) enableExposureFromEnv() {
 	if dir := env.Get(lineCoverageExposureDirEnv); dir != "" {
 		c.enableExposure(dir)
+		go c.exposure.snapshots(c, exposureSnapshotInterval)
 		log.Debug("civisibility.linecov: counting what goroutines run after their test, report in %s", dir)
 	}
 }
@@ -119,7 +137,50 @@ func (c *lineCoverageCollector) enableExposureFromEnv() {
 // Call it before the first window opens.
 func (c *lineCoverageCollector) enableExposure(dir string) {
 	c.free = slices.DeleteFunc(c.free, func(slot uint32) bool { return slot == walkProbeSlot })
-	c.exposure = &exposureCounter{dir: dir}
+	c.exposure = &exposureCounter{
+		dir:  dir,
+		file: "exposure-" + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + ".json",
+	}
+}
+
+// snapshots rewrites the report every interval until the final report is in
+// place.
+func (x *exposureCounter) snapshots(c *lineCoverageCollector, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for range ticker.C {
+		if !x.snapshot(c) {
+			return
+		}
+	}
+}
+
+// snapshot writes the report so far, and reports whether it did: once the
+// final report is in place, it writes nothing.
+func (x *exposureCounter) snapshot(c *lineCoverageCollector) bool {
+	x.fileMu.Lock()
+	final := x.final
+	x.fileMu.Unlock()
+	if final {
+		return false
+	}
+	c.mu.Lock()
+	r := x.report(c, false)
+	c.mu.Unlock()
+	return x.writeReport(r)
+}
+
+// writeReport writes r over the report file unless the final report is
+// already in place, and reports whether it did.
+func (x *exposureCounter) writeReport(r exposureReport) bool {
+	x.fileMu.Lock()
+	defer x.fileMu.Unlock()
+	if x.final {
+		return false
+	}
+	r.write(x.dir, x.file)
+	x.final = r.Final
+	return true
 }
 
 // close gives up the slot of w, which the calling goroutine no longer
@@ -225,10 +286,12 @@ func (x *exposureCounter) stop(c *lineCoverageCollector) []blockRef {
 	return late
 }
 
-// report returns the report of the counting collector. The caller holds the
-// collector's mutex.
-func (x *exposureCounter) report(c *lineCoverageCollector) exposureReport {
+// report returns the report of the counting collector: the final one, after
+// stop, or a snapshot. The caller holds the collector's mutex.
+func (x *exposureCounter) report(c *lineCoverageCollector, final bool) exposureReport {
 	r := exposureReport{
+		Final:        final,
+		WrittenAt:    time.Now().UTC().Format(time.RFC3339Nano),
 		Executable:   os.Args[0],
 		PID:          os.Getpid(),
 		Slots:        len(c.free) + len(c.dirty) + len(c.poisoned) + len(x.kept),
@@ -256,19 +319,27 @@ func (x *exposureCounter) report(c *lineCoverageCollector) exposureReport {
 		}
 	}
 	for _, e := range x.entries {
+		carriers, held, late := e.carriersAtEnd, e.held, e.late
+		if !final && !e.released && !e.evicted {
+			// The slot is still kept: what landed in it so far, read without
+			// clearing its rows.
+			carriers = runtimeLineCoverageSlotRefs(e.slot)
+			held = time.Since(e.closed)
+			late = c.collect(e.slot, false, slices.Clone(e.late))
+		}
 		entry := exposureReportEntry{
 			SuiteID:           e.suiteID,
 			SpanID:            e.testID,
 			Slot:              e.slot,
 			CarriersAtClose:   e.carriersAtClose,
 			GoroutinesAtClose: e.goroutinesAtClose,
-			CarriersAtEnd:     e.carriersAtEnd,
+			CarriersAtEnd:     carriers,
 			Released:          e.released,
 			Evicted:           e.evicted,
-			HeldNanos:         e.held.Nanoseconds(),
+			HeldNanos:         held.Nanoseconds(),
 			Files:             []exposureReportFile{},
 		}
-		for _, f := range c.fileCoverage(e.late, false) {
+		for _, f := range c.fileCoverage(late, false) {
 			entry.Files = append(entry.Files, exposureReportFile{File: f.FileName, Lines: bitmapLines(f.Bitmap)})
 		}
 		r.Entries = append(r.Entries, entry)
@@ -276,15 +347,18 @@ func (x *exposureCounter) report(c *lineCoverageCollector) exposureReport {
 	return r
 }
 
-// write writes r to a new file in dir.
-func (r exposureReport) write(dir string) {
+// write writes r to the file name in dir through a temporary file, so that a
+// reader never sees a partial report.
+func (r exposureReport) write(dir, name string) {
 	data, err := json.Marshal(r)
 	if err == nil {
 		err = os.MkdirAll(dir, 0o755)
 	}
 	if err == nil {
-		name := "exposure-" + strconv.Itoa(r.PID) + "-" + strconv.FormatInt(time.Now().UnixNano(), 10) + ".json"
-		err = os.WriteFile(filepath.Join(dir, name), data, 0o644)
+		tmp := filepath.Join(dir, "."+name+".tmp")
+		if err = os.WriteFile(tmp, data, 0o644); err == nil {
+			err = os.Rename(tmp, filepath.Join(dir, name))
+		}
 	}
 	if err != nil {
 		log.Error("civisibility.linecov: writing the exposure report failed: %s", err.Error())

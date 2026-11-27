@@ -803,12 +803,12 @@ func (c *lineCoverageCollector) stop() {
 	missed := c.missed
 	var report *exposureReport
 	if c.exposure != nil {
-		r := c.exposure.report(c)
+		r := c.exposure.report(c, true)
 		report = &r
 	}
 	c.mu.Unlock()
 	if report != nil {
-		report.write(c.exposure.dir)
+		c.exposure.writeReport(*report)
 	}
 	if missed > 0 {
 		log.Warn("civisibility.linecov: %d test executions ran without a coverage slot, and have no coverage record", missed)
