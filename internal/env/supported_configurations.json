@@ -2099,6 +2099,7 @@
         "configurationNames": [
           "stats"
         ],
+        "internalPropertyName": "statsComputationEnabled",
         "default": "true"
       }
     ],
