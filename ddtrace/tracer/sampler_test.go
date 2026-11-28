@@ -1050,6 +1050,12 @@ func TestRulesSampler(t *testing.T) {
 				spanSrv:  "test-service",
 				spanName: "abcde",
 			},
+			{
+				// integers above 2^53 must be matched with every digit, not the shortest round-trip form
+				rules:    SpanSamplingRules(Rule{Tags: map[string]string{"big.id": "1000000000000000128"}, Rate: 1}),
+				spanSrv:  "test-service",
+				spanName: "abcde",
+			},
 		} {
 			t.Run(strconv.Itoa(i), func(t *testing.T) {
 				assert := assert.New(t)
@@ -1062,6 +1068,7 @@ func TestRulesSampler(t *testing.T) {
 					"tier":        209,
 					"shall-pass":  true,
 					"customer.id": 12345678,
+					"big.id":      float64(1000000000000000128),
 				})
 				result := rs.SampleSpan(span)
 				assert.True(result)
