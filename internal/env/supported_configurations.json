@@ -912,6 +912,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "logsOTelEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -919,6 +921,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "metricsOTelEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -1372,6 +1376,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "traceAgentProtocolVersion",
+        "internalInputType": "key-and-default",
         "default": "1.0"
       }
     ],
@@ -2263,6 +2269,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "blrpExportTimeoutMillis",
+        "internalInputType": "key-and-default",
         "default": "30000"
       }
     ],
@@ -2288,6 +2296,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "blrpScheduleDelayMillis",
+        "internalInputType": "key-and-default",
         "default": "1000"
       }
     ],
@@ -2302,6 +2312,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpEndpoint",
+        "internalInputType": "key",
         "default": "http://localhost:4318"
       }
     ],
@@ -2309,6 +2321,8 @@
       {
         "implementation": "A",
         "type": "map",
+        "internalInputName": "otlpHeaders",
+        "internalInputType": "key",
         "default": "",
         "sensitive": true
       }
@@ -2317,6 +2331,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "otlpInsecure",
+        "internalInputType": "key",
         "default": "false"
       }
     ],
@@ -2331,6 +2347,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otlpLogsEndpoint",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2338,6 +2356,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otlpLogsHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2346,6 +2366,8 @@
       {
         "implementation": "D",
         "type": "string",
+        "internalInputName": "otlpLogsProtocol",
+        "internalInputType": "key",
         "default": "http/protobuf"
       }
     ],
@@ -2353,6 +2375,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "otlpLogsTimeout",
+        "internalInputType": "key",
         "default": "10000"
       }
     ],
@@ -2374,6 +2398,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsEndpoint",
+        "internalInputType": "key",
         "default": "http://localhost:4318"
       }
     ],
@@ -2381,6 +2407,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2389,6 +2417,8 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "internalInputName": "otlpMetricsInsecure",
+        "internalInputType": "key",
         "default": "false"
       }
     ],
@@ -2396,6 +2426,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsProtocol",
+        "internalInputType": "key",
         "default": "http/protobuf"
       }
     ],
@@ -2403,6 +2435,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "runtimeMetricsTemporality",
+        "internalInputType": "key-and-default",
         "default": "delta"
       }
     ],
@@ -2417,6 +2451,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "genericOTLPProtocol",
+        "internalInputType": "key-and-default",
         "default": "http/protobuf"
       }
     ],
@@ -2424,6 +2460,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "genericOTLPTimeoutMillis",
+        "internalInputType": "key-and-default",
         "default": "10000"
       }
     ],
@@ -2431,6 +2469,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpTracesEndpoint",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2438,6 +2478,8 @@
       {
         "implementation": "B",
         "type": "map",
+        "internalInputName": "otlpTracesHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2446,6 +2488,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otelLogsExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2460,6 +2504,8 @@
       {
         "implementation": "C",
         "type": "string",
+        "internalInputName": "otelMetricsExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2467,6 +2513,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "runtimeMetricsExportIntervalMillis",
         "default": "10000"
       }
     ],
@@ -2474,6 +2521,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "runtimeMetricsExportTimeoutMillis",
         "default": "7500"
       }
     ],
@@ -2510,6 +2558,8 @@
       {
         "implementation": "D",
         "type": "string",
+        "internalInputName": "otelTracesExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2531,6 +2581,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "spanMetricsEnabled",
         "default": null
       }
     ]

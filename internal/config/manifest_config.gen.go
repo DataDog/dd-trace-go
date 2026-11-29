@@ -98,6 +98,12 @@ func (c *Config) loadLlmObsPromptsFileCacheEnabled(p *provider.Provider) (origin
 	return origin
 }
 
+const logsOTelEnabledKey = "DD_LOGS_OTEL_ENABLED"
+const defaultLogsOTelEnabled = false
+
+const metricsOTelEnabledKey = "DD_METRICS_OTEL_ENABLED"
+const defaultMetricsOTelEnabled = false
+
 func (c *Config) loadProfilerHotspots(p *provider.Provider) (origin telemetry.Origin) {
 	c.profilerHotspots, origin = p.GetBoolWithOrigin("DD_PROFILING_CODE_HOTSPOTS_COLLECTION_ENABLED", true)
 	return origin
@@ -147,6 +153,9 @@ func readSpanTimeout(p *provider.Provider) time.Duration {
 func readAgentPort(p *provider.Provider) string {
 	return p.GetString("DD_TRACE_AGENT_PORT", "")
 }
+
+const traceAgentProtocolVersionKey = "DD_TRACE_AGENT_PROTOCOL_VERSION"
+const defaultTraceAgentProtocolVersion = "1.0"
 
 const defaultAgentTimeout = 10
 
@@ -293,6 +302,9 @@ func (c *Config) loadVersion(p *provider.Provider) {
 	c.version = p.GetString("DD_VERSION", "")
 }
 
+const blrpExportTimeoutMillisKey = "OTEL_BLRP_EXPORT_TIMEOUT"
+const defaultBlrpExportTimeoutMillis = int64(30000)
+
 func (c *Config) loadBlrpMaxExportBatchSize(p *provider.Provider) {
 	c.blrpMaxExportBatchSize = p.GetIntWithValidator("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", 512, nil)
 }
@@ -301,7 +313,67 @@ func (c *Config) loadBlrpMaxQueueSize(p *provider.Provider) {
 	c.blrpMaxQueueSize = p.GetIntWithValidator("OTEL_BLRP_MAX_QUEUE_SIZE", 2048, nil)
 }
 
+const blrpScheduleDelayMillisKey = "OTEL_BLRP_SCHEDULE_DELAY"
+const defaultBlrpScheduleDelayMillis = int64(1000)
+
+const otlpEndpointKey = "OTEL_EXPORTER_OTLP_ENDPOINT"
+
+const otlpHeadersKey = "OTEL_EXPORTER_OTLP_HEADERS"
+
+const otlpInsecureKey = "OTEL_EXPORTER_OTLP_INSECURE"
+
+const otlpLogsEndpointKey = "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"
+
+const otlpLogsHeadersKey = "OTEL_EXPORTER_OTLP_LOGS_HEADERS"
+
+const otlpLogsProtocolKey = "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL"
+
+const otlpLogsTimeoutKey = "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT"
+
+const otlpMetricsEndpointKey = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
+
+const otlpMetricsHeadersKey = "OTEL_EXPORTER_OTLP_METRICS_HEADERS"
+
+const otlpMetricsInsecureKey = "OTEL_EXPORTER_OTLP_METRICS_INSECURE"
+
+const otlpMetricsProtocolKey = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
+
+const runtimeMetricsTemporalityKey = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"
+const defaultRuntimeMetricsTemporality = "delta"
+
+const genericOTLPProtocolKey = "OTEL_EXPORTER_OTLP_PROTOCOL"
+const defaultGenericOTLPProtocol = "http/protobuf"
+
+const genericOTLPTimeoutMillisKey = "OTEL_EXPORTER_OTLP_TIMEOUT"
+const defaultGenericOTLPTimeoutMillis = int64(10000)
+
+const otlpTracesEndpointKey = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+
+const otlpTracesHeadersKey = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
+
+const otelLogsExporterKey = "OTEL_LOGS_EXPORTER"
+
+const otelMetricsExporterKey = "OTEL_METRICS_EXPORTER"
+
+const defaultRuntimeMetricsExportIntervalMillis = 10000
+
+func readRuntimeMetricsExportIntervalMillis(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("OTEL_METRIC_EXPORT_INTERVAL", defaultRuntimeMetricsExportIntervalMillis, validate)
+}
+
+const defaultRuntimeMetricsExportTimeoutMillis = 7500
+
+func readRuntimeMetricsExportTimeoutMillis(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("OTEL_METRIC_EXPORT_TIMEOUT", defaultRuntimeMetricsExportTimeoutMillis, validate)
+}
+
 func (c *Config) loadOtelSDKDisabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.otelSDKDisabled, origin = p.GetBoolWithOrigin("OTEL_SDK_DISABLED", false)
 	return origin
+}
+
+const otelTracesExporterKey = "OTEL_TRACES_EXPORTER"
+
+func readSpanMetricsEnabled(p *provider.Provider) (bool, telemetry.Origin) {
+	return p.GetBoolWithOrigin("OTEL_TRACES_SPAN_METRICS_ENABLED", false)
 }

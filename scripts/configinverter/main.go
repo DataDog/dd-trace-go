@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"go/token"
@@ -273,17 +274,38 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 			if !token.IsIdentifier(name) || !unicode.IsLower(first) {
 				return nil, fmt.Errorf("invalid Config binding %q for %q", name, key)
 			}
-			name = prefix + string(unicode.ToUpper(first)) + name[size:]
-			if previous, exists := names[name]; exists {
-				return nil, fmt.Errorf("Config binding %s is bound to both %q and %q", name, previous, key)
+			stem := string(unicode.ToUpper(first)) + name[size:]
+			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
+			if declaration {
+				name += "Key"
+			} else {
+				name = prefix + stem
 			}
-			names[name] = key
+			if err := reserveConfigBinding(names, name, key); err != nil {
+				return nil, err
+			}
 			value := json.RawMessage("null")
 			if setting.Resolved != nil {
 				value = setting.Resolved.Value.Value
 			}
+			if declaration {
+				f.Const().Id(name).Op("=").Lit(setting.Name)
+				if implementation.InternalInputType == "key-and-default" {
+					defaultName := "default" + stem
+					if err := reserveConfigBinding(names, defaultName, key); err != nil {
+						return nil, err
+					}
+					literal, err := configDefaultLiteral(implementation.Type, value)
+					if err != nil {
+						return nil, fmt.Errorf("declare Config default %s from %q: %w", defaultName, key, err)
+					}
+					f.Const().Id(defaultName).Op("=").Add(literal)
+				}
+				f.Line()
+				continue
+			}
 			if input != "" {
-				if err := addConfigInputReader(f, name, setting.Name, implementation, value); err != nil {
+				if err := addConfigInputReader(f, names, name, setting.Name, implementation, value); err != nil {
 					return nil, fmt.Errorf("read Config input %s from %q: %w", input, key, err)
 				}
 				f.Line()
@@ -310,7 +332,37 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 	return f, nil
 }
 
-func addConfigInputReader(f *jen.File, name, key string, implementation configurationImplementation, value json.RawMessage) error {
+func reserveConfigBinding(names map[string]string, name, key string) error {
+	if previous, exists := names[name]; exists {
+		return fmt.Errorf("Config binding %s is bound to both %q and %q", name, previous, key)
+	}
+	names[name] = key
+	return nil
+}
+
+func configDefaultLiteral(kind string, value json.RawMessage) (*jen.Statement, error) {
+	if string(value) == "null" {
+		return nil, errors.New("missing compiled default")
+	}
+	switch kind {
+	case "string":
+		var fallback string
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "boolean":
+		var fallback bool
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "int":
+		var fallback int64
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	default:
+		return nil, fmt.Errorf("unsupported Config default constant type %q", kind)
+	}
+}
+
+func addConfigInputReader(f *jen.File, names map[string]string, name, key string, implementation configurationImplementation, value json.RawMessage) error {
 	params := []jen.Code{jen.Id("p").Op("*").Qual(providerPath, "Provider")}
 	kind := implementation.Type
 	if implementation.InternalInputType != "" {
@@ -358,6 +410,9 @@ func addConfigInputReader(f *jen.File, name, key string, implementation configur
 			return err
 		}
 		defaultName := "default" + strings.TrimPrefix(name, "read")
+		if err := reserveConfigBinding(names, defaultName, key); err != nil {
+			return err
+		}
 		f.Const().Id(defaultName).Op("=").Lit(fallback)
 		f.Line()
 		params = append(params, jen.Id("validate").Func().Params(jen.Int()).Bool())

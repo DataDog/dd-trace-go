@@ -452,7 +452,7 @@ func loadConfig() *Config {
 	cfg.loadRuntimeMetrics(p)
 	cfg.loadRuntimeMetricsV2(p)
 	cfg.loadOtelSDKDisabled(p)
-	cfg.runtimeMetricsOtel = resolveOTelSignalEnabled("DD_METRICS_OTEL_ENABLED", p.GetBool("DD_METRICS_OTEL_ENABLED", false), cfg.otelSDKDisabled)
+	cfg.runtimeMetricsOtel = resolveOTelSignalEnabled(metricsOTelEnabledKey, p.GetBool(metricsOTelEnabledKey, defaultMetricsOTelEnabled), cfg.otelSDKDisabled)
 	cfg.loadProfilerHotspots(p)
 	cfg.loadProfilerEndpoints(p)
 	cfg.loadPeerServiceDefaultsEnabled(p)
@@ -519,38 +519,38 @@ func loadConfig() *Config {
 	cfg.loadDebugStack(p)
 	cfg.retryInterval = readRetryInterval(p)
 	cfg.sendRetries = readSendRetries(p, validateSendRetries)
-	cfg.logsOTelEnabled = resolveOTelSignalEnabled("DD_LOGS_OTEL_ENABLED", p.GetBool("DD_LOGS_OTEL_ENABLED", false), cfg.otelSDKDisabled)
+	cfg.logsOTelEnabled = resolveOTelSignalEnabled(logsOTelEnabledKey, p.GetBool(logsOTelEnabledKey, defaultLogsOTelEnabled), cfg.otelSDKDisabled)
 	cfg.loadBlrpMaxQueueSize(p)
-	cfg.blrpScheduleDelay = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_SCHEDULE_DELAY", defaultBLRPScheduleDelay.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
-	cfg.blrpExportTimeout = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_EXPORT_TIMEOUT", defaultBLRPExportTimeout.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
+	cfg.blrpScheduleDelay = time.Duration(p.GetInt64WithValidator(blrpScheduleDelayMillisKey, defaultBlrpScheduleDelayMillis, func(v int64) bool { return v > 0 })) * time.Millisecond
+	cfg.blrpExportTimeout = time.Duration(p.GetInt64WithValidator(blrpExportTimeoutMillisKey, defaultBlrpExportTimeoutMillis, func(v int64) bool { return v > 0 })) * time.Millisecond
 	cfg.loadBlrpMaxExportBatchSize(p)
 	cfg.loadOtelSemanticsEnabled(p)
 	cfg.loadTraceOTelEnabled(p)
-	if v := p.GetString("OTEL_LOGS_EXPORTER", ""); v != "" {
+	if v := p.GetString(otelLogsExporterKey, ""); v != "" {
 		log.Warn("OTEL_LOGS_EXPORTER is not supported") //errtrack:ignore unsupported user configuration
 	}
-	cfg.otlpExportMetricsMode = p.GetString("OTEL_METRICS_EXPORTER", "otlp") == "otlp"
-	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator("DD_TRACE_AGENT_PROTOCOL_VERSION", TraceProtocolVersionStringV1, validateTraceProtocolVersion))
-	cfg.otlpExportMode = p.GetString("OTEL_TRACES_EXPORTER", "") == "otlp"
+	cfg.otlpExportMetricsMode = p.GetString(otelMetricsExporterKey, "otlp") == "otlp"
+	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator(traceAgentProtocolVersionKey, defaultTraceAgentProtocolVersion, validateTraceProtocolVersion))
+	cfg.otlpExportMode = p.GetString(otelTracesExporterKey, "") == "otlp"
 	// DD_TRACE_AGENT_PROTOCOL_VERSION overrides OTEL_TRACES_EXPORTER
-	if p.IsSet("DD_TRACE_AGENT_PROTOCOL_VERSION") {
+	if p.IsSet(traceAgentProtocolVersionKey) {
 		cfg.otlpExportMode = false
 		cfg.traceProtocolOverridesOTLP = true
 	}
-	otlpGenericEndpoints := []string{p.GetStringWithValidator("OTEL_EXPORTER_OTLP_ENDPOINT", "", isURL)}
-	otlpGenericHeaders := p.GetMap("OTEL_EXPORTER_OTLP_HEADERS", nil, parseOTLPHeaders)
-	otlpGenericProtocols := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_PROTOCOL")
+	otlpGenericEndpoints := []string{p.GetStringWithValidator(otlpEndpointKey, "", isURL)}
+	otlpGenericHeaders := p.GetMap(otlpHeadersKey, nil, parseOTLPHeaders)
+	otlpGenericProtocols := getOTLPGenericValues(p, genericOTLPProtocolKey)
 	for _, v := range otlpGenericProtocols {
 		if v != "" && !supportsOTLPProtocol(otlpMetricsProtocols)(v) && !supportsOTLPProtocol(otlpLogsProtocols)(v) {
 			log.Warn("Unsupported OTEL_EXPORTER_OTLP_PROTOCOL value; falling back to default.") //errtrack:ignore invalid user configuration
 		}
 	}
-	tracesEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isOTLPHTTPURL, cfg.otlpExportMode)
+	tracesEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpTracesEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isOTLPHTTPURL, cfg.otlpExportMode)
 	cfg.otlpEndpoint = resolveOTLPEndpoint(cfg.agentURL, genericEndpoint)
 	cfg.otlpTraceURL = resolveOTLPSignalURL(tracesEndpoint, cfg.otlpEndpoint, otlpTracesPath, false)
 	cfg.otlpTraceURLDerivedFromAgent = tracesEndpoint == "" && genericEndpoint == ""
-	cfg.otlpTraceHeaders = buildOTLPTraceHeaders(resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_TRACES_HEADERS", nil, parseOTLPHeaders)))
-	v, origin := p.GetBoolWithOrigin("OTEL_TRACES_SPAN_METRICS_ENABLED", false)
+	cfg.otlpTraceHeaders = buildOTLPTraceHeaders(resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpTracesHeadersKey, nil, parseOTLPHeaders)))
+	v, origin := readSpanMetricsEnabled(p)
 	if origin != telemetry.OriginDefault {
 		cfg.otlpSpanMetricsEnabled = &v
 		// When OTEL_TRACES_SPAN_METRICS_ENABLED is explicitly set to false and
@@ -564,38 +564,38 @@ func loadConfig() *Config {
 	}
 	// Only warn about OTLP metrics values the span metrics exporter is going to use.
 	warnOTLPMetrics := cfg.OTLPSpanMetricsEnabled()
-	metricsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isOTLPHTTPURL, warnOTLPMetrics)
+	metricsEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpMetricsEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isOTLPHTTPURL, warnOTLPMetrics)
 	cfg.otlpMetricsURL = resolveOTLPSignalURL(metricsEndpoint, resolveOTLPEndpoint(cfg.agentURL, genericEndpoint), otlpMetricsPath, false)
-	cfg.otlpMetricsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_METRICS_HEADERS", nil, parseOTLPHeaders))
-	cfg.otlpMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpMetricsProtocols), warnOTLPMetrics))
+	cfg.otlpMetricsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpMetricsHeadersKey, nil, parseOTLPHeaders))
+	cfg.otlpMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpMetricsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpMetricsProtocols), warnOTLPMetrics))
 	cfg.otlpMetricsFlushInterval = resolveOTLPMetricsFlushInterval(env.Get("_DD_TRACE_STATS_INTERVAL"))
 	envP := provider.NewEnvironment()
-	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
+	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpMetricsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
 	otlpGenericCompressions := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_COMPRESSION")
 	cfg.runtimeMetricsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.runtimeMetricsOtel))
 	cfg.runtimeMetricsHTTPEndpoint, cfg.runtimeMetricsHTTPPath, cfg.runtimeMetricsGRPCEndpoint, cfg.runtimeMetricsInsecure = resolveRuntimeMetricsEndpoint(
-		envP.GetString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
-		envP.GetString("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", ""),
-		cmp.Or(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_INSECURE", "")), strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_INSECURE", ""))),
+		envP.GetString(otlpEndpointKey, ""),
+		envP.GetString(otlpMetricsEndpointKey, ""),
+		cmp.Or(strings.TrimSpace(envP.GetString(otlpMetricsInsecureKey, "")), strings.TrimSpace(envP.GetString(otlpInsecureKey, ""))),
 		cfg.agentURL,
 	)
-	cfg.runtimeMetricsHeaders = resolveRuntimeMetricsHeaders(envP.GetString("OTEL_EXPORTER_OTLP_HEADERS", ""), envP.GetString("OTEL_EXPORTER_OTLP_METRICS_HEADERS", ""))
-	cfg.runtimeMetricsExportInterval = time.Duration(envP.GetIntWithValidator("OTEL_METRIC_EXPORT_INTERVAL", int(defaultRuntimeMetricsExportInterval.Milliseconds()), func(v int) bool { return v > 0 })) * time.Millisecond
-	cfg.runtimeMetricsExportTimeout = time.Duration(envP.GetIntWithValidator("OTEL_METRIC_EXPORT_TIMEOUT", int(defaultRuntimeMetricsExportTimeout.Milliseconds()), func(v int) bool { return v > 0 })) * time.Millisecond
-	cfg.runtimeMetricsTemporality = strings.ToLower(strings.TrimSpace(envP.GetStringWithValidator("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta", func(v string) bool {
+	cfg.runtimeMetricsHeaders = resolveRuntimeMetricsHeaders(envP.GetString(otlpHeadersKey, ""), envP.GetString(otlpMetricsHeadersKey, ""))
+	cfg.runtimeMetricsExportInterval = time.Duration(readRuntimeMetricsExportIntervalMillis(envP, func(v int) bool { return v > 0 })) * time.Millisecond
+	cfg.runtimeMetricsExportTimeout = time.Duration(readRuntimeMetricsExportTimeoutMillis(envP, func(v int) bool { return v > 0 })) * time.Millisecond
+	cfg.runtimeMetricsTemporality = strings.ToLower(strings.TrimSpace(envP.GetStringWithValidator(runtimeMetricsTemporalityKey, defaultRuntimeMetricsTemporality, func(v string) bool {
 		return validateRuntimeMetricsTemporality(v, cfg.runtimeMetricsOtel)
 	})))
 	cfg.runtimeMetricsHistogramAggregation = strings.ToLower(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "explicit_bucket_histogram")))
-	logsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isURL, cfg.logsOTelEnabled)
+	logsEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpLogsEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isURL, cfg.logsOTelEnabled)
 	cfg.otlpLogsEndpoint = cmp.Or(logsEndpoint, genericEndpoint)
 	if cfg.otlpLogsEndpoint != "" {
 		cfg.otlpLogsHTTPURL = resolveOTLPSignalURL(logsEndpoint, genericEndpoint, otlpLogsPath, true)
 	}
-	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_LOGS_HEADERS", nil, parseOTLPHeaders))
-	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
+	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpLogsHeadersKey, nil, parseOTLPHeaders))
+	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpLogsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
 	cfg.otlpLogsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.logsOTelEnabled))
-	logsTimeout := p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds(), func(v int64) bool { return v >= 0 })
-	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
+	logsTimeout := p.GetInt64WithValidator(genericOTLPTimeoutMillisKey, defaultGenericOTLPTimeoutMillis, func(v int64) bool { return v >= 0 })
+	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator(otlpLogsTimeoutKey, logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
 	cfg.loadTraceID128BitEnabled(p)
 	cfg.httpClientTimeout = time.Duration(readAgentTimeout(p, validateAgentTimeout)) * time.Second
 	cfg.propagationStyleInject = p.GetString("DD_TRACE_PROPAGATION_STYLE_INJECT", "")

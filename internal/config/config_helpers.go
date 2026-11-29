@@ -30,11 +30,11 @@ import (
 // auto-discovery. Exported as a var only for test overrides.
 var DefaultSocketDSDPath = "/var/run/datadog/dsd.socket"
 
-// The OTLP protocols each exporter supports, default first.
+// The OTLP protocols each exporter supports.
 var (
-	otlpMetricsProtocols        = []string{defaultOTLPProtocol, "http/json"}
-	otlpRuntimeMetricsProtocols = []string{defaultOTLPProtocol, "http", "http/json", "grpc"}
-	otlpLogsProtocols           = []string{defaultOTLPProtocol, "http", "http/json", "grpc"}
+	otlpMetricsProtocols        = []string{defaultGenericOTLPProtocol, "http/json"}
+	otlpRuntimeMetricsProtocols = []string{defaultGenericOTLPProtocol, "http", "http/json", "grpc"}
+	otlpLogsProtocols           = []string{defaultGenericOTLPProtocol, "http", "http/json", "grpc"}
 	// otlpCompressions are the OTEL_EXPORTER_OTLP_*COMPRESSION values dd-trace-go honors for http/json, default first.
 	otlpCompressions = []string{"none", "gzip"}
 )
@@ -65,14 +65,6 @@ const (
 	defaultStatsPeerTagsCardinalityLimit = 512
 	// defaultStatsOriginCardinalityLimit is the default per-field cap for origin cardinality.
 	defaultStatsOriginCardinalityLimit = 20
-	// defaultBLRPScheduleDelay is the default value for OTEL_BLRP_SCHEDULE_DELAY.
-	defaultBLRPScheduleDelay = time.Second
-	// defaultBLRPExportTimeout is the default value for OTEL_BLRP_EXPORT_TIMEOUT.
-	defaultBLRPExportTimeout = 30 * time.Second
-	// defaultOTLPProtocol is the default value for OTEL_EXPORTER_OTLP_PROTOCOL.
-	defaultOTLPProtocol = "http/protobuf"
-	// defaultOTLPTimeout is the default value for OTEL_EXPORTER_OTLP_TIMEOUT.
-	defaultOTLPTimeout = 10 * time.Second
 	// MaxPropagatedTagsLength is the upper bound on DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH.
 	MaxPropagatedTagsLength = 512
 	// TraceMaxSize is the maximum number of spans we keep in memory for a
@@ -106,11 +98,6 @@ const (
 	otlpDefaultPort = "4318"
 	// otlpDefaultGRPCPort is the default OTLP gRPC collector port.
 	otlpDefaultGRPCPort = "4317"
-
-	// defaultRuntimeMetricsExportInterval is the default value for OTEL_METRIC_EXPORT_INTERVAL.
-	defaultRuntimeMetricsExportInterval = 10 * time.Second
-	// defaultRuntimeMetricsExportTimeout is the default value for OTEL_METRIC_EXPORT_TIMEOUT.
-	defaultRuntimeMetricsExportTimeout = 7500 * time.Millisecond
 
 	// OTLPContentTypeHeader is the Content-Type header value required for HTTP protobuf payloads.
 	OTLPContentTypeHeader = "application/x-protobuf"
@@ -576,7 +563,7 @@ func resolveOTLPHeaders(genericHeaders, signalHeaders map[string]string) map[str
 
 // resolveOTLPProtocol returns the lowercased signal-specific protocol, else the generic one, else the default.
 func resolveOTLPProtocol(specific, generic string) string {
-	return normalizeOTLPValue(cmp.Or(specific, generic, defaultOTLPProtocol))
+	return normalizeOTLPValue(cmp.Or(specific, generic, defaultGenericOTLPProtocol))
 }
 
 // supportsOTLPProtocol returns a validator accepting the given protocols, case-insensitively.
@@ -710,7 +697,7 @@ func validateRuntimeMetricsTemporality(v string, warn bool) bool {
 		return true
 	}
 	if warn {
-		log.Warn("Unsupported OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE %q; must be delta or cumulative. Falling back to delta.", v) //errtrack:ignore invalid user configuration
+		log.Warn("Unsupported OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE %q; must be delta or cumulative. Falling back to %s.", v, defaultRuntimeMetricsTemporality) //errtrack:ignore invalid user configuration
 	}
 	return false
 }

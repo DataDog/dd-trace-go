@@ -2012,8 +2012,8 @@ func TestOTLPLogsConfigTelemetry(t *testing.T) {
 
 		loadConfig()
 
-		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds())
-		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", defaultOTLPTimeout.Milliseconds())
+		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_TIMEOUT", int64(10000))
+		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", int64(10000))
 		for _, cfg := range recorder.Configuration {
 			if cfg.Name == "OTEL_EXPORTER_OTLP_TIMEOUT" || cfg.Name == "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT" {
 				assert.Equal(t, telemetry.OriginDefault, cfg.Origin)
@@ -3261,8 +3261,8 @@ func TestRuntimeMetricsReaderOverflow(t *testing.T) {
 		assert.Equal(t, -time.Millisecond, cfg.RuntimeMetricsExportInterval())
 		assert.Equal(t, -time.Millisecond, cfg.RuntimeMetricsExportTimeout())
 	} else {
-		assert.Equal(t, defaultRuntimeMetricsExportInterval, cfg.RuntimeMetricsExportInterval())
-		assert.Equal(t, defaultRuntimeMetricsExportTimeout, cfg.RuntimeMetricsExportTimeout())
+		assert.Equal(t, 10*time.Second, cfg.RuntimeMetricsExportInterval())
+		assert.Equal(t, 7500*time.Millisecond, cfg.RuntimeMetricsExportTimeout())
 	}
 }
 

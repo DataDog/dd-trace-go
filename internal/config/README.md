@@ -15,6 +15,8 @@ When migrating a configuration value from another package (e.g. `ddtrace/tracer`
 - **Delete old state**: remove the migrated field from any legacy config structs once no longer referenced.
 - **Update tests**: tests should call the singleton setter/getter (or set env vars) rather than mutating legacy fields.
 
+For settings read by several pipelines, use `internalInputName` with `internalInputType` set to `key` in the manifest. The generated Go constant supplies the environment key while each pipeline calls the provider with its existing parser and source rules. Use `key-and-default` when a pipeline consumes the compiled default as well.
+
 Sample migration PR: https://github.com/DataDog/dd-trace-go/pull/4214
 
 ## Runtime metrics

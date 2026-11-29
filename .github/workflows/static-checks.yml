@@ -432,6 +432,10 @@ jobs:
           cache: false
       - name: Verify supported_configurations.json and generated code are in sync
         run: go run ./scripts/configinverter/main.go check
+      - name: Test configinverter module
+        run: |
+          source .github/workflows/apps/go-retry.sh
+          GOWORK=off retry_on_corruption go -C scripts/configinverter test -race -count=1 ./...
       - name: Validate schema and regenerate Go configuration
         env:
           RUSTUP_TOOLCHAIN: "1.91.1"
