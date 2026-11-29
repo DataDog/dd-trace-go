@@ -17,7 +17,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -82,6 +84,7 @@ type configurationImplementation struct {
 	ConfigurationNames   []string `json:"configurationNames,omitempty"`
 	InternalPropertyName string   `json:"internalPropertyName,omitempty"`
 	InternalInputName    string   `json:"internalInputName,omitempty"`
+	InternalInputType    string   `json:"internalInputType,omitempty"`
 	Default              *string  `json:"default"`
 	Allowed              string   `json:"allowed,omitempty"`
 	Aliases              []string `json:"aliases,omitempty"`
@@ -99,8 +102,10 @@ func generate(input, output string, compileSchema bool, configOutput string) err
 		return fmt.Errorf("error getting supported configuration keys: %w", err)
 	}
 
-	keys := sortSupportedConfigurationsKeys(cfg)
-	var initializers *jen.File
+	var (
+		keys         []string
+		initializers *jen.File
+	)
 	if compileSchema {
 		settings, err := compileConfigSchema(input)
 		if err != nil {
@@ -117,6 +122,8 @@ func generate(input, output string, compileSchema bool, configOutput string) err
 				return err
 			}
 		}
+	} else {
+		keys = sortSupportedConfigurationsKeys(cfg)
 	}
 	patterns, err := allowedPatterns(cfg)
 	if err != nil {
@@ -247,6 +254,9 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 		setting := settings[key]
 		for _, implementation := range cfg.SupportedConfigurations[key] {
 			field, input := implementation.InternalPropertyName, implementation.InternalInputName
+			if implementation.InternalInputType != "" && input == "" {
+				return nil, fmt.Errorf("%q declares an input type without an input name", key)
+			}
 			if field == "" && input == "" {
 				continue
 			}
@@ -302,25 +312,58 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 
 func addConfigInputReader(f *jen.File, name, key string, implementation configurationImplementation, value json.RawMessage) error {
 	params := []jen.Code{jen.Id("p").Op("*").Qual(providerPath, "Provider")}
+	kind := implementation.Type
+	if implementation.InternalInputType != "" {
+		kind = implementation.InternalInputType
+	}
 	var read *jen.Statement
-	var returnType string
-	switch implementation.Type {
+	var returnType *jen.Statement
+	withOrigin := true
+	switch kind {
 	case "boolean":
-		returnType = "bool"
+		returnType = jen.Bool()
 		var err error
-		read, err = configRead(key, implementation.Type, value)
+		read, err = configRead(key, kind, value)
 		if err != nil {
 			return err
 		}
 	case "array", "map":
-		returnType = "string"
+		returnType = jen.String()
 		var fallback string
 		if implementation.Default != nil {
 			fallback = *implementation.Default
 		}
 		read = jen.Id("p").Dot("GetStringWithOrigin").Call(jen.Lit(key), jen.Lit(fallback))
+	case "raw":
+		returnType = jen.String()
+		withOrigin = false
+		read = jen.Id("p").Dot("GetString").Call(jen.Lit(key), jen.Lit(""))
+	case "duration":
+		returnType = jen.Qual("time", "Duration")
+		withOrigin = false
+		var fallback string
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return err
+		}
+		duration, err := time.ParseDuration(fallback)
+		if err != nil {
+			return fmt.Errorf("invalid duration default %q: %w", fallback, err)
+		}
+		read = jen.Id("p").Dot("GetDuration").Call(jen.Lit(key), jen.Id(strconv.FormatInt(int64(duration), 10)))
+	case "int":
+		returnType = jen.Int()
+		withOrigin = false
+		fallback, err := compiledIntDefault(value)
+		if err != nil {
+			return err
+		}
+		defaultName := "default" + strings.TrimPrefix(name, "read")
+		f.Const().Id(defaultName).Op("=").Lit(fallback)
+		f.Line()
+		params = append(params, jen.Id("validate").Func().Params(jen.Int()).Bool())
+		read = jen.Id("p").Dot("GetIntWithValidator").Call(jen.Lit(key), jen.Id(defaultName), jen.Id("validate"))
 	case "decimal":
-		returnType = "float64"
+		returnType = jen.Float64()
 		var fallback *float64
 		if err := json.Unmarshal(value, &fallback); err != nil {
 			return err
@@ -332,10 +375,15 @@ func addConfigInputReader(f *jen.File, name, key string, implementation configur
 		params = append(params, jen.Id("validate").Func().Params(jen.Float64()).Bool())
 		read = jen.Id("p").Dot("GetFloatWithValidatorOrigin").Call(jen.Lit(key), defaultValue, jen.Id("validate"))
 	default:
-		return fmt.Errorf("unsupported Config input type %q", implementation.Type)
+		return fmt.Errorf("unsupported Config input type %q", kind)
 	}
-	f.Func().Id(name).Params(params...).Params(jen.Id(returnType), jen.Qual(telemetryPath, "Origin")).
-		Block(jen.Return(read))
+	result := f.Func().Id(name).Params(params...)
+	if withOrigin {
+		result.Params(returnType, jen.Qual(telemetryPath, "Origin"))
+	} else {
+		result.Add(returnType)
+	}
+	result.Block(jen.Return(read))
 	return nil
 }
 
@@ -351,12 +399,17 @@ func configRead(key, kind string, value json.RawMessage) (*jen.Statement, error)
 		err := json.Unmarshal(value, &fallback)
 		return read.Dot("GetBoolWithOrigin").Call(jen.Lit(key), jen.Lit(fallback)), err
 	case "int":
-		var fallback int32
-		err := json.Unmarshal(value, &fallback)
-		return read.Dot("GetIntWithValidator").Call(jen.Lit(key), jen.Lit(int(fallback)), jen.Nil()), err
+		fallback, err := compiledIntDefault(value)
+		return read.Dot("GetIntWithValidator").Call(jen.Lit(key), jen.Lit(fallback), jen.Nil()), err
 	default:
 		return nil, fmt.Errorf("unsupported singleton field type %q", kind)
 	}
+}
+
+func compiledIntDefault(value json.RawMessage) (int, error) {
+	var fallback int32
+	err := json.Unmarshal(value, &fallback)
+	return int(fallback), err
 }
 
 // check verifies that there is no difference between the supported configurations
@@ -552,7 +605,7 @@ func getSupportedConfigurationsKeys(input string) ([]string, error) {
 }
 
 func sortSupportedConfigurationsKeys(cfg *supportedConfiguration) []string {
-	keys := []string{}
+	keys := make([]string, 0, len(cfg.SupportedConfigurations))
 	for k := range cfg.SupportedConfigurations {
 		keys = append(keys, k)
 	}

@@ -2398,6 +2398,43 @@ func TestLogLevel(t *testing.T) {
 	})
 }
 
+func TestDeliveryStartupInputs(t *testing.T) {
+	t.Cleanup(resetGlobalState)
+	t.Setenv("DD_TRACE_AGENT_URL", "")
+	t.Setenv("DD_AGENT_HOST", "::1")
+	t.Setenv("DD_TRACE_AGENT_PORT", "08126")
+	t.Setenv("DD_DOGSTATSD_URL", "")
+	t.Setenv("DD_DOGSTATSD_HOST", "metrics.example")
+	t.Setenv("DD_DOGSTATSD_PORT", "08125")
+	t.Setenv("DD_TRACE_AGENT_TIMEOUT", "0")
+	t.Setenv("DD_TRACE_ABANDONED_SPAN_TIMEOUT", "1m2.5s")
+	t.Setenv("DD_TRACE_RETRY_INTERVAL", "750us")
+	t.Setenv("DD_TRACE_SEND_RETRIES", "4")
+	t.Setenv("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", "27")
+	t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "50")
+	t.Setenv("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", "37")
+	t.Setenv("DD_TRACE_RATE_LIMIT", "2.75")
+
+	cfg := CreateNew()
+	assert.Equal(t, "http://[::1]:08126", cfg.AgentURL().String())
+	assert.Equal(t, "metrics.example:08125", cfg.DogstatsdAddr())
+	assert.Zero(t, cfg.AgentTimeout())
+	assert.Equal(t, 62500*time.Millisecond, cfg.SpanTimeout())
+	assert.Equal(t, 750*time.Microsecond, cfg.RetryInterval())
+	assert.Equal(t, 4, cfg.SendRetries())
+	_, minSpans := cfg.PartialFlushEnabled()
+	assert.Equal(t, 27, minSpans)
+	assert.Equal(t, 50, cfg.PayloadQueueSize())
+	assert.Equal(t, 37, cfg.DataStreamsIntakeBufferSize())
+	assert.Equal(t, 2.75, cfg.TraceRateLimitPerSecond())
+
+	t.Setenv("DD_TRACE_ABANDONED_SPAN_TIMEOUT", "1m2")
+	t.Setenv("DD_TRACE_RETRY_INTERVAL", "750")
+	cfg = CreateNew()
+	assert.Equal(t, 10*time.Minute, cfg.SpanTimeout())
+	assert.Equal(t, time.Millisecond, cfg.RetryInterval())
+}
+
 func TestAgentTimeout(t *testing.T) {
 	t.Run("default is 10s when unset", func(t *testing.T) {
 		resetGlobalState()

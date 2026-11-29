@@ -12,6 +12,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "hostname"
+        ],
+        "internalInputName": "agentHost",
+        "internalInputType": "raw",
         "default": "localhost"
       }
     ],
@@ -479,6 +484,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "dataStreamsIntakeBufferSize",
         "default": "10000"
       }
     ],
@@ -493,6 +499,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "dogstatsd.hostname"
+        ],
+        "internalInputName": "dogstatsdHost",
+        "internalInputType": "raw",
         "default": "localhost"
       }
     ],
@@ -500,6 +511,11 @@
       {
         "implementation": "A",
         "type": "int",
+        "configurationNames": [
+          "dogstatsd.port"
+        ],
+        "internalInputName": "dogstatsdPort",
+        "internalInputType": "raw",
         "default": "8125"
       }
     ],
@@ -507,6 +523,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "dogstatsdURL",
+        "internalInputType": "raw",
         "default": "http://localhost:8125"
       }
     ],
@@ -1326,6 +1344,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "spanTimeout",
+        "internalInputType": "duration",
         "default": "10m"
       }
     ],
@@ -1340,6 +1360,11 @@
       {
         "implementation": "A",
         "type": "int",
+        "configurationNames": [
+          "port"
+        ],
+        "internalInputName": "agentPort",
+        "internalInputType": "raw",
         "default": "8126"
       }
     ],
@@ -1354,6 +1379,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "agentTimeout",
         "default": "10"
       }
     ],
@@ -1361,6 +1387,11 @@
       {
         "implementation": "C",
         "type": "string",
+        "configurationNames": [
+          "url"
+        ],
+        "internalInputName": "agentURL",
+        "internalInputType": "raw",
         "default": "http://localhost:8126"
       }
     ],
@@ -1848,6 +1879,7 @@
         "configurationNames": [
           "flushMinSpans"
         ],
+        "internalInputName": "partialFlushMinSpans",
         "default": "1000"
       }
     ],
@@ -1855,6 +1887,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "payloadQueueSize",
         "default": "1000"
       }
     ],
@@ -1917,6 +1950,12 @@
       {
         "implementation": "A",
         "type": "int",
+        "configurationNames": [
+          "rateLimit",
+          "ingestion.rateLimit"
+        ],
+        "internalInputName": "traceRateLimit",
+        "internalInputType": "decimal",
         "default": "100"
       }
     ],
@@ -1980,6 +2019,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "retryInterval",
+        "internalInputType": "duration",
         "default": "1ms"
       }
     ],
@@ -2016,6 +2057,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "sendRetries",
         "default": "0"
       }
     ],

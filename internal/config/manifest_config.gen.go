@@ -8,7 +8,12 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/config/provider"
 	telemetry "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"math"
+	"time"
 )
+
+func readAgentHost(p *provider.Provider) string {
+	return p.GetString("DD_AGENT_HOST", "")
+}
 
 func (c *Config) loadApiKey(p *provider.Provider) {
 	c.apiKey = p.GetString("DD_API_KEY", "")
@@ -25,6 +30,24 @@ func (c *Config) loadCiVisibilityAgentlessURL(p *provider.Provider) {
 func (c *Config) loadDataStreamsMonitoringEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.dataStreamsMonitoringEnabled, origin = p.GetBoolWithOrigin("DD_DATA_STREAMS_ENABLED", false)
 	return origin
+}
+
+const defaultDataStreamsIntakeBufferSize = 10000
+
+func readDataStreamsIntakeBufferSize(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", defaultDataStreamsIntakeBufferSize, validate)
+}
+
+func readDogstatsdHost(p *provider.Provider) string {
+	return p.GetString("DD_DOGSTATSD_HOST", "")
+}
+
+func readDogstatsdPort(p *provider.Provider) string {
+	return p.GetString("DD_DOGSTATSD_PORT", "")
+}
+
+func readDogstatsdURL(p *provider.Provider) string {
+	return p.GetString("DD_DOGSTATSD_URL", "")
 }
 
 func readDynamicInstrumentationEnabled(p *provider.Provider) (bool, telemetry.Origin) {
@@ -117,6 +140,24 @@ func (c *Config) loadTraceID128BitEnabled(p *provider.Provider) (origin telemetr
 	return origin
 }
 
+func readSpanTimeout(p *provider.Provider) time.Duration {
+	return p.GetDuration("DD_TRACE_ABANDONED_SPAN_TIMEOUT", 600000000000)
+}
+
+func readAgentPort(p *provider.Provider) string {
+	return p.GetString("DD_TRACE_AGENT_PORT", "")
+}
+
+const defaultAgentTimeout = 10
+
+func readAgentTimeout(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("DD_TRACE_AGENT_TIMEOUT", defaultAgentTimeout, validate)
+}
+
+func readAgentURL(p *provider.Provider) string {
+	return p.GetString("DD_TRACE_AGENT_URL", "")
+}
+
 func (c *Config) loadTraceAnalyticsEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.traceAnalyticsEnabled, origin = p.GetBoolWithOrigin("DD_TRACE_ANALYTICS_ENABLED", false)
 	return origin
@@ -174,6 +215,18 @@ func (c *Config) loadPartialFlushEnabled(p *provider.Provider) (origin telemetry
 	return origin
 }
 
+const defaultPartialFlushMinSpans = 1000
+
+func readPartialFlushMinSpans(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", defaultPartialFlushMinSpans, validate)
+}
+
+const defaultPayloadQueueSize = 1000
+
+func readPayloadQueueSize(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("DD_TRACE_PAYLOAD_QUEUE_SIZE", defaultPayloadQueueSize, validate)
+}
+
 func (c *Config) loadPeerServiceDefaultsEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.peerServiceDefaultsEnabled, origin = p.GetBoolWithOrigin("DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED", false)
 	return origin
@@ -188,8 +241,22 @@ func (c *Config) loadPropagationExtractFirst(p *provider.Provider) (origin telem
 	return origin
 }
 
+func readTraceRateLimit(p *provider.Provider, validate func(float64) bool) (float64, telemetry.Origin) {
+	return p.GetFloatWithValidatorOrigin("DD_TRACE_RATE_LIMIT", 100.0, validate)
+}
+
+func readRetryInterval(p *provider.Provider) time.Duration {
+	return p.GetDuration("DD_TRACE_RETRY_INTERVAL", 1000000)
+}
+
 func readGlobalSampleRate(p *provider.Provider, validate func(float64) bool) (float64, telemetry.Origin) {
 	return p.GetFloatWithValidatorOrigin("DD_TRACE_SAMPLE_RATE", math.NaN(), validate)
+}
+
+const defaultSendRetries = 0
+
+func readSendRetries(p *provider.Provider, validate func(int) bool) int {
+	return p.GetIntWithValidator("DD_TRACE_SEND_RETRIES", defaultSendRetries, validate)
 }
 
 func (c *Config) loadInjectSFN(p *provider.Provider) (origin telemetry.Origin) {

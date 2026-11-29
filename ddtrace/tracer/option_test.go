@@ -405,6 +405,7 @@ func TestLoadAgentFeatures(t *testing.T) {
 
 func TestOTelSemanticsConfigResolvesStartOptions(t *testing.T) {
 	t.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", "true")
+	t.Setenv("DD_TRACE_AGENT_URL", "http://environment.example:8126")
 
 	tests := []struct {
 		name string
@@ -1188,11 +1189,13 @@ func TestTracerOptionsDefaults(t *testing.T) {
 
 func TestTraceRetry(t *testing.T) {
 	t.Run("sendRetries", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SEND_RETRIES", "3")
 		c, err := newTestConfig(WithSendRetries(10))
 		assert.NoError(t, err)
 		assert.Equal(t, 10, c.internalConfig.SendRetries())
 	})
 	t.Run("retryInterval", func(t *testing.T) {
+		t.Setenv("DD_TRACE_RETRY_INTERVAL", "750us")
 		c, err := newTestConfig(WithRetryInterval(10))
 		assert.NoError(t, err)
 		assert.Equal(t, 10*time.Second, c.internalConfig.RetryInterval())

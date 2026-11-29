@@ -421,15 +421,15 @@ func loadConfig() *Config {
 
 	// Resolve agent URL from DD_TRACE_AGENT_URL, DD_AGENT_HOST, DD_TRACE_AGENT_PORT.
 	// All three are read through the provider so telemetry is reported for each.
-	agentURLStr := p.GetString("DD_TRACE_AGENT_URL", "")
-	agentHost := p.GetString("DD_AGENT_HOST", "")
-	agentPort := p.GetString("DD_TRACE_AGENT_PORT", "")
+	agentURLStr := readAgentURL(p)
+	agentHost := readAgentHost(p)
+	agentPort := readAgentPort(p)
 	cfg.agentURL = resolveAgentURL(agentURLStr, agentHost, agentPort)
 	cfg.agentHost = agentHost
 
-	dogstatsdURL := p.GetString("DD_DOGSTATSD_URL", "")
-	dogstatsdHost := p.GetString("DD_DOGSTATSD_HOST", "")
-	dogstatsdPort := p.GetString("DD_DOGSTATSD_PORT", "")
+	dogstatsdURL := readDogstatsdURL(p)
+	dogstatsdHost := readDogstatsdHost(p)
+	dogstatsdPort := readDogstatsdPort(p)
 	if dogstatsdPort != "" || dogstatsdURL != "" {
 		cfg.dogstatsdAddrExplicit = true
 	}
@@ -458,10 +458,10 @@ func loadConfig() *Config {
 	cfg.loadPeerServiceDefaultsEnabled(p)
 	cfg.peerServiceMappings = p.GetMap("DD_TRACE_PEER_SERVICE_MAPPING", nil, provider.ParseDDMap)
 	cfg.loadDebugAbandonedSpans(p)
-	cfg.spanTimeout = p.GetDuration("DD_TRACE_ABANDONED_SPAN_TIMEOUT", 10*time.Minute)
-	cfg.partialFlushMinSpans = p.GetIntWithValidator("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", 1000, validatePartialFlushMinSpans)
+	cfg.spanTimeout = readSpanTimeout(p)
+	cfg.partialFlushMinSpans = readPartialFlushMinSpans(p, validatePartialFlushMinSpans)
 	cfg.loadPartialFlushEnabled(p)
-	cfg.payloadQueueSize = p.GetIntWithValidator("DD_TRACE_PAYLOAD_QUEUE_SIZE", DefaultPayloadQueueSize, validatePayloadQueueSize)
+	cfg.payloadQueueSize = readPayloadQueueSize(p, validatePayloadQueueSize)
 	statsOrigin := cfg.loadStatsComputationEnabled(p)
 	cfg.loadTraceAnalyticsEnabled(p)
 	cfg.experimentalFeaturesEnabled = p.GetBool("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", false)
@@ -505,7 +505,7 @@ func loadConfig() *Config {
 		cfg.statsOriginCardinalityLimit = defaultStatsOriginCardinalityLimit
 	}
 	cfg.loadDataStreamsMonitoringEnabled(p)
-	cfg.dataStreamsIntakeBufferSize = p.GetIntWithValidator("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", defaultDataStreamsIntakeBufferSize, validateDataStreamsIntakeBufferSize)
+	cfg.dataStreamsIntakeBufferSize = readDataStreamsIntakeBufferSize(p, validateDataStreamsIntakeBufferSize)
 	cfg.loadInjectKinesis(p)
 	cfg.loadInjectEventBridge(p)
 	cfg.loadInjectSQS(p)
@@ -515,10 +515,10 @@ func loadConfig() *Config {
 	cfg.ciVisibilityAgentless = p.GetBool(constants.CIVisibilityAgentlessEnabledEnvironmentVariable, false)
 	cfg.ciVisibilityNoopTracer = p.GetBool(constants.CIVisibilityUseNoopTracer, false)
 	cfg.loadLogDirectory(p)
-	cfg.traceRateLimitPerSecond = p.GetFloatWithValidator("DD_TRACE_RATE_LIMIT", DefaultRateLimit, validateRateLimit)
+	cfg.traceRateLimitPerSecond, _ = readTraceRateLimit(p, validateRateLimit)
 	cfg.loadDebugStack(p)
-	cfg.retryInterval = p.GetDuration("DD_TRACE_RETRY_INTERVAL", time.Millisecond)
-	cfg.sendRetries = p.GetIntWithValidator("DD_TRACE_SEND_RETRIES", 0, validateSendRetries)
+	cfg.retryInterval = readRetryInterval(p)
+	cfg.sendRetries = readSendRetries(p, validateSendRetries)
 	cfg.logsOTelEnabled = resolveOTelSignalEnabled("DD_LOGS_OTEL_ENABLED", p.GetBool("DD_LOGS_OTEL_ENABLED", false), cfg.otelSDKDisabled)
 	cfg.loadBlrpMaxQueueSize(p)
 	cfg.blrpScheduleDelay = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_SCHEDULE_DELAY", defaultBLRPScheduleDelay.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
@@ -597,7 +597,7 @@ func loadConfig() *Config {
 	logsTimeout := p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds(), func(v int64) bool { return v >= 0 })
 	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
 	cfg.loadTraceID128BitEnabled(p)
-	cfg.httpClientTimeout = time.Duration(p.GetIntWithValidator("DD_TRACE_AGENT_TIMEOUT", 10, validateAgentTimeout)) * time.Second
+	cfg.httpClientTimeout = time.Duration(readAgentTimeout(p, validateAgentTimeout)) * time.Second
 	cfg.propagationStyleInject = p.GetString("DD_TRACE_PROPAGATION_STYLE_INJECT", "")
 	cfg.propagationStyleExtract = p.GetString("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "")
 	cfg.loadPropagationBehaviorExtract(p)

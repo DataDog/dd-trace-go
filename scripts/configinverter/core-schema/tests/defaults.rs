@@ -4,7 +4,7 @@
 use std::process::Command;
 
 use libdd_config_core::{
-    ConfigSchema, Origin, ParsePolicy, Resolution, ResolveInputs, TransformRegistry, Value,
+    ConfigSchema, Number, Origin, ParsePolicy, Resolution, ResolveInputs, TransformRegistry, Value,
 };
 
 const TRACER_MANIFEST: &str = concat!(
@@ -83,7 +83,10 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
         "layers": [
             {
                 "origin": "env_var",
-                "entries": [{"name": "DD_SERVICE", "value": "environment"}]
+                "entries": [
+                    {"name": "DD_SERVICE", "value": "environment"},
+                    {"name": "DD_TRACE_AGENT_URL", "value": "http://environment:8126"}
+                ]
             },
             {
                 "origin": "code",
@@ -96,7 +99,14 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
                     {"name": "dynamicInstrumentation.enabled", "value": {"kind": "boolean", "value": true}},
                     {"name": "headerTags", "value": {"kind": "array", "value": [
                         {"kind": "string", "value": "x-request-id"}
-                    ]}}
+                    ]}},
+                    {"name": "url", "value": {"kind": "string", "value": "http://programmatic:8126"}},
+                    {"name": "hostname", "value": {"kind": "string", "value": "programmatic"}},
+                    {"name": "port", "value": {"kind": "number", "value": 9126}},
+                    {"name": "dogstatsd.hostname", "value": {"kind": "string", "value": "metrics"}},
+                    {"name": "dogstatsd.port", "value": {"kind": "number", "value": 9125}},
+                    {"name": "rateLimit", "value": {"kind": "number", "value": 100}},
+                    {"name": "ingestion.rateLimit", "value": {"kind": "number", "value": 200}}
                 ]
             }
         ]
@@ -121,6 +131,15 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
             "DD_TRACE_HEADER_TAGS",
             Value::Array(vec![Value::String("x-request-id".into())]),
         ),
+        (
+            "DD_TRACE_AGENT_URL",
+            Value::String("http://programmatic:8126".into()),
+        ),
+        ("DD_AGENT_HOST", Value::String("programmatic".into())),
+        ("DD_TRACE_AGENT_PORT", Value::Number(Number::Integer(9126))),
+        ("DD_DOGSTATSD_HOST", Value::String("metrics".into())),
+        ("DD_DOGSTATSD_PORT", Value::Number(Number::Integer(9125))),
+        ("DD_TRACE_RATE_LIMIT", Value::Number(Number::Integer(200))),
     ] {
         let resolved = snapshot.get(key).unwrap();
         assert_eq!(resolved.origin, Origin::Code, "{key}");

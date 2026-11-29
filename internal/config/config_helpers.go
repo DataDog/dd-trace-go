@@ -40,15 +40,11 @@ var (
 )
 
 const (
-	// DefaultRateLimit specifies the default rate limit per second for traces.
-	// TODO: Maybe delete this. We will have defaults in supported_configuration.json anyway.
-	DefaultRateLimit = 100.0
-
 	// DefaultMaxTagsHeaderLen is the default value for DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH.
 	DefaultMaxTagsHeaderLen = 512
 	// DefaultPayloadQueueSize is the default buffer size of the trace payload queue
 	// (DD_TRACE_PAYLOAD_QUEUE_SIZE).
-	DefaultPayloadQueueSize = 1000
+	DefaultPayloadQueueSize = defaultPayloadQueueSize
 	// MaxPayloadQueueSize is the largest accepted buffer size for the trace payload
 	// queue. Every slot retains a whole chunk (its spans, contexts, and tags) until
 	// the worker drains it, so even at this size the queue can retain tens of
@@ -69,7 +65,6 @@ const (
 	defaultStatsPeerTagsCardinalityLimit = 512
 	// defaultStatsOriginCardinalityLimit is the default per-field cap for origin cardinality.
 	defaultStatsOriginCardinalityLimit = 20
-	defaultDataStreamsIntakeBufferSize = 10000
 	// defaultBLRPScheduleDelay is the default value for OTEL_BLRP_SCHEDULE_DELAY.
 	defaultBLRPScheduleDelay = time.Second
 	// defaultBLRPExportTimeout is the default value for OTEL_BLRP_EXPORT_TIMEOUT.
