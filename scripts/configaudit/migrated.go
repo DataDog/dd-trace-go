@@ -17,15 +17,32 @@ import (
 	"golang.org/x/tools/go/types/typeutil"
 )
 
-// providerGetters are the method names on *provider.Provider that read
-// a DD_* config value. Keep in sync with internal/config/provider/provider.go.
+// providerGetters lists the *provider.Provider methods that read config sources.
 var providerGetters = []string{
 	"GetString", "GetStringWithValidator", "GetStringWithOrigin",
 	"GetBool", "GetBoolWithOrigin",
 	"GetInt", "GetIntWithValidator",
+	"GetInt64", "GetInt64WithValidator",
 	"GetFloat", "GetFloatWithValidator", "GetFloatWithValidatorOrigin",
-	"GetDuration",
-	"GetMap",
+	"GetDuration", "GetMap", "IsSet",
+}
+
+func isProviderGetter(callee *types.Func) bool {
+	const providerPackage = "github.com/DataDog/dd-trace-go/v2/internal/config/provider"
+	if callee == nil || callee.Pkg() == nil || callee.Pkg().Path() != providerPackage ||
+		!slices.Contains(providerGetters, callee.Name()) {
+		return false
+	}
+	receiver := callee.Signature().Recv()
+	if receiver == nil {
+		return false
+	}
+	ptr, ok := receiver.Type().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := ptr.Elem().(*types.Named)
+	return ok && named.Obj().Name() == "Provider" && named.Obj().Pkg() == callee.Pkg()
 }
 
 // loadMigrated finds configuration keys read by loadConfig and its
@@ -56,6 +73,7 @@ func loadMigrated(pkgDir string) (map[string]struct{}, error) {
 }
 
 func collectMigratedReads(pkg *packages.Package, out map[string]struct{}) {
+	readers := defaultRecognizers()
 	bodies := make(map[*types.Func]*ast.BlockStmt)
 	var loadConfig *types.Func
 	for _, file := range pkg.Syntax {
@@ -87,17 +105,19 @@ func collectMigratedReads(pkg *packages.Package, out map[string]struct{}) {
 			if !ok {
 				return true
 			}
-			visit(typeutil.StaticCallee(pkg.TypesInfo, call))
+			callee := typeutil.StaticCallee(pkg.TypesInfo, call)
+			visit(callee)
 			if len(call.Args) == 0 {
 				return true
 			}
-			key, resolved := resolveStringArg(pkg.TypesInfo, call.Args[0])
-			if !resolved {
-				return true
+			providerRead := isProviderGetter(callee)
+			if !providerRead {
+				if _, recognized := callIdentity(pkg, call, readers); !recognized {
+					return true
+				}
 			}
-			sel, isSelector := call.Fun.(*ast.SelectorExpr)
-			// Legacy startup readers also pass DD_* keys to wrappers outside the provider.
-			if strings.HasPrefix(key, "DD_") || isSelector && slices.Contains(providerGetters, sel.Sel.Name) {
+			key, resolved := resolveStringArg(pkg.TypesInfo, call.Args[0])
+			if resolved && (providerRead || strings.HasPrefix(key, "DD_")) {
 				out[key] = struct{}{}
 			}
 			return true

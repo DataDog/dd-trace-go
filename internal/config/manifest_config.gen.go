@@ -7,6 +7,7 @@ package config
 import (
 	"github.com/DataDog/dd-trace-go/v2/internal/config/provider"
 	telemetry "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"math"
 )
 
 func (c *Config) loadApiKey(p *provider.Provider) {
@@ -24,6 +25,10 @@ func (c *Config) loadCiVisibilityAgentlessURL(p *provider.Provider) {
 func (c *Config) loadDataStreamsMonitoringEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.dataStreamsMonitoringEnabled, origin = p.GetBoolWithOrigin("DD_DATA_STREAMS_ENABLED", false)
 	return origin
+}
+
+func readDynamicInstrumentationEnabled(p *provider.Provider) (bool, telemetry.Origin) {
+	return p.GetBoolWithOrigin("DD_DYNAMIC_INSTRUMENTATION_ENABLED", false)
 }
 
 func (c *Config) loadEnv(p *provider.Provider) {
@@ -98,6 +103,10 @@ func (c *Config) loadSite(p *provider.Provider) {
 	c.site = p.GetString("DD_SITE", "datadoghq.com")
 }
 
+func readGlobalTags(p *provider.Provider) (string, telemetry.Origin) {
+	return p.GetStringWithOrigin("DD_TAGS", "")
+}
+
 func (c *Config) loadSpanPoolEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.spanPoolEnabled, origin = p.GetBoolWithOrigin("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", false)
 	return origin
@@ -128,9 +137,17 @@ func (c *Config) loadDebugStack(p *provider.Provider) (origin telemetry.Origin) 
 	return origin
 }
 
+func readTracingEnabled(p *provider.Provider) (bool, telemetry.Origin) {
+	return p.GetBoolWithOrigin("DD_TRACE_ENABLED", true)
+}
+
 func (c *Config) loadInjectEventBridge(p *provider.Provider) (origin telemetry.Origin) {
 	c.injectEventBridge, origin = p.GetBoolWithOrigin("DD_TRACE_EVENTBRIDGE_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
 	return origin
+}
+
+func readHeaderAsTags(p *provider.Provider) (string, telemetry.Origin) {
+	return p.GetStringWithOrigin("DD_TRACE_HEADER_TAGS", "")
 }
 
 func (c *Config) loadInjectKinesis(p *provider.Provider) (origin telemetry.Origin) {
@@ -169,6 +186,10 @@ func (c *Config) loadPropagationBehaviorExtract(p *provider.Provider) {
 func (c *Config) loadPropagationExtractFirst(p *provider.Provider) (origin telemetry.Origin) {
 	c.propagationExtractFirst, origin = p.GetBoolWithOrigin("DD_TRACE_PROPAGATION_EXTRACT_FIRST", false)
 	return origin
+}
+
+func readGlobalSampleRate(p *provider.Provider, validate func(float64) bool) (float64, telemetry.Origin) {
+	return p.GetFloatWithValidatorOrigin("DD_TRACE_SAMPLE_RATE", math.NaN(), validate)
 }
 
 func (c *Config) loadInjectSFN(p *provider.Provider) (origin telemetry.Origin) {

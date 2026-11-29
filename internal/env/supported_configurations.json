@@ -514,6 +514,10 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "dynamicInstrumentation.enabled"
+        ],
+        "internalInputName": "dynamicInstrumentationEnabled",
         "default": "false"
       }
     ],
@@ -1186,6 +1190,7 @@
         "configurationNames": [
           "tags"
         ],
+        "internalInputName": "globalTags",
         "default": ""
       }
     ],
@@ -1486,6 +1491,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "tracingEnabled",
         "default": "true"
       }
     ],
@@ -1613,6 +1619,10 @@
       {
         "implementation": "A",
         "type": "array",
+        "configurationNames": [
+          "headerTags"
+        ],
+        "internalInputName": "headerAsTags",
         "default": ""
       }
     ],
@@ -1977,7 +1987,8 @@
       {
         "implementation": "C",
         "type": "decimal",
-        "default": "1"
+        "internalInputName": "globalSampleRate",
+        "default": null
       }
     ],
     "DD_TRACE_SAMPLING_RULES": [

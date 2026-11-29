@@ -68,6 +68,7 @@ fn emits_typed_startup_settings_from_the_tracer_manifest() {
     );
     assert_eq!(setting("DD_SERVICE")["property"], "serviceName");
     assert!(setting("DD_SERVICE")["resolved"].is_null());
+    assert!(setting("DD_TRACE_SAMPLE_RATE")["resolved"].is_null());
 }
 
 #[test]
@@ -91,7 +92,11 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
                     {"name": "env", "value": {"kind": "string", "value": "prod"}},
                     {"name": "version", "value": {"kind": "string", "value": "1.2.3"}},
                     {"name": "startupLogs", "value": {"kind": "boolean", "value": false}},
-                    {"name": "runtimeMetrics.enabled", "value": {"kind": "boolean", "value": true}}
+                    {"name": "runtimeMetrics.enabled", "value": {"kind": "boolean", "value": true}},
+                    {"name": "dynamicInstrumentation.enabled", "value": {"kind": "boolean", "value": true}},
+                    {"name": "headerTags", "value": {"kind": "array", "value": [
+                        {"kind": "string", "value": "x-request-id"}
+                    ]}}
                 ]
             }
         ]
@@ -111,6 +116,11 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
         ("DD_VERSION", Value::String("1.2.3".into())),
         ("DD_TRACE_STARTUP_LOGS", Value::Boolean(false)),
         ("DD_RUNTIME_METRICS_ENABLED", Value::Boolean(true)),
+        ("DD_DYNAMIC_INSTRUMENTATION_ENABLED", Value::Boolean(true)),
+        (
+            "DD_TRACE_HEADER_TAGS",
+            Value::Array(vec![Value::String("x-request-id".into())]),
+        ),
     ] {
         let resolved = snapshot.get(key).unwrap();
         assert_eq!(resolved.origin, Origin::Code, "{key}");

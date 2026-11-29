@@ -632,19 +632,19 @@ func loadConfig() *Config {
 	cfg.featureFlagsAgentlessRequestTimeout = time.Duration(p.GetIntWithValidator("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS", 5, validateFeatureFlagsAgentlessRequestTimeout)) * time.Second
 	cfg.flaggingProviderInitTimeout = time.Duration(p.GetIntWithValidator("DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS", 10000, validateFlaggingProviderInitTimeout)) * time.Millisecond
 
-	sampleRate, sampleRateOrigin := p.GetFloatWithValidatorOrigin("DD_TRACE_SAMPLE_RATE", math.NaN(), validateSampleRate)
+	sampleRate, sampleRateOrigin := readGlobalSampleRate(p, validateSampleRate)
 	cfg.globalSampleRate = newDynamicConfig("trace_sample_rate", sampleRate, sampleRateOrigin, equalFloat, nil)
 
-	tracingEnabled, tracingEnabledOrigin := p.GetBoolWithOrigin("DD_TRACE_ENABLED", true)
+	tracingEnabled, tracingEnabledOrigin := readTracingEnabled(p)
 	cfg.tracingEnabled = newDynamicConfig("tracing_enabled", tracingEnabled, tracingEnabledOrigin, equal[bool], nil)
 
-	enabled, origin := p.GetBoolWithOrigin("DD_DYNAMIC_INSTRUMENTATION_ENABLED", false)
+	enabled, origin := readDynamicInstrumentationEnabled(p)
 	cfg.dynamicInstrumentationEnabled = newDynamicConfig("dynamic_instrumentation_enabled", enabled, origin, equal[bool], nil)
 
-	headerTags, headerTagsOrigin := parseHeaderAsTagsFromEnv(p)
-	cfg.headerAsTags = newDynamicConfig("trace_header_tags", headerTags, headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
+	rawHeaderTags, headerTagsOrigin := readHeaderAsTags(p)
+	cfg.headerAsTags = newDynamicConfig("trace_header_tags", parseHeaderAsTags(rawHeaderTags), headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
 
-	rawTags, globalTagsOrigin := p.GetStringWithOrigin("DD_TAGS", "")
+	rawTags, globalTagsOrigin := readGlobalTags(p)
 	cfg.globalTags = newDynamicConfig("trace_tags", parseGlobalTags(rawTags), globalTagsOrigin, equalMap[string], nil)
 	for k, v := range cfg.globalTags.Get() {
 		reportGlobalTagTelemetry(k, v, globalTagsOrigin)

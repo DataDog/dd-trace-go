@@ -23,6 +23,7 @@ type configurationImplementation struct {
 	Type                 string   `json:"type"`
 	ConfigurationNames   []string `json:"configurationNames,omitempty"`
 	InternalPropertyName string   `json:"internalPropertyName,omitempty"`
+	InternalInputName    string   `json:"internalInputName,omitempty"`
 	Default              *string  `json:"default"`
 	Allowed              string   `json:"allowed,omitempty"`
 	Aliases              []string `json:"aliases,omitempty"`

@@ -25,6 +25,12 @@ on the configuration singleton. Use `configurationNames` to declare the
 programmatic names for the same setting. Tracer startup options write to the
 singleton through its typed setters.
 
+Use `internalInputName` when the singleton needs the origin or must construct
+the value itself. The generated reader returns the selected value and origin.
+For arrays and maps it returns the source string so Go can use its own parser.
+For decimal inputs the caller can pass a validator, and an unset default
+resolves to `math.NaN()`.
+
 ```sh
 go run ./scripts/configinverter/main.go generate-core
 ```
