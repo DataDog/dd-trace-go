@@ -63,30 +63,33 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 // (/jobs/:id and /jobs/:jobID). A path that leads to the routes that matched the
 // request shows it: the path of the request, unless a middleware changed it after
 // routing, or the path of the route, with its escaped ":" unescaped, unless a
-// static route matches its text. A path that leads elsewhere cannot show it.
+// static route matches its text. A path that leads elsewhere cannot show it. With
+// host routers, c.Path() is never the route of such an answer.
 func routeInferred(c echo.Context) bool {
 	allow, miss := c.Get(echo.ContextKeyHeaderAllow).(string)
 	if !miss {
 		return false
 	}
 	e, req := c.Echo(), c.Request()
-	router := e.Router()
-	if r, ok := e.Routers()[req.Host]; ok {
-		router = r
+	if len(e.Routers()) > 0 {
+		// A middleware can change the host that selected the router: the router
+		// that answered is unknown.
+		return true
 	}
 	for _, path := range [...]string{echo.GetPath(req), strings.ReplaceAll(c.Path(), "\\:", ":")} {
-		if findsRoute(e, router, req, allow, path, c.Path()) {
+		if findsRoute(e, req, allow, path, c.Path()) {
 			return false
 		}
 	}
 	return true
 }
 
-// findsRoute reports that router finds route for path with each method of allow.
-func findsRoute(e *echo.Echo, router *echo.Router, req *http.Request, allow, path, route string) bool {
+// findsRoute reports that the router of e finds route for path with each method
+// of allow.
+func findsRoute(e *echo.Echo, req *http.Request, allow, path, route string) bool {
 	for method := range strings.SplitSeq(allow, ",") {
 		probe := e.NewContext(req, nil)
-		router.Find(strings.TrimSpace(method), path, probe)
+		e.Router().Find(strings.TrimSpace(method), path, probe)
 		if probe.Path() != route {
 			return false
 		}

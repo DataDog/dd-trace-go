@@ -793,6 +793,35 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		}
 	}
 
+	// With host routers, a middleware can change the host that selected the
+	// router: a 405 gets no normalized route.
+	hosted := echo.New()
+	hosted.Use(Middleware())
+	hosted.Host("tenant.example").GET("/h/:id", ok)
+	for _, tc := range []struct {
+		method string
+		status int
+		want   string
+	}{
+		{http.MethodGet, http.StatusOK, "/h/{id}"},
+		{http.MethodPost, http.StatusMethodNotAllowed, ""},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "/h/7", nil)
+		req.Host = "tenant.example"
+		hosted.ServeHTTP(rec, req)
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, tc.status, rec.Code, tc.method)
+		require.Len(t, spans, 1, tc.method)
+		if tc.want == "" {
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		} else {
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		}
+	}
+
 	// A middleware changes the path of the request after routing: the router
 	// checks the path of the route.
 	stripped := echo.New()

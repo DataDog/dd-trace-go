@@ -450,10 +450,14 @@ and the sampling key is unchanged. A report of no route gets no tag.
   the path as its catch-all, and a route without a handler, for which gorilla
   answers 404.
 - echo reports the path of its router's 405 and OPTIONS answers: the path of the
-  routes for other methods. When the router finds another path for one of these
-  methods (the routes name their parameters differently, as `/jobs/:id` and
-  `/jobs/:jobID`), the path is one of them, marked as no route
-  (`httpsec.Config.RouteInferred`).
+  routes for other methods, when the router finds that path for each of these
+  methods with the path of the request or the path of the route. Otherwise the
+  path is marked as no route (`httpsec.Config.RouteInferred`): the routes name
+  their parameters differently (`/jobs/:id` and `/jobs/:jobID`), or neither path
+  leads to them (a middleware changed the path of the request after routing, and
+  a static route matches the text of the route, as `/jobs/\:id`). With host
+  routers (echo v4), whose host a middleware can change, it is always marked as
+  no route.
 
 gin and fiber bind every parameter of their route, so a `:` starts a parameter
 only when the router bound it: gin (v1.11+) reports an escaped `\:` as `:`, and
