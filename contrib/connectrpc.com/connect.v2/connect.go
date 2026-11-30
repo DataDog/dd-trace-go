@@ -16,14 +16,28 @@
 // rpc.system, rpc.grpc.full_method, rpc.connect_rpc.error_code and rpc.grpc.status_code tags, so
 // the tracer derives no peer.service from its rpc.service; its error is still recorded.
 //
-// A client interceptor injects the trace headers into the CallInfo's request header once the
-// interceptors and transport that it wraps have opened the stream: those that send or copy the
-// request header while opening it don't propagate the trace. A call that they make to the same
-// procedure with the context they are given shares the traced call's CallInfo, and is part of its
-// span rather than traced on its own. Through a CallInfo reused across calls (see
+// A client interceptor injects the trace headers into the CallInfo's request header before the
+// interceptors and transport that it wraps open the stream, as they may send it while opening it,
+// and injects them again once they have opened it if they changed them. A call that they make to
+// the same procedure with the context they are given shares the traced call's CallInfo, and is part
+// of its span rather than traced on its own. Through a CallInfo reused across calls (see
 // connect.NewClientContext), a call removes the trace headers that an earlier call injected, before
 // injecting its own if it is traced. The headers that the application set are kept, unless an
-// injection writes the same keys.
+// injection writes the same keys, and so are up to six values that it adds with Header.Add to the
+// trace headers of an earlier call.
+//
+// A call to another procedure that an interceptor or a stream wrapper makes with the context that
+// it is given shares the CallInfo too, and so the request header: connect sends the outer call's
+// application headers with it, and resets the outer call's CallInfo. Its trace headers replace the
+// outer call's (an untraced call removes them), and application headers that its injection
+// overwrote stay overwritten. The outer call injects its trace headers again once its stream is
+// open and, if the stream is traced (it has a call span or message spans), before its first method
+// that sends the request header. That covers calls made before then, such as by the stream wrapper
+// of an interceptor outside the tracing one, the order Orchestrion uses. It doesn't cover a call
+// that an interceptor within the tracing one makes while it opens the stream, if the request
+// header is sent before the stream is open, nor one that the stream wrapper of such an interceptor
+// makes; nor, for an outer call that is untraced or whose stream isn't traced, a call made once its
+// stream is open. Give such calls a CallInfo of their own with connect.NewClientContext.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
@@ -37,27 +51,31 @@
 //
 // A client call span finishes once the RPC has reached a terminal state and no other stream method
 // is still running. The terminal states are Close; any Receive error (including io.EOF); the first
-// Receive of a unary or client-streaming RPC, which reads its only response; any CloseSend error;
+// successful Receive of a client-streaming RPC, which reads its only response; any CloseSend error;
 // a SendHeaders or Send error other than io.EOF (after which Receive reports the server's error),
 // or any such error on a unary or server-streaming RPC, whose caller abandons the stream; a failure
 // to open the stream; a panic in a stream method; and the end of the RPC's context, whose error is
 // not recorded if a Receive that was running when it ended returns the end of the stream or the
-// RPC's only response. Close or drain client streams, or cancel their context, as connect requires,
-// or their spans are never finished. Close abandons a stream: the error of a Receive that returns
-// once Close has been called is not recorded, unless that Receive was running when Close was called
-// and returns the server's verdict: an error whose first *connect.Error, as errors.As finds it,
-// reports IsRemote. So any other error that races Close is not recorded, even if the Receive read
-// it before Close tore the stream down: for example, connecthttp's error for a response whose HTTP
-// status rejects the call, as a proxy's or a load balancer's may. A caller that reads a client-streaming
-// RPC past its only response, which connectinprocess doesn't fail, gets results that the call span
-// doesn't record: the generated CloseAndReceive only reads the first.
+// RPC's only response. A successful unary response leaves its span open until Close, which
+// connect.Client.CallUnary returns the error of, or the end of the context: if the context ends
+// first, a Close error is not recorded. Close or drain client streams, or cancel their context, as
+// connect requires, or their spans are never finished. Close abandons a stream: the error of a
+// Receive that returns once Close has been called is not recorded, unless that Receive was running
+// when Close was called and returns the server's verdict: an error whose first *connect.Error, as
+// errors.As finds it, reports IsRemote. connecthttp's error for a response whose HTTP status rejects
+// the call, as a proxy's or a load balancer's may, is recorded too: its message starts with
+// "HTTP status ". Other local errors that race Close are not recorded, since they cannot be
+// distinguished reliably from teardown errors. A caller that reads a
+// client-streaming RPC past its only response, which connectinprocess doesn't fail, gets results
+// that the call span doesn't record: the generated CloseAndReceive only reads the first.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)
 // or enable partial flushing (DD_TRACE_PARTIAL_FLUSH_ENABLED).
 //
-// With Orchestrion, every client built with connect.NewClient and every server built with
-// connect.NewServer is instrumented automatically, including generated clients and handlers.
+// With Orchestrion, direct calls to connect.NewClient and connect.NewServer are instrumented
+// automatically, including generated clients and handlers. Calls through constructor function
+// values are not matched, and earlier interceptors can reject an RPC before tracing runs.
 package connect
 
 import (
@@ -168,37 +186,97 @@ type headerCarrier struct {
 // Set replaces the values of key with value, marked as injected (see clearInjected), so that
 // injecting into the header of a reused CallInfo doesn't duplicate the trace headers.
 func (c headerCarrier) Set(key, value string) {
-	values := make([]string, 1, 2)
+	values := make([]string, 1, injectedCap)
 	values[0] = value
-	values[:2][1] = injectedMark
+	values[:injectedCap][injectedCap-1] = injectedMark
 	c.header.SetValues(key, values)
 }
 
-// injectedMark follows, past their length, the values that headerCarrier.Set writes. connect keeps
-// the request header of a reused CallInfo, and connect.Header keeps the slices that SetValues is
-// given and yields them from All: the mark tells the trace headers that an earlier call injected
-// from those of the application. The application's Set replaces a marked slice, and its Add
-// overwrites the mark.
+// injectedMark is the last element of the slices that headerCarrier.Set writes, past their length.
+// connect keeps the request header of a reused CallInfo, and connect.Header keeps the slices that
+// SetValues is given and yields them from All: the mark tells the trace headers that an earlier
+// call injected from those of the application. The application's Set or SetValues replaces a
+// marked slice, while its Add appends to it in place, leaving the mark, until the slice is full.
 const injectedMark = "\x00dd-trace-go:injected"
 
-// isInjected reports whether values are marked as written by headerCarrier.Set.
+// injectedCap is the capacity of the slices that headerCarrier.Set writes: their mark survives
+// injectedCap-2 values added by the application.
+const injectedCap = 8
+
+// isInjected reports whether values start with one that headerCarrier.Set wrote. Any others were
+// added by the application.
 func isInjected(values []string) bool {
-	return len(values) == 1 && cap(values) == 2 && values[:2][1] == injectedMark
+	return len(values) > 0 && len(values) < injectedCap && cap(values) == injectedCap &&
+		values[:injectedCap][injectedCap-1] == injectedMark
 }
 
-// clearInjected removes the trace headers that an earlier call injected into header and that the
-// application hasn't changed since. An injection only replaces the keys that it writes: without
-// this, a call through a reused CallInfo would send those that an earlier call wrote and it
-// doesn't, such as x-datadog-origin or baggage, or all of them if it injects nothing.
+// clearInjected removes the trace headers that an earlier call injected into header, keeping the
+// values that the application added to them. An injection only replaces the keys that it writes:
+// without this, a call through a reused CallInfo would send those that an earlier call wrote and
+// it doesn't, such as x-datadog-origin or baggage, or all of them if it injects nothing.
 func clearInjected(header *connectrpc.Header) {
 	if header.Len() == 0 {
 		return
 	}
 	for key, values := range header.All() {
-		if isInjected(values) {
+		switch {
+		case !isInjected(values):
+		case len(values) == 1:
 			header.Delete(key)
+		default:
+			header.SetValues(key, slices.Clone(values[1:]))
 		}
 	}
+}
+
+// injectedSlice identifies a value slice that headerCarrier.Set wrote into a header.
+type injectedSlice struct {
+	key   string
+	first *string
+}
+
+// injectedSlices returns the value slices of header that headerCarrier.Set wrote.
+func injectedSlices(header *connectrpc.Header) []injectedSlice {
+	var injected []injectedSlice
+	for key, values := range header.All() {
+		if isInjected(values) {
+			if injected == nil {
+				injected = make([]injectedSlice, 0, header.Len())
+			}
+			injected = append(injected, injectedSlice{key: key, first: &values[0]})
+		}
+	}
+	return injected
+}
+
+// injectionChanged reports whether the injected values of header are no longer exactly those of
+// injected, which injectedSlices returned: something replaced, removed or injected some since.
+func injectionChanged(header *connectrpc.Header, injected []injectedSlice) bool {
+	kept, foreign := compareInjected(header, injected)
+	return foreign || kept != len(injected)
+}
+
+// injectionReplaced reports whether a call sharing the CallInfo has replaced the injected values of
+// header since injectedSlices returned injected: it has injected its own, or removed them all as an
+// untraced call does. The application's changes to some of them are not a replacement.
+func injectionReplaced(header *connectrpc.Header, injected []injectedSlice) bool {
+	kept, foreign := compareInjected(header, injected)
+	return foreign || (kept == 0 && len(injected) > 0)
+}
+
+// compareInjected counts the injected values of header that are still those of injected, and
+// reports whether it has others.
+func compareInjected(header *connectrpc.Header, injected []injectedSlice) (kept int, foreign bool) {
+	for key, values := range header.All() {
+		if !isInjected(values) {
+			continue
+		}
+		if !slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
+			return kept, true
+		}
+		kept++
+	}
+	return kept, false
 }
 
 // ForeachKey calls handler with every value of every key, like tracer.HTTPHeadersCarrier.

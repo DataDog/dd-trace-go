@@ -37,6 +37,15 @@ func NewServerInterceptor(opts ...Option) connectrpc.Interceptor {
 	return newInterceptor(false, true, opts...)
 }
 
+// OrchestrionHandlerArguments adds tracing to a multi-value handler constructor call.
+// It is used by Orchestrion, not by applications directly.
+func OrchestrionHandlerArguments[H any](procedure string, handler H, opts ...connectrpc.HandlerOption) (string, H, connectrpc.HandlerOption) {
+	return procedure, handler, connectrpc.WithHandlerOptions(
+		connectrpc.WithHandlerOptions(opts...),
+		connectrpc.WithInterceptors(NewServerInterceptor()),
+	)
+}
+
 type interceptor struct {
 	cfg         *config
 	traceClient bool

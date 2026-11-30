@@ -24,7 +24,7 @@ type ClientCall struct {
 	span   *tracer.Span
 	finish SpanFinish
 
-	// metadataRead is set by the first write-side operation, the only one that reads the metadata.
+	// metadataRead is set by the first operation that reads the metadata.
 	metadataRead atomic.Bool
 	// pendingMetadata holds, without a call span, a copy of the metadata for the next message span
 	// when the operation that read it had none.
@@ -273,10 +273,12 @@ func (s *ClientCall) finishCall() {
 	}
 }
 
-// ClaimMetadata is called by every write-side operation of the stream with its message span, if
-// any, and Begin's result: only the first one reads the request metadata, before connect sends it,
-// as Receive may run concurrently with the application setting it. claimed reports whether this is
-// that operation. It then tags span with the metadata: the call span, or messageSpan without one.
+// ClaimMetadata is called by every operation of the stream that may send the request, with its
+// message span, if any, and Begin's result: the write-side operations and, on a transport without a
+// wire protocol, Receive. Only the first one reads the request metadata, before connect sends it:
+// on other transports, Receive may run concurrently with the application setting it. claimed
+// reports whether this is that operation. It then tags span with the metadata: the call span, or
+// messageSpan without one.
 // span is nil once the call span's finish has been claimed, or when keep is set because there is
 // neither: the operation then passes a copy of the metadata to KeepMetadata, and the next
 // operation with a message span tags it with that copy. The caller tags span itself, with

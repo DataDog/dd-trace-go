@@ -245,23 +245,23 @@ func TestFinishSpan(t *testing.T) {
 		{name: "wrapped typed nil custom error", err: wrappedDerefError, mode: message, wantCode: "unknown", wantError: "unsafe to inspect"},
 		{name: "typed nil server error", err: typedNilConnectErr, mode: serverCall, wantCode: "unknown", wantError: "unsafe to inspect"},
 
-		// Errors whose Error method panics are recorded as a substitute, and classified as they are.
+		// Errors whose Error method panics are safely formatted and classified as they are.
 		{
 			name: "error whose Error method panics", err: formatPanics, mode: call, wantCode: "unknown",
-			wantError: "connect: error value (*connecttrace.formatPanicError) panics when formatted",
+			wantError: "<error message unavailable: *connecttrace.formatPanicError.Error panicked>",
 		},
 		{
 			name: "coded error whose Error method panics", err: &formatPanicError{value: "Error called", cause: boom}, mode: serverCall,
-			wantCode: "internal", wantError: "panics when formatted",
+			wantCode: "internal", wantError: "Error panicked",
 		},
 		{
 			name: "NoDebugStack with an error whose Error method panics", err: formatPanics, mode: message, setters: []func(*Config){(*Config).SetNoDebugStack},
-			wantCode: "unknown", wantError: "panics when formatted", wantTags: map[string]any{ext.ErrorHandlingStack: nil},
+			wantCode: "unknown", wantError: "Error panicked", wantTags: map[string]any{ext.ErrorHandlingStack: nil},
 		},
-		{name: "panic with an error whose Error method panics", err: formatPanics, mode: call, panic: true, wantCode: "unknown", wantError: "panics when formatted"},
+		{name: "panic with an error whose Error method panics", err: formatPanics, mode: call, panic: true, wantCode: "unknown", wantError: "Error panicked"},
 		{
 			name: "error details of an error whose Error method panics", err: &formatPanicError{value: "Error called", cause: errorWithDetails(CodeInternal)},
-			mode: call, setters: []func(*Config){(*Config).EnableErrorDetailTags}, wantCode: "internal", wantError: "panics when formatted",
+			mode: call, setters: []func(*Config){(*Config).EnableErrorDetailTags}, wantCode: "internal", wantError: "Error panicked",
 			wantTags: map[string]any{"connect.status_details._0": "seconds:1"},
 		},
 
@@ -396,7 +396,7 @@ func TestFinishSpan(t *testing.T) {
 		require.NotPanics(t, func() {
 			newTestConfig().FinishSpan(tracer.StartSpan("finish"), &formatPanicError{}, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
 		})
-		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "panics when formatted")
+		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "Error panicked")
 	})
 }
 
@@ -747,16 +747,16 @@ func TestFinishOnReturn(t *testing.T) {
 		},
 		{
 			name: "error whose Error method panics", op: func(*SpanFinish) error { return formatPanics },
-			wantError: "panics when formatted", wantAfter: formatPanics, wantSpanError: true,
+			wantError: "Error panicked", wantAfter: formatPanics, wantSpanError: true,
 		},
 		{
 			name: "panic with an error whose Error method panics", op: func(*SpanFinish) error { panic(formatPanics) },
-			wantError: "panics when formatted", wantAfter: formatPanics, wantPanic: formatPanics, wantSpanError: true,
+			wantError: "Error panicked", wantAfter: formatPanics, wantPanic: formatPanics, wantSpanError: true,
 		},
 		{
 			name:    "panic in the error check with an error whose Error method panics",
 			setters: []func(*Config){errorCheck(func(string, error) bool { panic(formatPanics) })}, op: func(*SpanFinish) error { return boom },
-			wantError: "panics when formatted", wantAfter: formatPanics, wantPanic: formatPanics, wantSpanError: true,
+			wantError: "Error panicked", wantAfter: formatPanics, wantPanic: formatPanics, wantSpanError: true,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -934,7 +934,7 @@ func TestFinishOnOpenPanic(t *testing.T) {
 		mt := startMockTracer(t)
 		formatPanics := &formatPanicError{value: "Error called"}
 		assert.Same(t, formatPanics, open(tracer.StartSpan("call"), func() *Protocol { return &connectProtocol }, formatPanics))
-		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "panics when formatted")
+		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "Error panicked")
 	})
 
 	t.Run("panic(nil)", func(t *testing.T) {
@@ -988,11 +988,11 @@ func TestFinishTerminal(t *testing.T) {
 			name: "unsafe fallback", err: boom, fallbacks: []error{wrappedDerefError},
 			setters: []func(*Config){rejectsBoom}, wantCode: "unknown", wantError: "unsafe to inspect",
 		},
-		{name: "error whose Error method panics", err: formatPanics, wantCode: "unknown", wantError: "panics when formatted"},
-		{name: "panic with an error whose Error method panics", err: formatPanics, isPanic: true, wantCode: "unknown", wantError: "panics when formatted"},
+		{name: "error whose Error method panics", err: formatPanics, wantCode: "unknown", wantError: "Error panicked"},
+		{name: "panic with an error whose Error method panics", err: formatPanics, isPanic: true, wantCode: "unknown", wantError: "Error panicked"},
 		{
 			name: "fallback whose Error method panics", err: boom, fallbacks: []error{&formatPanicError{value: "Error called", cause: other}},
-			setters: []func(*Config){rejectsBoom}, wantCode: "aborted", wantError: "panics when formatted",
+			setters: []func(*Config){rejectsBoom}, wantCode: "aborted", wantError: "Error panicked",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1043,7 +1043,7 @@ func TestFinishTerminal(t *testing.T) {
 		assert.Equal(t, callOutcome{}, o)
 		assert.True(t, panicked)
 		assert.Same(t, formatPanics, value)
-		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "panics when formatted")
+		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "Error panicked")
 	})
 
 	t.Run("panic(nil) in the error check", func(t *testing.T) {

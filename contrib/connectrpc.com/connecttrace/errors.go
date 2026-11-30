@@ -141,24 +141,6 @@ func (l *Library) isSafeToInspect(err error) (safe bool) {
 
 var errInspectionProbe = errors.New("connect: error inspection probe")
 
-// recordableError returns err or, if its Error method panics, a substitute that names its type: the
-// tracer calls Error while it holds the span's lock, which the panic would leave locked.
-func recordableError(err error) error {
-	if errorPanics(err) {
-		return fmt.Errorf("connect: error value (%T) panics when formatted", err)
-	}
-	return err
-}
-
-// errorPanics reports whether err's Error method panics. The result stays set unless Error returns,
-// so that a panic(nil), which recover reports as nil with GODEBUG=panicnil=1, counts too.
-func errorPanics(err error) (panics bool) {
-	panics = true
-	defer func() { _ = recover() }()
-	_ = err.Error()
-	return false
-}
-
 // panicError returns the error that spans record for a recovered panic value.
 func (l *Library) panicError(value any) error {
 	if err, ok := value.(error); ok && !isNilError(err) {

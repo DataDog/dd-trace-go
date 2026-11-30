@@ -688,7 +688,7 @@ func TestClientCallContextWatcher(t *testing.T) {
 			panic(&formatPanicError{value: "Error called"})
 		}))
 		assert.Equal(t, callOutcome{}, outcomeOf(t, func() { c.requestFinish(newTestError(CodeInternal, "boom")) }))
-		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "panics when formatted")
+		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorMsg), "Error panicked")
 	})
 
 	t.Run("recovers an error check panic(nil)", func(t *testing.T) {

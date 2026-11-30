@@ -123,10 +123,7 @@ func (c *Config) IsRemoteError(err error) bool {
 }
 
 // FinishSpan finishes span, unless it is nil, with err as f classifies it. A panic in the error
-// check finishes the span with the panic, which is then re-raised. The span itself finishes outside
-// of any recovery: the tracer formats err while it holds the span's lock, so a panic there, from an
-// error method that panics only when called again, leaves the span locked and must not reach code
-// that would finish it again, such as FinishOnOpenPanic.
+// check finishes the span with the panic, which is then re-raised.
 func (c *Config) FinishSpan(span *tracer.Span, err error, f SpanFinish) {
 	if span == nil {
 		return
@@ -182,7 +179,7 @@ func (c *Config) tagOutcome(span *tracer.Span, err error, out finishOutcome, pro
 	if c.withErrorDetailTags {
 		c.setErrorDetailTags(span, out.recorded, protocol)
 	}
-	return recordableError(out.recorded)
+	return out.recorded
 }
 
 // endSpan finishes span, recording err unless it is nil.

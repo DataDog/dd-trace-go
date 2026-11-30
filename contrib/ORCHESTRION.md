@@ -49,7 +49,9 @@ its surroundings:
   twice with `{{ . }}` leaves an unresolved placeholder: use `{{ (index .AST.Args N).Copy }}` for
   every further use. Appending an argument after the re-emitted arguments (as
   `append-args` also does) breaks a call whose only argument is a multi-value call, `f(g())`; list
-  it as a caveat (users can opt such calls out with `//orchestrion:ignore`).
+  it as a caveat (users can opt such calls out with `//orchestrion:ignore`), wrap the call in a
+  function with the original signature, or adapt the arguments with a generic helper, as
+  [connect](./connectrpc.com/connect/orchestrion.yml) does for handler constructors.
 - `{{ .Function }}`: the function enclosing the matched node, available when the match is inside a
   function body (for example a `function-body` join point). Its accessors return an error when they
   do not apply: `{{ .Function.Receiver }}` fails if the function is not a method,
@@ -82,10 +84,9 @@ Read the referenced `orchestrion.yml` files for the full aspect code.
   one of them. Prefer a `wrap-expression` that combines the options, which leaves the slice
   untouched with every Orchestrion version: wrap them with a library combinator, as
   [connect](./connectrpc.com/connect/orchestrion.yml) does with `connect.WithClientOptions` and
-  `connect.WithHandlerOptions`, or branch on `{{ .AST.Ellipsis }}` and pass
-  `slices.Concat[[]T](spread, []T{injected})...`, as [connect.v2](./connectrpc.com/connect.v2/orchestrion.yml)
-  does. If you use `append-args`, its `type:` must be the variadic element type, or spread calls fail
-  to compile.
+  `connect.WithHandlerOptions`, or use a same-signature wrapper that copies the slice, as
+  [connect.v2](./connectrpc.com/connect.v2/orchestrion.yml) does. If you use `append-args`, its
+  `type:` must be the variadic element type, or spread calls fail to compile.
 - **Grab the surrounding context.** Some calls take no `context.Context` (for example `http.Get`,
   `http.Post`). An aspect can pull a context from the enclosing function with
   `.Function.ArgumentOfType "context.Context"` (or from a `*http.Request` via its `Context()`) and

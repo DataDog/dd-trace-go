@@ -511,7 +511,7 @@ var unsafeErrors = []struct {
 	{name: "wrapped typed nil custom error", err: wrappedDerefError},
 	{name: "wrapped typed nil error whose Is method panics", err: wrappedDerefIsError},
 	// The tracer calls Error while it holds the span's lock.
-	{name: "error whose Error method panics", err: &derefError{}, wantError: "panics when formatted"},
+	{name: "error whose Error method panics", err: &derefError{}, wantError: "Error panicked"},
 }
 
 func TestUnary(t *testing.T) {
@@ -679,7 +679,7 @@ func TestUnaryErrors(t *testing.T) {
 		// server's call span. Neither is checked if it is 0.
 		wantCode, wantStatus connectrpc.Code
 	}{
-		{name: "error whose Error method panics", fail: func() error { return &derefError{} }, wantError: "panics when formatted"},
+		{name: "error whose Error method panics", fail: func() error { return &derefError{} }, wantError: "Error panicked"},
 		{name: "panic(nil)", panicNil: true, fail: func() error { panicWith(nil); return nil }, wantError: "panic: <nil>"},
 		{name: "panic", fail: panicBoom, wantError: "panic: boom", wantCode: connectrpc.CodeInternal},
 		{

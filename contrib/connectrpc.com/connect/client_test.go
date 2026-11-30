@@ -36,6 +36,15 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+type onceFormattedError struct{ calls atomic.Int32 }
+
+func (e *onceFormattedError) Error() string {
+	if e.calls.Add(1) > 1 {
+		panic("error formatted more than once")
+	}
+	return "request failed"
+}
+
 // fakeClientConn is a StreamingClientConn whose methods can be replaced. By default, Send and
 // the Close methods succeed and Receive reports the end of the stream.
 type fakeClientConn struct {
@@ -211,6 +220,30 @@ func TestUnaryClient(t *testing.T) {
 		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "unary panic")
 	})
 
+	t.Run("an error is formatted only once", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		failure := &onceFormattedError{}
+		fail := connectrpc.UnaryInterceptorFunc(func(connectrpc.UnaryFunc) connectrpc.UnaryFunc {
+			return func(context.Context, connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
+				return nil, failure
+			}
+		})
+		client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](
+			inMemoryHTTPClient{handler: http.NotFoundHandler()}, "http://unused"+unaryProcedure,
+			connectrpc.WithInterceptors(NewClientInterceptor(), fail))
+
+		var err error
+		require.NotPanics(t, func() {
+			_, err = client.CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+		})
+		require.Same(t, failure, err)
+		assert.Equal(t, int32(1), failure.calls.Load())
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "request failed", spans[0].Tag(ext.ErrorMsg))
+	})
+
 	// connect decodes a null detail in a Connect error body as a nil detail, which it keeps.
 	t.Run("null error detail", func(t *testing.T) {
 		mt := mocktracer.Start()
@@ -255,7 +288,7 @@ func TestUnaryClient(t *testing.T) {
 		assert.Same(t, callErr, err)
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
-		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "panics when formatted")
+		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "Error panicked")
 	})
 
 	// With GODEBUG=panicnil=1, recover reports panic(nil) as no panic.

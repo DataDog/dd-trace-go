@@ -863,5 +863,5 @@ var unsafeErrors = []struct {
 	{name: "wrapped typed nil custom error", err: wrappedDerefError},
 	{name: "wrapped typed nil error whose Is method panics", err: wrappedDerefIsError},
 	// The tracer calls Error while it holds the span's lock.
-	{name: "error whose Error method panics", err: &derefError{}, wantError: "panics when formatted"},
+	{name: "error whose Error method panics", err: &derefError{}, wantError: "Error panicked"},
 }

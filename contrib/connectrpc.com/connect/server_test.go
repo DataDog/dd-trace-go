@@ -125,13 +125,13 @@ func TestUnaryHandler(t *testing.T) {
 		},
 		// The tracer calls Error while it holds the span's lock.
 		{
-			name: "error whose Error method panics", wantError: "panics when formatted",
+			name: "error whose Error method panics", wantError: "Error panicked",
 			next: func(context.Context, connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
 				return nil, &derefError{}
 			},
 		},
 		{
-			name: "panic with an error whose Error method panics", wantPanic: errorPanics, wantError: "panics when formatted",
+			name: "panic with an error whose Error method panics", wantPanic: errorPanics, wantError: "Error panicked",
 			next: func(context.Context, connectrpc.AnyRequest) (connectrpc.AnyResponse, error) { panic(errorPanics) },
 		},
 		{

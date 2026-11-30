@@ -33,6 +33,10 @@ func TestClientStreamSimple(t *testing.T) {
 	harness.Run(t, new(TestCaseClientStreamSimple))
 }
 
+func TestMultiValueHandlers(t *testing.T) {
+	harness.Run(t, new(TestCaseMultiValueHandlers))
+}
+
 func TestNestedClientOptions(t *testing.T) {
 	harness.Run(t, new(TestCaseNestedClientOptions))
 }

@@ -18,15 +18,13 @@ meta:
     - Handler constructors called with explicit type arguments, such as
       `connect.NewUnaryHandler[Req, Res](...)`, are not matched: let Go infer the type arguments, or
       add the interceptor manually.
+    - Calls through function values, such as `f := connect.WithClientOptions`, are not matched.
     - The interceptor is appended last, so it is the innermost one: RPCs rejected by earlier
       interceptors, or before the interceptor chain runs (for example while decoding a unary
       request, or by a `connect.WithRequestGate` check, added in connect v1.21.0), produce no
       server span.
     - Handlers created by helper libraries such as `grpchealth` and `grpcreflect` are instrumented
       too.
-    - Handler constructors called with a multi-value expression as their arguments, such as
-      `connect.NewUnaryHandler(f())`, fail to compile once woven: opt them out with
-      `//orchestrion:ignore` and add the interceptor manually.
     - Opt a call out with an `//orchestrion:ignore` comment.
 
 aspects:
@@ -70,7 +68,8 @@ aspects:
       # or appended to, so neither it nor any slice sharing its backing array is written, with every
       # Orchestrion version (append-args writes into it in v1.14.0 and earlier, which lack
       # DataDog/orchestrion#929). The template references only qualified identifiers.
-      # Every matched constructor takes two arguments before the options.
+      # Every matched constructor takes two arguments before the options. A helper preserves a
+      # single multi-value argument while adding the tracing option.
       - wrap-expression:
           imports:
             connect: connectrpc.com/connect
@@ -78,6 +77,8 @@ aspects:
           template: |-
             {{- if .AST.Ellipsis -}}
             {{ .AST.Fun }}({{ index .AST.Args 0 }}, {{ index .AST.Args 1 }}, connect.WithHandlerOptions({{ index .AST.Args 2 }}...), connect.WithInterceptors(connecttrace.NewServerInterceptor()))
+            {{- else if eq (len .AST.Args) 1 -}}
+            {{ .AST.Fun }}(connecttrace.OrchestrionHandlerArguments({{ index .AST.Args 0 }}))
             {{- else -}}
             {{ .AST.Fun }}({{ range .AST.Args }}{{ . }}, {{ end }}connect.WithInterceptors(connecttrace.NewServerInterceptor()))
             {{- end -}}

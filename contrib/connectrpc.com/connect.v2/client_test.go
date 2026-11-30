@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	connectrpc "connectrpc.com/connect/v2"
@@ -34,7 +35,96 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+// closeDroppingStream is a stream wrapper whose Close doesn't close the stream that it wraps.
+type closeDroppingStream struct{ connectrpc.ClientStream }
+
+func (closeDroppingStream) Close() error { return nil }
+
 func TestUnaryClient(t *testing.T) {
+	// A stream wrapper may leave connect.Client.CallUnary's Close unforwarded: the end of the
+	// context still finishes the span of a successful call.
+	t.Run("wrapper that drops Close", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mt := startMockTracer(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			dropClose := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					stream, err := next(ctx, spec)
+					if err != nil {
+						return nil, err
+					}
+					return closeDroppingStream{stream}, nil
+				}
+			}
+			client := connectrpc.NewClient(
+				fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)),
+				dropClose, NewClientInterceptor(),
+			)
+			require.NoError(t, client.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), &wrapperspb.StringValue{}))
+			assert.Empty(t, mt.FinishedSpans())
+			cancel()
+			synctest.Wait()
+			spans := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, spans, 1)
+			assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+		})
+	})
+
+	t.Run("abandoned raw unary stream inside CallUnary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mt := startMockTracer(t)
+			const sideProcedure = "/test.connect.v2.TestService/Side"
+			side := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					sideCtx, cancel := context.WithCancel(ctx)
+					defer cancel()
+					stream, err := traceFakeClient(sideCtx, connectrpc.Spec{
+						StreamType: connectrpc.StreamTypeUnary, Procedure: sideProcedure,
+					}, &fakeClientStream{receive: returns(nil)})
+					require.NoError(t, err)
+					require.NoError(t, stream.Receive(&wrapperspb.StringValue{}))
+					cancel()
+					synctest.Wait()
+					spans := spansNamed(mt.FinishedSpans(), operationClient)
+					require.Len(t, spans, 1)
+					assert.Equal(t, sideProcedure, spans[0].Tag(ext.ResourceName))
+					return next(ctx, spec)
+				}
+			}
+			client := connectrpc.NewClient(
+				fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)),
+				NewClientInterceptor(), side,
+			)
+			require.NoError(t, client.CallUnary(context.Background(), unarySpec, wrapperspb.String("hello"), &wrapperspb.StringValue{}))
+			assert.Len(t, spansNamed(mt.FinishedSpans(), operationClient), 2)
+		})
+	})
+
+	t.Run("interceptor sends and discards a unary stream", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			mt := startMockTracer(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			dropped := errors.New("dropped")
+			drop := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					stream, err := next(ctx, spec)
+					require.NoError(t, err)
+					require.NoError(t, stream.SendHeaders())
+					return nil, dropped
+				}
+			}
+			client := connectrpc.NewClient(
+				fakeTransport(fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)),
+				drop, NewClientInterceptor(),
+			)
+			require.ErrorIs(t, client.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), &wrapperspb.StringValue{}), dropped)
+			assert.Empty(t, mt.FinishedSpans())
+			cancel()
+			synctest.Wait()
+			assert.Len(t, spansNamed(mt.FinishedSpans(), operationClient), 1)
+		})
+	})
+
 	t.Run("GET not modified", func(t *testing.T) {
 		mt := startMockTracer(t)
 		rig := newTestRig(t, connectTransport, rigOptions{
@@ -803,6 +893,11 @@ func TestStreamingClientCallSpan(t *testing.T) {
 				require.True(t, err == nil || errors.Is(err, io.EOF), "%v", err)
 			}
 
+			// The context watcher may finish the call span after the call returns: a unary call span
+			// waits for Close, and the watcher can claim its finish between the Receive and Close.
+			require.Eventually(t, func() bool {
+				return len(spansNamed(mt.FinishedSpans(), operationClient)) > 0
+			}, 5*time.Second, time.Millisecond)
 			spans := mt.FinishedSpans()
 			clients := spansNamed(spans, operationClient)
 			require.Len(t, clients, 1)
@@ -1392,6 +1487,54 @@ func TestStreamingClientUnsafeErrors(t *testing.T) {
 }
 
 func TestStreamingClientMetadataTags(t *testing.T) {
+	t.Run("concurrent first Send and Receive", func(t *testing.T) {
+		startMockTracer(t)
+		for range 30 {
+			ctx, info := connectrpc.NewClientContext(context.Background())
+			for i := range 200 {
+				info.RequestHeader().Set(fmt.Sprintf("X-Meta-%d", i), "value")
+			}
+			fake := &fakeClientStream{receive: func() error {
+				info.RequestHeader().Set("X-Transport", "value")
+				return nil
+			}}
+			stream, err := NewClientInterceptor(WithMetadataTags(), WithStreamMessages(false))(
+				fakeClientFunc(fake, "", ""),
+			)(ctx, bidiSpec)
+			require.NoError(t, err)
+			var wg sync.WaitGroup
+			wg.Go(func() { _ = stream.Send(nil) })
+			wg.Go(func() { _ = stream.Receive(nil) })
+			wg.Wait()
+			require.NoError(t, stream.Close())
+		}
+	})
+
+	t.Run("receive first dispatches an in-process stream", func(t *testing.T) {
+		mt := startMockTracer(t)
+		rig := newTestRig(t, inProcessTransport, rigOptions{
+			serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor(WithMetadataTags())},
+			register: func(server *connectrpc.Server) {
+				server.Register(connectrpc.Method{
+					Spec: bidiSpec,
+					Handler: func(_ context.Context, _ connectrpc.Spec, stream connectrpc.ServerStream) error {
+						return stream.Send(wrapperspb.String("hello"))
+					},
+				})
+			},
+		})
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		stream, err := rig.client(NewClientInterceptor(WithMetadataTags())).CallClientStream(ctx, bidiSpec)
+		require.NoError(t, err)
+		defer func() { _ = stream.Close() }()
+		info.RequestHeader().Set("X-Subscription", "example")
+		require.NoError(t, stream.Receive(&wrapperspb.StringValue{}))
+		require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+		client, server := requireCallPair(t, mt, methodKindBidiStream)
+		assert.Equal(t, "example", metadataTag(server, "x-subscription"))
+		assert.Equal(t, "example", metadataTag(client, "x-subscription"))
+	})
+
 	for _, transport := range testTransports {
 		t.Run("tags the call spans, not the message spans/"+transport.name, func(t *testing.T) {
 			mt := startMockTracer(t)
@@ -1761,13 +1904,11 @@ func TestClientOpenError(t *testing.T) {
 			assert.Same(t, openErr, err)
 			spans := mt.FinishedSpans()
 			require.Len(t, spans, 1)
-			assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "panics when formatted")
+			assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "Error panicked")
 		})
 	}
 
-	// An error can panic only when the tracer formats it, which it does while it holds the span's
-	// lock, so the span stays locked. The panic reaches the caller: finishing the span again, as the
-	// recovery from a panic of the code that opens the stream does, would deadlock.
+	// Recording errors neither formats them twice nor lets a formatting panic escape.
 	for _, test := range []struct {
 		name    string
 		openErr func() error
@@ -1777,13 +1918,22 @@ func TestClientOpenError(t *testing.T) {
 	} {
 		for _, rpc := range testRPCs {
 			t.Run(test.name+"/"+rpc.name, func(t *testing.T) {
-				startMockTracer(t)
+				mt := startMockTracer(t)
+				openErr := test.openErr()
 				failOpen := func(connectrpc.ClientFunc) connectrpc.ClientFunc {
-					return func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) { return nil, test.openErr() }
+					return func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) { return nil, openErr }
 				}
 				client := connectrpc.NewClient(connectinprocess.New(connectrpc.NewServer()), NewClientInterceptor(), failOpen)
-				o := outcomeOf(t, func() { _, _ = rpc.call(context.Background(), client, "hello") })
-				assert.True(t, o.panicked, "%+v", o)
+				var err error
+				o := outcomeOf(t, func() { _, err = rpc.call(context.Background(), client, "hello") })
+				require.Equal(t, callOutcome{}, o)
+				assert.Equal(t, openErr, err)
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				assert.NotEmpty(t, spans[0].Tag(ext.ErrorMsg))
+				if once, ok := openErr.(*errorPanicsWhenCalledAgain); ok {
+					assert.Equal(t, int32(1), once.calls.Load())
+				}
 			})
 		}
 	}

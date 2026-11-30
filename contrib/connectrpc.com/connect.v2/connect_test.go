@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
@@ -37,6 +38,62 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+func flushOnOpen(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+	return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+		stream, err := next(ctx, spec)
+		if err != nil {
+			return nil, err
+		}
+		if err := stream.SendHeaders(); err != nil {
+			_ = stream.Close()
+			return nil, err
+		}
+		return stream, nil
+	}
+}
+
+type callOnSendStream struct {
+	connectrpc.ClientStream
+	call func()
+}
+
+func (s callOnSendStream) Send(message any) error {
+	s.call()
+	return s.ClientStream.Send(message)
+}
+
+func TestClientInjectionBeforeStreamOpen(t *testing.T) {
+	t.Run("flush during open", func(t *testing.T) {
+		mt := startMockTracer(t)
+		rig := newTestRig(t, connectTransport, rigOptions{
+			serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()},
+		})
+		_, err := callUnary(context.Background(), rig.client(NewClientInterceptor(), flushOnOpen), "hello")
+		require.NoError(t, err)
+		client, server := requireCallPair(t, mt, methodKindUnary)
+		assert.Equal(t, client.TraceID(), server.TraceID())
+		assert.Equal(t, client.SpanID(), server.ParentID())
+	})
+	t.Run("interceptor replaces an injected header", func(t *testing.T) {
+		mt := startMockTracer(t)
+		rig := newTestRig(t, connectTransport, rigOptions{
+			serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()},
+		})
+		replace := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				info, ok := connectrpc.CallInfoForClientContext(ctx)
+				require.True(t, ok)
+				info.RequestHeader().Set(tracer.DefaultParentIDHeader, "1234")
+				return next(ctx, spec)
+			}
+		}
+		_, err := callUnary(context.Background(), rig.client(NewClientInterceptor(), replace), "hello")
+		require.NoError(t, err)
+		client, server := requireCallPair(t, mt, methodKindUnary)
+		assert.Equal(t, client.SpanID(), server.ParentID())
+	})
+}
 
 // peerTagKeys are the network.destination.* tags of client spans.
 var peerTagKeys = []string{ext.NetworkDestinationIP, ext.NetworkDestinationName, ext.NetworkDestinationPort}
@@ -317,7 +374,7 @@ func TestUnaryErrors(t *testing.T) {
 		// wantCode is the code that the client gets and the status of the server's call span, if set.
 		wantCode connectrpc.Code
 	}{
-		{name: "error whose Error method panics", fail: func() error { return &derefError{} }, wantError: "panics when formatted"},
+		{name: "error whose Error method panics", fail: func() error { return &derefError{} }, wantError: "Error panicked"},
 		{name: "panic(nil)", panicNil: true, fail: func() error { panicWith(nil); return nil }, wantError: "panic: <nil>"},
 		{name: "panic", fail: func() error { panic("boom") }, wantError: "panic: boom", wantCode: connectrpc.CodeInternal},
 		{
@@ -847,19 +904,15 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 		})
 	}
 
-	// A Receive that was running when Close was called may also fail with an error that is not the
-	// server's verdict, and that Close did not cause either: connecthttp reports a response whose
-	// HTTP status rejects the call, as a proxy's or a load balancer's may, as a local error before
-	// it reads the body that Close discards. Such an error is not recorded. Telling it from the
-	// teardown would mean reading connecthttp's ClientInfo, which races the transport when an
-	// interceptor within the tracing one fails the Receive without calling the transport's, or when
-	// the context that it gave the transport ends before the response arrives.
+	// A rejecting HTTP status is a local error, but its message distinguishes it from the teardown
+	// without reading response metadata that an inner interceptor may not have synchronized.
 	ownError := errors.New("inner interceptor failure")
 	for _, test := range []struct {
 		name string
 		open func(t *testing.T) closeRaceSetup
 		// receiveErr checks the error that the Receive returns.
 		receiveErr func(t *testing.T, err error)
+		wantCode   connectrpc.Code
 	}{
 		{
 			name: "a response whose HTTP status rejects the call",
@@ -870,6 +923,7 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 			receiveErr: func(t *testing.T, err error) {
 				assert.Equal(t, connectrpc.CodeUnavailable, connectrpc.CodeOf(err), "%v", err)
 			},
+			wantCode: connectrpc.CodeUnavailable,
 		},
 		{
 			name: "an inner interceptor's own error as such a response arrives",
@@ -933,9 +987,20 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 				spans := mt.FinishedSpans()
 				clients := spansNamed(spans, operationClient)
 				require.Len(t, clients, 1)
-				assertStatus(t, transport, clients[0], 0)
-				for _, span := range spans {
-					assert.Nil(t, span.Tag(ext.ErrorMsg), "%s: %v", span.OperationName(), span.Tags())
+				assertStatus(t, transport, clients[0], test.wantCode)
+				if test.wantCode != 0 {
+					assert.NotNil(t, clients[0].Tag(ext.ErrorMsg))
+					var failedMessages int
+					for _, span := range spansNamed(spans, operationMessage) {
+						if span.Tag(ext.ErrorMsg) != nil {
+							failedMessages++
+						}
+					}
+					assert.Equal(t, 1, failedMessages)
+				} else {
+					for _, span := range spans {
+						assert.Nil(t, span.Tag(ext.ErrorMsg), "%s: %v", span.OperationName(), span.Tags())
+					}
 				}
 			})
 		}
@@ -1342,10 +1407,117 @@ func TestPassThrough(t *testing.T) {
 func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 	const sideProcedure = "/test.connect.v2.TestService/Side"
 	sideSpec := connectrpc.Spec{StreamType: connectrpc.StreamTypeUnary, Procedure: sideProcedure}
+	t.Run("canceled nested stream does not race parent metadata", func(t *testing.T) {
+		startMockTracer(t)
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		side := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				childCtx, cancel := context.WithCancel(ctx)
+				_, err := traceFakeClient(childCtx, sideSpec, &fakeClientStream{})
+				require.NoError(t, err)
+				cancel()
+				for range 10_000 {
+					info.RequestHeader().Set("X-Application", "value")
+					runtime.Gosched()
+				}
+				return next(ctx, spec)
+			}
+		}
+		client := connectrpc.NewClient(
+			fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)),
+			NewClientInterceptor(), side,
+		)
+		require.NoError(t, client.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), &wrapperspb.StringValue{}))
+		assert.Equal(t, "value", info.RequestHeader().Get("X-Application"))
+	})
+
+	t.Run("concurrent operations on a nested stream", func(t *testing.T) {
+		startMockTracer(t)
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		side := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				sent, received := make(chan string, 1), make(chan string, 1)
+				startedSend, startedReceive := make(chan struct{}), make(chan struct{})
+				fake := &fakeClientStream{
+					send: func() error {
+						sent <- info.RequestHeader().Get(tracer.DefaultParentIDHeader)
+						close(startedSend)
+						<-startedReceive
+						return nil
+					},
+					receive: func() error {
+						received <- info.RequestHeader().Get(tracer.DefaultParentIDHeader)
+						close(startedReceive)
+						<-startedSend
+						return nil
+					},
+				}
+				var want string
+				open := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					span, ok := tracer.SpanFromContext(ctx)
+					require.True(t, ok)
+					want = strconv.FormatUint(span.Context().SpanID(), 10)
+					return fakeClientFunc(fake, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+				}
+				stream, err := NewClientInterceptor()(open)(ctx, connectrpc.Spec{
+					StreamType: connectrpc.StreamTypeBidi, Procedure: sideProcedure,
+				})
+				require.NoError(t, err)
+				var wg sync.WaitGroup
+				wg.Go(func() { _ = stream.Send(nil) })
+				wg.Go(func() { _ = stream.Receive(nil) })
+				wg.Wait()
+				assert.Equal(t, want, <-sent)
+				assert.Equal(t, want, <-received)
+				require.NoError(t, stream.Close())
+				return next(ctx, spec)
+			}
+		}
+		client := connectrpc.NewClient(
+			fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)),
+			NewClientInterceptor(), side,
+		)
+		require.NoError(t, client.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), &wrapperspb.StringValue{}))
+	})
+
 	registerWithSide := func(server *connectrpc.Server) {
 		registerTestService(server)
 		server.Register(connectrpc.Method{Spec: sideSpec, Handler: handleUnary})
 	}
+	// A stream wrapper of an interceptor outside the tracing one, as Orchestrion orders them, makes
+	// a call sharing the CallInfo before the traced stream sends the request header.
+	t.Run("nested call from an outer stream wrapper", func(t *testing.T) {
+		mt := startMockTracer(t)
+		rig := newTestRig(t, connectTransport, rigOptions{
+			serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()},
+			register:           registerWithSide,
+		})
+		child := rig.client(NewClientInterceptor())
+		side := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				stream, err := next(ctx, spec)
+				if err != nil {
+					return nil, err
+				}
+				return callOnSendStream{ClientStream: stream, call: func() {
+					assert.NoError(t, child.CallUnary(ctx, sideSpec, wrapperspb.String("side"), &wrapperspb.StringValue{}))
+				}}, nil
+			}
+		}
+		parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+		_, err := callUnary(ctx, rig.client(side, NewClientInterceptor()), "hello")
+		require.NoError(t, err)
+		parent.Finish()
+		clients := spansNamed(mt.FinishedSpans(), operationClient)
+		servers := spansNamed(mt.FinishedSpans(), operationServer)
+		require.Len(t, clients, 2)
+		require.Len(t, servers, 2)
+		mainClient, sideClient := spanByResource(t, clients, unaryProcedure), spanByResource(t, clients, sideProcedure)
+		mainServer, sideServer := spanByResource(t, servers, unaryProcedure), spanByResource(t, servers, sideProcedure)
+		assert.Equal(t, mainClient.SpanID(), mainServer.ParentID())
+		assert.Equal(t, sideClient.SpanID(), sideServer.ParentID())
+	})
+
 	clients := func(interceptors ...func() connectrpc.ClientInterceptor) func() []connectrpc.ClientInterceptor {
 		return func() []connectrpc.ClientInterceptor {
 			built := make([]connectrpc.ClientInterceptor, len(interceptors))
@@ -1430,6 +1602,7 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		rpc  testRPC
 		// sideStream makes the side call a bidi stream, rather than a unary call to sideProcedure.
 		sideStream   bool
+		sideAsync    bool
 		interceptors func(side connectrpc.ClientInterceptor) []connectrpc.ClientInterceptor
 	}{
 		{
@@ -1440,6 +1613,12 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		},
 		{
 			name: "inner interceptor makes a unary call/bidi", rpc: bidiRPC,
+			interceptors: func(side connectrpc.ClientInterceptor) []connectrpc.ClientInterceptor {
+				return []connectrpc.ClientInterceptor{NewClientInterceptor(), side}
+			},
+		},
+		{
+			name: "inner interceptor makes a unary call in a goroutine", rpc: unaryRPC, sideAsync: true,
 			interceptors: func(side connectrpc.ClientInterceptor) []connectrpc.ClientInterceptor {
 				return []connectrpc.ClientInterceptor{NewClientInterceptor(), side}
 			},
@@ -1477,6 +1656,14 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 					sideResource = bidiProcedure
 				}
 				side := sideCallInterceptor(func(ctx context.Context) {
+					if test.sideAsync {
+						done := make(chan error, 1)
+						go func() {
+							done <- sideClient.CallUnary(ctx, sideSpec, wrapperspb.String("side"), &wrapperspb.StringValue{})
+						}()
+						assert.NoError(t, <-done)
+						return
+					}
 					if test.sideStream {
 						_, err := callBidi(ctx, sideClient, "side")
 						assert.NoError(t, err)
@@ -1776,21 +1963,82 @@ func TestHeaderCarrier(t *testing.T) {
 	t.Run("removes only what it injected", func(t *testing.T) {
 		header := new(connectrpc.Header)
 		header.Set("Authorization", "Bearer token")
-		for _, key := range []string{"Injected", "Set-After", "Added-After"} {
+		for _, key := range []string{"Injected", "Set-After", "Set-Same", "Set-Multiple", "Added-After"} {
 			headerCarrier{header: header}.Set(key, "injected")
 		}
+		headerCarrier{header: header}.Set("Empty-Added", "")
+		header.Add("Empty-Added", "application")
+		headerCarrier{header: header}.Set("Empty-Set", "")
+		header.Set("Empty-Set", "")
 		header.Set("Set-After", "application")
+		header.Set("Set-Same", header.Get("Set-Same"))
+		header.SetValues("Set-Multiple", []string{"injected", "application"})
 		header.Add("Added-After", "application")
-		// A slice of the application's with the capacity of a marked one is not marked.
-		header.SetValues("Spare-Capacity", append(make([]string, 0, 2), "application"))
+		header.Add("Added-After", "another")
+		header.SetValues("Spare-Capacity", append(make([]string, 0, injectedCap), "application"))
 		clearInjected(header)
 		assert.Equal(t, map[string][]string{
 			"Authorization":  {"Bearer token"},
 			"Set-After":      {"application"},
-			"Added-After":    {"injected", "application"},
+			"Set-Same":       {"injected"},
+			"Set-Multiple":   {"injected", "application"},
+			"Added-After":    {"application", "another"},
+			"Empty-Added":    {"application"},
+			"Empty-Set":      {""},
 			"Spare-Capacity": {"application"},
 		}, headerSnapshot(header))
 	})
+
+	// The mark survives injectedCap-2 values that the application adds: with more, the injected
+	// value is kept.
+	t.Run("values added within the mark's capacity", func(t *testing.T) {
+		for _, added := range []int{injectedCap - 2, injectedCap - 1} {
+			header := new(connectrpc.Header)
+			headerCarrier{header: header}.Set("Baggage", "injected")
+			var want []string
+			for i := range added {
+				header.Add("Baggage", strconv.Itoa(i))
+				want = append(want, strconv.Itoa(i))
+			}
+			if added > injectedCap-2 {
+				want = slices.Insert(want, 0, "injected")
+			}
+			clearInjected(header)
+			assert.Equal(t, want, header.Values("Baggage"), "%d added values", added)
+		}
+	})
+
+	// A call that shares the CallInfo replaces the injection, and the application may change it.
+	for _, test := range []struct {
+		name              string
+		change            func(*connectrpc.Header)
+		changed, replaced bool
+	}{
+		{name: "unchanged", change: func(*connectrpc.Header) {}},
+		{name: "a value added", change: func(h *connectrpc.Header) { h.Add("Baggage", "application") }},
+		{name: "a value set", change: func(h *connectrpc.Header) { h.Set("Baggage", "application") }, changed: true},
+		{name: "a value deleted", change: func(h *connectrpc.Header) { h.Delete("Baggage") }, changed: true},
+		{name: "injected again", change: func(h *connectrpc.Header) {
+			clearInjected(h)
+			headerCarrier{header: h}.Set("Traceparent", "other")
+		}, changed: true, replaced: true},
+		{name: "another key injected", change: func(h *connectrpc.Header) {
+			headerCarrier{header: h}.Set("X-Datadog-Origin", "synthetics")
+		}, changed: true, replaced: true},
+		{name: "cleared", change: clearInjected, changed: true, replaced: true},
+	} {
+		t.Run("injection "+test.name, func(t *testing.T) {
+			header := new(connectrpc.Header)
+			header.Set("Authorization", "Bearer token")
+			headerCarrier{header: header}.Set("Traceparent", "parent")
+			headerCarrier{header: header}.Set("Baggage", "user=alice")
+			injected := injectedSlices(header)
+			require.Len(t, injected, 2)
+			test.change(header)
+			assert.Equal(t, test.changed, injectionChanged(header, injected), "changed")
+			assert.Equal(t, test.replaced, injectionReplaced(header, injected), "replaced")
+		})
+	}
 
 	t.Run("carrier stops at the handler's error", func(t *testing.T) {
 		header := new(connectrpc.Header)
@@ -2370,6 +2618,15 @@ func TestReusedCallInfo(t *testing.T) {
 			},
 		},
 		{
+			name: "an added header does not retain earlier baggage",
+			calls: []reusedCall{
+				{rpc: unaryRPC, parent: synthetics, propagated: true, sent: map[string]string{"Baggage": "user=alice"}},
+				{rpc: unaryRPC, parent: upstream, before: func(header *connectrpc.Header) {
+					header.Add("Baggage", "tenant=acme")
+				}, propagated: true, sent: map[string]string{"Baggage": "tenant=acme"}},
+			},
+		},
+		{
 			name:  "a fresh CallInfo sends the application's baggage",
 			calls: []reusedCall{{rpc: unaryRPC, parent: upstream, before: setBaggage, propagated: true, sent: map[string]string{"Baggage": "tenant=acme"}}},
 		},
@@ -2413,6 +2670,7 @@ func TestReusedCallInfo(t *testing.T) {
 						return next(ctx, spec, stream)
 					}
 				}
+
 				rig := newTestRig(t, transport, rigOptions{serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor(), record}})
 				ctx, info := connectrpc.NewClientContext(context.Background())
 				info.RequestHeader().Set("Authorization", "Bearer token")
@@ -2466,12 +2724,10 @@ func TestReusedCallInfo(t *testing.T) {
 		}
 	}
 
-	// The interceptors and transport that the tracing interceptor wraps may send or copy the request
-	// header while they open the stream, before the call's trace headers are injected: they see none
-	// of those of an earlier call.
+	// Inner interceptors see this call's trace headers, never those of an earlier call.
 	for _, transport := range testTransports {
-		t.Run("an inner interceptor opens the stream without earlier trace headers/"+transport.name, func(t *testing.T) {
-			startMockTracer(t)
+		t.Run("an inner interceptor opens the stream with current trace headers/"+transport.name, func(t *testing.T) {
+			mt := startMockTracer(t)
 			var opened []map[string][]string
 			inner := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
 				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
@@ -2493,9 +2749,13 @@ func TestReusedCallInfo(t *testing.T) {
 				caller.Finish()
 			}
 			require.Len(t, opened, 2)
+			clients := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, clients, 2)
 			for i, header := range opened {
-				assert.Equal(t, map[string][]string{"Authorization": {"Bearer token"}}, header, "call %d", i+1)
+				assert.Equal(t, []string{"Bearer token"}, header["Authorization"], "call %d", i+1)
+				assert.Equal(t, []string{strconv.FormatUint(clients[i].SpanID(), 10)}, header[http.CanonicalHeaderKey(tracer.DefaultParentIDHeader)], "call %d", i+1)
 			}
+			assert.Empty(t, opened[1]["X-Datadog-Origin"])
 		})
 	}
 }

@@ -49,6 +49,10 @@ func TestInProcess(t *testing.T) {
 	harness.Run(t, new(TestCaseInProcess))
 }
 
+func TestMultiValueConstructors(t *testing.T) {
+	harness.Run(t, new(TestCaseMultiValueConstructors))
+}
+
 func TestNestedClients(t *testing.T) {
 	harness.Run(t, new(TestCaseNestedClients))
 }

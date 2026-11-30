@@ -7,7 +7,10 @@ package connect
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
+	"sync"
 	"sync/atomic"
 
 	connectrpc "connectrpc.com/connect/v2"
@@ -52,9 +55,6 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	} else {
 		ctx = cfg.core.MarkHandled(ctx, instrumentation.ComponentClient, spec.Procedure, info)
 	}
-	// The interceptors and transport that next wraps may send or copy the request header: they
-	// mustn't see the trace headers of an earlier call.
-	clearInjected(info.RequestHeader())
 	var protocol *connecttrace.Protocol
 	var guard connecttrace.Guard
 	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connecttrace.Protocol {
@@ -64,6 +64,11 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		return protocol
 	}, spec.Procedure)
 	guard.Run(func() {
+		// The interceptors and transport that next wraps may send the request header while they
+		// open the stream: inject first, replacing the trace headers of an earlier call.
+		header := info.RequestHeader()
+		cfg.inject(ctx, header)
+		injected := injectedSlices(header)
 		stream, err = next(ctx, spec)
 		protocol = openedProtocol(span, spec, info)
 		if err != nil {
@@ -73,18 +78,20 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		}
 		peer := connecttrace.NewPeerTags(info.PeerAddr)
 		peer.Set(span)
-		header := info.RequestHeader()
-		// The transport sends the request headers at the first SendHeaders, Send or CloseSend.
-		// Injecting after next replaces the trace headers that a call made within next, sharing the
-		// CallInfo, may have written.
-		cfg.inject(ctx, header)
+		// An interceptor within this one, or a call that it made sharing the CallInfo, may have
+		// changed the trace headers. The transport sends them at the first SendHeaders, Send or
+		// CloseSend.
+		if injectionChanged(header, injected) {
+			cfg.inject(ctx, header)
+			injected = injectedSlices(header)
+		}
 		if span != nil || cfg.core.StreamMessages() {
-			stream = newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
+			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
+			traced.injectCtx, traced.injected = ctx, injected
+			stream = traced
 		}
 	})
 	if err != nil {
-		// After guard.Run: a panic of the tracer while it records err leaves the span locked, so it
-		// must not reach FinishOnOpenPanic, which would finish the span again.
 		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
 	}
 	return stream, err
@@ -129,7 +136,13 @@ type clientStream struct {
 	// receiveStarted is set by the first Receive of a single-response stream.
 	receiveStarted atomic.Bool
 	closing        atomic.Bool
-	call           connecttrace.ClientCall
+	// prepareOnce runs prepare once, in the first operation that may send the request header.
+	prepareOnce sync.Once
+	// injectCtx holds the span that the trace headers are injected from, and injected the value
+	// slices of header that the injection wrote once the stream was open.
+	injectCtx context.Context
+	injected  []injectedSlice
+	call      connecttrace.ClientCall
 }
 
 func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientStream, span *tracer.Span, spec connectrpc.Spec, header *connectrpc.Header, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *clientStream {
@@ -166,7 +179,7 @@ func (s *clientStream) SendHeaders() (err error) {
 	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endWrite)
 	guard.Run(func() {
-		s.tagMetadata(nil, traced)
+		s.prepare(nil, traced)
 		err = s.stream.SendHeaders()
 	})
 	return err
@@ -191,7 +204,7 @@ func (s *clientStream) Send(message any) (err error) {
 			span = s.messages.Start()
 			s.cfg.core.SetRequestTags(span, message, s.protocol)
 		}
-		s.tagMetadata(span, traced)
+		s.prepare(span, traced)
 		err = s.stream.Send(message)
 	})
 	return err
@@ -203,7 +216,7 @@ func (s *clientStream) CloseSend() (err error) {
 	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endCloseSend)
 	guard.Run(func() {
-		s.tagMetadata(nil, traced)
+		s.prepare(nil, traced)
 		err = s.stream.CloseSend()
 	})
 	return err
@@ -224,22 +237,34 @@ func (s *clientStream) Receive(message any) (err error) {
 		if traced && s.traceMessages {
 			span = s.messages.Start()
 		}
+		if s.protocol == connecttrace.InProcessProtocol() {
+			s.prepare(span, traced)
+		}
 		closedBefore := s.closing.Load()
 		err = s.stream.Receive(message)
 		// Close unblocks a pending Receive, which then fails because the stream was torn down: like
 		// canceling the context, abandoning a stream with Close is not an error. A server's verdict
 		// comes from the response, which Close only discards, so a Receive that was running before
-		// Close keeps it. Other errors, such as connecthttp's for a rejecting HTTP status, are
-		// dropped: telling them from the teardown would mean reading connecthttp's ClientInfo, which
-		// races the transport unless the transport's own Receive has returned, and an interceptor
-		// within this one may fail the Receive without calling it.
-		if !s.closing.Load() || (!closedBefore && s.cfg.core.IsRemoteError(err)) {
+		// Close keeps it, and so does connecthttp's error for a rejecting HTTP status (see
+		// isHTTPStatusError). Other errors are dropped: telling them from the teardown would mean
+		// reading connecthttp's ClientInfo, which races the transport unless the transport's own
+		// Receive has returned, and an interceptor within this one may fail the Receive without
+		// calling it.
+		if !s.closing.Load() || (!closedBefore && (s.cfg.core.IsRemoteError(err) || isHTTPStatusError(err))) {
 			outcome = err
 		}
-		// The metadata is read before connect sends the request, so before any response is received.
 		s.call.TagPendingMetadata(span)
 	})
 	return err
+}
+
+// isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status
+// rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as a
+// local error, recognizable only by its message. A panic while unwrapping err reports false.
+func isHTTPStatusError(err error) (rejected bool) {
+	defer func() { _ = recover() }()
+	connectErr, ok := errors.AsType[*connectrpc.Error](err)
+	return ok && connectErr != nil && strings.HasPrefix(connectErr.Message(), "HTTP status ")
 }
 
 func (s *clientStream) Close() (err error) {
@@ -285,13 +310,24 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 	s.call.End(err, isPanic, true, false)
 }
 
-// tagMetadata tags the request metadata once per stream (see connecttrace.ClientCall.ClaimMetadata).
-// The write-side operations are SendHeaders, Send and CloseSend.
-func (s *clientStream) tagMetadata(messageSpan *tracer.Span, traced bool) {
-	switch _, span, keep := s.call.ClaimMetadata(messageSpan, traced); {
-	case span != nil:
-		s.cfg.core.SetMetadataTags(span, s.header.All())
-	case keep:
-		s.call.KeepMetadata(headerSnapshot(s.header))
-	}
+// prepare runs once per stream, in the first operation that may send the request header: the
+// write-side operations, SendHeaders, Send and CloseSend, and Receive on a transport without a wire
+// protocol, which dispatches the request on its first one. It injects the trace headers again if a
+// call sharing the CallInfo replaced them since the stream opened, such as one that a stream
+// wrapper made from Send, and tags the request metadata (see
+// connecttrace.ClientCall.ClaimMetadata). Receive doesn't run it on other transports, as it may
+// run concurrently with the application setting the request header.
+func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
+	s.prepareOnce.Do(func() {
+		if s.injectCtx != nil && injectionReplaced(s.header, s.injected) {
+			s.cfg.inject(s.injectCtx, s.header)
+		}
+		switch _, span, keep := s.call.ClaimMetadata(messageSpan, traced); {
+		case span != nil:
+			s.cfg.core.SetMetadataTags(span, s.header.All())
+		case keep:
+			s.call.KeepMetadata(headerSnapshot(s.header))
+		}
+	})
+	s.call.TagPendingMetadata(messageSpan)
 }
