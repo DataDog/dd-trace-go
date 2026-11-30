@@ -19,6 +19,9 @@ import (
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
+	// Profiler lifecycle.
+	_ "github.com/DataDog/dd-trace-go/v2/profiler"
+
 	// Integrations.
 	_ "github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/IBM/sarama/otelc/v2"
