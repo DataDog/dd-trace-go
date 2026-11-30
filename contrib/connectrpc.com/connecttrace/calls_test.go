@@ -170,6 +170,42 @@ func TestMarkHandled(t *testing.T) {
 	assert.Equal(t, callMarker{procedure: bidiProcedure, span: parent, traced: true}, *marker)
 }
 
+// testTarget is a PassThroughTarget.
+type testTarget struct{ n int }
+
+func (*testTarget) InjectPassedThrough() {}
+
+func TestPassThroughTarget(t *testing.T) {
+	startMockTracer(t)
+	cfg := newTestConfig()
+	call := &testCall{1}
+	span, ctx := cfg.StartCallSpan(context.Background(), instrumentation.ComponentClient, Spec{Procedure: unaryProcedure}, &connectProtocol, call)
+	defer span.Finish()
+	assert.Nil(t, cfg.PassedThroughTarget(ctx, unaryProcedure, call), "before the link")
+	target := new(testTarget)
+	cfg.LinkPassThroughTarget(ctx, target)
+	assert.Equal(t, PassThroughTarget(target), cfg.PassedThroughTarget(ctx, unaryProcedure, call))
+
+	child, childCtx := tracer.StartSpanFromContext(ctx, "child")
+	defer child.Finish()
+	serverSpan, serverCtx := cfg.StartCallSpan(context.Background(), instrumentation.ComponentServer, Spec{Procedure: unaryProcedure}, &connectProtocol, call)
+	defer serverSpan.Finish()
+	cfg.LinkPassThroughTarget(serverCtx, target)
+	for _, test := range []struct {
+		name      string
+		ctx       context.Context
+		procedure string
+		id        any
+	}{
+		{name: "another procedure", ctx: ctx, procedure: bidiProcedure, id: call},
+		{name: "another call", ctx: ctx, procedure: unaryProcedure, id: &testCall{1}},
+		{name: "another active span", ctx: childCtx, procedure: unaryProcedure, id: call},
+		{name: "a server call", ctx: serverCtx, procedure: unaryProcedure, id: call},
+	} {
+		assert.Nil(t, cfg.PassedThroughTarget(test.ctx, test.procedure, test.id), test.name)
+	}
+}
+
 // TestCallIdentityAllocs checks that call identities and context keys are compared and boxed
 // without allocating.
 func TestCallIdentityAllocs(t *testing.T) {
@@ -179,10 +215,13 @@ func TestCallIdentityAllocs(t *testing.T) {
 	var id any = call
 	span, handled := cfg.StartCallSpan(context.Background(), instrumentation.ComponentClient, Spec{Procedure: unaryProcedure}, &connectProtocol, id)
 	defer span.Finish()
+	target := new(testTarget)
 	assert.Zero(t, testing.AllocsPerRun(100, func() {
 		_, _ = cfg.ClaimCall(context.Background(), instrumentation.ComponentClient, unaryProcedure, id)
 		_, _ = cfg.ClaimCall(handled, instrumentation.ComponentClient, unaryProcedure, id)
 		_ = cfg.PassedThroughTraced(handled, instrumentation.ComponentClient, unaryProcedure, id)
+		cfg.LinkPassThroughTarget(handled, target)
+		_ = cfg.PassedThroughTarget(handled, unaryProcedure, id)
 	}))
 	// The marker and the context.
 	assert.Equal(t, 2.0, testing.AllocsPerRun(100, func() {

@@ -8,6 +8,7 @@ package connecttrace
 import (
 	"context"
 	"reflect"
+	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
@@ -40,6 +41,9 @@ type callMarker struct {
 	span *tracer.Span
 	// traced is false for untraced procedures.
 	traced bool
+	// target holds the PassThroughTarget that LinkPassThroughTarget linked to a client call, if
+	// any.
+	target atomic.Value
 }
 
 // ClaimCall reports whether to trace a call to procedure on side. id identifies the call: a
@@ -68,6 +72,36 @@ func (c *Config) MarkHandled(ctx context.Context, side instrumentation.Component
 func (c *Config) PassedThroughTraced(ctx context.Context, side instrumentation.Component, procedure string, id any) bool {
 	marker := c.handledCall(ctx, side, procedure, id)
 	return marker != nil && marker.traced
+}
+
+// A PassThroughTarget is the open stream of a traced client call. It injects the call's trace
+// headers for the calls that ClaimCall passes through to the call (see PassedThroughTarget).
+type PassThroughTarget interface {
+	// InjectPassedThrough injects the call's trace headers into its request header, which a call
+	// passed through to it shares, once that call's stream is open. It must not read the call span
+	// once the span's finish has been claimed (see ClientCall.Begin).
+	InjectPassedThrough()
+}
+
+// LinkPassThroughTarget links target, the open stream of the client call that ctx is marked as
+// handling (see StartCallSpan), to the call: the call span may finish while the calls passed
+// through to the call run, so they inject its trace headers with target.
+func (c *Config) LinkPassThroughTarget(ctx context.Context, target PassThroughTarget) {
+	if marker, ok := ctx.Value(c.callKey(instrumentation.ComponentClient)).(*callMarker); ok && target != nil {
+		marker.target.Store(target)
+	}
+}
+
+// PassedThroughTarget returns the PassThroughTarget linked to the traced client call that ClaimCall
+// passes the call to procedure that id identifies through to (see PassedThroughTraced), or nil if
+// none is linked, such as while the traced call opens its stream.
+func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id any) PassThroughTarget {
+	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
+	if marker == nil || !marker.traced {
+		return nil
+	}
+	target, _ := marker.target.Load().(PassThroughTarget)
+	return target
 }
 
 // markHandled marks ctx as handling the call described by marker on side. A nil marker.span is

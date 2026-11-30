@@ -232,7 +232,8 @@ func clearInjected(header *connectrpc.Header) {
 
 // injectedSlice identifies a value slice that headerCarrier.Set wrote into a header.
 type injectedSlice struct {
-	key   string
+	key string
+	// first is the slice's first element, the injected value.
 	first *string
 }
 
@@ -248,6 +249,16 @@ func injectedSlices(header *connectrpc.Header) []injectedSlice {
 		}
 	}
 	return injected
+}
+
+// restoreInjected replaces the trace headers injected into header with injected, which
+// injectedSlices returned, without reading the span that they were injected from.
+func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
+	clearInjected(header)
+	carrier := headerCarrier{header: header}
+	for _, slice := range injected {
+		carrier.Set(slice.key, *slice.first)
+	}
 }
 
 // injectionChanged reports whether the injected values of header are no longer exactly those of

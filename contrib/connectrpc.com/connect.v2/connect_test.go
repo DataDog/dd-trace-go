@@ -2759,3 +2759,249 @@ func TestReusedCallInfo(t *testing.T) {
 		})
 	}
 }
+
+// failFirstReceiveStream fails its first Receive without calling the stream that it wraps.
+type failFirstReceiveStream struct {
+	connectrpc.ClientStream
+	received bool
+}
+
+func (s *failFirstReceiveStream) Receive(message any) error {
+	if !s.received {
+		s.received = true
+		return connectrpc.NewError(connectrpc.CodeUnavailable, "failed by an interceptor")
+	}
+	return s.ClientStream.Receive(message)
+}
+
+// TestInjectionAfterCallSpanFinished checks that once a call span's finish has been claimed, the
+// trace headers that its stream injects again are the values that it injected when it opened: the
+// span pool may have recycled the span (see connecttrace.ClientCall.Begin). In the mock tracer
+// tests, a baggage item set on the finished span stands in for its reuse by another trace.
+func TestInjectionAfterCallSpanFinished(t *testing.T) {
+	reusedHeader := tracer.DefaultBaggageHeaderPrefix + "reused"
+	// open returns a ClientFunc that opens stream like fakeClientFunc, and stores the call span,
+	// the active span of the context that it is given, in span.
+	open := func(stream connectrpc.ClientStream, protocol string, span **tracer.Span) connectrpc.ClientFunc {
+		opened := fakeClientFunc(stream, protocol, fakePeerAddr)
+		return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+			*span, _ = tracer.SpanFromContext(ctx)
+			return opened(ctx, spec)
+		}
+	}
+	// openPassingThrough opens a bidi stream whose interceptor within the tracing one opens, on
+	// Send, a call to the same procedure through another traced client with the context that it
+	// was given, as failover and mirroring interceptors do. That call's transport removes the
+	// trace headers of the CallInfo that it shares.
+	openPassingThrough := func(ctx context.Context, header *connectrpc.Header, span **tracer.Span) (connectrpc.ClientStream, error) {
+		passedThrough := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+			clearInjected(header)
+			return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+		}
+		inner := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+			send := func() error {
+				_, err := NewClientInterceptor()(passedThrough)(ctx, spec)
+				return err
+			}
+			return open(&fakeClientStream{send: send}, connectrpc.ProtocolNameConnect, span)(ctx, spec)
+		}
+		return NewClientInterceptor()(inner)(ctx, bidiSpec)
+	}
+	spanID := func(span *tracer.Span) string { return strconv.FormatUint(span.Context().SpanID(), 10) }
+	type ending struct {
+		name string
+		end  func(connectrpc.ClientStream, context.CancelFunc) error
+	}
+	endings := []ending{
+		{name: "Close", end: func(stream connectrpc.ClientStream, _ context.CancelFunc) error { return stream.Close() }},
+		{name: "context canceled", end: func(_ connectrpc.ClientStream, cancel context.CancelFunc) error {
+			cancel()
+			return nil
+		}},
+	}
+
+	for _, write := range []struct {
+		name     string
+		protocol string
+		write    func(connectrpc.ClientStream) error
+	}{
+		{name: "SendHeaders", protocol: connectrpc.ProtocolNameConnect, write: connectrpc.ClientStream.SendHeaders},
+		{name: "Send", protocol: connectrpc.ProtocolNameConnect, write: func(stream connectrpc.ClientStream) error {
+			return stream.Send(wrapperspb.String("late"))
+		}},
+		{name: "CloseSend", protocol: connectrpc.ProtocolNameConnect, write: connectrpc.ClientStream.CloseSend},
+		// connectinprocess dispatches the request on the first Receive.
+		{name: "in-process Receive", write: func(stream connectrpc.ClientStream) error {
+			return stream.Receive(&wrapperspb.StringValue{})
+		}},
+	} {
+		for _, ending := range endings {
+			for _, replacing := range []struct {
+				name string
+				opts []Option
+			}{
+				{name: "a traced call"},
+				{name: "an untraced call", opts: []Option{WithUntracedMethods(unaryProcedure)}},
+			} {
+				t.Run(write.name+" after "+ending.name+" and "+replacing.name, func(t *testing.T) {
+					mt := startMockTracer(t)
+					base, info := connectrpc.NewClientContext(context.Background())
+					ctx, cancel := context.WithCancel(base)
+					defer cancel()
+					header := info.RequestHeader()
+					var span *tracer.Span
+					stream, err := NewClientInterceptor()(open(&fakeClientStream{}, write.protocol, &span))(ctx, bidiSpec)
+					require.NoError(t, err)
+					callID := spanID(span)
+					// A call sharing the CallInfo replaces the trace headers.
+					other, err := traceFakeClient(base, unarySpec, &fakeClientStream{receive: returns(nil)}, replacing.opts...)
+					require.NoError(t, err)
+					require.NotEqual(t, callID, header.Get(tracer.DefaultParentIDHeader))
+					require.NoError(t, ending.end(stream, cancel))
+					require.Eventually(t, func() bool { return len(mt.FinishedSpans()) == 1 }, 5*time.Second, time.Millisecond)
+					span.SetBaggageItem("reused", "true")
+
+					_ = write.write(stream)
+					assert.Equal(t, callID, header.Get(tracer.DefaultParentIDHeader))
+					assert.Empty(t, header.Values(reusedHeader))
+					require.NoError(t, other.Close())
+				})
+			}
+		}
+	}
+
+	for _, ending := range append([]ending{{name: "nothing"}}, endings...) {
+		t.Run("call passed through after "+ending.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			base, info := connectrpc.NewClientContext(context.Background())
+			ctx, cancel := context.WithCancel(base)
+			defer cancel()
+			header := info.RequestHeader()
+			var span *tracer.Span
+			stream, err := openPassingThrough(ctx, header, &span)
+			require.NoError(t, err)
+			callID := spanID(span)
+			if ending.end != nil {
+				require.NoError(t, ending.end(stream, cancel))
+				require.Eventually(t, func() bool { return len(mt.FinishedSpans()) == 1 }, 5*time.Second, time.Millisecond)
+				span.SetBaggageItem("reused", "true")
+			}
+
+			require.NoError(t, stream.Send(wrapperspb.String("hello")))
+			assert.Equal(t, callID, header.Get(tracer.DefaultParentIDHeader))
+			assert.Empty(t, header.Values(reusedHeader))
+			require.NoError(t, stream.Close())
+			assert.Len(t, spansNamed(mt.FinishedSpans(), operationClient), 1)
+		})
+	}
+
+	// An interceptor within the tracing one fails the first Receive before any write: the call span
+	// finishes, but the stream is live, and the request that a later write sends continues its
+	// trace rather than that of the call that replaced the trace headers.
+	for _, transport := range []testTransport{connectTransport, grpcTransport} {
+		t.Run("live stream/"+transport.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			rig := newTestRig(t, transport, rigOptions{serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()}})
+			failReceive := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					stream, err := next(ctx, spec)
+					if err != nil || spec.Procedure != bidiProcedure {
+						return stream, err
+					}
+					return &failFirstReceiveStream{ClientStream: stream}, nil
+				}
+			}
+			client := rig.client(NewClientInterceptor(), failReceive)
+			ctx, _ := connectrpc.NewClientContext(context.Background())
+			stream, err := client.CallClientStream(ctx, bidiSpec)
+			require.NoError(t, err)
+			_, err = callUnary(ctx, client, "hello")
+			require.NoError(t, err)
+			require.Error(t, stream.Receive(&wrapperspb.StringValue{}))
+			require.Len(t, spansNamed(mt.FinishedSpans(), operationClient), 2)
+
+			require.NoError(t, stream.Send(wrapperspb.String("late")))
+			require.NoError(t, stream.CloseSend())
+			var response wrapperspb.StringValue
+			require.NoError(t, stream.Receive(&response))
+			assert.Equal(t, "late", response.Value)
+			require.NoError(t, stream.Close())
+			require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationServer)) == 2 }, 5*time.Second, time.Millisecond)
+			clientSpan := spanByResource(t, spansNamed(mt.FinishedSpans(), operationClient), bidiProcedure)
+			serverSpan := spanByResource(t, spansNamed(mt.FinishedSpans(), operationServer), bidiProcedure)
+			assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
+		})
+	}
+
+	// The tracer recycles a finished call span once it has sent its trace, for the spans that
+	// another goroutine starts: reading the span would race them, and inject their traces.
+	t.Run("span pool", func(t *testing.T) {
+		tr, _, err := tracertest.Bootstrap(t, tracer.WithSpanPool(true), tracer.WithLogger(testutils.DiscardLogger()))
+		require.NoError(t, err)
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := 1; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+					tracer.StartSpan("other").Finish()
+					// The tracer drops whole traces once its 1000-trace queue is full.
+					if i%256 == 0 {
+						tr.Flush()
+					}
+				}
+			}
+		})
+		defer func() {
+			close(done)
+			wg.Wait()
+		}()
+		for _, test := range []struct {
+			name string
+			open func(context.Context, *connectrpc.Header) (connectrpc.ClientStream, error)
+			// late runs after the call span has finished.
+			late func(context.Context, connectrpc.ClientStream) error
+		}{
+			{
+				name: "late write",
+				open: func(ctx context.Context, _ *connectrpc.Header) (connectrpc.ClientStream, error) {
+					return traceFakeClient(ctx, bidiSpec, &fakeClientStream{})
+				},
+				late: func(ctx context.Context, stream connectrpc.ClientStream) error {
+					// An untraced call sharing the CallInfo removes the trace headers.
+					if _, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{}, WithUntracedMethods(unaryProcedure)); err != nil {
+						return err
+					}
+					return stream.SendHeaders()
+				},
+			},
+			{
+				name: "call passed through",
+				open: func(ctx context.Context, header *connectrpc.Header) (connectrpc.ClientStream, error) {
+					var span *tracer.Span
+					return openPassingThrough(ctx, header, &span)
+				},
+				late: func(_ context.Context, stream connectrpc.ClientStream) error {
+					return stream.Send(wrapperspb.String("late"))
+				},
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				for range 100 {
+					ctx, info := connectrpc.NewClientContext(context.Background())
+					header := info.RequestHeader()
+					stream, err := test.open(ctx, header)
+					require.NoError(t, err)
+					traceID := header.Get(tracer.DefaultTraceIDHeader)
+					require.NoError(t, stream.Close())
+					tr.Flush()
+					time.Sleep(time.Millisecond)
+					require.NoError(t, test.late(ctx, stream))
+					require.Equal(t, traceID, header.Get(tracer.DefaultTraceIDHeader))
+				}
+			})
+		}
+	})
+}

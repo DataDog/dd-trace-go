@@ -1386,6 +1386,88 @@ func TestClientUnknownProtocol(t *testing.T) {
 	}
 }
 
+// panickingPropagator is a propagator whose Inject panics while armed.
+type panickingPropagator struct {
+	tracer.Propagator
+	armed *atomic.Bool
+}
+
+func (p panickingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	if p.armed.Load() {
+		panic("propagator bug")
+	}
+	return p.Propagator.Inject(ctx, carrier)
+}
+
+// TestPassedThroughInjectionPanic checks that a call passed through to a traced call, whose
+// injection of the traced call's trace headers panics, doesn't keep the traced call's span from
+// finishing.
+func TestPassedThroughInjectionPanic(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// recover is set when the interceptor that opens the call passed through recovers its panic,
+		// which otherwise escapes through the traced call's Send.
+		recover bool
+		// end, if set, ends the traced call once its Send has returned.
+		end       func(*testing.T, connectrpc.ClientStream, context.CancelFunc)
+		wantError string
+	}{
+		{name: "recovered, then Close", recover: true, end: func(t *testing.T, stream connectrpc.ClientStream, _ context.CancelFunc) {
+			require.NoError(t, stream.Close())
+		}},
+		{name: "recovered, then the context canceled", recover: true, end: func(_ *testing.T, _ connectrpc.ClientStream, cancel context.CancelFunc) {
+			cancel()
+		}},
+		{name: "escaping the Send", wantError: "panic: propagator bug"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var armed atomic.Bool
+			propagator := panickingPropagator{Propagator: tracer.NewPropagator(nil), armed: &armed}
+			tr, agent, err := tracertest.Bootstrap(t, tracer.WithPropagator(propagator), tracer.WithLogger(testutils.DiscardLogger()))
+			require.NoError(t, err)
+			base, _ := connectrpc.NewClientContext(context.Background())
+			ctx, cancel := context.WithCancel(base)
+			defer cancel()
+			// The interceptor within the tracing one opens, on Send, a call to the same procedure
+			// through another traced client with the context that it was given: the call is passed
+			// through to the traced call, whose stream injects its trace headers.
+			var recovered any
+			inner := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				send := func() error {
+					if test.recover {
+						defer func() { recovered = recover() }()
+					}
+					armed.Store(true)
+					defer armed.Store(false)
+					_, err := traceFakeClient(ctx, spec, &fakeClientStream{})
+					return err
+				}
+				return fakeClientFunc(&fakeClientStream{send: send}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+			}
+			stream, err := NewClientInterceptor()(inner)(ctx, bidiSpec)
+			require.NoError(t, err)
+			if test.recover {
+				require.NoError(t, stream.Send(wrapperspb.String("hello")))
+				require.Equal(t, "propagator bug", recovered)
+			} else {
+				require.PanicsWithValue(t, "propagator bug", func() { _ = stream.Send(wrapperspb.String("hello")) })
+			}
+			if test.end != nil {
+				test.end(t, stream, cancel)
+			}
+
+			// The call span and the Send's message span.
+			flushUntil(t, tr, agent, 2)
+			call := agent.RequireSpan(t, agenttest.With().Operation(operationClient))
+			if test.wantError != "" {
+				assert.Equal(t, test.wantError, call.Meta[ext.ErrorMsg])
+			} else {
+				assert.Zero(t, call.Error, "%v", call.Meta)
+			}
+		})
+	}
+}
+
 // TestStreamingClientUnsafeErrors checks errors whose methods panic because of a nil pointer.
 func TestStreamingClientUnsafeErrors(t *testing.T) {
 	ops := []struct {
