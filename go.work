@@ -86,6 +86,7 @@ use (
 	./contrib/labstack/echo.v5
 	./contrib/labstack/echo.v5/otelc
 	./contrib/log/slog
+	./contrib/log/slog/otelc
 	./contrib/mark3labs/mcp-go
 	./contrib/miekg/dns
 	./contrib/modelcontextprotocol/go-sdk
@@ -101,6 +102,7 @@ use (
 	./contrib/segmentio/kafka-go
 	./contrib/segmentio/kafka-go/otelc
 	./contrib/sirupsen/logrus
+	./contrib/sirupsen/logrus/otelc
 	./contrib/syndtr/goleveldb
 	./contrib/tidwall/buntdb
 	./contrib/twmb/franz-go
