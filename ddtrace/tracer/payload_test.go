@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -598,6 +599,63 @@ func TestPayloadV1IncrementalChunkEncoding(t *testing.T) {
 		assert.Equal(t, c.name, s.name, "chunk %d: wrong name", i)
 		v, _ := s.meta.Get(c.tagKey)
 		assert.Equal(t, c.tagVal, v, "chunk %d: wrong tag value", i)
+	}
+}
+
+// TestPayloadV1StringTableReusedBuffer verifies that the string table does not
+// depend on caller memory after a string is encoded. Span tags can be zero-copy
+// views over buffers that the application later reuses (fasthttp/Fiber, or
+// unsafe.String). If the table's key changed along with that buffer, the next
+// occurrence of the original value would be written inline a second time. A
+// decoder that deduplicates inline strings, like the trace-agent's and
+// decodeBuffer, would then resolve every later back-reference to the wrong
+// string.
+func TestPayloadV1StringTableReusedBuffer(t *testing.T) {
+	const original = "pooled-request-value"
+	backing := []byte(original)
+	aliased := unsafe.String(&backing[0], len(backing))
+
+	type spanSpec struct{ name, key, val string }
+	push := func(p *payloadV1, s spanSpec) {
+		t.Helper()
+		sp := newBasicSpan(s.name)
+		sp.SetTag(s.key, s.val)
+		_, err := p.push(spanList{sp})
+		require.NoError(t, err)
+	}
+
+	p := newPayloadV1()
+	push(p, spanSpec{"op.a", "user.input", aliased})
+	copy(backing, strings.Repeat("X", len(backing))) // the application reuses its buffer
+	pushed := []spanSpec{
+		{"op.a", "user.input", original},
+		{"op.c", "k", "new-value"},
+		{"op.e", "k2", "other-value"},
+		{"op.c", "k", "new-value"}, // every string here is a back-reference
+	}
+	for _, s := range pushed {
+		push(p, s)
+	}
+
+	encoded, err := io.ReadAll(p)
+	require.NoError(t, err)
+	assert.Equal(t, 1, bytes.Count(encoded, msgp.AppendString(nil, original)),
+		"the original value must be written inline exactly once")
+
+	got := newPayloadV1()
+	_, err = bytes.NewBuffer(encoded).WriteTo(got)
+	require.NoError(t, err)
+	require.NotPanics(t, func() { _, err = got.decodeBuffer() })
+	require.NoError(t, err)
+
+	want := append([]spanSpec{{"op.a", "user.input", original}}, pushed...)
+	require.Len(t, got.chunks, len(want))
+	for i, w := range want {
+		require.Len(t, got.chunks[i].spans, 1, "chunk %d must have 1 span", i)
+		s := got.chunks[i].spans[0]
+		assert.Equal(t, w.name, s.name, "chunk %d: wrong name", i)
+		v, _ := s.meta.Get(w.key)
+		assert.Equal(t, w.val, v, "chunk %d: wrong %s", i, w.key)
 	}
 }
 

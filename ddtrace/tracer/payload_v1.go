@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	_ "unsafe"
@@ -1257,13 +1258,17 @@ func (st *stringTable) serialize(value string, buf []byte) []byte {
 	if idx, ok := st.indices[value]; ok {
 		return idx.encode(buf)
 	}
-	sv := stringValue(value)
-	buf = sv.encode(buf)
-	st.indices[value] = st.nextIndex
-	st.strings = append(st.strings, sv)
+	buf = stringValue(value).encode(buf)
+	// value may be a zero-copy view over a buffer the caller later reuses
+	// (fasthttp, unsafe.String). If the key changed with that buffer, the next
+	// occurrence of the original value would be written inline again under a
+	// new index. Decoders deduplicate inline strings and would not assign that
+	// index, so every later back-reference would resolve to the wrong string.
+	key := strings.Clone(value)
+	st.indices[key] = st.nextIndex
+	st.strings = append(st.strings, stringValue(key))
 	st.nextIndex++
 	return buf
-
 }
 
 // Reads a string from a byte slice and returns it from the string table if it exists.
