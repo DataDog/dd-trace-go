@@ -128,6 +128,12 @@ func (c *Config) loadServiceName(p *provider.Provider) {
 	c.serviceName = p.GetString("DD_SERVICE", "")
 }
 
+const serviceMappingKey = "DD_SERVICE_MAPPING"
+
+func readServiceMappings(p *provider.Provider) map[string]string {
+	return p.GetMap(serviceMappingKey, nil, provider.ParseDDMap)
+}
+
 func (c *Config) loadSite(p *provider.Provider) {
 	c.site = p.GetString("DD_SITE", "datadoghq.com")
 }
@@ -239,6 +245,12 @@ func readPayloadQueueSize(p *provider.Provider, validate func(int) bool) int {
 func (c *Config) loadPeerServiceDefaultsEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.peerServiceDefaultsEnabled, origin = p.GetBoolWithOrigin("DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED", false)
 	return origin
+}
+
+const peerServiceMappingKey = "DD_TRACE_PEER_SERVICE_MAPPING"
+
+func readPeerServiceMappings(p *provider.Provider) map[string]string {
+	return p.GetMap(peerServiceMappingKey, nil, provider.ParseDDMap)
 }
 
 func (c *Config) loadPropagationBehaviorExtract(p *provider.Provider) {

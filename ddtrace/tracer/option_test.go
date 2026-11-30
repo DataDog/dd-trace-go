@@ -1056,6 +1056,20 @@ func TestTracerOptionsDefaults(t *testing.T) {
 		assert.Equal("", serviceMappings["noval"])
 	})
 
+	t.Run("programmatic mappings override matching environment entries", func(t *testing.T) {
+		t.Setenv("DD_SERVICE_MAPPING", "keep:service-env,override:env")
+		t.Setenv("DD_TRACE_PEER_SERVICE_MAPPING", "keep:peer-env,override:env")
+		c, err := newTestConfig(WithServiceMapping("override", "service-code"), WithPeerServiceMapping("override", "peer-code"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"keep": "service-env", "override": "service-code"}, c.internalConfig.ServiceMappings())
+		assert.Equal(t, map[string]string{"keep": "peer-env", "override": "peer-code"}, c.internalConfig.PeerServiceMappings())
+
+		c, err = newTestConfig()
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"keep": "service-env", "override": "env"}, c.internalConfig.ServiceMappings())
+		assert.Equal(t, map[string]string{"keep": "peer-env", "override": "env"}, c.internalConfig.PeerServiceMappings())
+	})
+
 	t.Run("datadog-tags", func(t *testing.T) {
 		t.Run("can-set-value", func(t *testing.T) {
 			t.Setenv("DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH", "200")

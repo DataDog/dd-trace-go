@@ -78,3 +78,42 @@ func TestConfigInputDeclarations(t *testing.T) {
 		t.Fatalf("expected missing default validation error, got %v", err)
 	}
 }
+
+func TestConfigMapInputs(t *testing.T) {
+	cfg := &supportedConfiguration{SupportedConfigurations: map[string][]configurationImplementation{
+		"DD_SERVICE_MAPPING": {{
+			Type: "map", InternalInputName: "serviceMappings", InternalInputType: "dd-map",
+			ConfigurationNames: []string{"serviceMapping"},
+		}},
+		"DD_TRACE_PEER_SERVICE_MAPPING": {{
+			Type: "map", InternalInputName: "peerServiceMappings", InternalInputType: "dd-map",
+			ConfigurationNames: []string{"peerServiceMapping"},
+		}},
+	}}
+	var settings map[string]compiledSetting
+	if err := json.Unmarshal([]byte(`{
+		"DD_SERVICE_MAPPING":{"name":"DD_SERVICE_MAPPING"},
+		"DD_TRACE_PEER_SERVICE_MAPPING":{"name":"DD_TRACE_PEER_SERVICE_MAPPING","resolved":{"value":{"value":{"service":"backend"}}}}
+	}`), &settings); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"DD_SERVICE_MAPPING", "DD_TRACE_PEER_SERVICE_MAPPING"}
+	generated, err := configInitializers(cfg, settings, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source bytes.Buffer
+	if err := generated.Render(&source); err != nil {
+		t.Fatal(err)
+	}
+	for _, declaration := range []string{
+		`const serviceMappingKey = "DD_SERVICE_MAPPING"`,
+		`const peerServiceMappingKey = "DD_TRACE_PEER_SERVICE_MAPPING"`,
+		`return p.GetMap(serviceMappingKey, nil, provider.ParseDDMap)`,
+		`return p.GetMap(peerServiceMappingKey, map[string]string{"service": "backend"}, provider.ParseDDMap)`,
+	} {
+		if !strings.Contains(source.String(), declaration) {
+			t.Errorf("missing %q from generated source:\n%s", declaration, source.String())
+		}
+	}
+}

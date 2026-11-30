@@ -386,6 +386,32 @@ func addConfigInputReader(f *jen.File, names map[string]string, name, key string
 			fallback = *implementation.Default
 		}
 		read = jen.Id("p").Dot("GetStringWithOrigin").Call(jen.Lit(key), jen.Lit(fallback))
+	case "dd-map":
+		optionNames := implementation.ConfigurationNames
+		if implementation.Type != "map" || len(optionNames) == 0 || !token.IsIdentifier(optionNames[0]) {
+			return errors.New("dd-map requires a map with a programmatic name that is a Go identifier")
+		}
+		keyName := optionNames[0] + "Key"
+		if err := reserveConfigBinding(names, keyName, key); err != nil {
+			return err
+		}
+		var fallback map[string]string
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return err
+		}
+		defaultValue := jen.Nil()
+		if len(fallback) > 0 {
+			entries := make(jen.Dict, len(fallback))
+			for key, value := range fallback {
+				entries[jen.Lit(key)] = jen.Lit(value)
+			}
+			defaultValue = jen.Map(jen.String()).String().Values(entries)
+		}
+		f.Const().Id(keyName).Op("=").Lit(key)
+		f.Line()
+		returnType = jen.Map(jen.String()).String()
+		withOrigin = false
+		read = jen.Id("p").Dot("GetMap").Call(jen.Id(keyName), defaultValue, jen.Qual(providerPath, "ParseDDMap"))
 	case "raw":
 		returnType = jen.String()
 		withOrigin = false

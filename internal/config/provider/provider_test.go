@@ -591,6 +591,16 @@ func TestGetMap(t *testing.T) {
 	assert.ElementsMatch(t, []string{"bad", "good"}, parsed, "each source is parsed exactly once")
 }
 
+func TestGetMapReturnsACopyOfTheDefault(t *testing.T) {
+	p := newTestProvider()
+	defaultMappings := map[string]string{"api": "default"}
+	mappings := p.GetMap("DD_SERVICE_MAPPING", defaultMappings, ParseDDMap)
+	assert.Equal(t, defaultMappings, mappings)
+
+	mappings["api"] = "programmatic"
+	assert.Equal(t, "default", defaultMappings["api"])
+}
+
 func TestGetInt64WithValidator(t *testing.T) {
 	const defaultValue int64 = 1000
 	isPositive := func(v int64) bool { return v > 0 }
