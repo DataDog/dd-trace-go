@@ -6,6 +6,8 @@
 package otlpjson
 
 import (
+	"math"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -110,6 +112,11 @@ func (e *encoder) logRecord(r *sdklog.Record) {
 			return true
 		})
 		e.endArray()
+	}
+	if n := r.DroppedAttributes(); n > 0 {
+		e.field("droppedAttributesCount")
+		// The field is a uint32, which proto3 JSON writes as a plain number.
+		e.integer(int64(min(n, math.MaxUint32)))
 	}
 	if f := r.TraceFlags(); f != 0 {
 		e.field("flags")

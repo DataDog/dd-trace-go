@@ -191,6 +191,36 @@ func TestEncodeLogsFollowsOTLPJSONRules(t *testing.T) {
 	}]}]}]}`, string(otlpjson.EncodeLogs(nil, records)))
 }
 
+func TestEncodeLogsDroppedAttributesCount(t *testing.T) {
+	emit := func(limit int) sdklog.Record {
+		c := &recordCollector{}
+		provider := sdklog.NewLoggerProvider(
+			sdklog.WithAttributeCountLimit(limit),
+			sdklog.WithProcessor(sdklog.NewSimpleProcessor(c)))
+		var r otellog.Record
+		r.AddAttributes(attribute.Int("a", 1), attribute.Int("b", 2), attribute.Int("c", 3))
+		provider.Logger("").Emit(context.Background(), r)
+		require.NoError(t, provider.Shutdown(context.Background()))
+		return c.records[0]
+	}
+
+	t.Run("dropped", func(t *testing.T) {
+		got := otlpjson.EncodeLogs(nil, []sdklog.Record{emit(1)})
+		assert.Contains(t, string(got), `"droppedAttributesCount":2`)
+
+		req := plogotlp.NewExportRequest()
+		require.NoError(t, req.UnmarshalJSON(got))
+		rec := req.Logs().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0)
+		assert.Equal(t, uint32(2), rec.DroppedAttributesCount())
+		assert.Equal(t, 1, rec.Attributes().Len())
+	})
+
+	t.Run("nothing dropped", func(t *testing.T) {
+		got := otlpjson.EncodeLogs(nil, []sdklog.Record{emit(10)})
+		assert.NotContains(t, string(got), "droppedAttributesCount")
+	})
+}
+
 func TestEncodeLogsReplacesInvalidUTF8(t *testing.T) {
 	records := emitRecords(t, resource.Empty(), func(l func(string, ...otellog.LoggerOption) otellog.Logger) {
 		var r otellog.Record
