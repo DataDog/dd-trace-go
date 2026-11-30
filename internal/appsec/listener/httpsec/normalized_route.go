@@ -647,14 +647,16 @@ func assembleRoute(parts []routePart, escapes bool, trailingSlash bool) (string,
 	return route, true
 }
 
-// paramNames returns the names of the parameters of parts, by index. Names
-// keep only A-Z a-z 0-9 _: other characters (each code point) become "_". A name
-// that is already used in the route, also a repeated one, gets the smallest free
-// numeric suffix (_2, _3, ...). Unnamed catch-alls get param<N>.
+// paramNames returns the names of the parameters of parts that are in the tag,
+// by index. A valid name (A-Z a-z 0-9 _) keeps its name, also a repeated one. In
+// another name, each other code point becomes "_", and a name that is already
+// used in the route gets the smallest free numeric suffix (_2, _3, ...). Unnamed
+// catch-alls get param<N>. Absent parameters are not in the tag: they take no
+// name and no number.
 func paramNames(parts []routePart) []string {
 	reserved := make(map[string]bool, len(parts))
 	for _, part := range parts {
-		if part.param && part.name != "" && isValidParamName(part.name) {
+		if part.param && !part.absent && part.name != "" && isValidParamName(part.name) {
 			reserved[part.name] = true
 		}
 	}
@@ -663,7 +665,7 @@ func paramNames(parts []routePart) []string {
 	names := make([]string, len(parts))
 	unnamed := 0
 	for i, part := range parts {
-		if !part.param {
+		if !part.param || part.absent {
 			continue
 		}
 		name := part.name
@@ -675,7 +677,7 @@ func paramNames(parts []routePart) []string {
 					break
 				}
 			}
-		case isValidParamName(name) && !taken[name]:
+		case isValidParamName(name):
 		default:
 			base := sanitizeParamName(name)
 			name = base
