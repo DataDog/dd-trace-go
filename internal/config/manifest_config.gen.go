@@ -267,6 +267,16 @@ func (c *Config) loadPropagationExtractFirst(p *provider.Provider) (origin telem
 	return origin
 }
 
+const propagationStyleKey = "DD_TRACE_PROPAGATION_STYLE"
+
+const propagationStyleExtractKey = "DD_TRACE_PROPAGATION_STYLE_EXTRACT"
+
+var defaultPropagationStyleExtract = []string{"datadog", "tracecontext", "baggage"}
+
+const propagationStyleInjectKey = "DD_TRACE_PROPAGATION_STYLE_INJECT"
+
+var defaultPropagationStyleInject = []string{"datadog", "tracecontext", "baggage"}
+
 func readTraceRateLimit(p *provider.Provider, validate func(float64) bool) (float64, telemetry.Origin) {
 	return p.GetFloatWithValidatorOrigin("DD_TRACE_RATE_LIMIT", 100.0, validate)
 }

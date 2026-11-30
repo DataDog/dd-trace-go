@@ -315,13 +315,12 @@ func newConfig(opts ...StartOption) (*config, error) {
 	}
 	if c.propagator == nil {
 		extractFirst := c.internalConfig.PropagationExtractFirst()
-		c.propagator = NewPropagator(&PropagatorConfig{
+		styles := c.internalConfig.PropagationStyles()
+		c.propagator = newPropagator(&PropagatorConfig{
 			MaxTagsHeaderLen: c.internalConfig.MaxTagsHeaderLen(),
-			InjectStyle:      c.internalConfig.PropagationStyleInject(),
-			ExtractStyle:     c.internalConfig.PropagationStyleExtract(),
 			BehaviorExtract:  c.internalConfig.PropagationBehaviorExtract(),
 			ExtractFirst:     &extractFirst,
-		})
+		}, &styles)
 	}
 	if c.logger != nil {
 		log.UseLogger(c.logger)

@@ -1951,6 +1951,8 @@
       {
         "implementation": "D",
         "type": "array",
+        "internalInputName": "propagationStyle",
+        "internalInputType": "key",
         "default": "datadog,tracecontext,baggage"
       }
     ],
@@ -1958,6 +1960,11 @@
       {
         "implementation": "B",
         "type": "array",
+        "configurationNames": [
+          "tracePropagationStyle.extract"
+        ],
+        "internalInputName": "propagationStyleExtract",
+        "internalInputType": "key-and-default",
         "default": "datadog, tracecontext, baggage"
       }
     ],
@@ -1965,6 +1972,11 @@
       {
         "implementation": "B",
         "type": "array",
+        "configurationNames": [
+          "tracePropagationStyle.inject"
+        ],
+        "internalInputName": "propagationStyleInject",
+        "internalInputType": "key-and-default",
         "default": "datadog, tracecontext, baggage"
       }
     ],

@@ -438,6 +438,42 @@ func buildOTLPTraceHeaders(headers map[string]string) map[string]string {
 	return headers
 }
 
+// PropagationStyle contains the configured and default propagation styles for
+// one direction. Both slices are read-only.
+type PropagationStyle struct {
+	Configured []string
+	Default    []string
+}
+
+// PropagationStyles contains the parsed injection and extraction settings.
+type PropagationStyles struct {
+	Inject  PropagationStyle
+	Extract PropagationStyle
+}
+
+// ResolvePropagationStyles lets each direction override the shared setting.
+// Protocol validation happens when the tracer constructs the propagators.
+func ResolvePropagationStyles(inject, extract, shared string) PropagationStyles {
+	inject = cmp.Or(inject, shared)
+	extract = cmp.Or(extract, shared)
+	injectStyles := splitPropagationStyles(inject)
+	extractStyles := injectStyles
+	if extract != inject {
+		extractStyles = splitPropagationStyles(extract)
+	}
+	return PropagationStyles{
+		Inject:  PropagationStyle{Configured: injectStyles, Default: defaultPropagationStyleInject},
+		Extract: PropagationStyle{Configured: extractStyles, Default: defaultPropagationStyleExtract},
+	}
+}
+
+func splitPropagationStyles(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return strings.Split(strings.ToLower(value), ",")
+}
+
 // samplingRulesFromSource resolves configured inline rules, then a configured
 // rule file, then the manifest default.
 func samplingRulesFromSource(p *provider.Provider, key, fileKey, fallback string, spanType samplingrules.SamplingRuleType) ([]samplingrules.SamplingRule, telemetry.Origin) {

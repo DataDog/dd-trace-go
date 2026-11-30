@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/config/provider"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/stableconfig"
@@ -51,7 +52,7 @@ var otelDDConfigs = map[string]*otelDDEnv{
 	"propagationStyle": {
 		dd:       "DD_TRACE_PROPAGATION_STYLE",
 		ot:       "OTEL_PROPAGATORS",
-		remapper: mapPropagationStyle,
+		remapper: provider.MapOTelPropagationStyle,
 		handsOff: false,
 	},
 }
@@ -60,14 +61,6 @@ var unsupportedSamplerMapping = map[string]string{
 	"always_on":    "parentbased_always_on",
 	"always_off":   "parentbased_always_off",
 	"traceidratio": "parentbased_traceidratio",
-}
-
-var propagationMapping = map[string]string{
-	"tracecontext": "tracecontext",
-	"b3":           "b3 single header",
-	"b3multi":      "b3multi",
-	"datadog":      "datadog",
-	"none":         "none",
 }
 
 // getDDorOtelConfig determines whether the provided otelDDOpt will be set via DD or OTEL env vars, and returns the value
@@ -170,19 +163,4 @@ func mapSampleRate(ot string) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("unknown sampling configuration %v", ot)
-}
-
-// mapPropagationStyle maps OTEL_PROPAGATORS to DD_TRACE_PROPAGATION_STYLE
-func mapPropagationStyle(ot string) (string, error) {
-	ot = strings.TrimSpace(strings.ToLower(ot))
-	supportedStyles := make([]string, 0)
-	for otStyle := range strings.SplitSeq(ot, ",") {
-		otStyle = strings.TrimSpace(otStyle)
-		if _, ok := propagationMapping[otStyle]; ok {
-			supportedStyles = append(supportedStyles, propagationMapping[otStyle])
-		} else {
-			log.Warn("Invalid configuration: %q is not supported. This propagation style will be ignored.", otStyle) //errtrack:ignore invalid user configuration
-		}
-	}
-	return strings.Join(supportedStyles, ","), nil
 }

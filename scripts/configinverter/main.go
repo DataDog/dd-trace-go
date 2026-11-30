@@ -302,7 +302,11 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 					if err != nil {
 						return nil, fmt.Errorf("declare Config default %s from %q: %w", defaultName, key, err)
 					}
-					f.Const().Id(defaultName).Op("=").Add(literal)
+					if implementation.Type == "array" {
+						f.Var().Id(defaultName).Op("=").Add(literal)
+					} else {
+						f.Const().Id(defaultName).Op("=").Add(literal)
+					}
 				}
 				f.Line()
 				continue
@@ -360,8 +364,20 @@ func configDefaultLiteral(kind string, value json.RawMessage) (*jen.Statement, e
 		var fallback int64
 		err := json.Unmarshal(value, &fallback)
 		return jen.Lit(fallback), err
+	case "array":
+		var fallback []struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return nil, err
+		}
+		items := make([]jen.Code, 0, len(fallback))
+		for _, item := range fallback {
+			items = append(items, jen.Lit(item.Value))
+		}
+		return jen.Index().String().Values(items...), nil
 	default:
-		return nil, fmt.Errorf("unsupported Config default constant type %q", kind)
+		return nil, fmt.Errorf("unsupported Config default type %q", kind)
 	}
 }
 

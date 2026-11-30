@@ -305,11 +305,8 @@ type Config struct {
 	// httpClientTimeout is the timeout for HTTP requests to the Datadog Agent.
 	httpClientTimeout time.Duration
 	// sendRetries is the number of times a trace or CI Visibility payload send is retried upon failure.
-	sendRetries int
-	// propagationStyleInject specifies the propagation style for injection.
-	propagationStyleInject string
-	// propagationStyleExtract specifies the propagation style for extraction.
-	propagationStyleExtract string
+	sendRetries       int
+	propagationStyles PropagationStyles
 	// propagationBehaviorExtract controls what happens when an incoming trace context is found.
 	propagationBehaviorExtract string
 	// propagationExtractFirst, when true, stops extraction after the first successful extractor.
@@ -598,8 +595,13 @@ func loadConfig() *Config {
 	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator(otlpLogsTimeoutKey, logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
 	cfg.loadTraceID128BitEnabled(p)
 	cfg.httpClientTimeout = time.Duration(readAgentTimeout(p, validateAgentTimeout)) * time.Second
-	cfg.propagationStyleInject = p.GetString("DD_TRACE_PROPAGATION_STYLE_INJECT", "")
-	cfg.propagationStyleExtract = p.GetString("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "")
+	injectStyle := p.GetString(propagationStyleInjectKey, "")
+	extractStyle := p.GetString(propagationStyleExtractKey, "")
+	var sharedStyle string
+	if injectStyle == "" || extractStyle == "" {
+		sharedStyle = p.GetString(propagationStyleKey, "")
+	}
+	cfg.propagationStyles = ResolvePropagationStyles(injectStyle, extractStyle, sharedStyle)
 	cfg.loadPropagationBehaviorExtract(p)
 	cfg.loadPropagationExtractFirst(p)
 	cfg.loadAppKey(p)
@@ -2347,16 +2349,10 @@ func (c *Config) SetSendRetries(retries int, origin telemetry.Origin, product ..
 	configtelemetry.Report("DD_TRACE_SEND_RETRIES", retries, origin)
 }
 
-func (c *Config) PropagationStyleInject() string {
+func (c *Config) PropagationStyles() PropagationStyles {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.propagationStyleInject
-}
-
-func (c *Config) PropagationStyleExtract() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.propagationStyleExtract
+	return c.propagationStyles
 }
 
 func (c *Config) PropagationBehaviorExtract() string {

@@ -19,17 +19,24 @@ func TestConfigInputDeclarations(t *testing.T) {
 		"OTEL_EXPORTER_OTLP_PROTOCOL": {{Type: "string", InternalInputName: "genericOTLPProtocol", InternalInputType: "key-and-default"}},
 		"OTEL_EXPORTER_OTLP_TIMEOUT":  {{Type: "int", InternalInputName: "genericOTLPTimeoutMillis", InternalInputType: "key-and-default"}},
 		"DD_LOGS_OTEL_ENABLED":        {{Type: "boolean", InternalInputName: "logsOTelEnabled", InternalInputType: "key-and-default"}},
+		"DD_TRACE_PROPAGATION_STYLE_INJECT": {{
+			Type: "array", InternalInputName: "propagationStyleInject", InternalInputType: "key-and-default",
+			ConfigurationNames: []string{"tracePropagationStyle.inject"},
+		}},
 	}}
 	var settings map[string]compiledSetting
 	if err := json.Unmarshal([]byte(`{
 		"OTEL_EXPORTER_OTLP_ENDPOINT":{"name":"OTEL_EXPORTER_OTLP_ENDPOINT","resolved":{"value":{"value":"http://localhost:4318"}}},
 		"OTEL_EXPORTER_OTLP_PROTOCOL":{"name":"OTEL_EXPORTER_OTLP_PROTOCOL","resolved":{"value":{"value":"http/protobuf"}}},
 		"OTEL_EXPORTER_OTLP_TIMEOUT":{"name":"OTEL_EXPORTER_OTLP_TIMEOUT","resolved":{"value":{"value":15000}}},
-		"DD_LOGS_OTEL_ENABLED":{"name":"DD_LOGS_OTEL_ENABLED","resolved":{"value":{"value":false}}}
+		"DD_LOGS_OTEL_ENABLED":{"name":"DD_LOGS_OTEL_ENABLED","resolved":{"value":{"value":false}}},
+		"DD_TRACE_PROPAGATION_STYLE_INJECT":{"name":"DD_TRACE_PROPAGATION_STYLE_INJECT","resolved":{"value":{"value":[
+			{"kind":"string","value":"tracecontext"},{"kind":"string","value":"baggage"}
+		]}}}
 	}`), &settings); err != nil {
 		t.Fatal(err)
 	}
-	keys := []string{"DD_LOGS_OTEL_ENABLED", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TIMEOUT"}
+	keys := []string{"DD_LOGS_OTEL_ENABLED", "DD_TRACE_PROPAGATION_STYLE_INJECT", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", "OTEL_EXPORTER_OTLP_TIMEOUT"}
 
 	generated, err := configInitializers(cfg, settings, keys)
 	if err != nil {
@@ -44,6 +51,8 @@ func TestConfigInputDeclarations(t *testing.T) {
 		`const defaultGenericOTLPProtocol = "http/protobuf"`,
 		"const defaultGenericOTLPTimeoutMillis = int64(15000)",
 		"const defaultLogsOTelEnabled = false",
+		`const propagationStyleInjectKey = "DD_TRACE_PROPAGATION_STYLE_INJECT"`,
+		`var defaultPropagationStyleInject = []string{"tracecontext", "baggage"}`,
 	} {
 		if !strings.Contains(source.String(), declaration) {
 			t.Errorf("missing %q from generated source:\n%s", declaration, source.String())
