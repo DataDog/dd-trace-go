@@ -1,0 +1,165 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# Call-site rules, not hooks: the rewritten package imports this module, so the
+# contrib is initialized before a client built in a package-level var or init.
+# The library is excluded, so each constructor of a package that builds its own
+# opensearch.Client (opensearchapi, the plugins, v5preview) has its own rule.
+# The contrib is excluded because its constructors trace the client already.
+# The rules keep the original call and trace a copy of the client it returns,
+# which leaves the original untouched for node discovery that may already run.
+opensearch_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearch.Client, __dd_err error) (*__dd_opensearch.Client, error) {
+            return __dd_opensearchotelc.TraceCopy(__dd_c), __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearch: github.com/opensearch-project/opensearch-go/v4
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+opensearch_new_default_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4.NewDefaultClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearch.Client, __dd_err error) (*__dd_opensearch.Client, error) {
+            return __dd_opensearchotelc.TraceCopy(__dd_c), __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearch: github.com/opensearch-project/opensearch-go/v4
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+opensearchapi_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/opensearchapi.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearchapi.Client, __dd_err error) (*__dd_opensearchapi.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearchapi: github.com/opensearch-project/opensearch-go/v4/opensearchapi
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+opensearchapi_new_default_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/opensearchapi.NewDefaultClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearchapi.Client, __dd_err error) (*__dd_opensearchapi.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearchapi: github.com/opensearch-project/opensearch-go/v4/opensearchapi
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+security_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/plugins/security.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_security.Client, __dd_err error) (*__dd_security.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_security: github.com/opensearch-project/opensearch-go/v4/plugins/security
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+ism_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/plugins/ism.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_ism.Client, __dd_err error) (*__dd_ism.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_ism: github.com/opensearch-project/opensearch-go/v4/plugins/ism
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+v5preview_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/v5preview/opensearchapi.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearchapiv5.Client, __dd_err error) (*__dd_opensearchapiv5.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearchapiv5: github.com/opensearch-project/opensearch-go/v4/v5preview/opensearchapi
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+v5preview_new_default_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4/v5preview/opensearchapi.NewDefaultClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearchapiv5.Client, __dd_err error) (*__dd_opensearchapiv5.Client, error) {
+            if __dd_c != nil {
+              __dd_c.Client = __dd_opensearchotelc.TraceCopy(__dd_c.Client)
+            }
+            return __dd_c, __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearchapiv5: github.com/opensearch-project/opensearch-go/v4/v5preview/opensearchapi
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2

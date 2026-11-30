@@ -77,6 +77,12 @@ type transport struct {
 }
 
 func newTransport(origin opensearchtransport.Interface, cfg *config) *transport {
+	// A transport that is traced already, for example by Orchestrion inside
+	// opensearchapi.NewClient, is replaced, so each request gets one span with
+	// the new options.
+	if t, ok := origin.(*transport); ok {
+		origin = t.origin
+	}
 	return &transport{
 		origin: origin,
 		config: cfg,
