@@ -5,9 +5,10 @@
 ---
 # A closure that takes the call's arguments, not append_args, so a call that
 # passes one multi-value expression, such as graphql.ParseSchema(args()), still
-# builds. The full slice expression copies the options, so appending the tracer
-# never writes into the backing array of a slice the caller spread. The contrib
-# is excluded because its tests pass their own tracer.
+# builds. The default tracer goes before the caller's options, so a tracer the
+# caller passes wins: graphql-go keeps the last graphql.Tracer. The options are
+# built in a new slice, never in the backing array of a slice the caller spread.
+# The contrib is excluded because its tests pass their own tracer.
 parse_schema:
   target:
     - "**"
@@ -19,7 +20,7 @@ parse_schema:
     - wrap_call:
         replace: |-
           func(schemaString string, resolver interface{}, opts ...__dd_graphql.SchemaOpt) (*__dd_graphql.Schema, error) {
-            return __dd_graphql.ParseSchema(schemaString, resolver, append(opts[:len(opts):len(opts)], __dd_graphql.Tracer(__dd_graphqltrace.NewTracer()))...)
+            return __dd_graphql.ParseSchema(schemaString, resolver, append([]__dd_graphql.SchemaOpt{__dd_graphql.Tracer(__dd_graphqltrace.NewTracer())}, opts...)...)
           }({{ .CallArguments }})
   imports:
     __dd_graphql: github.com/graph-gophers/graphql-go
@@ -36,7 +37,7 @@ must_parse_schema:
     - wrap_call:
         replace: |-
           func(schemaString string, resolver interface{}, opts ...__dd_graphql.SchemaOpt) *__dd_graphql.Schema {
-            return __dd_graphql.MustParseSchema(schemaString, resolver, append(opts[:len(opts):len(opts)], __dd_graphql.Tracer(__dd_graphqltrace.NewTracer()))...)
+            return __dd_graphql.MustParseSchema(schemaString, resolver, append([]__dd_graphql.SchemaOpt{__dd_graphql.Tracer(__dd_graphqltrace.NewTracer())}, opts...)...)
           }({{ .CallArguments }})
   imports:
     __dd_graphql: github.com/graph-gophers/graphql-go

@@ -37,6 +37,10 @@ func TestMustParseSchema(t *testing.T) {
 	harness.Run(t, new(TestCaseMustParseSchema))
 }
 
+func TestNoopTracer(t *testing.T) {
+	harness.Run(t, new(TestCaseNoopTracer))
+}
+
 func TestPackageLevelSchema(t *testing.T) {
 	harness.Run(t, new(TestCasePackageLevelSchema))
 }
