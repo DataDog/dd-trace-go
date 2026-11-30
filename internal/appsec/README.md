@@ -423,9 +423,10 @@ and the sampling key is unchanged. A report of no route gets no tag.
   matched, from the unexported parameters of its match, from which `Mount` sets
   `RoutePath`: a middleware that rewrites the routing path before routing is
   followed, and a middleware that restores it after, or a handler that changes
-  it, changes nothing. A mounted chi router without a route for the request
-  replaces these parameters: its `*` gets the `RoutePath` that `Mount` set, which
-  a middleware that restores it after the router answered changes.
+  it, changes nothing. A chi router, mounted or in the mounted handler, replaces
+  these parameters when it routes the request: without a route for it, the `*`
+  gets the `RoutePath` that `Mount` set, which a middleware that restores it after
+  the router answered changes.
 - net/http reports the pattern that `ServeMux.Handler` returns and the path that
   ServeMux matches, before AppSec can block the request, also for a route
   registered on a caller-provided `*http.ServeMux`, which reports no path
@@ -449,8 +450,9 @@ and the sampling key is unchanged. A report of no route gets no tag.
   the path as its catch-all, and a route without a handler, for which gorilla
   answers 404.
 - echo reports the path of its router's 405 and OPTIONS answers: the path of the
-  routes for other methods. When these routes name their parameters differently
-  (`/jobs/:id` and `/jobs/:jobID`), the path is one of them, marked as no route
+  routes for other methods. When the router finds another path for one of these
+  methods (the routes name their parameters differently, as `/jobs/:id` and
+  `/jobs/:jobID`), the path is one of them, marked as no route
   (`httpsec.Config.RouteInferred`).
 
 gin and fiber bind every parameter of their route, so a `:` starts a parameter
