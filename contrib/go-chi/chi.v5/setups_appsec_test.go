@@ -702,6 +702,21 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, want, requestTags(t, mutated, target)["_dd.appsec.normalized_route"], target)
 	}
 
+	// A chi router in the mounted handler routes the request again: without a route
+	// for it, the rest is the one that Mount gave it.
+	outer := chi.NewRouter()
+	outer.Use(Middleware())
+	inner := chi.NewRouter()
+	inner.Get("/known", okHandler)
+	outer.Mount("/outer", http.HandlerFunc(inner.ServeHTTP))
+	for target, want := range map[string]string{
+		"/outer/known":   "/outer/known",
+		"/outer/missing": "/outer/{param1}",
+		"/outer/":        "/outer/",
+	} {
+		assert.Equal(t, want, requestTags(t, outer, target)["_dd.appsec.normalized_route"], target)
+	}
+
 	// A mount in a group with middlewares: the route table has its handler in a
 	// ChainHandler.
 	grouped := chi.NewRouter()

@@ -153,27 +153,35 @@ func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[strin
 // the request matched. Mount gives it to the mounted handler, after a "/", in
 // RoutePath, which a middleware or the handler can change after. chi keeps it in
 // the parameters of its last match, which it does not export: Mount computes
-// RoutePath from them, and nothing changes them after. A mounted chi router
-// replaces them when it routes the request: when it has no route for it, its
-// RoutePath is the one that Mount set. Without a known rest, the catch-all is
-// left out.
+// RoutePath from them, and nothing changes them after. A chi router, mounted or in
+// the mounted handler, replaces them when it routes the request: when it has no
+// route for it, its parameters have no "*", and its RoutePath is the one that Mount
+// set.
 func mountRest(rctx *chi.Context, router bool) string {
-	if router {
-		return strings.TrimPrefix(rctx.RoutePath, "/")
+	if !router {
+		if rest, ok := matchedRest(rctx); ok {
+			return rest
+		}
 	}
+	return strings.TrimPrefix(rctx.RoutePath, "/")
+}
+
+// matchedRest returns the value of the "*" that ends the last match of chi, when
+// that match ends with one.
+func matchedRest(rctx *chi.Context) (string, bool) {
 	params := reflect.ValueOf(rctx).Elem().FieldByName("routeParams")
 	if params.Kind() != reflect.Struct {
-		return ""
+		return "", false
 	}
 	keys, values := params.FieldByName("Keys"), params.FieldByName("Values")
 	if keys.Kind() != reflect.Slice || values.Kind() != reflect.Slice || values.Type().Elem().Kind() != reflect.String {
-		return ""
+		return "", false
 	}
 	n := keys.Len() - 1
 	if n < 0 || values.Len() <= n || keys.Index(n).String() != "*" {
-		return ""
+		return "", false
 	}
-	return values.Index(n).String()
+	return values.Index(n).String(), true
 }
 
 // mountServed tells, for the last pattern that chi matched, whether chi served
