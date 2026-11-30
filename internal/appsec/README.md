@@ -465,7 +465,8 @@ and the sampling key is unchanged. A report of no route gets no tag.
 
 gin and fiber bind every parameter of their route, so a `:` starts a parameter
 only when the router bound it: gin (v1.11+) reports an escaped `\:` as `:`, and
-fiber does not parse the prefix of `Static`. When gin binds a name fewer times than the route has `:name`
+fiber does not parse the prefix of `Static`. When the route has `:name` more times than gin bound name with
+a `:` parameter (its catch-all `/*name` binds a name too), while gin bound name
 (an escaped `\:` before the name of a parameter, as `/build\:id/:id`), the route
 gets no tag. A valid parameter name keeps its name,
 also when the route repeats it, and fiber, which binds one value per name, leaves

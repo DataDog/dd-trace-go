@@ -504,6 +504,10 @@ func TestHidesEscapedColon(t *testing.T) {
 		{"/actions/build:start", nil, false},
 		{"/users/:id", gin.Params{{Key: "id", Value: "1"}}, false},
 		{"/a:b/:id", gin.Params{{Key: "id", Value: "1"}}, false},
+		{"/build:id/:id/*rest", gin.Params{{Key: "id", Value: "x"}, {Key: "rest", Value: "/y"}}, true},
+		{"/build:id/*id", gin.Params{{Key: "id", Value: "/y"}}, true},
+		{"/files/:dir/*path", gin.Params{{Key: "dir", Value: "a"}, {Key: "path", Value: "/b"}}, false},
+		{"/d/:id/:id/*rest", gin.Params{{Key: "id", Value: "1"}, {Key: "id", Value: "2"}, {Key: "rest", Value: "/z"}}, false},
 	} {
 		require.Equal(t, tc.want, hidesEscapedColon(tc.route, tc.params), tc.route)
 	}

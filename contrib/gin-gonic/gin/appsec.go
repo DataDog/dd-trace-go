@@ -83,11 +83,18 @@ func useAppSec(c *gin.Context, span trace.TagSetter) {
 }
 
 // hidesEscapedColon reports that route, as gin reports it, has ":name" more times
-// than gin bound name: gin (v1.11+) reports an escaped "\:" as ":", so the
-// escaped text cannot be told from the parameter (/build\:id/:id is
-// /build:id/:id). A name that gin did not bind is text.
+// than gin bound name with a ":" parameter, while gin bound name: gin (v1.11+)
+// reports an escaped "\:" as ":", so the escaped text cannot be told from the
+// parameter (/build\:id/:id is /build:id/:id). The catch-all at the end of the
+// route ("/*name") binds its name too. A name that gin did not bind is text.
 func hidesEscapedColon(route string, params gin.Params) bool {
-	if strings.Count(route, ":") <= len(params) {
+	colonBound := len(params)
+	catchAll := ""
+	if i := strings.LastIndex(route, "/*"); i >= 0 {
+		catchAll = route[i+2:]
+		colonBound--
+	}
+	if strings.Count(route, ":") <= colonBound {
 		return false
 	}
 	bound := make(map[string]int, len(params))
@@ -102,7 +109,11 @@ func hidesEscapedColon(route string, params gin.Params) bool {
 		}
 		rest = rest[i+1:]
 		name, _, _ := strings.Cut(rest, "/")
-		if seen[name]++; bound[name] > 0 && seen[name] > bound[name] {
+		colons := bound[name]
+		if name == catchAll {
+			colons--
+		}
+		if seen[name]++; bound[name] > 0 && seen[name] > colons {
 			return true
 		}
 	}
