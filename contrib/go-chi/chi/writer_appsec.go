@@ -140,8 +140,11 @@ func (t *commitTracker) Status() int {
 	return 0
 }
 
+// markFlushed records a flush that is on the wire: if it is the first, it starts
+// the response, as WriteHeader or Write.
 func (t *commitTracker) markFlushed() {
 	t.flushed = true
+	t.recordRoutePath()
 	if t.flushStatus == 0 {
 		t.flushStatus = t.WrapResponseWriter.Status()
 		if t.flushStatus == 0 {
