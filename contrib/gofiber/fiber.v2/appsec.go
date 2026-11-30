@@ -162,20 +162,15 @@ func reportRoute(ctx context.Context, c *fiber.Ctx, request *appsecRequest, err 
 	}
 	// fiber matches c.Path(), the unescaped path with UnescapePath, where the %
 	// of the route is static text. Without StrictRouting, it matches a prefix
-	// without the trailing "/" of its route: Use("/pre/") matches /pre and
-	// /prefix. A path that starts with the route matched it with its "/".
-	path, cfg := route.Path, c.App().Config()
-	if !cfg.StrictRouting && len(path) > 1 && strings.HasSuffix(path, "/") && !hasPrefixFold(c.Path(), path) &&
-		isMiddlewareRoute(c.App(), route) {
-		path = strings.TrimRight(path, "/")
-	}
-	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: path, Params: params, Path: c.Path(), LiteralPercent: cfg.UnescapePath})
-}
-
-// hasPrefixFold reports whether s starts with prefix, ignoring case, as fiber
-// matches a prefix route by default.
-func hasPrefixFold(s, prefix string) bool {
-	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+	// route also without its trailing "/".
+	cfg := c.App().Config()
+	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{
+		Route:                 route.Path,
+		Params:                params,
+		Path:                  c.Path(),
+		LiteralPercent:        cfg.UnescapePath,
+		OptionalTrailingSlash: !cfg.StrictRouting && isMiddlewareRoute(c.App(), route),
+	})
 }
 
 // isNoRouteError reports whether err is the error that fiber's router returns

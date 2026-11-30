@@ -75,6 +75,9 @@ func normalizeRoute(framework string, matched httpsec.MatchedRoute) (string, boo
 		// The integration cannot read that setting: % is static text.
 		parts, ok = parseColonRoute(route, params, false)
 	case "github.com/gofiber/fiber/v2":
+		if matched.OptionalTrailingSlash {
+			route = fiberSlashRoute(route, params, path)
+		}
 		var text string
 		parts, text, ok = parseFiberRoute(route, params)
 		if ok {
@@ -564,6 +567,26 @@ func parseFiberRoute(route string, params map[string]string) ([]routePart, strin
 		return parts, "", true
 	}
 	return parts, string(matched), true
+}
+
+// fiberSlashRoute returns route without its trailing "/" when fiber matched path
+// without it, as it matches a prefix route without StrictRouting (Use("/pre/")
+// matches /pre and /prefix). fiber matched path with the "/" when path starts
+// with the text that the route matched: its static text and the values of its
+// parameters (Use("/pre/:id/") on /pre/item/), or, when they are not known, with
+// the route.
+func fiberSlashRoute(route string, params map[string]string, path string) string {
+	if len(route) <= 1 || !strings.HasSuffix(route, "/") {
+		return route
+	}
+	matched := route
+	if _, text, ok := parseFiberRoute(route, params); ok && text != "" {
+		matched = text
+	}
+	if len(path) >= len(matched) && strings.EqualFold(path[:len(matched)], matched) {
+		return route
+	}
+	return strings.TrimRight(route, "/")
 }
 
 // endsSegment reports that the route part that ends at end in route ends its

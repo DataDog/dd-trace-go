@@ -289,6 +289,7 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		app.Use("/readonly", func(*fiber.Ctx) error { return fiber.ErrMethodNotAllowed })
 		app.Use("/api", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/pre/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+		app.Use("/tp/:id/", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Static("/static", static)
 		// fiber matches a Static prefix as written: ":" is text.
 		app.Static("/assets:v1", static)
@@ -342,6 +343,10 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		// Without StrictRouting, fiber matches Use("/pre/") as "/pre".
 		{"GET", "/pre", http.StatusOK, "/pre", nil},
 		{"GET", "/prefix", http.StatusOK, "/pre{param1}", nil},
+		// The text that a prefix with a parameter matched decides its "/".
+		{"GET", "/tp/item/", http.StatusOK, "/tp/{id}/", nil},
+		{"GET", "/tp/item", http.StatusOK, "/tp/{id}", nil},
+		{"GET", "/tp/item/x", http.StatusOK, "/tp/{id}/{param1}", nil},
 		{"GET", "/assets:v1/app.css", http.StatusOK, "/assets%3Av1/{param1}", nil},
 		{"GET", "/grp/missing", http.StatusNotFound, "", nil},
 		{"GET", "/w/x/fixed/rest", http.StatusOK, "/w/{param1}/fixed/{param2}", nil},

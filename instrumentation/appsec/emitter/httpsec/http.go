@@ -114,6 +114,10 @@ type (
 		// LiteralPercent reports that the router matches a "%" in Route as
 		// itself, when its default is to match it as the start of an escaped byte.
 		LiteralPercent bool
+		// OptionalTrailingSlash reports that the router matches a Route that
+		// ends with "/" also without its "/" (fiber prefix routes without
+		// StrictRouting).
+		OptionalTrailingSlash bool
 	}
 
 	// HandlerOperationRes is the HTTP handler operation results.
