@@ -783,6 +783,11 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	e.GET("/names/:old\\field", ok)
 	e.PUT("/names/:id", ok)
 	e.GET("/a/:id/b/:id", ok)
+	// An escaped ":" is static text, and a static route can match the text of a
+	// parameter route.
+	e.GET("/jobs\\:queue/:id", ok)
+	e.GET("/sib/:id", ok)
+	e.GET("/sib/\\:id", ok)
 	for _, tc := range []struct {
 		method, target string
 		status         int
@@ -799,6 +804,9 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		{http.MethodPost, "/names/7", http.StatusMethodNotAllowed, ""},
 		{http.MethodOptions, "/names/7", http.StatusNoContent, ""},
 		{http.MethodGet, "/a/one/b/two", http.StatusOK, "/a/{id}/b/{id}"},
+		{http.MethodPost, "/jobs:queue/7", http.StatusMethodNotAllowed, "/jobs%3Aqueue/{id}"},
+		{http.MethodOptions, "/jobs:queue/7", http.StatusNoContent, "/jobs%3Aqueue/{id}"},
+		{http.MethodPost, "/sib/7", http.StatusMethodNotAllowed, "/sib/{id}"},
 	} {
 		mt := mocktracer.Start()
 		rec := httptest.NewRecorder()
@@ -819,21 +827,24 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	stripped := echo.New()
 	stripped.Use(echo.WrapMiddleware(func(next http.Handler) http.Handler { return http.StripPrefix("/api", next) }), Middleware())
 	stripped.GET("/api/jobs/:id", func(c *echo.Context) error { return c.String(http.StatusOK, "ok") })
+	stripped.GET("/api/q\\:x/:id", func(c *echo.Context) error { return c.String(http.StatusOK, "ok") })
 	for _, tc := range []struct {
-		method string
-		status int
+		method, target string
+		status         int
+		want           string
 	}{
-		{http.MethodGet, http.StatusOK},
-		{http.MethodPost, http.StatusMethodNotAllowed},
-		{http.MethodOptions, http.StatusNoContent},
+		{http.MethodGet, "/api/jobs/7", http.StatusOK, "/api/jobs/{id}"},
+		{http.MethodPost, "/api/jobs/7", http.StatusMethodNotAllowed, "/api/jobs/{id}"},
+		{http.MethodOptions, "/api/jobs/7", http.StatusNoContent, "/api/jobs/{id}"},
+		{http.MethodPost, "/api/q:x/7", http.StatusMethodNotAllowed, "/api/q%3Ax/{id}"},
 	} {
 		mt := mocktracer.Start()
 		rec := httptest.NewRecorder()
-		stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, "/api/jobs/7", nil))
+		stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
 		spans := mt.FinishedSpans()
 		mt.Stop()
-		require.Equal(t, tc.status, rec.Code, tc.method)
-		require.Len(t, spans, 1, tc.method)
-		assert.Equal(t, "/api/jobs/{id}", spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		require.Equal(t, tc.status, rec.Code, tc.method+" "+tc.target)
+		require.Len(t, spans, 1, tc.method+" "+tc.target)
+		assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
 	}
 }
