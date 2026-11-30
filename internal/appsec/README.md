@@ -456,7 +456,10 @@ and the sampling key is unchanged. A report of no route gets no tag.
   their parameters differently (`/jobs/:id` and `/jobs/:jobID`), or neither path
   leads to them (a middleware changed the path of the request after routing, and
   a static route matches the text of the route, as `/jobs/\:id`), or a route of
-  these methods was removed since the router answered (echo v5). With host
+  these methods but OPTIONS and HEAD was removed since the router answered (echo
+  v5). The router answers OPTIONS, and HEAD with `AutoHandleHEAD`, itself: when
+  their route is removed while the request is served, the path is reported for
+  the routes that remain. With host
   routers (echo v4), whose host a middleware can change, it is always marked as
   no route.
 
