@@ -27,6 +27,10 @@ func TestContribClient(t *testing.T) {
 	harness.Run(t, new(TestCaseContribClient))
 }
 
+func TestCreateClientFunc(t *testing.T) {
+	harness.Run(t, new(TestCaseCreateClientFunc))
+}
+
 func TestDependency(t *testing.T) {
 	harness.Run(t, new(TestCaseDependency))
 }
