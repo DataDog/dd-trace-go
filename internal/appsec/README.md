@@ -414,15 +414,18 @@ and the sampling key is unchanged. A report of no route gets no tag.
   that serves the request keeps its route. The route table of a router does not
   list the handlers of the aliases of a mount (`/api` and `/api/` for
   `/api/*`): with these semantics, an endpoint on an alias whose middleware
-  leaves `/` in `RoutePath` is taken for the mount, and gets no route. chi clears the `*` of a mount, which is the
-  `*` of the route when the mounted handler is not a chi router: its value is the
-  rest of the routed path that chi gives that handler (`RoutePath`), so a
-  middleware that rewrites the routing path is followed. A route that ends with
-  `*` keeps the value that chi bound, also an empty one. `RoutePath` tells the
-  two apart, and the route table of the router when the mount leaves the text
-  that the route would have matched: the served handler is the one that `Mount`
-  registers, also when a router with inline middlewares (`With`, `Group`)
-  wraps it.
+  leaves `/` in `RoutePath` is taken for the mount, and gets no route. chi clears
+  the `*` of the mount that serves the request. The route table of the router
+  tells a mount from a route that ends with `*`, which keeps the value that chi
+  bound, also an empty one: the served handler is the one that `Mount` registers,
+  also when a router with inline middlewares (`With`, `Group`) wraps it. The `*`
+  of a mount whose handler is not a chi router gets the rest of the path that chi
+  matched, from the unexported parameters of its match, from which `Mount` sets
+  `RoutePath`: a middleware that rewrites the routing path before routing is
+  followed, and a middleware that restores it after, or a handler that changes
+  it, changes nothing. A mounted chi router without a route for the request
+  replaces these parameters: its `*` gets the `RoutePath` that `Mount` set, which
+  a middleware that restores it after the router answered changes.
 - net/http reports the pattern that `ServeMux.Handler` returns and the path that
   ServeMux matches, before AppSec can block the request, also for a route
   registered on a caller-provided `*http.ServeMux`, which reports no path
@@ -430,31 +433,33 @@ and the sampling key is unchanged. A report of no route gets no tag.
   is not empty, or without one, when the rest of that path is not empty. A
   redirect that ServeMux generates gets the pattern that it leads to, but for the
   trailing-slash redirect of a CONNECT request, whose pattern is the redirect
-  path (a redirect handler registered for a pattern keeps its route; before
-  Go 1.27, a registered 307 redirect to exactly its cleaned pattern, without
-  another query, answers as ServeMux does): it gets no route. A request that ServeMux answers without a pattern
+  path: it gets no route. ServeMux generates a redirect handler for it, so on a
+  CONNECT request, a redirect handler keeps its route only when it is the handler
+  that `ServeMux.Handle` registered for its pattern: one registered directly on
+  the caller-provided `*http.ServeMux` gets no route. A request that ServeMux answers without a pattern
   (`*`), and every request with the matcher of `GODEBUG=httpmuxgo121=1`, whose
   patterns are literal paths, get no route. `WrapHandler` inside a ServeMux
   reports the pattern that the ServeMux matched, with its path values.
 - fiber reports the last route that it ran, also for a blocked request, with the
   path that it matched (`c.Path()`) and `UnescapePath`. Without `StrictRouting`,
-  a prefix route matches without its trailing `/`, as fiber matches it.
-- gorilla/mux reports no route when a subrouter's 404 or 405 handler answers:
-  gorilla matches the request with the prefix route of the subrouter, which is
-  never the route of a request that a route of the subrouter matches. A route
-  without a handler gets gorilla's own 404, and no route. A router that is the
-  handler of a route is not its subrouter. The integration remembers which
-  routes have a subrouter: a subrouter that gets its first route after its
-  prefix served requests, or a matcher of the prefix route that selects a
-  handler itself, is not told apart.
-- echo marks the path of its router's 405 and OPTIONS answers as no route
-  (`httpsec.Config.RouteInferred`): it is the path of a route for another method.
+  a prefix route matches without its trailing `/`, as fiber matches it: it keeps
+  its `/` when the path starts with it.
+- gorilla/mux reports the route that gorilla matched, as `http.route`: the
+  prefix route of a subrouter whose 404 or 405 handler answers, with the rest of
+  the path as its catch-all, and a route without a handler, for which gorilla
+  answers 404.
+- echo reports the path of its router's 405 and OPTIONS answers: the path of the
+  routes for other methods. When these routes name their parameters differently
+  (`/jobs/:id` and `/jobs/:jobID`), the path is one of them, marked as no route
+  (`httpsec.Config.RouteInferred`).
 
 gin and fiber bind every parameter of their route, so a `:` starts a parameter
 only when the router bound it: gin (v1.11+) reports an escaped `\:` as `:`, and
-fiber does not parse the prefix of `Static`. A parameter name that the route
-repeats gets a numeric suffix, and fiber, which binds one value per name, leaves
-out a repeated optional parameter.
+fiber does not parse the prefix of `Static`. A valid parameter name keeps its name,
+also when the route repeats it, and fiber, which binds one value per name, leaves
+out a repeated optional parameter. A name with other characters gets a numeric
+suffix when its replacement is already used. Unnamed catch-alls are numbered in
+the order of the tag: an absent one takes no number.
 
 By default, the path that the router matched is the escaped path of the request
 URL that `httpsec.BeforeHandle` gets, as the router reads it (`URL.RawPath` when
