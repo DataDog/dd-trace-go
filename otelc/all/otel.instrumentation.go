@@ -19,6 +19,9 @@ import (
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
+	// CI Visibility for go test (testing and testify/suite).
+	_ "github.com/DataDog/dd-trace-go/v2/civisibility"
+
 	// Integrations.
 	_ "github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/IBM/sarama/otelc/v2"

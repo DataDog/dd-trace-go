@@ -294,6 +294,7 @@ require (
 require (
 	github.com/DataDog/dd-trace-go/contrib/log/slog/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/v2 v2.14.0-dev // indirect
+	github.com/stretchr/testify v1.12.1 // indirect
 )
 
 replace (
