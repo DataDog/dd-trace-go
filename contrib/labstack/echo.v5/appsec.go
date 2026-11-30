@@ -88,44 +88,27 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 }
 
 // routeInferred reports that c.Path() is not the route of the request. The router
-// answers 405, or OPTIONS, for a path whose routes have other methods, with the
-// path of the last of these routes that was added. It is the route of the request
-// unless the routes of that path name their parameters differently
-// (/jobs/:id and /jobs/:jobID).
+// answers 405, or OPTIONS, for a path whose routes have other methods (the
+// methods of Allow), with the path of one of these routes. It is the route of the
+// request only when the router finds that path for each of these methods: routes
+// that echo matches alike can name their parameters differently (/jobs/:id and
+// /jobs/:jobID).
 func routeInferred(c *echo.Context) bool {
 	if c.RouteInfo().Name != echo.MethodNotAllowedRouteName {
 		return false
 	}
-	path := c.Path()
-	shape := routeShape(path)
-	for _, route := range c.Echo().Router().Routes() {
-		if route.Path != path && routeShape(route.Path) == shape {
+	allow, _ := c.Get(echo.ContextKeyHeaderAllow).(string)
+	e, req := c.Echo(), c.Request()
+	for method := range strings.SplitSeq(allow, ",") {
+		probeReq := req.WithContext(req.Context())
+		probeReq.Method = strings.TrimSpace(method)
+		probe := e.NewContext(probeReq, nil)
+		e.Router().Route(probe)
+		if probe.Path() != c.Path() {
 			return true
 		}
 	}
 	return false
-}
-
-// routeShape returns route without the names of its parameters: echo adds the
-// routes with the same shape to the same node of its router. A parameter name
-// runs to the next "/", or to an escaped colon ("\:").
-func routeShape(route string) string {
-	var shape strings.Builder
-	for i := 0; i < len(route); i++ {
-		shape.WriteByte(route[i])
-		switch route[i] {
-		case '\\':
-			if i+1 < len(route) {
-				i++
-				shape.WriteByte(route[i])
-			}
-		case ':':
-			for i+1 < len(route) && route[i+1] != '/' && route[i+1] != '\\' {
-				i++
-			}
-		}
-	}
-	return shape.String()
 }
 
 // statusResponseWriter wraps an http.ResponseWriter to allow tracking/retrieving its status code through a Status() method

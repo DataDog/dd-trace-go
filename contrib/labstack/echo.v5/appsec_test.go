@@ -765,7 +765,8 @@ func TestAppSecRequestLocalHandler(t *testing.T) {
 // TestAppSecNormalizedRouteRouterMiss checks that the 405 and the OPTIONS answer
 // of the echo router, for a path whose route has another method, get the route
 // of that path, unless the routes of the path name their parameters differently.
-// A path without a route gets no normalized route.
+// A path without a route gets no normalized route. A repeated parameter name
+// keeps its name.
 func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	t.Setenv("DD_API_SECURITY_ENABLED", "true")
 	testutils.StartAppSec(t)
@@ -775,6 +776,13 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	e.GET("/jobs/:id", ok)
 	e.GET("/tasks/:id", ok)
 	e.PUT("/tasks/:taskID", ok)
+	// echo adds the "/" that the route lacks, but lists the route as written.
+	e.GET("relative/:old", ok)
+	e.PUT("/relative/:id", ok)
+	// echo reads "\f" as part of the parameter name.
+	e.GET("/names/:old\\field", ok)
+	e.PUT("/names/:id", ok)
+	e.GET("/a/:id/b/:id", ok)
 	for _, tc := range []struct {
 		method, target string
 		status         int
@@ -786,6 +794,11 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		{http.MethodGet, "/nope/7", http.StatusNotFound, ""},
 		{http.MethodPost, "/tasks/7", http.StatusMethodNotAllowed, ""},
 		{http.MethodPut, "/tasks/7", http.StatusOK, "/tasks/{taskID}"},
+		{http.MethodPost, "/relative/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodOptions, "/relative/7", http.StatusNoContent, ""},
+		{http.MethodPost, "/names/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodOptions, "/names/7", http.StatusNoContent, ""},
+		{http.MethodGet, "/a/one/b/two", http.StatusOK, "/a/{id}/b/{id}"},
 	} {
 		mt := mocktracer.Start()
 		rec := httptest.NewRecorder()
