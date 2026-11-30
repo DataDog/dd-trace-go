@@ -102,10 +102,45 @@ func WrapSyncProducer(saramaConfig *sarama.Config, producer sarama.SyncProducer,
 
 type asyncProducer struct {
 	sarama.AsyncProducer
-	input      chan *sarama.ProducerMessage
-	successes  chan *sarama.ProducerMessage
-	errors     chan *sarama.ProducerError
+	input     chan *sarama.ProducerMessage
+	successes chan *sarama.ProducerMessage
+	errors    chan *sarama.ProducerError
+	// flush is received by the forwarding goroutine only when it holds no
+	// message that is still waiting to be handed to Sarama. See waitForInput.
+	flush chan struct{}
+	// done is closed when the forwarding goroutine exits.
+	done       chan struct{}
 	closeAsync []func() // async jobs to cancel and wait for on Close
+}
+
+// waitForInput returns once every message the caller sent on Input before
+// this call has been handed to the underlying producer's Input channel, or
+// once the forwarding goroutine has exited.
+//
+// A send on the wrapper's Input completes as soon as the forwarding goroutine
+// receives the message, before it is passed to Sarama. Without this barrier a
+// Close, AsyncClose, CommitTxn or AbortTxn issued right after a send can reach
+// Sarama before the message does. Sarama orders these operations after
+// earlier messages because they go through its own input channel.
+func (p *asyncProducer) waitForInput() {
+	select {
+	case p.flush <- struct{}{}:
+	case <-p.done:
+	}
+}
+
+// CommitTxn commits the current transaction, including every message sent
+// on Input before the call.
+func (p *asyncProducer) CommitTxn() error {
+	p.waitForInput()
+	return p.AsyncProducer.CommitTxn()
+}
+
+// AbortTxn aborts the current transaction, including every message sent on
+// Input before the call.
+func (p *asyncProducer) AbortTxn() error {
+	p.waitForInput()
+	return p.AsyncProducer.AbortTxn()
 }
 
 // Input returns the input channel.
@@ -123,16 +158,21 @@ func (p *asyncProducer) Errors() <-chan *sarama.ProducerError {
 	return p.errors
 }
 
-// Close shuts down the async producer and cancels any in-flight async jobs.
+// Close shuts down the async producer after every message sent on Input
+// before the call has been handed to it, and cancels any in-flight async jobs.
 func (p *asyncProducer) Close() error {
+	p.waitForInput()
 	for _, stop := range p.closeAsync {
 		stop()
 	}
 	return p.AsyncProducer.Close()
 }
 
-// AsyncClose triggers a shutdown of the producer and cancels any in-flight async jobs.
+// AsyncClose triggers a shutdown of the producer after every message sent on
+// Input before the call has been handed to it, and cancels any in-flight async
+// jobs.
 func (p *asyncProducer) AsyncClose() {
+	p.waitForInput()
 	for _, stop := range p.closeAsync {
 		stop()
 	}
@@ -164,25 +204,65 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 		input:         make(chan *sarama.ProducerMessage),
 		successes:     make(chan *sarama.ProducerMessage),
 		errors:        make(chan *sarama.ProducerError),
+		flush:         make(chan struct{}),
+		done:          make(chan struct{}),
 	}
 	go func() {
 		spans := make(map[uint64]*tracer.Span)
 		var pendingMsg *sarama.ProducerMessage
 		var pendingSpan *tracer.Span
+		// Results read from Sarama and not yet received by the caller. Holding
+		// at most one of each keeps Sarama's backpressure, and keeps the loop
+		// free to forward input and to accept a flush while the caller is busy.
+		var pendingSuccess *sarama.ProducerMessage
+		var pendingError *sarama.ProducerError
+		defer close(wrapped.done)
 		defer close(wrapped.input)
 		defer close(wrapped.successes)
 		defer close(wrapped.errors)
+		// shutdown finishes the span of a message Sarama never accepted and
+		// hands the caller the results that were already read from Sarama.
+		shutdown := func() {
+			if pendingSpan != nil {
+				pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
+			}
+			if pendingSuccess != nil {
+				wrapped.successes <- pendingSuccess
+			}
+			if pendingError != nil {
+				wrapped.errors <- pendingError
+			}
+		}
 		for {
+			// Nil channels disable select cases. Every send stays in this
+			// select so that no single blocked channel stalls the others.
 			var inputFromCaller <-chan *sarama.ProducerMessage
 			var inputToSarama chan<- *sarama.ProducerMessage
-			// Nil channels disable select cases. Keep pending sends in this select so
-			// result handling can unblock Sarama instead of deadlocking the wrapper.
+			var flush <-chan struct{}
 			if pendingMsg == nil {
 				inputFromCaller = wrapped.input
+				flush = wrapped.flush
 			} else {
 				inputToSarama = p.Input()
 			}
+			var successesFromSarama <-chan *sarama.ProducerMessage
+			var successesToCaller chan<- *sarama.ProducerMessage
+			if pendingSuccess == nil {
+				successesFromSarama = p.Successes()
+			} else {
+				successesToCaller = wrapped.successes
+			}
+			var errorsFromSarama <-chan *sarama.ProducerError
+			var errorsToCaller chan<- *sarama.ProducerError
+			if pendingError == nil {
+				errorsFromSarama = p.Errors()
+			} else {
+				errorsToCaller = wrapped.errors
+			}
 			select {
+			case <-flush:
+				// Every message received from the caller so far has been
+				// handed to Sarama, so the caller may proceed.
 			case msg := <-inputFromCaller:
 				// Sarama ignores a nil message.
 				if msg == nil {
@@ -196,7 +276,6 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 				}
 				pendingMsg = msg
 				pendingSpan = span
-			// Send the pending message without blocking result handling.
 			case inputToSarama <- pendingMsg:
 				if !saramaConfig.Producer.Return.Successes {
 					// if returning successes isn't enabled, we just finish the
@@ -206,12 +285,9 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 				}
 				pendingMsg = nil
 				pendingSpan = nil
-			case msg, ok := <-p.Successes():
+			case msg, ok := <-successesFromSarama:
 				if !ok {
-					// The producer closed before it accepted the pending message.
-					if pendingSpan != nil {
-						pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
-					}
+					shutdown()
 					return
 				}
 				if cfg.dataStreamsEnabled {
@@ -225,13 +301,12 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 						finishProducerSpan(span, msg.Partition, msg.Offset, nil)
 					}
 				}
-				wrapped.successes <- msg
-			case err, ok := <-p.Errors():
+				pendingSuccess = msg
+			case successesToCaller <- pendingSuccess:
+				pendingSuccess = nil
+			case err, ok := <-errorsFromSarama:
 				if !ok {
-					// The producer closed before it accepted the pending message.
-					if pendingSpan != nil {
-						pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
-					}
+					shutdown()
 					return
 				}
 				if spanctx, spanFound := getProducerSpanContext(err.Msg); spanFound {
@@ -241,7 +316,9 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 						span.Finish(tracer.WithError(err))
 					}
 				}
-				wrapped.errors <- err
+				pendingError = err
+			case errorsToCaller <- pendingError:
+				pendingError = nil
 			}
 		}
 	}()

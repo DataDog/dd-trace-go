@@ -7,6 +7,7 @@ package sarama
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,4 +251,155 @@ func TestWrapAsyncProducerIgnoresNilMessage(t *testing.T) {
 
 	close(raw.successes)
 	assertWrappedSuccessesClosed(t, producer)
+}
+
+// controlRecordingProducer records whether a call that Sarama orders through
+// its input channel (Close, AsyncClose, CommitTxn, AbortTxn) has reached it.
+type controlRecordingProducer struct {
+	*blockedAsyncProducer
+	controlled atomic.Bool
+}
+
+func (p *controlRecordingProducer) Close() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func (p *controlRecordingProducer) AsyncClose() {
+	p.controlled.Store(true)
+}
+
+func (p *controlRecordingProducer) CommitTxn() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func (p *controlRecordingProducer) AbortTxn() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func TestWrapAsyncProducerOrdersControlCallsAfterInput(t *testing.T) {
+	for _, call := range []struct {
+		name string
+		fn   func(sarama.AsyncProducer)
+	}{
+		{"Close", func(p sarama.AsyncProducer) { _ = p.Close() }},
+		{"AsyncClose", func(p sarama.AsyncProducer) { p.AsyncClose() }},
+		{"CommitTxn", func(p sarama.AsyncProducer) { _ = p.CommitTxn() }},
+		{"AbortTxn", func(p sarama.AsyncProducer) { _ = p.AbortTxn() }},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			cfg := sarama.NewConfig()
+			cfg.Version = sarama.V0_11_0_0
+			raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			producer := WrapAsyncProducer(cfg, raw)
+			msg := &sarama.ProducerMessage{Topic: "topic"}
+			producer.Input() <- msg
+
+			returned := make(chan struct{})
+			go func() {
+				call.fn(producer)
+				close(returned)
+			}()
+
+			// Sarama has not accepted msg yet, so the call must not reach it:
+			// with plain Sarama, the send on Input would still be blocked.
+			require.Never(t, raw.controlled.Load, 200*time.Millisecond, 10*time.Millisecond)
+
+			select {
+			case got := <-raw.input:
+				require.Same(t, msg, got)
+			case <-time.After(time.Second):
+				t.Fatal("wrapped producer did not forward the pending input")
+			}
+			select {
+			case <-returned:
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not return after the pending input was forwarded", call.name)
+			}
+			require.True(t, raw.controlled.Load())
+
+			close(raw.successes)
+			assertWrappedSuccessesClosed(t, producer)
+		})
+	}
+}
+
+func TestWrapAsyncProducerCloseWithUnreadSuccess(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	cfg.Producer.Return.Successes = true
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	producer.Input() <- first
+	select {
+	case got := <-raw.input:
+		require.Same(t, first, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the first message")
+	}
+	select {
+	case raw.successes <- first:
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not read the underlying success")
+	}
+
+	// The caller has not read the success yet. Close must still go through:
+	// Sarama's own Close does not wait for the caller to read results.
+	closed := make(chan struct{})
+	go func() {
+		_ = producer.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked on a success the caller has not read")
+	}
+	require.True(t, raw.controlled.Load())
+
+	// The success read before Sarama shut down still reaches the caller.
+	close(raw.errors)
+	close(raw.successes)
+	select {
+	case got, ok := <-producer.Successes():
+		require.True(t, ok)
+		require.Same(t, first, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer dropped a success read before shutdown")
+	}
+	assertWrappedSuccessesClosed(t, producer)
+}
+
+func TestWrapAsyncProducerControlCallsAfterExit(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+	producer := WrapAsyncProducer(cfg, raw)
+
+	close(raw.successes)
+	assertWrappedSuccessesClosed(t, producer)
+
+	done := make(chan struct{})
+	go func() {
+		_ = producer.CommitTxn()
+		_ = producer.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("calls after the wrapper stopped blocked")
+	}
+	require.True(t, raw.controlled.Load())
 }
