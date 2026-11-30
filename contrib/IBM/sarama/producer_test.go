@@ -7,6 +7,8 @@ package sarama
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -570,9 +572,21 @@ func TestStartProducerSpanCustomTagPrecedence(t *testing.T) {
 
 // controlRecordingProducer records whether a call that Sarama orders through
 // its input channel (Close, AsyncClose, CommitTxn, AbortTxn) has reached it.
+//
+// Like Sarama, its AsyncClose sends the errors in onClose and then closes the
+// result channels.
 type controlRecordingProducer struct {
 	*blockedAsyncProducer
-	controlled atomic.Bool
+	controlled    atomic.Bool
+	onClose       []*sarama.ProducerError
+	outputsClosed sync.Once
+}
+
+func (p *controlRecordingProducer) closeOutputs() {
+	p.outputsClosed.Do(func() {
+		close(p.errors)
+		close(p.successes)
+	})
 }
 
 func (p *controlRecordingProducer) Close() error {
@@ -582,6 +596,12 @@ func (p *controlRecordingProducer) Close() error {
 
 func (p *controlRecordingProducer) AsyncClose() {
 	p.controlled.Store(true)
+	go func() {
+		for _, err := range p.onClose {
+			p.errors <- err
+		}
+		p.closeOutputs()
+	}()
 }
 
 func (p *controlRecordingProducer) CommitTxn() error {
@@ -640,7 +660,7 @@ func TestWrapAsyncProducerOrdersControlCallsAfterInput(t *testing.T) {
 			// AsyncClose reaches Sarama in the background.
 			require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
 
-			close(raw.successes)
+			raw.closeOutputs()
 			assertWrappedSuccessesClosed(t, producer)
 		})
 	}
@@ -684,16 +704,8 @@ func TestWrapAsyncProducerCloseWithUnreadSuccess(t *testing.T) {
 	}
 	require.True(t, raw.controlled.Load())
 
-	// The success read before Sarama shut down still reaches the caller.
-	close(raw.errors)
-	close(raw.successes)
-	select {
-	case got, ok := <-producer.Successes():
-		require.True(t, ok)
-		require.Same(t, first, got)
-	case <-time.After(time.Second):
-		t.Fatal("wrapped producer dropped a success read before shutdown")
-	}
+	// Like Sarama's Close, Close discards the successes that the caller has
+	// not read, and the wrapper's channels are closed once it returns.
 	assertWrappedSuccessesClosed(t, producer)
 }
 
@@ -703,7 +715,7 @@ func TestWrapAsyncProducerControlCallsAfterExit(t *testing.T) {
 	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
 	producer := WrapAsyncProducer(cfg, raw)
 
-	close(raw.successes)
+	raw.closeOutputs()
 	assertWrappedSuccessesClosed(t, producer)
 
 	done := make(chan struct{})
@@ -784,8 +796,7 @@ func TestWrapAsyncProducerAsyncCloseWithBackpressuredResults(t *testing.T) {
 	}
 	require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
 
-	close(raw.errors)
-	close(raw.successes)
+	raw.closeOutputs()
 	var got []*sarama.ProducerMessage
 	for msg := range producer.Successes() {
 		got = append(got, msg)
@@ -796,7 +807,12 @@ func TestWrapAsyncProducerAsyncCloseWithBackpressuredResults(t *testing.T) {
 func TestWrapAsyncProducerCloseWithBackpressuredErrors(t *testing.T) {
 	cfg := sarama.NewConfig()
 	cfg.Version = sarama.V0_11_0_0
-	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+	// Sarama returns one more error while it shuts down.
+	thirdErr := &sarama.ProducerError{Msg: &sarama.ProducerMessage{Topic: "third"}, Err: sarama.ErrOutOfBrokers}
+	raw := &controlRecordingProducer{
+		blockedAsyncProducer: newBlockedAsyncProducer(),
+		onClose:              []*sarama.ProducerError{thirdErr},
+	}
 
 	mt := mocktracer.Start()
 	defer mt.Stop()
@@ -828,8 +844,9 @@ func TestWrapAsyncProducerCloseWithBackpressuredErrors(t *testing.T) {
 	producer.Input() <- second
 
 	closed := make(chan struct{})
+	var closeErr error
 	go func() {
-		_ = producer.Close()
+		closeErr = producer.Close()
 		close(closed)
 	}()
 	select {
@@ -851,13 +868,77 @@ func TestWrapAsyncProducerCloseWithBackpressuredErrors(t *testing.T) {
 	}
 	require.True(t, raw.controlled.Load())
 
-	close(raw.errors)
-	close(raw.successes)
-	var got []*sarama.ProducerError
+	// Like Sarama's Close, Close returns every error the caller has not read:
+	// the ones the wrapper took from Sarama while Close waited, then the one
+	// Sarama returned while it shut down, in order.
+	require.Equal(t, sarama.ProducerErrors{firstErr, secondErr, thirdErr}, closeErr)
 	for err := range producer.Errors() {
-		got = append(got, err)
+		t.Errorf("Close returned %v and Errors delivered it too", err)
 	}
-	require.Equal(t, []*sarama.ProducerError{firstErr, secondErr}, got)
+}
+
+// TestWrapAsyncProducerCloseWhileDrainingErrors checks that with a caller
+// reading Errors during Close, each error reaches it on Errors or in Close's
+// returned error, exactly once and in order, as with Sarama.
+func TestWrapAsyncProducerCloseWhileDrainingErrors(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	errs := make([]*sarama.ProducerError, 6)
+	for i := range errs {
+		errs[i] = &sarama.ProducerError{Msg: &sarama.ProducerMessage{Topic: "topic"}, Err: sarama.ErrMessageSizeTooLarge}
+	}
+	raw := &controlRecordingProducer{
+		blockedAsyncProducer: newBlockedAsyncProducer(),
+		onClose:              errs[3:],
+	}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	msg := &sarama.ProducerMessage{Topic: "topic"}
+	producer.Input() <- msg
+	go func() {
+		for _, err := range errs[:3] {
+			raw.errors <- err
+		}
+		<-raw.input
+	}()
+
+	drained := make(chan []*sarama.ProducerError)
+	go func() {
+		var got []*sarama.ProducerError
+		for err := range producer.Errors() {
+			got = append(got, err)
+		}
+		drained <- got
+	}()
+	closeErr := producer.Close()
+
+	var fromChannel []*sarama.ProducerError
+	select {
+	case fromChannel = <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("Errors was not closed after Close returned")
+	}
+	var returned sarama.ProducerErrors
+	if closeErr != nil {
+		require.IsType(t, sarama.ProducerErrors{}, closeErr)
+		returned = closeErr.(sarama.ProducerErrors)
+	}
+	require.Len(t, append(append([]*sarama.ProducerError{}, fromChannel...), returned...), len(errs))
+	// Each error appears once, and each list keeps Sarama's order.
+	for _, list := range [][]*sarama.ProducerError{fromChannel, returned} {
+		last := -1
+		for _, err := range list {
+			i := slices.Index(errs, err)
+			require.Greater(t, i, last)
+			last = i
+		}
+	}
+	for _, err := range errs {
+		require.True(t, slices.Contains(fromChannel, err) != slices.Contains(returned, err))
+	}
 }
 
 func TestSyncProducerBootstrapServers(t *testing.T) {
