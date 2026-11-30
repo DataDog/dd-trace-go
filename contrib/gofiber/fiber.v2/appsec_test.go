@@ -331,7 +331,11 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/item///", http.StatusOK, "/item", nil},
 		{"GET", "/api/v1/x", http.StatusOK, "/api/{param1}", nil},
 		{"GET", "/pre//x", http.StatusOK, "/pre/{param1}", nil},
+		{"GET", "/pre/", http.StatusOK, "/pre/", nil},
+		{"GET", "/pre/x", http.StatusOK, "/pre/{param1}", nil},
+		{"GET", "/PRE/", http.StatusOK, "/pre/", nil},
 		// Without StrictRouting, fiber matches Use("/pre/") as "/pre".
+		{"GET", "/pre", http.StatusOK, "/pre", nil},
 		{"GET", "/prefix", http.StatusOK, "/pre{param1}", nil},
 		{"GET", "/assets:v1/app.css", http.StatusOK, "/assets%3Av1/{param1}", nil},
 		{"GET", "/grp/missing", http.StatusNotFound, "", nil},
