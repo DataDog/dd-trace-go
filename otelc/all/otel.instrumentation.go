@@ -29,6 +29,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/elastic/go-elasticsearch.v6/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/otelc/v2"

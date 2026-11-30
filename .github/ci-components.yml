@@ -128,6 +128,7 @@ integration-suites:
     contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc: [ confluent-kafka-go.v2 ]
     contrib/confluentinc/confluent-kafka-go/kafka/otelc: [ confluent-kafka-go.v1 ]
     contrib/connectrpc.com/connect: [ connectrpc ]
+    contrib/connectrpc.com/connect/otelc: [ connectrpc ]
     contrib/database/sql: [ sql ]
     contrib/database/sql/otelc: [ sql ]
     contrib/dimfeld/httptreemux.v5: []
@@ -520,6 +521,7 @@ components:
       - contrib/cloud.google.com/go/pubsub.v2/**
       - contrib/confluentinc/confluent-kafka-go/kafka/**
       - contrib/confluentinc/confluent-kafka-go/kafka.v2/**
+      - contrib/connectrpc.com/connect/**
       - contrib/database/sql/**
       - contrib/elastic/go-elasticsearch.v6/**
       - contrib/gin-gonic/gin/**
