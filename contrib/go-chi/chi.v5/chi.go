@@ -59,7 +59,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		// chain is only meaningful relative to the router that recorded it.
 		var subrouterCache sync.Map
 		// The cache of method and pattern chain -> served by a mount handler (see
-		// servesMount), scoped to this handler for the same reason.
+		// servedMount), scoped to this handler for the same reason.
 		var mountCache sync.Map
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if cfg.ignoreRequest(r) {

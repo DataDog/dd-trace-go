@@ -130,8 +130,10 @@ func declaredRoute(rctx *chi.Context) string {
 // selectedParams returns the parameters of route, the route that chi selected,
 // when it ends with "*": the normalized route needs no other value. The last
 // value of a name that is used at several levels wins: the catch-all of a route
-// in a mounted router is the last "*". A "*" that chi cleared for a mounted
-// handler gets the rest of the path that chi gave that handler.
+// in a mounted router is the last "*". A route that ends with "*" keeps the value
+// that chi bound, also an empty one. When the route table shows that the mount
+// of the last pattern served the request, chi cleared its "*": it gets the rest
+// of the path that the mount matched.
 func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[string]string {
 	keys, values := rctx.URLParams.Keys, rctx.URLParams.Values
 	if !strings.HasSuffix(route, "*") || len(keys) == 0 || len(keys) != len(values) {
@@ -141,38 +143,37 @@ func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[strin
 	for i, key := range keys {
 		params[key] = values[i]
 	}
-	if params["*"] == "" && clearedWildcard(rctx, mounts) {
-		params["*"] = strings.TrimPrefix(rctx.RoutePath, "/")
+	if served := servedMount(rctx, mounts); served.mount {
+		params["*"] = mountRest(rctx, served.router)
 	}
 	return params
 }
 
-// clearedWildcard reports that chi cleared the "*" that ends the route that it
-// selected: the "*" of a mount whose handler is not a chi router. Mount gives that
-// handler the rest of the routed path, after a "/", in RoutePath. A route that
-// chi selected does not change RoutePath: it is empty at the root, or what the
-// route matched with an empty "*", as a middleware can rewrite it. When a mount
-// leaves the same text in RoutePath (/opaque/ for /opaque/opaque/), the route
-// table tells which handler chi ran.
-func clearedWildcard(rctx *chi.Context, mounts *sync.Map) bool {
-	last := strings.TrimSuffix(rctx.RoutePatterns[len(rctx.RoutePatterns)-1], "*")
-	params := 0
-	for i := 0; i < len(last); i++ {
-		if last[i] == '{' {
-			params++
-			i = closingBrace(last, i)
-		}
+// mountRest returns the rest of the path that the "*" of the mount that served
+// the request matched. Mount gives it to the mounted handler, after a "/", in
+// RoutePath, which a middleware or the handler can change after. chi keeps it in
+// the parameters of its last match, which it does not export: Mount computes
+// RoutePath from them, and nothing changes them after. A mounted chi router
+// replaces them when it routes the request: when it has no route for it, its
+// RoutePath is the one that Mount set. Without a known rest, the catch-all is
+// left out.
+func mountRest(rctx *chi.Context, router bool) string {
+	if router {
+		return strings.TrimPrefix(rctx.RoutePath, "/")
 	}
-	// The parameters of the last pattern are the last ones that chi bound.
-	values := rctx.URLParams.Values
-	start := len(values) - 1 - params
-	if start < 0 {
-		return false
+	params := reflect.ValueOf(rctx).Elem().FieldByName("routeParams")
+	if params.Kind() != reflect.Struct {
+		return ""
 	}
-	if expandPattern(last, values[start:len(values)-1]) != rctx.RoutePath {
-		return true
+	keys, values := params.FieldByName("Keys"), params.FieldByName("Values")
+	if keys.Kind() != reflect.Slice || values.Kind() != reflect.Slice || values.Type().Elem().Kind() != reflect.String {
+		return ""
 	}
-	return servedMount(rctx, mounts).mount
+	n := keys.Len() - 1
+	if n < 0 || values.Len() <= n || keys.Index(n).String() != "*" {
+		return ""
+	}
+	return values.Index(n).String()
 }
 
 // mountServed tells, for the last pattern that chi matched, whether chi served
@@ -279,37 +280,4 @@ func knownParams(rctx *chi.Context) map[string]string {
 		}
 	}
 	return params
-}
-
-// expandPattern returns the path that pattern matched with values, the values of
-// its parameters in order: each {name} or {name:regexp} is the next value.
-func expandPattern(pattern string, values []string) string {
-	var path strings.Builder
-	for i := 0; i < len(pattern); i++ {
-		if pattern[i] != '{' {
-			path.WriteByte(pattern[i])
-			continue
-		}
-		path.WriteString(values[0])
-		values = values[1:]
-		i = closingBrace(pattern, i)
-	}
-	return path.String()
-}
-
-// closingBrace returns the index of the "}" that closes the "{" at start in a chi
-// pattern. Braces nest in a regexp: {id:[0-9]{3}}.
-func closingBrace(pattern string, start int) int {
-	depth := 0
-	for i := start; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '{':
-			depth++
-		case '}':
-			if depth--; depth == 0 {
-				return i
-			}
-		}
-	}
-	return len(pattern)
 }

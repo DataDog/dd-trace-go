@@ -585,8 +585,54 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, tc.want, requestTags(t, rerouted, tc.from)["_dd.appsec.normalized_route"], tc.from+" -> "+tc.to)
 	}
 
-	// A mount in a group with middlewares: its handler is not the one that Mount
-	// registers, but RoutePath tells it from a route.
+	// A middleware that restores the routing path after the handler, and handlers
+	// that change it: the route table tells a mount from a route that ends with
+	// "*", and chi's match gives the rest of the path of the mount.
+	restore := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rctx := chi.RouteContext(r.Context())
+			defer func(path string) { rctx.RoutePath = path }(rctx.RoutePath)
+			rctx.RoutePath = r.URL.Path
+			next.ServeHTTP(w, r)
+		})
+	}
+	setRoutePath := func(path string) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			chi.RouteContext(r.Context()).RoutePath = path
+			okHandler(w, r)
+		}
+	}
+	restored := chi.NewRouter()
+	restored.Use(Middleware(), restore)
+	restored.Get("/files/*", okHandler)
+	restored.Mount("/opaque", http.HandlerFunc(okHandler))
+	restored.Mount("/omut", setRoutePath(""))
+	restored.Mount("/oroot", setRoutePath("/"))
+	for target, want := range map[string]string{
+		"/files/":   "/files/",
+		"/files/a":  "/files/{param1}",
+		"/opaque/x": "/opaque/{param1}",
+		"/opaque/":  "/opaque/",
+		"/omut/x":   "/omut/{param1}",
+		"/oroot/x":  "/oroot/{param1}",
+	} {
+		assert.Equal(t, want, requestTags(t, restored, target)["_dd.appsec.normalized_route"], target)
+	}
+	mutated := chi.NewRouter()
+	mutated.Use(Middleware())
+	mutated.Get("/mut/*", setRoutePath("/elsewhere"))
+	mutated.Mount("/omut", setRoutePath("/elsewhere"))
+	for target, want := range map[string]string{
+		"/mut/":   "/mut/",
+		"/mut/a":  "/mut/{param1}",
+		"/omut/":  "/omut/",
+		"/omut/x": "/omut/{param1}",
+	} {
+		assert.Equal(t, want, requestTags(t, mutated, target)["_dd.appsec.normalized_route"], target)
+	}
+
+	// A mount in a group with middlewares: the route table has its handler in a
+	// ChainHandler.
 	grouped := chi.NewRouter()
 	grouped.Use(Middleware())
 	grouped.Group(func(r chi.Router) {
