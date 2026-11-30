@@ -84,6 +84,9 @@ integration-suites:
     - gls-unfinished
     - otelc-autostart
     - dd-span
+    - otel_api
+    - otel_api_disabled
+    - otel_api_provider
   # Modules so cross-cutting that a change affects suites which never import
   # them: the weavers inject `net/http` spans into more than 20 suites, and
   # the `slog` aspect and otelc rules link `WrapHandler` into every

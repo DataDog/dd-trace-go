@@ -17,6 +17,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseStatusPrecedence checks that an Ok status stays in effect over a later Error status
@@ -24,8 +25,8 @@ import (
 type TestCaseStatusPrecedence struct{ bridgeEnabled }
 
 func (*TestCaseStatusPrecedence) Setup(_ context.Context, t *testing.T) {
-	if !built.WithOrchestrion {
-		t.Skip("orchestrion weaves the OpenTelemetry API bridge")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("orchestrion or otelc weaves the OpenTelemetry API bridge")
 	}
 }
 
