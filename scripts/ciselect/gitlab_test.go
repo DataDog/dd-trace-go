@@ -17,8 +17,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
-
 // knownMissingBenchmarks are names listed in a BENCHMARKS variable for which no
 // function exists, so the runner's `go test -bench ^Name$` matches nothing and
 // the benchmark silently does not run.
