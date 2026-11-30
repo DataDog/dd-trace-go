@@ -759,6 +759,9 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	e.GET("/jobs\\:queue/:id", ok)
 	e.GET("/sib/:id", ok)
 	e.GET("/sib/\\:id", ok)
+	e.GET("/actions/build\\:start", ok)
+	e.GET("/t/:a\\:b:c", ok)
+	e.PUT("/t/:x\\:y:z", ok)
 	for _, tc := range []struct {
 		method, target string
 		status         int
@@ -778,6 +781,8 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		{http.MethodPost, "/jobs:queue/7", http.StatusMethodNotAllowed, "/jobs%3Aqueue/{id}"},
 		{http.MethodOptions, "/jobs:queue/7", http.StatusNoContent, "/jobs%3Aqueue/{id}"},
 		{http.MethodPost, "/sib/7", http.StatusMethodNotAllowed, "/sib/{id}"},
+		{http.MethodPost, "/actions/build:start", http.StatusMethodNotAllowed, "/actions/build%3Astart"},
+		{http.MethodPost, "/t/value", http.StatusMethodNotAllowed, ""},
 	} {
 		mt := mocktracer.Start()
 		rec := httptest.NewRecorder()
