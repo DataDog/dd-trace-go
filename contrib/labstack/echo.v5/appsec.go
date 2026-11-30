@@ -8,6 +8,7 @@ package echo
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
@@ -90,9 +91,11 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 // routeInferred reports that c.Path() is not the route of the request. The router
 // answers 405, or OPTIONS, for a path whose routes have other methods (the
 // methods of Allow), with the path of one of these routes. It is the route of the
-// request only when the router finds that path for each of these methods: routes
-// that echo matches alike can name their parameters differently (/jobs/:id and
-// /jobs/:jobID).
+// request only when the router finds that same path for each of these methods:
+// routes that echo matches alike can name their parameters differently
+// (/jobs/:id and /jobs/:jobID). The router routes the path of the route, which
+// leads to the routes that matched the request, also when a middleware changed
+// the path of the request after routing.
 func routeInferred(c *echo.Context) bool {
 	if c.RouteInfo().Name != echo.MethodNotAllowedRouteName {
 		return false
@@ -102,6 +105,7 @@ func routeInferred(c *echo.Context) bool {
 	for method := range strings.SplitSeq(allow, ",") {
 		probeReq := req.WithContext(req.Context())
 		probeReq.Method = strings.TrimSpace(method)
+		probeReq.URL = &url.URL{Path: c.Path()}
 		probe := e.NewContext(probeReq, nil)
 		e.Router().Route(probe)
 		if probe.Path() != c.Path() {

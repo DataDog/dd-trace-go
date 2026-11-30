@@ -813,4 +813,27 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
 		}
 	}
+
+	// A middleware changes the path of the request after routing: the router
+	// checks the path of the route.
+	stripped := echo.New()
+	stripped.Use(echo.WrapMiddleware(func(next http.Handler) http.Handler { return http.StripPrefix("/api", next) }), Middleware())
+	stripped.GET("/api/jobs/:id", func(c *echo.Context) error { return c.String(http.StatusOK, "ok") })
+	for _, tc := range []struct {
+		method string
+		status int
+	}{
+		{http.MethodGet, http.StatusOK},
+		{http.MethodPost, http.StatusMethodNotAllowed},
+		{http.MethodOptions, http.StatusNoContent},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, "/api/jobs/7", nil))
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, tc.status, rec.Code, tc.method)
+		require.Len(t, spans, 1, tc.method)
+		assert.Equal(t, "/api/jobs/{id}", spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+	}
 }

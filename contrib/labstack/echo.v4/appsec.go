@@ -58,9 +58,11 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 // routeInferred reports that c.Path() is not the route of the request. The router
 // answers 405, or OPTIONS, for a path whose routes have other methods (the
 // methods of Allow), with the path of one of these routes. It is the route of the
-// request only when the router finds that path for each of these methods: routes
-// that echo matches alike can name their parameters differently (/jobs/:id and
-// /jobs/:jobID).
+// request only when the router finds that same path for each of these methods:
+// routes that echo matches alike can name their parameters differently
+// (/jobs/:id and /jobs/:jobID). The router routes the path of the route, which
+// leads to the routes that matched the request, also when a middleware changed
+// the path of the request after routing.
 func routeInferred(c echo.Context) bool {
 	allow, miss := c.Get(echo.ContextKeyHeaderAllow).(string)
 	if !miss {
@@ -71,10 +73,9 @@ func routeInferred(c echo.Context) bool {
 	if r, ok := e.Routers()[req.Host]; ok {
 		router = r
 	}
-	path := echo.GetPath(req)
 	for method := range strings.SplitSeq(allow, ",") {
 		probe := e.NewContext(req, nil)
-		router.Find(strings.TrimSpace(method), path, probe)
+		router.Find(strings.TrimSpace(method), c.Path(), probe)
 		if probe.Path() != c.Path() {
 			return true
 		}
