@@ -136,6 +136,19 @@
 // an error, and the tracer and profiler start at the Start call site instead
 // of in init.
 //
+// # otelc
+//
+// The otelc rules in otelc.yaml inject Start as the first statement of main,
+// before the injected tracer start. They are opt-in. The
+// github.com/DataDog/dd-trace-go/otelc/all package does not include them. To
+// enable them, import this package in otel.instrumentation.go:
+//
+//	import _ "github.com/DataDog/dd-trace-go/v2/crashtracker" // integration
+//
+// With otelc, the tracer starts in main after Start, so the supervisor does
+// not start it. A tracer or profiler that an init function of package main
+// starts still runs in both processes.
+//
 // # Goroutine stack completeness
 //
 // Go uses GOTRACEBACK=single by default. Set GOTRACEBACK=all in the process
