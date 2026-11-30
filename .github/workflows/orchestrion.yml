@@ -235,17 +235,12 @@ jobs:
           # Default-branch seed set, stable-alias DRIVER strata only:
           # the nightly schedule and a workflow_dispatch on the default
           # branch save these keys; every pull request and merge-queue
-          # run restores only. The oldstable strata and the two ubuntu
-          # alternate-mode strata stay unseeded — they cold-build exactly
-          # as they do today — because the shared pool measured at its
-          # 100 GiB eviction boundary (2026-11-17) cannot hold every
-          # stratum of three more families; widen the gate once citiming
-          # shows the stable strata pay for their size. Windows skips the
-          # isolated caches: a 1.4 GiB restore there costs 2.6-3.3m in
-          # tar.exe extraction and saves about 2m of build time, measured
-          # on multios's windows-latest runners (APMLP-2248); the 8-core
-          # shared runners this lane uses are unmeasured, so the skip is
-          # the conservative default.
+          # run restores only. The oldstable strata and the ubuntu
+          # alternate-mode strata stay unseeded and cold-build, because
+          # the bounded shared pool cannot hold every stratum of every
+          # family; widen the gate once citiming shows the stable strata
+          # pay for their size. Windows skips the isolated caches (see
+          # .github/actions/setup-go/action.yml).
           cache: ${{ matrix.runs-on != 'windows' }}
           seed: ${{ matrix.runs-on != 'windows' && matrix.go-version == 'stable' && matrix.mode == 'DRIVER' }}
           variant: |-
@@ -352,6 +347,8 @@ jobs:
             bash "${{ github.workspace }}/dd-trace-go/.github/workflows/apps/select-orchestrion-suites.sh")"
           PACKAGE_NAMES="$(sed -n '1p' <<< "${selection}")"
           CIVISIBILITY="$(sed -n '2p' <<< "${selection}")"
+          # The race test step below runs on the same selection.
+          echo "ORCHESTRION_PACKAGE_NAMES=${PACKAGE_NAMES}" >> "${GITHUB_ENV}"
 
           case "${MODE}" in
           "DRIVER")
@@ -406,6 +403,29 @@ jobs:
           TESTCONTAINERS_RYUK_DISABLED: true
           # To enable sharing the reported JUnit XML, we need to save it into the temporary, shared directory by GHA.
           XML_PATH: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}${{ env.REPORT }}
+
+      # The suites above run without -race. The confluent-kafka-go aspects set
+      # up each client once, behind a sync.Once, and the first-use tests only
+      # notice a missing Once under the race detector, so they also run with
+      # -race here, in a single matrix cell.
+      - name: Run Race Tests (confluent-kafka-go first use)
+        if: matrix.runs-on == 'ubuntu' && matrix.mode == 'DRIVER' && matrix.go-version == 'stable'
+        shell: bash
+        run: |-
+          export PATH="${{ github.workspace }}/dd-trace-go/bin:${PATH}"
+          # ORCHESTRION_PACKAGE_NAMES is the selection of the Run Tests step.
+          PACKAGE_NAMES="$(tr ' ' '\n' <<< "${ORCHESTRION_PACKAGE_NAMES}" | grep -E '/confluent-kafka-go\.v[12]$' || true)"
+          if [[ -z "${PACKAGE_NAMES}" ]]; then
+            echo "No confluent-kafka-go suite selected, skipping"
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          orchestrion go test -race -count=1 -run '^(TestConcurrentFirstUse|TestCloseUnused)$' $PACKAGE_NAMES
+        working-directory: ${{ github.workspace }}/dd-trace-go/internal/orchestrion/_integration
+        env:
+          GOFLAGS: -timeout=10m -tags=githubci
+          # Prevent auto-respawn, which is problematic with installs from commit SHA
+          DD_ORCHESTRION_IS_GOMOD_VERSION: true
 
         # Check for changes in the supported_configurations.json file
       - name: Run Config Inverter Check

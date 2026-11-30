@@ -37,10 +37,11 @@ func TestEndpointHookPendingAction(t *testing.T) {
 			mt := mocktracer.Start()
 			t.Cleanup(mt.Stop)
 			r := chi.NewRouter()
+			var bodyErr error
 			r.Use(Middleware())
 			r.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-					require.Error(t, httpsec.MonitorParsedBody(req.Context(), map[string]string{"key": "attack"}))
+					bodyErr = httpsec.MonitorParsedBody(req.Context(), map[string]string{"key": "attack"})
 					next.ServeHTTP(w, req)
 				})
 			})
@@ -51,6 +52,7 @@ func TestEndpointHookPendingAction(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+			require.Error(t, bodyErr)
 			require.Equal(t, http.StatusSeeOther, w.Code)
 		})
 	}

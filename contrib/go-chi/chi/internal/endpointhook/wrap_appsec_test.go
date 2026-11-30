@@ -36,6 +36,8 @@ func TestWrapGateAndParams(t *testing.T) {
 		{name: "disabled", marker: true, disabled: true, keys: []string{"id"}, values: []string{"42"}},
 		{name: "equal depth", marker: true, depth: 1, keys: []string{"id"}, values: []string{"42"}},
 		{name: "empty", marker: true},
+		{name: "missing value", marker: true, keys: []string{"id"}},
+		{name: "extra value", marker: true, keys: []string{"id"}, values: []string{"42", "extra"}},
 		{name: "last wins", marker: true, keys: []string{"id", "*", "id"}, values: []string{"1", "tail", "2"}, want: map[string]string{"id": "2"}},
 		{name: "wildcard", marker: true, wildcard: true, keys: []string{"*", "*"}, values: []string{"a", "b"}, want: map[string]string{"*": "b"}},
 	} {

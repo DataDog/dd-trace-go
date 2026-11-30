@@ -68,7 +68,7 @@ func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rctx := chi.RouteContext(r.Context())
-	if rctx == nil || len(rctx.RoutePatterns) <= marker.Depth {
+	if rctx == nil || len(rctx.RoutePatterns) <= marker.Depth || len(rctx.URLParams.Keys) != len(rctx.URLParams.Values) {
 		e.handler.ServeHTTP(w, r)
 		return
 	}
