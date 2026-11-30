@@ -37,6 +37,10 @@ func TestEvaluation(t *testing.T) {
 	harness.Run(t, new(TestCaseEvaluation))
 }
 
+func TestFuncLiteral(t *testing.T) {
+	harness.Run(t, new(TestCaseFuncLiteral))
+}
+
 func TestGlobalLogger(t *testing.T) {
 	harness.Run(t, new(TestCaseGlobalLogger))
 }

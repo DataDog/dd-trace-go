@@ -9,13 +9,6 @@
 # goroutine's span, not the caller's context. The receiver and the arguments
 # stay outside any closure, so a deferred call still evaluates them at the
 # defer statement.
-#
-# FIXME: the enclosing function is always the top-level declaration, so a call
-# in a function literal uses the outer function's context and ignores the
-# literal's own parameters. A call in a function literal assigned to a
-# package-level variable fails the build, since there is no enclosing
-# declaration.
-# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1895
 zap_logger_debug:
   target:
     - "**"
