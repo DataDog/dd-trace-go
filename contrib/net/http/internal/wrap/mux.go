@@ -25,9 +25,6 @@ import (
 type ServeMux struct {
 	*http.ServeMux
 	cfg *internal.Config
-	// handlers holds the handler that Handle registered for each pattern:
-	// pattern string -> http.Handler.
-	handlers *sync.Map
 }
 
 // NewServeMux allocates and returns an http.ServeMux augmented with the
@@ -57,7 +54,6 @@ func NewServeMux(opts ...internal.Option) *ServeMux {
 	return &ServeMux{
 		ServeMux: mux,
 		cfg:      cfg,
-		handlers: new(sync.Map),
 	}
 }
 
@@ -79,7 +75,6 @@ func (mux *ServeMux) Handle(pttrn string, inner http.Handler) {
 	}
 
 	mux.ServeMux.Handle(pttrn, handlerFunc)
-	mux.handlers.Store(pttrn, handlerFunc)
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -98,8 +93,8 @@ func (mux *ServeMux) HandleFunc(pttrn string, handlerFunc func(http.ResponseWrit
 // path, which is request data, and gets no route. A request that ServeMux answers
 // without a pattern ("*") gets no route, as all requests with
 // GODEBUG=httpmuxgo121=1, whose patterns are literal paths.
-func (mux *ServeMux) matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
-	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !mux.registered(h, pttrn) {
+func matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
+	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !isPattern(r, h, pttrn) {
 		return httpsec.MatchedRoute{}
 	}
 	path := r.URL.EscapedPath()
@@ -109,21 +104,32 @@ func (mux *ServeMux) matchedRoute(r *http.Request, h http.Handler, pttrn string)
 	return httpsec.MatchedRoute{Route: pattern.Route(pttrn), Path: path}
 }
 
-// registered reports that h is the handler of the registered pattern pttrn, as
-// ServeMux.Handler returns them for a CONNECT request. ServeMux generates a
-// redirect handler for the trailing-slash redirect of a CONNECT request, with the
-// redirect path as its pattern. Only a redirect handler can be that redirect: it
-// is the handler of its pattern only when Handle registered that same handler for
-// it. A redirect handler registered on the *http.ServeMux of WithServeMux, which
-// Handle does not see, cannot be told from it.
-func (mux *ServeMux) registered(h http.Handler, pttrn string) bool {
+// isPattern reports that pttrn, which ServeMux.Handler returns with h for the
+// CONNECT request r, is a registered pattern. ServeMux generates a redirect
+// handler for the trailing-slash redirect of a CONNECT request, with the redirect
+// path as its pattern, which is request data. A registered pattern matches r: a
+// ServeMux with only that pattern serves r with its handler. The redirect path
+// is r's path with a "/" added, so it never matches r: that ServeMux redirects r
+// again, or rejects the path as a pattern.
+func isPattern(r *http.Request, h http.Handler, pttrn string) (registered bool) {
 	if reflect.TypeOf(h) != redirectHandlerType {
 		return true
 	}
-	// Both are *http.redirectHandler pointers, or of different types.
-	registered, ok := mux.handlers.Load(pttrn)
-	return ok && registered == any(h)
+	defer func() {
+		if recover() != nil {
+			registered = false
+		}
+	}()
+	probe := http.NewServeMux()
+	probe.Handle(pttrn, patternProbe{})
+	served, _ := probe.Handler(r)
+	return served == http.Handler(patternProbe{})
 }
+
+// patternProbe is the handler of the probe ServeMux of isPattern.
+type patternProbe struct{}
+
+func (patternProbe) ServeHTTP(http.ResponseWriter, *http.Request) {}
 
 // redirectHandlerType is the type of the handler of a redirect that ServeMux
 // generates.
@@ -179,7 +185,7 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	so := make([]tracer.StartSpanOption, len(mux.cfg.SpanOpts), len(mux.cfg.SpanOpts)+1)
 	copy(so, mux.cfg.SpanOpts)
 	so = append(so, httptrace.HeaderTagsFromRequest(r, mux.cfg.HeaderTags))
-	matched := mux.matchedRoute(r, h, pttrn)
+	matched := matchedRoute(r, h, pttrn)
 	traceAndServe(mux.ServeMux, w, r, &httptrace.ServeConfig{
 		Service:              mux.cfg.ServiceName,
 		ServiceSource:        mux.cfg.ServiceSource,

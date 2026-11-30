@@ -410,9 +410,9 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	// The handler changes the path values after ServeMux matched the route.
 	clearPath := func(_ http.ResponseWriter, r *http.Request) { r.SetPathValue("path", "") }
 	underlying.HandleFunc("/uset/{path...}", clearPath)
-	// A redirect handler registered on the caller-provided *http.ServeMux, which
-	// Handle does not see, cannot be told from a CONNECT redirect of ServeMux.
+	// A redirect handler registered on the caller-provided *http.ServeMux.
 	underlying.Handle("CONNECT /redir/{path...}", http.RedirectHandler("/next", http.StatusFound))
+	underlying.Handle("/usub/", http.RedirectHandler("/usub/", http.StatusTemporaryRedirect))
 	mux := NewServeMux(WithServeMux(underlying))
 	// A redirect handler registered for a pattern is not a redirect of ServeMux,
 	// wherever it redirects to.
@@ -474,7 +474,9 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 		{http.MethodConnect, "/pair/%2e%2e/s3cr3t", "", true},
 		{http.MethodConnect, "/sub/x/..", "/sub/{param1}", false},
 		{http.MethodConnect, "/sub", "", true},
-		{http.MethodConnect, "/redir/a", "", true},
+		{http.MethodConnect, "/redir/a", "/redir/{path}", true},
+		{http.MethodConnect, "/usub/x/..", "/usub/{param1}", true},
+		{http.MethodConnect, "/usub", "", true},
 		{http.MethodConnect, "/credir/a", "/credir/{path}", true},
 		{http.MethodConnect, "/rsub", "", true},
 		{http.MethodConnect, "/rsub/", "/rsub/", true},
