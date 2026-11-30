@@ -118,7 +118,11 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	// Wrap's route guards already report parameters before user code. Keep
 	// this fallback for global Middleware users and routes without parameters.
 	if route := c.Route(); !request.blocked.Load() && route != nil && route.Path != "" && route != request.route {
-		if blockErr := httpsec.RouteMatched(ctx, route.Path, c.AllParams()); blockErr != nil {
+		params := c.AllParams()
+		for key, value := range params {
+			params[key] = strings.Clone(value)
+		}
+		if blockErr := httpsec.RouteMatched(ctx, route.Path, params); blockErr != nil {
 			instr.Logger().Debug("gofiber/fiber.v2: request blocked on route parameters: %s", blockErr.Error())
 		}
 	}
