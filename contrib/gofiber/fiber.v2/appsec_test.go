@@ -280,6 +280,8 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		})
 		app.Get("/color::color", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Get("/files/*.txt", func(c *fiber.Ctx) error { return c.SendString("ok") })
+		app.Get("/stars/*/b/*", func(c *fiber.Ctx) error { return c.SendString("ok") })
+		app.Get("/d/:id/:id", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Get("/a%2Fb", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/p%25", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/w/*/fixed", func(c *fiber.Ctx) error { return c.SendString("ok") })
@@ -327,6 +329,9 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/refused", http.StatusMethodNotAllowed, "/refused", nil},
 		{"GET", "/color:blue", http.StatusOK, "/color%3A{color}", nil},
 		{"GET", "/files/report.txt", http.StatusOK, "/files/{param1}.txt", nil},
+		// An absent wildcard takes no number, and a repeated name keeps its name.
+		{"GET", "/stars//b/x", http.StatusOK, "/stars/b/{param1}", nil},
+		{"GET", "/d/1/2", http.StatusOK, "/d/{id}/{id}", nil},
 		// Without StrictRouting, fiber matches "/item" with "/item///".
 		{"GET", "/item///", http.StatusOK, "/item", nil},
 		{"GET", "/api/v1/x", http.StatusOK, "/api/{param1}", nil},
