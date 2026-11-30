@@ -7,6 +7,8 @@ package mongo
 
 import (
 	"context"
+	"runtime"
+	"strings"
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -62,4 +64,43 @@ func BenchmarkMonitorStarted(b *testing.B) {
 			cm.Started(ctx, evt)
 		}
 	})
+
+	// A 256 KiB command captured with WithMaxQuerySize(1024). B/op includes
+	// MarshalExtJSON's own full-size buffer, which is freed right away.
+	// retained-B/span is what each open span keeps alive, and it should stay near
+	// the 1 KiB cap plus the span itself rather than grow with the command.
+	b.Run("capped_large_query", func(b *testing.B) {
+		large, err := bson.Marshal(bson.D{{Key: "insert", Value: strings.Repeat("a", 256<<10)}})
+		if err != nil {
+			b.Fatal(err)
+		}
+		largeEvt := *evt
+		largeEvt.Command = large
+		cm := NewMonitor(WithMaxQuerySize(1024))
+		ctx := context.Background()
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			cm.Started(ctx, &largeEvt)
+		}
+		b.StopTimer()
+		b.ReportMetric(retainedPerSpan(cm, largeEvt, 256), "retained-B/span")
+	})
+}
+
+// retainedPerSpan starts n spans that stay open in cm, and returns the average
+// heap each one keeps alive.
+func retainedPerSpan(cm *event.CommandMonitor, evt event.CommandStartedEvent, n int) float64 {
+	ctx := context.Background()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range n {
+		// Distinct request IDs keep every span in the monitor's map of open spans.
+		evt.RequestID = int64(1_000_000 + i)
+		cm.Started(ctx, &evt)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(cm)
+	return float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)) / float64(n)
 }

@@ -60,6 +60,11 @@ func (m *monitor) Started(ctx context.Context, evt *event.CommandStartedEvent) {
 	}
 	if m.cfg.maxQuerySize != 0 {
 		b, _ := bson.MarshalExtJSON(evt.Command, false, false)
+		if m.cfg.maxQuerySize > 0 {
+			// Cap b before converting it: the tag would otherwise be a substring that
+			// keeps the whole serialized command alive for the lifetime of the span.
+			b = b[:min(len(b), m.cfg.maxQuerySize)]
+		}
 		query := string(b)
 		if m.cfg.maxQuerySize > 0 {
 			query = instrumentation.TruncateUTF8(query, m.cfg.maxQuerySize)
