@@ -11,10 +11,6 @@
 #
 # method_call also matches a Client method promoted through an embedded field,
 # where the receiver is the outer value, so WrapReceiver takes any receiver.
-#
-# FIXME: a call outside any function, such as in a package-level var
-# initializer, fails the build, because .FuncArgumentOfType returns an error
-# there instead of "". https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1895
 aerospike_v7_client_put:
   target:
     - "**"

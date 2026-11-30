@@ -35,6 +35,10 @@ func TestEmbedded(t *testing.T) {
 	harness.Run(t, new(TestCaseEmbedded))
 }
 
+func TestFuncLiteral(t *testing.T) {
+	harness.Run(t, new(TestCaseFuncLiteral))
+}
+
 func TestGoDefer(t *testing.T) {
 	harness.Run(t, new(TestCaseGoDefer))
 }
