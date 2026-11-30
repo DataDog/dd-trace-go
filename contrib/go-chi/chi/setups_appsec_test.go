@@ -623,6 +623,20 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	} {
 		assert.Equal(t, want, requestTags(t, restored, target)["_dd.appsec.normalized_route"], target)
 	}
+	// A middleware that sends 103 Early Hints before routing: the routing path is
+	// recorded when the final response starts.
+	earlyHints := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			next.ServeHTTP(w, r)
+		})
+	}
+	hinted := chi.NewRouter()
+	hinted.Use(Middleware(), earlyHints, restore)
+	hintedSub := chi.NewRouter()
+	hintedSub.Get("/known", okHandler)
+	hinted.Mount("/sub", hintedSub)
+	assert.Equal(t, "/sub/{param1}", requestTags(t, hinted, "/sub/missing")["_dd.appsec.normalized_route"])
 	mutated := chi.NewRouter()
 	mutated.Use(Middleware())
 	mutated.Get("/mut/*", setRoutePath("/elsewhere"))

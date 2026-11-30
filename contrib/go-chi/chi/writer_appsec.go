@@ -78,9 +78,13 @@ type trackerCarrier interface {
 
 func (t *commitTracker) tracker() *commitTracker { return t }
 
-// WriteHeader records the routing path, then sends the status of the response.
+// WriteHeader records the routing path when the final response starts, then
+// sends the status: as for net/http, a status 1xx other than 101 is
+// informational (103 Early Hints), and a router routes the request after it.
 func (t *commitTracker) WriteHeader(code int) {
-	t.recordRoutePath()
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
+		t.recordRoutePath()
+	}
 	t.WrapResponseWriter.WriteHeader(code)
 }
 
