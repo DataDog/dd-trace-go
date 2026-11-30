@@ -56,27 +56,28 @@ func (c *Config) bases(component instrumentation.Component) *spanBases {
 // appendSpanOptions appends span start options in a load-bearing order. The dynamic tags must
 // precede the cached base, which would otherwise alias and later mutate the base's tag map.
 // Extracted parents precede the user's span options so a user parent wins, and custom tags go
-// last.
+// last. A nil service is skipped. The tracer prefers a user's ext.ServiceName over the service
+// option, whatever their order.
 func (c *Config) appendSpanOptions(opts []tracer.StartSpanOption, dynamic tracer.StartSpanOption, parentOpts []tracer.StartSpanOption, base, service tracer.StartSpanOption) []tracer.StartSpanOption {
 	opts = append(opts, dynamic)
 	opts = append(opts, parentOpts...)
-	opts = append(opts, base, service)
-	if len(c.spanOpts) == 0 && c.customTags == nil {
-		return opts
+	opts = append(opts, base)
+	if service != nil {
+		opts = append(opts, service)
 	}
 	opts = append(opts, c.spanOpts...)
 	if c.customTags != nil {
 		opts = append(opts, c.customTags)
 	}
-	return append(opts, preferUserService)
+	return opts
 }
 
-// preferUserService drops the interceptor's service when a user option sets ext.ServiceName: both
-// set the span's service, and the tracer applies start tags in random map order.
-func preferUserService(cfg *tracer.StartSpanConfig) {
-	if _, ok := cfg.Tags[ext.ServiceName]; ok {
-		delete(cfg.Tags, ext.KeyServiceSource)
-	}
+// keepsParentService reports whether the spans of base keep the service of their parent rather
+// than get svc: a client's message spans without a call span do when svc is empty, so that they
+// stay spans of the caller's operation instead of becoming entry points of the tracer's default
+// service.
+func (c *Config) keepsParentService(base *tracer.StartSpanConfig, svc *resolvedService) bool {
+	return svc.name == "" && base == c.client.message && !c.traceStreamCalls
 }
 
 // startTagsHint sizes a span's tag map for its dynamic, base and service tags.
@@ -119,12 +120,13 @@ func (c *Config) sharesStartTags(spec Spec) bool {
 }
 
 // startTags returns an option that sets every start tag of a span whose base is base: the tags of
-// spec and of protocol unless it is nil, the base's and the service. The spans of a base, spec and
-// protocol share the option and its tag map while the service is unchanged: when no earlier option
-// has set tags, the option hands that map to the span's config, which the tracer only reads. The
-// caller passes no later option that sets tags. ok is false if the spans of spec don't share start
-// tags (see sharesStartTags), or if the cache is full and holds no option for them: they then
-// build their own, which costs less than an option that is not cached.
+// spec and of protocol unless it is nil, the base's and the service, unless the span keeps its
+// parent's (see keepsParentService). The spans of a base, spec and protocol share the option and
+// its tag map while the service is unchanged: when no earlier option has set tags, the option
+// hands that map to the span's config, which the tracer only reads. The caller passes no later
+// option that sets tags. ok is false if the spans of spec don't share start tags (see
+// sharesStartTags), or if the cache is full and holds no option for them: they then build their
+// own, which costs less than an option that is not cached.
 func (c *Config) startTags(base *tracer.StartSpanConfig, spec Spec, protocol *Protocol) (opt tracer.StartSpanOption, ok bool) {
 	if !c.sharesStartTags(spec) {
 		return nil, false
@@ -140,7 +142,9 @@ func (c *Config) startTags(base *tracer.StartSpanConfig, spec Spec, protocol *Pr
 	}
 	tags := dynamicTags(spec, protocol)
 	maps.Copy(tags, base.Tags)
-	tags[ext.KeyServiceSource] = svc.override
+	if !c.keepsParentService(base, svc) {
+		tags[ext.KeyServiceSource] = svc.override
+	}
 	start := &cachedStart{svc: svc, opt: tracer.WithStartSpanConfig(&tracer.StartSpanConfig{Tags: tags})}
 	// A cached option is replaced when the default service changes before the tracer is
 	// initialized.
@@ -232,12 +236,18 @@ func (c *Config) messageTags(spec Spec, protocol *Protocol) tracer.StartSpanOpti
 // and sets peer's tags on it. Root-ness is checked on the started span because the user's span
 // options may set a parent; callers must not share an extracted parent between message spans,
 // since the tracer backfills it the first time it parents a span. Like call spans, message spans
-// always get the service option, even an empty one: without a call span, they then don't inherit
-// the service of a local parent such as an HTTP server span, and under one, the tracer maps their
-// service once instead of mapping the call span's mapped service again.
+// get the service option, even an empty one, unless they keep their parent's service (see
+// keepsParentService): a server's without a call span then don't inherit the service of a local
+// parent such as an HTTP server span, and under a call span, the tracer maps their service once
+// instead of mapping the call span's mapped service again.
 func (c *Config) startTaggedMessageSpan(ctx context.Context, tags tracer.StartSpanOption, side instrumentation.Component, peer PeerTags, parentOpts ...tracer.StartSpanOption) *tracer.Span {
+	bases := c.bases(side)
+	var service tracer.StartSpanOption
+	if svc := c.resolveService(); !c.keepsParentService(bases.message, svc) {
+		service = svc.opt
+	}
 	var buf [8]tracer.StartSpanOption
-	return c.startMessageSpan(ctx, side, peer, c.appendSpanOptions(buf[:0], tags, parentOpts, c.bases(side).messageOpt, c.resolveService().opt))
+	return c.startMessageSpan(ctx, side, peer, c.appendSpanOptions(buf[:0], tags, parentOpts, bases.messageOpt, service))
 }
 
 // startMessageSpan starts a message span on side with opts, and sets peer's tags on it.

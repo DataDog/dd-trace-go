@@ -207,8 +207,8 @@ type resolvedService struct {
 	opt      tracer.StartSpanOption
 }
 
-// newResolvedService builds the same option as instrumentation.ServiceNameWithSource, without
-// allocating on every span.
+// newResolvedService builds the same option as instrumentation.ServiceNameWithSource, and keeps
+// its boxed override for the start tags that startTags caches.
 func newResolvedService(name, source string) *resolvedService {
 	var override any = instrumentation.ServiceOverride{Name: name, Source: source}
 	return &resolvedService{name: name, override: override, opt: tracer.Tag(ext.KeyServiceSource, override)}

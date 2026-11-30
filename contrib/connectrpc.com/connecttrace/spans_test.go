@@ -651,31 +651,6 @@ func TestSpanOptions(t *testing.T) {
 		}
 	})
 
-	t.Run("preferUserService", func(t *testing.T) {
-		override := instrumentation.ServiceOverride{Name: "opt-svc", Source: instrumentation.ServiceSourceWithServiceOption}
-		for _, test := range []struct {
-			name       string
-			tags, want map[string]any
-		}{
-			{
-				name: "a user service drops the interceptor's",
-				tags: map[string]any{ext.ServiceName: "user-svc", ext.KeyServiceSource: override},
-				want: map[string]any{ext.ServiceName: "user-svc"},
-			},
-			{
-				name: "the interceptor's service is kept otherwise",
-				tags: map[string]any{ext.KeyServiceSource: override, "other": "tag"},
-				want: map[string]any{ext.KeyServiceSource: override, "other": "tag"},
-			},
-		} {
-			t.Run(test.name, func(t *testing.T) {
-				cfg := &tracer.StartSpanConfig{Tags: test.tags}
-				preferUserService(cfg)
-				assert.Equal(t, test.want, cfg.Tags)
-			})
-		}
-	})
-
 	// The tracer applies start tags in random map order, so a lost race shows over many spans.
 	for _, test := range []struct {
 		name    string

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -276,28 +277,34 @@ func TestService(t *testing.T) {
 	})
 
 	// Every span gets the interceptor's service, so that none inherits the service of a local
-	// parent such as an HTTP server span. A span is top-level, the entry point of its service, if it
-	// has no local parent or its final service differs from its parent's; the tracer then drops its
-	// _dd.measured. This needs the real tracer: the mock tracer neither defaults nor maps services.
+	// parent such as an HTTP server span, except a client's message spans without a call span while
+	// no service is set: they keep their parent's. A span is top-level, the entry point of its
+	// service, if it has no local parent or its final service differs from its parent's; the tracer
+	// then drops its _dd.measured. This needs the real tracer: the mock tracer neither defaults nor
+	// maps services.
 	binaryService := filepath.Base(os.Args[0])
 	for _, test := range []struct {
 		name    string
 		env     map[string]string
 		setters []func(*Config)
-		// service and source are those of every connect span; an empty source means none.
+		// service and source are those of every connect span that doesn't keep its parent's
+		// service; an empty source means none.
 		service, source string
 		// tracerService is the service of a span started without one.
 		tracerService string
+		// keepsParent is set if a client's message spans without a call span keep the service of
+		// their parent.
+		keepsParent bool
 	}{
-		{name: "no DD_SERVICE", service: binaryService, tracerService: binaryService},
+		{name: "no DD_SERVICE", service: binaryService, tracerService: binaryService, keepsParent: true},
 		// User span options and custom tags make the spans build their own start options.
 		{
 			name: "no DD_SERVICE with a span option", setters: []func(*Config){func(c *Config) { c.AddSpanOptions(tracer.Tag("user.tag", "1")) }},
-			service: binaryService, tracerService: binaryService,
+			service: binaryService, tracerService: binaryService, keepsParent: true,
 		},
 		{
 			name: "no DD_SERVICE with a custom tag", setters: []func(*Config){func(c *Config) { c.AddCustomTag("user.tag", "1") }},
-			service: binaryService, tracerService: binaryService,
+			service: binaryService, tracerService: binaryService, keepsParent: true,
 		},
 		{name: "DD_SERVICE", env: map[string]string{"DD_SERVICE": "dd-svc"}, service: "dd-svc", tracerService: "dd-svc"},
 		{
@@ -310,7 +317,7 @@ func TestService(t *testing.T) {
 		},
 		{
 			name: "DD_SERVICE_MAPPING of the default service", env: map[string]string{"DD_SERVICE_MAPPING": binaryService + ":mapped"},
-			service: "mapped", source: ext.ServiceSourceMapping, tracerService: "mapped",
+			service: "mapped", source: ext.ServiceSourceMapping, tracerService: "mapped", keepsParent: true,
 		},
 		{
 			name: "DD_SERVICE_MAPPING of DD_SERVICE", env: map[string]string{"DD_SERVICE": "dd-svc", "DD_SERVICE_MAPPING": "dd-svc:mapped"},
@@ -319,7 +326,7 @@ func TestService(t *testing.T) {
 		// The tracer maps every span's service, an inherited one too: inheriting "mid" gives "end".
 		{
 			name: "chained DD_SERVICE_MAPPING", env: map[string]string{"DD_SERVICE_MAPPING": binaryService + ":mid,mid:end"},
-			service: "mid", source: ext.ServiceSourceMapping, tracerService: "mid",
+			service: "mid", source: ext.ServiceSourceMapping, tracerService: "mid", keepsParent: true,
 		},
 	} {
 		for _, parent := range []struct {
@@ -373,21 +380,27 @@ func TestService(t *testing.T) {
 					tr.Flush()
 					require.Equal(t, len(started), agent.CountSpans())
 
-					sameService := false
+					var parentSpan *agenttest.Span
 					if !parent.none {
-						wantParent := cmp.Or(parent.service, test.tracerService)
-						assert.Equal(t, wantParent, agent.RequireSpan(t, agenttest.With().Operation("parent")).Service, "parent")
-						sameService = wantParent == test.service
+						parentSpan = agent.RequireSpan(t, agenttest.With().Operation("parent"))
+						assert.Equal(t, cmp.Or(parent.service, test.tracerService), parentSpan.Service, "parent")
 					}
 					for _, span := range agent.(agenttest.SpanLister).Spans() {
 						role, ok := roles[span.SpanID]
 						if !ok {
 							continue
 						}
-						assert.Equal(t, test.service, span.Service, role)
-						assert.Equal(t, test.source, span.Meta[ext.KeyServiceSource], role)
+						wantService, wantSource := test.service, test.source
+						if role == "client message" && !calls.enabled && test.keepsParent && parentSpan != nil {
+							wantService, wantSource = parentSpan.Service, parentSpan.Meta[ext.KeyServiceSource]
+							if mapped, ok := serviceMappings(test.env)[wantService]; ok {
+								wantService, wantSource = mapped, ext.ServiceSourceMapping
+							}
+						}
+						assert.Equal(t, wantService, span.Service, role)
+						assert.Equal(t, wantSource, span.Meta[ext.KeyServiceSource], role)
 						// A message span under a call span has the call span's service.
-						wantTopLevel := span.ParentID == parentID && !sameService
+						wantTopLevel := span.ParentID == parentID && (parentSpan == nil || wantService != parentSpan.Service)
 						_, topLevel := span.Metrics["_dd.top_level"]
 						assert.Equal(t, wantTopLevel, topLevel, "%s: _dd.top_level", role)
 						wantMeasured := role != "client message" && !wantTopLevel
@@ -452,4 +465,16 @@ func TestService(t *testing.T) {
 			})))
 		})
 	}
+}
+
+// serviceMappings returns the services that the DD_SERVICE_MAPPING of env maps, to their
+// mappings: the tracer maps every span's service once, an inherited one too.
+func serviceMappings(env map[string]string) map[string]string {
+	mappings := map[string]string{}
+	for mapping := range strings.SplitSeq(env["DD_SERVICE_MAPPING"], ",") {
+		if from, to, ok := strings.Cut(mapping, ":"); ok {
+			mappings[from] = to
+		}
+	}
+	return mappings
 }

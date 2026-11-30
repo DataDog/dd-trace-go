@@ -266,15 +266,17 @@ func TestService(t *testing.T) {
 		}
 	})
 
-	// With the real tracer and no DD_SERVICE, message spans have the tracer's default service, not
-	// that of a local parent such as an HTTP server span. Under a call span they are not top-level,
-	// and the server's are measured; without one, they are the entry points of their service.
+	// With the real tracer and no DD_SERVICE, server message spans, and client message spans under
+	// a call span, have the tracer's default service, not that of a local parent such as an HTTP
+	// server span; without a call span, client message spans keep their parent's service. Under a
+	// call span message spans are not top-level, and the server's are measured; without one, the
+	// server's are the entry points of their service.
 	for _, test := range []struct {
 		name  string
 		calls bool
 		spans int
 	}{{name: "with stream calls", calls: true, spans: 9}, {name: "without stream calls", spans: 7}} {
-		t.Run("message spans of the default service/"+test.name, func(t *testing.T) {
+		t.Run("message span services/"+test.name, func(t *testing.T) {
 			for _, tt := range testTransports {
 				t.Run(tt.name, func(t *testing.T) {
 					testutils.SetGlobalServiceName(t, "") // restored after the tracer, which sets it, stops
@@ -294,9 +296,14 @@ func TestService(t *testing.T) {
 						}
 						messages++
 						side := cmp.Or(span.Meta["side"], "client")
-						assert.Equal(t, filepath.Base(os.Args[0]), span.Service, side)
+						keepsParent := side == "client" && !test.calls
+						wantService := filepath.Base(os.Args[0])
+						if keepsParent {
+							wantService = "http.router"
+						}
+						assert.Equal(t, wantService, span.Service, side)
 						_, topLevel := span.Metrics["_dd.top_level"]
-						assert.Equal(t, !test.calls, topLevel, "%s: _dd.top_level", side)
+						assert.Equal(t, !test.calls && !keepsParent, topLevel, "%s: _dd.top_level", side)
 						assert.Equal(t, test.calls && side == "server", span.Metrics["_dd.measured"] == 1, "%s: _dd.measured", side)
 					}
 					assert.Equal(t, 6, messages)

@@ -19,6 +19,10 @@
 // function returns, the span reports CodeInternal; one listed after the interceptor turns the
 // panic into that error, which the span records instead. Orchestrion lists the interceptor last.
 //
+// A handler's error that has no connect code but wraps os.ErrDeadlineExceeded, such as a network
+// timeout, is recorded on its call span with CodeDeadlineExceeded, which connect sends for it, so
+// NonErrorCodes(connect.CodeDeadlineExceeded) applies to it.
+//
 // A connect.WithRequestGate (added in connect v1.21.0) runs before the interceptor chain, so an
 // RPC that its gate rejects produces no server span. The gate's error is sent to the client, whose
 // span still records it.

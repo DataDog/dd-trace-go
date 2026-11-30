@@ -122,9 +122,10 @@ func sharedSpec(spec connectrpc.Spec) connecttrace.Spec {
 
 var messageFinishMode = connecttrace.FinishMode{AllowEOF: true}
 
-// library describes connect's errors. Every method of a nil *connectrpc.Error dereferences its
-// receiver, Code included. connect's servers send the code of the *connectrpc.Error that a handler
-// returns, whichever call it comes from, so no error is remote.
+// library describes connect's errors. Before connect v1.21.1, every method of a nil
+// *connectrpc.Error dereferences its receiver, Code included; Details, AddDetail and Meta still
+// do. connect's servers send the code of the *connectrpc.Error that a handler returns, whichever
+// call it comes from, so no error is remote.
 var library = connecttrace.Library{
 	InspectError: func(err error) connecttrace.ErrorInfo {
 		connectErr, ok := errors.AsType[*connectrpc.Error](err)

@@ -73,8 +73,9 @@ func NoDebugStack() OptionFn {
 // CodeCanceled. Regardless of this set, an uncoded context.Canceled is never an error, nor, on
 // stream messages, is connect's normal end of stream (io.EOF, which connecthttp wraps with
 // CodeUnknown). Any other explicit code takes precedence over the error it wraps. On servers, a
-// remote error that a handler returns, such as the error of a call it made, has the code the
-// transports send for it, CodeInternal.
+// handler's error has the code that the transports send for it: CodeInternal for a remote error,
+// such as the error of a call it made, and, over connecthttp, CodeDeadlineExceeded for an uncoded
+// error that wraps os.ErrDeadlineExceeded, such as a network timeout.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)

@@ -72,7 +72,9 @@ func NoDebugStack() OptionFn {
 // NonErrorCodes replaces the set of codes that are not recorded as errors; the default is
 // CodeCanceled. Regardless of this set, an uncoded context.Canceled is never an error, nor, on
 // stream messages, is connect's normal end of stream (io.EOF, which connect wraps with
-// CodeUnknown). Any other explicit code takes precedence over the error it wraps.
+// CodeUnknown). Any other explicit code takes precedence over the error it wraps. On handlers, an
+// uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout, has the code that
+// connect sends for it, CodeDeadlineExceeded.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)
