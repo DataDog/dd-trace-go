@@ -3,17 +3,21 @@
 # This product includes software developed at Datadog (https://www.datadoghq.com/).
 # Copyright 2026-present Datadog, Inc.
 ---
-# A same-signature wrapper adds the interceptor instead of append_args, so a
-# call that passes one multi-value call, or spreads a slice or nil, still
-# compiles, and a spread slice is copied rather than appended to. The
-# interceptor goes last, innermost, so one the application added itself takes
-# precedence. The contrib is excluded because its tests create clients.
+# The interceptor goes last, innermost, so one the application added itself
+# takes precedence. The contrib is excluded because its tests create clients.
 #
-# Each rule imports connect under its own alias. otelc renames the file's own
-# import of connect to a rule's alias once the replacements leave it unused,
-# but only while that rule adds the alias, so with one shared alias a file that
-# calls both NewClient and NewServer, and uses connect for nothing else, keeps
-# an unused import.
+# TODO: a same-signature wrapper adds the interceptor, because append_args
+# writes into the spare capacity of a spread slice and breaks a call that
+# passes one multi-value call. Switch to append_args once both are fixed:
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
+#
+# TODO: each rule imports connect under its own alias. otelc renames the
+# file's import of connect, once the replacements leave it unused, only to an
+# alias the rule adds, so with one shared alias a file that calls both
+# NewClient and NewServer, and uses connect for nothing else, keeps an unused
+# import. Share one alias once OTELC_VERSION includes the fix, which also
+# covers this case:
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/pull/1907
 new_client:
   target:
     - "**"
