@@ -23,16 +23,36 @@ func TestAliasedImport(t *testing.T) {
 	harness.Run(t, new(TestCaseAliasedImport))
 }
 
+func TestConfigureBeforeNewClient(t *testing.T) {
+	harness.Run(t, new(TestCaseConfigureBeforeNewClient))
+}
+
 func TestContribHTTPClient(t *testing.T) {
 	harness.Run(t, new(TestCaseContribHTTPClient))
+}
+
+func TestContribWithService(t *testing.T) {
+	harness.Run(t, new(TestCaseContribWithService))
 }
 
 func TestCustomHTTPClient(t *testing.T) {
 	harness.Run(t, new(TestCaseCustomHTTPClient))
 }
 
+func TestDefaultConfig(t *testing.T) {
+	harness.Run(t, new(TestCaseDefaultConfig))
+}
+
 func TestDependency(t *testing.T) {
 	harness.Run(t, new(TestCaseDependency))
+}
+
+func TestNilHTTPClient(t *testing.T) {
+	harness.Run(t, new(TestCaseNilHTTPClient))
+}
+
+func TestNilTransport(t *testing.T) {
+	harness.Run(t, new(TestCaseNilTransport))
 }
 
 func TestPackageLevelConfig(t *testing.T) {
@@ -41,6 +61,10 @@ func TestPackageLevelConfig(t *testing.T) {
 
 func TestPointerLiteral(t *testing.T) {
 	harness.Run(t, new(TestCasePointerLiteral))
+}
+
+func TestUnixAddress(t *testing.T) {
+	harness.Run(t, new(TestCaseUnixAddress))
 }
 
 func TestValueLiteral(t *testing.T) {

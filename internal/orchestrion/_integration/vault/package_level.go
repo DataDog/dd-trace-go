@@ -10,24 +10,25 @@ import (
 	"testing"
 
 	"github.com/hashicorp/vault/api"
+	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-// packageLevelConfig is a literal outside any function, built before any init
-// function of this package runs.
-var packageLevelConfig = &api.Config{}
+// packageLevelClient is built before any init function of this package runs.
+var packageLevelClient, packageLevelErr = api.NewClient(&api.Config{})
 
-// TestCasePackageLevelConfig checks that a config written as a package-level
-// literal is traced once.
+// TestCasePackageLevelConfig checks that a client built in a package-level
+// variable is traced once.
 type TestCasePackageLevelConfig struct {
 	base
 }
 
 func (tc *TestCasePackageLevelConfig) Setup(_ context.Context, t *testing.T) {
 	tc.base.setup(t)
-	packageLevelConfig.Address = tc.server.URL
-	tc.base.newClient(t, packageLevelConfig)
+	require.NoError(t, packageLevelErr)
+	require.NoError(t, packageLevelClient.SetAddress(tc.server.URL))
+	tc.client = packageLevelClient
 }
 
 func (tc *TestCasePackageLevelConfig) Run(ctx context.Context, t *testing.T) {

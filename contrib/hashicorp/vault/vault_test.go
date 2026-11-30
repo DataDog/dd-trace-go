@@ -6,12 +6,16 @@
 package vault
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -21,6 +25,7 @@ import (
 
 	"github.com/hashicorp/vault/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const secretMountPath = "/ns1/ns2/secret"
@@ -441,4 +446,127 @@ func TestOption(t *testing.T) {
 			tt.test(assert, span)
 		})
 	}
+}
+
+func newReadServer() *httptest.Server {
+	return httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintln(w, `{"data":{"value":"bar"}}`)
+	}))
+}
+
+func startReadServer(t *testing.T) *httptest.Server {
+	ts := newReadServer()
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+// readSpans reads one key with c and returns the finished spans.
+func readSpans(t *testing.T, c *api.Client) []*mocktracer.Span {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	secret, err := c.Logical().Read("secret/key")
+	require.NoError(t, err)
+	require.NotNil(t, secret)
+	return mt.FinishedSpans()
+}
+
+// baseTransport unwraps rt down to the *http.Transport it sends requests with.
+func baseTransport(t *testing.T, rt http.RoundTripper) *http.Transport {
+	for {
+		switch v := rt.(type) {
+		case *http.Transport:
+			return v
+		case interface{ Unwrap() http.RoundTripper }:
+			rt = v.Unwrap()
+		default:
+			require.Failf(t, "unexpected round tripper", "%T", rt)
+			return nil
+		}
+	}
+}
+
+func TestNewClient(t *testing.T) {
+	t.Run("NilConfig", func(t *testing.T) {
+		ts := startReadServer(t)
+		c, err := NewClient(nil)
+		require.NoError(t, err)
+		require.NoError(t, c.SetAddress(ts.URL))
+
+		spans := readSpans(t, c)
+		require.Len(t, spans, 1)
+		assert.Equal(t, defaultServiceName, spans[0].Tag(ext.ServiceName))
+	})
+
+	t.Run("NilHTTPClient", func(t *testing.T) {
+		ts := startReadServer(t)
+		c, err := NewClient(&api.Config{Address: ts.URL})
+		require.NoError(t, err)
+
+		spans := readSpans(t, c)
+		require.Len(t, spans, 1)
+		assert.Equal(t, "hashicorp/vault", spans[0].Tag(ext.Component))
+	})
+
+	t.Run("NilTransport", func(t *testing.T) {
+		ts := startReadServer(t)
+		cfg := &api.Config{Address: ts.URL, HttpClient: &http.Client{}}
+		c, err := NewClient(cfg)
+		require.NoError(t, err)
+
+		tr := baseTransport(t, cfg.HttpClient.Transport)
+		assert.NotSame(t, http.DefaultTransport, tr)
+		require.NotNil(t, tr.TLSClientConfig)
+		assert.Equal(t, uint16(tls.VersionTLS12), tr.TLSClientConfig.MinVersion)
+		assert.Len(t, readSpans(t, c), 1)
+	})
+
+	t.Run("UnixAddress", func(t *testing.T) {
+		// os.MkdirTemp keeps the socket path under the 104 byte limit of macOS.
+		dir, err := os.MkdirTemp("", "vault")
+		require.NoError(t, err)
+		t.Cleanup(func() { os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "vault.sock")
+		l, err := net.Listen("unix", sock)
+		require.NoError(t, err)
+		ts := newReadServer()
+		ts.Listener.Close()
+		ts.Listener = l
+		ts.Start()
+		t.Cleanup(ts.Close)
+
+		c, err := NewClient(&api.Config{Address: "unix://" + sock})
+		require.NoError(t, err)
+		assert.Len(t, readSpans(t, c), 1)
+	})
+
+	t.Run("TracedClientKeepsOptions", func(t *testing.T) {
+		ts := startReadServer(t)
+		c, err := NewClient(&api.Config{
+			Address:    ts.URL,
+			HttpClient: NewHTTPClient(WithService("my.vault")),
+		})
+		require.NoError(t, err)
+
+		spans := readSpans(t, c)
+		require.Len(t, spans, 1)
+		assert.Equal(t, "my.vault", spans[0].Tag(ext.ServiceName))
+	})
+
+	t.Run("AddressError", func(t *testing.T) {
+		_, err := NewClient(&api.Config{Address: "://"})
+		assert.Error(t, err)
+	})
+}
+
+func TestWrapHTTPClientTwice(t *testing.T) {
+	ts := startReadServer(t)
+	hc := WrapHTTPClient(WrapHTTPClient(&http.Client{}), WithService("my.vault"))
+	c, err := api.NewClient(&api.Config{Address: ts.URL, HttpClient: hc})
+	require.NoError(t, err)
+
+	spans := readSpans(t, c)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "my.vault", spans[0].Tag(ext.ServiceName))
 }

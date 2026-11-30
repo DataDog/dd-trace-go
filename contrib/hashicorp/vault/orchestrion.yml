@@ -9,26 +9,16 @@ meta:
   description: Official package for interacting with a Vault server.
 
 aspects:
-  - id: Config
+  - id: NewClient
     join-point:
-      struct-literal:
-        type: github.com/hashicorp/vault/api.Config
+      all-of:
+        - function-call: github.com/hashicorp/vault/api.NewClient
+        # vaulttrace.NewClient calls api.NewClient.
+        - not:
+            import-path: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
     advice:
       - wrap-expression:
           imports:
             vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
           template: |-
-            {{- .AST.Type -}}{
-              {{- $hasField := false -}}
-              {{ range .AST.Elts }}
-              {{- if eq .Key.Name "HttpClient" }}
-              {{- $hasField = true -}}
-              HttpClient: vaulttrace.WrapHTTPClient({{ .Value }}),
-              {{- else -}}
-              {{ . }},
-              {{ end -}}
-              {{ end }}
-              {{- if not $hasField -}}
-              HttpClient: vaulttrace.NewHTTPClient(),
-              {{- end }}
-            }
+            vaulttrace.NewClient({{ index .AST.Args 0 }})

@@ -30,15 +30,19 @@ type base struct {
 }
 
 func (b *base) setup(t *testing.T) {
-	b.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"value":"bar"}}`))
-	}))
+	b.server = httptest.NewServer(readHandler())
 	t.Cleanup(b.server.Close)
 }
 
-// newClient builds the client from cfg. cfg must come from a literal in the
-// calling test case, since that is what the rules rewrite.
+func readHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"value":"bar"}}`))
+	})
+}
+
+// newClient builds the client from cfg with the api.NewClient call that the
+// rules rewrite.
 func (b *base) newClient(t *testing.T, cfg *api.Config) {
 	c, err := api.NewClient(cfg)
 	require.NoError(t, err)
@@ -55,7 +59,11 @@ func (b *base) run(ctx context.Context, t *testing.T) {
 	require.Equal(t, "bar", secret.Data["value"])
 }
 
-func (*base) expectedTraces() trace.Traces {
+func (b *base) expectedTraces() trace.Traces {
+	return b.expectedTracesWithService("vault")
+}
+
+func (*base) expectedTracesWithService(service string) trace.Traces {
 	return trace.Traces{
 		{
 			Tags: map[string]any{
@@ -65,7 +73,7 @@ func (*base) expectedTraces() trace.Traces {
 				{
 					Tags: map[string]any{
 						"name":     "http.request",
-						"service":  "vault",
+						"service":  service,
 						"resource": "GET /v1/secret/key",
 						"type":     "http",
 					},

@@ -1,5 +1,5 @@
-// A module outside dd-trace-go's paths that builds a Vault config, standing in
-// for a third-party library. otelc must instrument api.Config literals in
+// A module outside dd-trace-go's paths that builds a Vault client, standing in
+// for a third-party library. otelc must instrument api.NewClient calls in
 // dependencies, not only in the module being built.
 module example.com/vaultdep
 

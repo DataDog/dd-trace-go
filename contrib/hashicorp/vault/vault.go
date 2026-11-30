@@ -47,9 +47,41 @@ func NewHTTPClient(opts ...Option) *http.Client {
 	return c
 }
 
+// NewClient calls [api.NewClient] with c, then traces the [*http.Client] in c
+// unless [NewHTTPClient] or [WrapHTTPClient] already traced it, in which case
+// opts are ignored. A nil c is replaced by [api.DefaultConfig]. Tracing starts
+// after [api.NewClient] returns, so Vault sets its default client and transport
+// and parses the address with its own transport first.
+func NewClient(c *api.Config, opts ...Option) (*api.Client, error) {
+	if c == nil {
+		c = api.DefaultConfig()
+	}
+	client, err := api.NewClient(c)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := c.HttpClient.Transport.(*transport); !ok {
+		WrapHTTPClient(c.HttpClient, opts...)
+	}
+	return client, nil
+}
+
+// transport marks a round tripper traced by this package.
+type transport struct {
+	http.RoundTripper
+}
+
+// Unwrap returns the traced round tripper.
+func (t *transport) Unwrap() http.RoundTripper {
+	return t.RoundTripper
+}
+
 // WrapHTTPClient takes an existing [*http.Client] and wraps the underlying
 // transport with tracing.
 func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
+	if t, ok := c.Transport.(*transport); ok {
+		c.Transport = t.RoundTripper
+	}
 	if c.Transport == nil {
 		c.Transport = http.DefaultTransport
 	}
@@ -58,7 +90,7 @@ func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 	for _, o := range opts {
 		o.apply(&conf)
 	}
-	c.Transport = httptrace.WrapRoundTripper(c.Transport,
+	c.Transport = &transport{httptrace.WrapRoundTripper(c.Transport,
 		httptrace.WithSpanOptions(instrumentation.ServiceNameWithSource(conf.serviceName, conf.serviceSource)),
 		httptrace.WithAnalyticsRate(conf.analyticsRate),
 		httptrace.WithSpanNamer(func(_ *http.Request) string {
@@ -91,6 +123,6 @@ func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 				s.SetTag(ext.ErrorMsg, fmt.Sprintf("%d: %s", res.StatusCode, http.StatusText(res.StatusCode)))
 			}
 		}),
-	)
+	)}
 	return c
 }

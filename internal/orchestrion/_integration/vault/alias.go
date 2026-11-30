@@ -10,11 +10,12 @@ import (
 	"testing"
 
 	vaultapi "github.com/hashicorp/vault/api"
+	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-// TestCaseAliasedImport checks that a config is traced once when the vault
+// TestCaseAliasedImport checks that a client is traced once when the vault
 // api package is imported under another name.
 type TestCaseAliasedImport struct {
 	base
@@ -22,7 +23,9 @@ type TestCaseAliasedImport struct {
 
 func (tc *TestCaseAliasedImport) Setup(_ context.Context, t *testing.T) {
 	tc.base.setup(t)
-	tc.base.newClient(t, &vaultapi.Config{Address: tc.server.URL})
+	c, err := vaultapi.NewClient(&vaultapi.Config{Address: tc.server.URL})
+	require.NoError(t, err)
+	tc.client = c
 }
 
 func (tc *TestCaseAliasedImport) Run(ctx context.Context, t *testing.T) {

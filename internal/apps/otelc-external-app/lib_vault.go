@@ -9,6 +9,6 @@ import vaultapi "github.com/hashicorp/vault/api"
 
 func init() {
 	registerLibrary("vault", func() {
-		_ = &vaultapi.Config{Address: "http://127.0.0.1"}
+		_, _ = vaultapi.NewClient(&vaultapi.Config{Address: "http://127.0.0.1"})
 	})
 }

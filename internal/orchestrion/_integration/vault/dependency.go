@@ -10,11 +10,12 @@ import (
 	"testing"
 
 	"example.com/vaultdep/vaultconfig"
+	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-// TestCaseDependency checks that a config built in a dependency module, not
+// TestCaseDependency checks that a client built in a dependency module, not
 // in the module being built, is traced once.
 type TestCaseDependency struct {
 	base
@@ -22,7 +23,9 @@ type TestCaseDependency struct {
 
 func (tc *TestCaseDependency) Setup(_ context.Context, t *testing.T) {
 	tc.base.setup(t)
-	tc.base.newClient(t, vaultconfig.New(tc.server.URL))
+	c, err := vaultconfig.NewClient(tc.server.URL)
+	require.NoError(t, err)
+	tc.client = c
 }
 
 func (tc *TestCaseDependency) Run(ctx context.Context, t *testing.T) {

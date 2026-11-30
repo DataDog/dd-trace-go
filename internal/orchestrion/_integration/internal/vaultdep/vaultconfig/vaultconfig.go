@@ -3,14 +3,14 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026-present Datadog, Inc.
 
-// Package vaultconfig builds a Vault config inside a dependency module.
+// Package vaultconfig builds a Vault client inside a dependency module.
 package vaultconfig
 
 import (
 	"github.com/hashicorp/vault/api"
 )
 
-// New returns a config for the Vault server at addr.
-func New(addr string) *api.Config {
-	return &api.Config{Address: addr}
+// NewClient returns a client for the Vault server at addr.
+func NewClient(addr string) (*api.Client, error) {
+	return api.NewClient(&api.Config{Address: addr})
 }
