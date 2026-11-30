@@ -35,6 +35,7 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/namingschema"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
@@ -1721,6 +1722,23 @@ func TestVersionConfig(t *testing.T) {
 		assert.NoError(err)
 		assert.Equal("1.1.4", c.internalConfig.Version())
 	})
+}
+
+func TestGlobalServiceNameConfig(t *testing.T) {
+	t.Cleanup(func() {
+		namingschema.LoadFromConfig(internalconfig.CreateNew())
+	})
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			t.Setenv("DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED", strconv.FormatBool(!enabled))
+			cfg, err := newTestConfig(WithGlobalServiceName(enabled))
+			require.NoError(t, err)
+			require.Equal(t, enabled, namingschema.GetConfig().RemoveIntegrationServiceNames)
+
+			namingschema.LoadFromConfig(cfg.internalConfig)
+			assert.Equal(t, enabled, namingschema.GetConfig().RemoveIntegrationServiceNames)
+		})
+	}
 }
 
 func TestEnvConfig(t *testing.T) {

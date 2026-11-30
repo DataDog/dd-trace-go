@@ -2127,6 +2127,19 @@ func TestHostnameConfiguration(t *testing.T) {
 }
 
 func TestProductConflict(t *testing.T) {
+	t.Run("integration service names", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		cfg := Get()
+		cfg.SetRemoveIntegrationServiceNames(true, OriginCode, ProductTracer)
+		cfg.SetRemoveIntegrationServiceNames(false, OriginCode, ProductProfiler)
+		assert.True(t, cfg.RemoveIntegrationServiceNames())
+
+		cfg.SetRemoveIntegrationServiceNames(false, OriginCode, ProductTracer)
+		assert.False(t, cfg.RemoveIntegrationServiceNames())
+	})
+
 	t.Run("first-in-wins", func(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()

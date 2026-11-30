@@ -120,6 +120,9 @@ type Config struct {
 	profilerEndpoints          bool
 	spanAttributeSchemaVersion int
 	peerServiceDefaultsEnabled bool
+
+	removeIntegrationServiceNames bool
+
 	// maxTagsHeaderLen is the size cap on the x-datadog-tags header value
 	maxTagsHeaderLen    int
 	peerServiceMappings map[string]string
@@ -667,6 +670,7 @@ func loadConfig() *Config {
 			cfg.spanAttributeSchemaVersion = v
 		}
 	}
+	cfg.removeIntegrationServiceNames = p.GetBool(removeIntegrationServiceNamesKey, defaultRemoveIntegrationServiceNames)
 	if cfg.spanAttributeSchemaVersion >= 1 {
 		cfg.peerServiceDefaultsEnabled = true
 	}
@@ -1687,6 +1691,24 @@ func (c *Config) SpanAttributeSchemaVersion() int {
 	v := c.spanAttributeSchemaVersion
 	c.mu.RUnlock()
 	return v
+}
+
+// RemoveIntegrationServiceNames returns the effective naming setting.
+func (c *Config) RemoveIntegrationServiceNames() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.removeIntegrationServiceNames
+}
+
+// SetRemoveIntegrationServiceNames updates the naming setting for this configuration.
+func (c *Config) SetRemoveIntegrationServiceNames(enabled bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(removeIntegrationServiceNamesKey, origin, enabled, product...) {
+		return
+	}
+	c.removeIntegrationServiceNames = enabled
+	configtelemetry.Report(removeIntegrationServiceNamesKey, enabled, origin)
 }
 
 // MaxTagsHeaderLen returns the configured cap on the x-datadog-tags header value

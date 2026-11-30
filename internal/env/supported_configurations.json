@@ -2018,6 +2018,11 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "spanRemoveIntegrationFromService"
+        ],
+        "internalInputName": "removeIntegrationServiceNames",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],

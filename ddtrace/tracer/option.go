@@ -235,14 +235,13 @@ func newConfig(opts ...StartOption) (*config, error) {
 			return c, fmt.Errorf("unable to look up hostname: %s", err.Error())
 		}
 	}
-	namingschema.LoadFromConfig(c.internalConfig)
-
 	for _, fn := range opts {
 		if fn == nil {
 			continue
 		}
 		fn(c)
 	}
+	namingschema.LoadFromConfig(c.internalConfig)
 	rawAgentURL := c.internalConfig.RawAgentURL()
 	instrumented := orchestrion.Enabled() || otelc.Enabled()
 	if c.httpClient == nil || instrumented {
@@ -1034,11 +1033,11 @@ func WithService(name string) StartOption {
 	}
 }
 
-// WithGlobalServiceName causes contrib libraries to use the global service name and not any locally defined service name.
-// This is synonymous with `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED`.
+// WithGlobalServiceName makes contrib libraries use the global service name.
+// It overrides `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED` from the environment or Stable Config.
 func WithGlobalServiceName(enabled bool) StartOption {
-	return func(_ *config) {
-		namingschema.SetRemoveIntegrationServiceNames(enabled)
+	return func(c *config) {
+		c.internalConfig.SetRemoveIntegrationServiceNames(enabled, telemetry.OriginCode, internalconfig.ProductTracer)
 	}
 }
 

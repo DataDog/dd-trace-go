@@ -281,6 +281,9 @@ func readTraceRateLimit(p *provider.Provider, validate func(float64) bool) (floa
 	return p.GetFloatWithValidatorOrigin("DD_TRACE_RATE_LIMIT", 100.0, validate)
 }
 
+const removeIntegrationServiceNamesKey = "DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED"
+const defaultRemoveIntegrationServiceNames = false
+
 func readRetryInterval(p *provider.Provider) time.Duration {
 	return p.GetDuration("DD_TRACE_RETRY_INTERVAL", 1000000)
 }
