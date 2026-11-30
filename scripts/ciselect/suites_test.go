@@ -326,6 +326,17 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
+			// Root-module code names no suite and the selection does not
+			// follow `dependent-modules`, so each lane the component gates,
+			// otelc included, runs every suite.
+			name:        "the connect contribs' shared package fails its gated lanes open",
+			files:       []string{"contrib/connectrpc.com/connecttrace/client.go"},
+			otelc:       SuiteVerdict{All: true},
+			orchestrion: SuiteVerdict{All: true},
+			wantOtelc:   true,
+			wantOrch:    true,
+		},
+		{
 			// The weavers inject net/http spans into suites that never import
 			// the module, so it is a shared-modules entry: full lane, no
 			// narrowing, even though 20+ suites could be named.

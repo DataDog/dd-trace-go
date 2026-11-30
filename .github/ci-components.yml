@@ -633,14 +633,19 @@ components:
   # Without an entry, `contrib` below claims them, finds no go.mod above them
   # and tests every contrib module. For the same reason they are not
   # module-scoped: their measured `dependent-modules` seed the matrix instead.
-  # The gates are those of `contrib`.
+  # The gates are those of `contrib`, plus `otelc` when an otelc module is
+  # among the dependents: the suite selection does not follow
+  # `dependent-modules`, so a lane not gated here never runs for the package.
+  # Being root-module code, the package names no suite, so each lane gated
+  # here runs every suite.
   - id: connecttrace
     why: >-
       Shared by the connectrpc.com/connect and connect.v2 contribs only; it
-      imports neither connect major.
+      imports neither connect major. The connect.v2 interceptors that the
+      connect.v2/otelc rules inject are built on it, so it gates otelc too.
     paths: [ contrib/connectrpc.com/connecttrace/** ]
     dependent-modules: [ contrib/connectrpc.com/connect, contrib/connectrpc.com/connect.v2, contrib/connectrpc.com/connect.v2/otelc, internal/orchestrion/_integration ]
-    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests, otelc ]
 
   # Module-scoped: ci_contrib_matrix.go narrows the test matrix to the changed
   # modules and their intra-repo reverse dependencies.
