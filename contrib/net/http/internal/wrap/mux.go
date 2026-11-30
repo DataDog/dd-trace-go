@@ -25,6 +25,9 @@ import (
 type ServeMux struct {
 	*http.ServeMux
 	cfg *internal.Config
+	// handlers holds the handler that Handle registered for each pattern:
+	// pattern string -> http.Handler.
+	handlers *sync.Map
 }
 
 // NewServeMux allocates and returns an http.ServeMux augmented with the
@@ -54,6 +57,7 @@ func NewServeMux(opts ...internal.Option) *ServeMux {
 	return &ServeMux{
 		ServeMux: mux,
 		cfg:      cfg,
+		handlers: new(sync.Map),
 	}
 }
 
@@ -75,6 +79,7 @@ func (mux *ServeMux) Handle(pttrn string, inner http.Handler) {
 	}
 
 	mux.ServeMux.Handle(pttrn, handlerFunc)
+	mux.handlers.Store(pttrn, handlerFunc)
 }
 
 // HandleFunc registers the handler function for the given pattern.
@@ -89,12 +94,12 @@ func (mux *ServeMux) HandleFunc(pttrn string, handlerFunc func(http.ResponseWrit
 // matches: the escaped path, cleaned but for CONNECT.
 //
 // A redirect that ServeMux generates gets the registered pattern that it leads to,
-// but for CONNECT: the pattern of its trailing-slash redirect is the unescaped
-// redirect path, which is request data. A request that ServeMux answers without a
-// pattern ("*") gets no route, as all requests with GODEBUG=httpmuxgo121=1, whose
-// patterns are literal paths.
-func matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
-	if r.RequestURI == "*" || legacyServeMux() || isConnectRedirect(r, h, pttrn) {
+// but for CONNECT: the pattern of its trailing-slash redirect is the redirect
+// path, which is request data, and gets no route. A request that ServeMux answers
+// without a pattern ("*") gets no route, as all requests with
+// GODEBUG=httpmuxgo121=1, whose patterns are literal paths.
+func (mux *ServeMux) matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
+	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !mux.registered(h, pttrn) {
 		return httpsec.MatchedRoute{}
 	}
 	path := r.URL.EscapedPath()
@@ -104,55 +109,21 @@ func matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.Matched
 	return httpsec.MatchedRoute{Route: pattern.Route(pttrn), Path: path}
 }
 
-// isConnectRedirect reports that ServeMux redirects a CONNECT request to its
-// path with a "/" added. Its pattern is then that unescaped path, cleaned before
-// Go 1.27, and its handler a 307 redirect there, with the query of the request,
-// on the same host (http.Redirect cleans the location). A redirect handler
-// registered for a pattern answers otherwise and keeps its route.
-func isConnectRedirect(r *http.Request, h http.Handler, pttrn string) bool {
-	if r.Method != http.MethodConnect || reflect.TypeOf(h) != redirectHandlerType {
-		return false
+// registered reports that h is the handler of the registered pattern pttrn, as
+// ServeMux.Handler returns them for a CONNECT request. ServeMux generates a
+// redirect handler for the trailing-slash redirect of a CONNECT request, with the
+// redirect path as its pattern. Only a redirect handler can be that redirect: it
+// is the handler of its pattern only when Handle registered that same handler for
+// it. A redirect handler registered on the *http.ServeMux of WithServeMux, which
+// Handle does not see, cannot be told from it.
+func (mux *ServeMux) registered(h http.Handler, pttrn string) bool {
+	if reflect.TypeOf(h) != redirectHandlerType {
+		return true
 	}
-	target := r.URL.Path + "/"
-	if connectRedirectCleaned() {
-		target = cleanPath(r.URL.Path) + "/"
-	}
-	if pttrn != target {
-		return false
-	}
-	var w headerRecorder
-	h.ServeHTTP(&w, r)
-	location, err := url.Parse(w.Header().Get("Location"))
-	return err == nil && w.status == http.StatusTemporaryRedirect && location.Host == "" &&
-		location.Path == cleanPath(target) && location.RawQuery == r.URL.RawQuery
+	// Both are *http.redirectHandler pointers, or of different types.
+	registered, ok := mux.handlers.Load(pttrn)
+	return ok && registered == any(h)
 }
-
-// connectRedirectCleaned reports that ServeMux cleans the path that it redirects
-// a CONNECT request to (before Go 1.27): a probe ServeMux redirects /x/.. to //.
-var connectRedirectCleaned = sync.OnceValue(func() bool {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
-	_, pttrn := mux.Handler(&http.Request{Method: http.MethodConnect, URL: &url.URL{Path: "/x/.."}})
-	return pttrn == "//"
-})
-
-// headerRecorder records the headers and the status that a redirect handler
-// writes.
-type headerRecorder struct {
-	header http.Header
-	status int
-}
-
-func (w *headerRecorder) Header() http.Header {
-	if w.header == nil {
-		w.header = make(http.Header, 2)
-	}
-	return w.header
-}
-
-func (*headerRecorder) Write(b []byte) (int, error) { return len(b), nil }
-
-func (w *headerRecorder) WriteHeader(status int) { w.status = status }
 
 // redirectHandlerType is the type of the handler of a redirect that ServeMux
 // generates.
@@ -208,7 +179,7 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	so := make([]tracer.StartSpanOption, len(mux.cfg.SpanOpts), len(mux.cfg.SpanOpts)+1)
 	copy(so, mux.cfg.SpanOpts)
 	so = append(so, httptrace.HeaderTagsFromRequest(r, mux.cfg.HeaderTags))
-	matched := matchedRoute(r, h, pttrn)
+	matched := mux.matchedRoute(r, h, pttrn)
 	traceAndServe(mux.ServeMux, w, r, &httptrace.ServeConfig{
 		Service:              mux.cfg.ServiceName,
 		ServiceSource:        mux.cfg.ServiceSource,
