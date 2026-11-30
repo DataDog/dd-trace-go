@@ -958,7 +958,8 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.target)
 	}
 
-	// A subrouter without a route for the request answers with its miss handlers.
+	// A subrouter without a route for the request answers with its miss handlers:
+	// gorilla matched the prefix route of the subrouter, the route of the request.
 	org := NewRouter()
 	sub := org.PathPrefix("/org/{org}").Subrouter()
 	sub.Handle("/item/{id}", okHandler()).Methods(http.MethodGet)
@@ -972,7 +973,7 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	})
 	dualPrefix.Handler(dualSub)
-	// A route without a handler: gorilla answers 404.
+	// A route without a handler: gorilla matched it, and answers 404.
 	bare := NewRouter()
 	bare.NewRoute().Path("/bare/{id}")
 	sub.MethodNotAllowedHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -993,6 +994,18 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 	inner := gorillamux.NewRouter()
 	inner.Handle("/inner/{id}", okHandler())
 	team.Handle("/inner/{id}", inner)
+	child := gorillamux.NewRouter()
+	child.PathPrefix("/api").Handler(okHandler())
+	team.PathPrefix("/api").Handler(child)
+	// A route of a subrouter whose handler is a router, under a prefix route that
+	// is also the handler of its subrouter.
+	nested := NewRouter()
+	nestedPrefix := nested.PathPrefix("/nest/{t}")
+	nestedSub := nestedPrefix.Subrouter()
+	item := gorillamux.NewRouter()
+	item.Handle("/nest/{t}/item/{id}", okHandler())
+	nestedSub.Handle("/item/{id}", item)
+	nestedPrefix.Handler(nestedSub)
 	// A route without a handler whose matcher selects the handler.
 	team.Path("/selected/{id}").MatcherFunc(func(_ *http.Request, m *gorillamux.RouteMatch) bool {
 		m.Handler = okHandler()
@@ -1010,15 +1023,18 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		want           string // empty: no tag
 	}{
 		{org, http.MethodGet, "/org/1/item/3", http.StatusOK, "/org/{org}/item/{id}"},
-		{org, http.MethodPost, "/org/1/item/3", http.StatusMethodNotAllowed, ""},
-		{org, http.MethodGet, "/org/1/missing", http.StatusNotFound, ""},
-		{bare, http.MethodGet, "/bare/2", http.StatusNotFound, ""},
+		{org, http.MethodPost, "/org/1/item/3", http.StatusMethodNotAllowed, "/org/{org}/{param1}"},
+		{org, http.MethodGet, "/org/1/missing", http.StatusNotFound, "/org/{org}/{param1}"},
+		{org, http.MethodGet, "/nope", http.StatusNotFound, ""},
+		{bare, http.MethodGet, "/bare/2", http.StatusNotFound, "/bare/{id}"},
 		{dual, http.MethodGet, "/dual/1/item/3", http.StatusOK, "/dual/{t}/item/{id}"},
-		{dual, http.MethodPost, "/dual/1/item/3", http.StatusMethodNotAllowed, ""},
+		{dual, http.MethodPost, "/dual/1/item/3", http.StatusMethodNotAllowed, "/dual/{t}/{param1}"},
 		{team, http.MethodGet, "/inner/3", http.StatusOK, "/inner/{id}"},
-		{team, http.MethodGet, "/team/1/missing", http.StatusNotFound, ""},
+		{team, http.MethodGet, "/api/x", http.StatusOK, "/api/{param1}"},
+		{team, http.MethodGet, "/team/1/missing", http.StatusNotFound, "/team/{t}/{param1}"},
 		{team, http.MethodGet, "/team/1/item/3", http.StatusOK, "/team/{t}/item/{id}"},
-		{team, http.MethodPost, "/team/1/item/3", http.StatusMethodNotAllowed, ""},
+		{team, http.MethodPost, "/team/1/item/3", http.StatusMethodNotAllowed, "/team/{t}/{param1}"},
+		{nested, http.MethodGet, "/nest/1/item/3", http.StatusOK, "/nest/{t}/item/{id}"},
 		{team, http.MethodGet, "/selected/1", http.StatusOK, "/selected/{id}"},
 		{strict, http.MethodGet, "/z%2Fy", http.StatusMovedPermanently, "/z%2Fy/"},
 	} {
