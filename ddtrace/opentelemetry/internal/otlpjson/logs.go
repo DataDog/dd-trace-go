@@ -116,7 +116,7 @@ func (e *encoder) logRecord(r *sdklog.Record) {
 	if n := r.DroppedAttributes(); n > 0 {
 		e.field("droppedAttributesCount")
 		// The field is a uint32, which proto3 JSON writes as a plain number.
-		e.integer(int64(min(n, math.MaxUint32)))
+		e.integer(min(int64(n), math.MaxUint32))
 	}
 	if f := r.TraceFlags(); f != 0 {
 		e.field("flags")
