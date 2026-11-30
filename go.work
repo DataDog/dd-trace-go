@@ -69,6 +69,7 @@ use (
 	./contrib/gorm.io/gorm.v1/otelc
 	./contrib/graph-gophers/graphql-go
 	./contrib/graphql-go/graphql
+	./contrib/graphql-go/graphql/otelc
 	./contrib/haproxy/stream-processing-offload
 	./contrib/hashicorp/consul
 	./contrib/hashicorp/vault
@@ -91,6 +92,7 @@ use (
 	./contrib/modelcontextprotocol/go-sdk
 	./contrib/net/http
 	./contrib/net/http/otelc
+	./contrib/os/otelc
 	./contrib/olivere/elastic.v5
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
