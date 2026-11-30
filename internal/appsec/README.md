@@ -426,8 +426,9 @@ and the sampling key is unchanged. A report of no route gets no tag.
   replaces that match when it routes the request: without a route for it, when
   the route table shows that the handler that `Mount` registers served the last
   pattern (also when a router with inline middlewares, `With` or `Group`, wraps
-  it), the `*` gets the `RoutePath` that `Mount` set, as it was when the response
-  started.
+  it), the `*` gets the `RoutePath` that `Mount` set, as it was when the final
+  response started: an informational status (`1xx` but `101`, such as `103`
+  Early Hints) does not start it.
 - net/http reports the pattern that `ServeMux.Handler` returns and the path that
   ServeMux matches, before AppSec can block the request, also for a route
   registered on a caller-provided `*http.ServeMux`, which reports no path
@@ -439,7 +440,11 @@ and the sampling key is unchanged. A report of no route gets no tag.
   CONNECT request, a redirect handler keeps its route only when its pattern is a
   registered pattern: a ServeMux with only that pattern serves the request with
   its handler, which the redirect path, the path of the request with a `/`
-  added, never does. A request that ServeMux answers without a pattern
+  added, never does. Before Go 1.27, the redirect path is the cleaned path of
+  the request with a `/` added, which matches the request when cleaning shortens
+  its path: it is a registered pattern only when the ServeMux serves the path of
+  the request with a `/` added with it, as ServeMux redirects when that path
+  matches another pattern exactly. A request that ServeMux answers without a pattern
   (`*`), and every request with the matcher of `GODEBUG=httpmuxgo121=1`, whose
   patterns are literal paths, get no route. `WrapHandler` inside a ServeMux
   reports the pattern that the ServeMux matched, with its path values.
