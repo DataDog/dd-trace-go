@@ -318,7 +318,7 @@ func TestUnaryErrors(t *testing.T) {
 
 	// A single-response call whose handler sends no response is an error on the client: connecthttp
 	// reports it as unimplemented, except for Connect unary calls, whose empty body is an empty
-	// message, and connectinprocess as an io.EOF on client streams.
+	// message, and connectinprocess in connect v2.0.2 and earlier as an io.EOF on client streams.
 	noResponse := func(_ context.Context, _ connectrpc.Spec, stream connectrpc.ServerStream) error {
 		for {
 			if err := stream.Receive(&wrapperspb.StringValue{}); err != nil {
@@ -466,9 +466,10 @@ func TestStreaming(t *testing.T) {
 						case outcome.code == 0:
 							require.NoError(t, err)
 							assert.Equal(t, rpc.want, values)
-						case outcome.value == valueEOF && transport.inProcess && rpc.kind == methodKindServerStream:
+						case outcome.value == valueEOF && transport.inProcess && rpc.kind == methodKindServerStream && connectV202OrEarlier:
 							// connectinprocess keeps the handler's io.EOF as the cause of the client's
-							// error, so a caller that reads until io.EOF takes it for the end of the stream.
+							// error in connect v2.0.2 and earlier, so a caller that reads until io.EOF
+							// takes it for the end of the stream (connectrpc/connect-go#1059).
 							require.NoError(t, err)
 						default:
 							require.Equal(t, outcome.code, connectrpc.CodeOf(err), "%v", err)
@@ -904,8 +905,10 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 		})
 	}
 
-	// A rejecting HTTP status is a local error, but its message distinguishes it from the teardown
-	// without reading response metadata that an inner interceptor may not have synchronized.
+	// A rejecting HTTP status is a local error in connect v2.0.2 and earlier, but its message
+	// distinguishes it from the teardown without reading response metadata that an inner
+	// interceptor may not have synchronized. Later versions mark it remote
+	// (connectrpc/connect-go#1055).
 	ownError := errors.New("inner interceptor failure")
 	for _, test := range []struct {
 		name string
@@ -913,6 +916,10 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 		// receiveErr checks the error that the Receive returns.
 		receiveErr func(t *testing.T, err error)
 		wantCode   connectrpc.Code
+		// abortable is set when Close may abort the call before the response arrives, as it does
+		// in connect versions later than v2.0.2 (connectrpc/connect-go#1057): the Receive then
+		// returns its own cancellation, which is not recorded.
+		abortable bool
 	}{
 		{
 			name: "a response whose HTTP status rejects the call",
@@ -923,7 +930,8 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 			receiveErr: func(t *testing.T, err error) {
 				assert.Equal(t, connectrpc.CodeUnavailable, connectrpc.CodeOf(err), "%v", err)
 			},
-			wantCode: connectrpc.CodeUnavailable,
+			wantCode:  connectrpc.CodeUnavailable,
+			abortable: !connectV202OrEarlier,
 		},
 		{
 			name: "an inner interceptor's own error as such a response arrives",
@@ -982,13 +990,18 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 				var receiveErr error
 				requireReturns(t, "Receive", func() { receiveErr = <-received })
 				requireReturns(t, "Close", func() { <-closed })
-				test.receiveErr(t, receiveErr)
+				wantCode := test.wantCode
+				if test.abortable && connectrpc.CodeOf(receiveErr) == connectrpc.CodeCanceled {
+					wantCode = 0
+				} else {
+					test.receiveErr(t, receiveErr)
+				}
 
 				spans := mt.FinishedSpans()
 				clients := spansNamed(spans, operationClient)
 				require.Len(t, clients, 1)
-				assertStatus(t, transport, clients[0], test.wantCode)
-				if test.wantCode != 0 {
+				assertStatus(t, transport, clients[0], wantCode)
+				if wantCode != 0 {
 					assert.NotNil(t, clients[0].Tag(ext.ErrorMsg))
 					var failedMessages int
 					for _, span := range spansNamed(spans, operationMessage) {
@@ -1009,7 +1022,8 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 	// Unlike the end of a context that an inner interceptor gave the transport, the RPC's deadline
 	// is recorded. Up to connect v2.0.2, connecthttp's Close waits for the response headers, so the
 	// Close of a call whose server never answers returns with the pending Receive once the deadline
-	// has passed. Later versions abort the call instead, which abandons it before its deadline.
+	// has passed. Later versions abort the call instead, which abandons it before its deadline,
+	// unless the deadline passes first.
 	for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
 		t.Run("close while a receive waits for the RPC's deadline/"+transport.name, func(t *testing.T) {
 			mt := startMockTracer(t)
@@ -1036,7 +1050,11 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 
 			clients := spansNamed(mt.FinishedSpans(), operationClient)
 			require.Len(t, clients, 1)
-			switch code := connectrpc.CodeOf(receiveErr); code {
+			code := connectrpc.CodeOf(receiveErr)
+			if connectV202OrEarlier {
+				require.Equal(t, connectrpc.CodeDeadlineExceeded, code, "%v", receiveErr)
+			}
+			switch code {
 			case connectrpc.CodeDeadlineExceeded:
 				assertStatus(t, transport, clients[0], code)
 				assert.NotNil(t, clients[0].Tag(ext.ErrorMsg))
@@ -2270,12 +2288,15 @@ func TestInProcess(t *testing.T) {
 		})
 	}
 
-	// connectinprocess keeps the handler's not-modified error, which is not a 304 without HTTP.
+	// A not-modified error is not a 304 without HTTP, even when connectinprocess keeps the handler's,
+	// as it does in connect v2.0.2 and earlier (later versions drop its cause,
+	// connectrpc/connect-go#1059).
 	t.Run("not modified", func(t *testing.T) {
 		mt := startMockTracer(t)
 		_, client := newTracedRig(t, inProcessTransport, nil, nil)
 		_, err := callUnary(context.Background(), client, valueNotModified)
-		require.True(t, connecthttp.IsNotModifiedError(err), "%v", err)
+		require.Equal(t, connectrpc.CodeUnknown, connectrpc.CodeOf(err), "%v", err)
+		require.Equal(t, connectV202OrEarlier, connecthttp.IsNotModifiedError(err), "%v", err)
 		clientSpan, serverSpan := requireCallPair(t, mt, methodKindUnary)
 		for _, span := range []*mocktracer.Span{clientSpan, serverSpan} {
 			side := span.Tag(ext.SpanKind)

@@ -8,6 +8,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -136,9 +137,13 @@ type clientStream struct {
 	// message, as connect.Client does for unary and server-streaming, or unary and
 	// client-streaming RPCs.
 	singleRequest, singleResponse bool
-	messages                      connecttrace.ClientMessages
-	messageFinish                 connecttrace.SpanFinish
-	// singleFinish classifies the message spans of a single-request stream's Send and of a
+	// sendEOFEnds is set on a single-request stream whose caller abandons it once SendHeaders or
+	// Send returns io.EOF (see abandonsAfterSendEOF): the EOF is then the call's error. Otherwise,
+	// as on other streams, Receive reports why the server ended the call.
+	sendEOFEnds   bool
+	messages      connecttrace.ClientMessages
+	messageFinish connecttrace.SpanFinish
+	// singleFinish classifies the message spans of the Send of a stream with sendEOFEnds, and of a
 	// single-response stream's first Receive: they carry the call's only request or response, so
 	// an io.EOF is an error.
 	singleFinish connecttrace.SpanFinish
@@ -171,6 +176,7 @@ func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientS
 		messageFinish:  connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
 		singleFinish:   connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx},
 	}
+	s.sendEOFEnds = s.singleRequest && abandonsAfterSendEOF(spec.StreamType)
 	if s.traceMessages {
 		s.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
@@ -200,7 +206,7 @@ func (s *clientStream) Send(message any) (err error) {
 	traced := s.call.Begin()
 	var span *tracer.Span
 	finish := &s.messageFinish
-	if s.singleRequest {
+	if s.sendEOFEnds {
 		finish = &s.singleFinish
 	}
 	var guard connecttrace.Guard
@@ -259,9 +265,9 @@ func (s *clientStream) Receive(message any) (err error) {
 		// comes from the response, which Close only discards, so a Receive that was running before
 		// Close keeps it, and so does connecthttp's error for a rejecting HTTP status (see
 		// isHTTPStatusError). Other errors are dropped: telling them from the teardown would mean
-		// reading connecthttp's ClientInfo, which races the transport unless the transport's own
-		// Receive has returned, and an interceptor within this one may fail the Receive without
-		// calling it.
+		// reading connecthttp's ClientInfo, which in connect v2.0.1 and earlier races the transport
+		// unless the transport's own Receive has returned, and an interceptor within this one may
+		// fail the Receive without calling it.
 		if !s.closing.Load() || (!closedBefore && (s.cfg.core.IsRemoteError(err) || isHTTPStatusError(err))) {
 			outcome = err
 		} else if response && err != nil {
@@ -274,7 +280,10 @@ func (s *clientStream) Receive(message any) (err error) {
 
 // isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status
 // rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as a
-// local error, recognizable only by its message. A panic while unwrapping err reports false.
+// local error, recognizable only by its message; later versions mark it remote. A panic while
+// unwrapping err reports false.
+//
+// TODO: remove once the go.mod minimum of connect marks it remote (connectrpc/connect-go#1055).
 func isHTTPStatusError(err error) (rejected bool) {
 	defer func() { _ = recover() }()
 	connectErr, ok := errors.AsType[*connectrpc.Error](err)
@@ -294,10 +303,10 @@ func (s *clientStream) Close() (err error) {
 }
 
 // endWrite ends SendHeaders and Send. An error wrapping io.EOF means the server ended the stream,
-// and Receive reports why. A single-request stream is different: its caller abandons it after any
+// and Receive reports why. A stream with sendEOFEnds is different: its caller abandons it after any
 // failed write, so every error ends it, and an EOF is an error.
 func (s *clientStream) endWrite(err error, isPanic bool) {
-	s.call.End(err, isPanic, err != nil && (s.singleRequest || !s.cfg.core.IsExpectedStreamEOF(err)), s.singleRequest)
+	s.call.End(err, isPanic, err != nil && (s.sendEOFEnds || !s.cfg.core.IsExpectedStreamEOF(err)), s.sendEOFEnds)
 }
 
 func (s *clientStream) endCloseSend(err error, isPanic bool) {
@@ -372,4 +381,68 @@ func (s *clientStream) InjectPassedThrough() {
 	traced := s.call.Begin()
 	defer s.call.End(nil, false, false, false)
 	s.injectAgain(traced)
+}
+
+// abandonsAfterSendEOF reports whether connect.Client abandons the stream of a unary or
+// server-streaming RPC once the Send of its request returns io.EOF, which means that the server
+// has already ended the call. connect v2.0.2 and earlier do: CallUnary returns Send's error and
+// closes the stream, and CallServerStream returns the error without the stream, which nothing then
+// closes, so the call span must finish at the Send. Later versions close the send side and return
+// the server's response or error from Receive, which the call span then records.
+//
+// connect.Client is probed once rather than its version compared, so that a fork or a backport is
+// traced by what it does. If the probe panics, the stream is taken to be abandoned: the call span
+// then still finishes.
+//
+// TODO: remove once the go.mod minimum of connect keeps the stream (connectrpc/connect-go#1047).
+func abandonsAfterSendEOF(streamType connectrpc.StreamType) bool {
+	unary, server := sendEOFProbe()
+	if streamType == connectrpc.StreamTypeUnary {
+		return unary
+	}
+	return server
+}
+
+var sendEOFProbe = sync.OnceValues(func() (unary, server bool) {
+	return probeSendEOF(connectrpc.StreamTypeUnary), probeSendEOF(connectrpc.StreamTypeServer)
+})
+
+func probeSendEOF(streamType connectrpc.StreamType) (abandons bool) {
+	defer func() {
+		if recover() != nil {
+			abandons = true
+		}
+	}()
+	probe := new(sendEOFStream)
+	client := connectrpc.NewClient(probe)
+	spec := connectrpc.Spec{StreamType: streamType, Procedure: "/dd-trace-go.probe/SendEOF"}
+	var message struct{}
+	if streamType == connectrpc.StreamTypeUnary {
+		_ = client.CallUnary(context.Background(), spec, &message, &message)
+		return !probe.received
+	}
+	stream, err := client.CallServerStream(context.Background(), spec, &message)
+	if stream != nil {
+		_ = stream.Close()
+	}
+	return err != nil || stream == nil
+}
+
+// sendEOFStream is a transport whose streams report, from Send, that the server has ended the call.
+type sendEOFStream struct {
+	received bool
+}
+
+func (s *sendEOFStream) NewClientStream(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+	return s, nil
+}
+
+func (*sendEOFStream) SendHeaders() error { return nil }
+func (*sendEOFStream) Send(any) error     { return io.EOF }
+func (*sendEOFStream) CloseSend() error   { return nil }
+func (*sendEOFStream) Close() error       { return nil }
+
+func (s *sendEOFStream) Receive(any) error {
+	s.received = true
+	return io.EOF
 }

@@ -148,7 +148,8 @@ func TestUnaryClient(t *testing.T) {
 	})
 
 	// Only a Connect GET is answered with a 304. connectinprocess hands the server's not-modified
-	// error to the client as is, so only the protocol tells it apart.
+	// error to the client as is in connect v2.0.2 and earlier, so only the protocol tells it apart;
+	// later versions drop its cause (connectrpc/connect-go#1059).
 	for _, test := range []struct {
 		name      string
 		transport testTransport
@@ -168,7 +169,7 @@ func TestUnaryClient(t *testing.T) {
 			_, err := callUnary(context.Background(), rig.client(NewClientInterceptor()), valueNotModified)
 			require.Error(t, err)
 			require.Equal(t, connectrpc.CodeUnknown, connectrpc.CodeOf(err), "%v", err)
-			assert.Equal(t, test.transport.inProcess, connecthttp.IsNotModifiedError(err))
+			assert.Equal(t, test.transport.inProcess && connectV202OrEarlier, connecthttp.IsNotModifiedError(err))
 
 			clientSpan, serverSpan := requireCallPair(t, mt, methodKindUnary)
 			for _, span := range []*mocktracer.Span{clientSpan, serverSpan} {
@@ -420,14 +421,16 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		// The call span has finished, as for the generated CloseAndReceive, when a caller reads past
 		// the only response: connecthttp fails the first Receive if the server sent more than one or
 		// none, and then returns io.EOF, but connectinprocess returns what the server sent, then its
-		// error. The call span records what the first Receive returned in both cases.
+		// error, in connect v2.0.2 and earlier (later versions fail it like connecthttp,
+		// connectrpc/connect-go#1051). The call span records what the first Receive returned in all
+		// cases.
 		lost := connectrpc.NewError(connectrpc.CodeDataLoss, "lost")
 		for _, test := range []struct {
 			name      string
 			responses int
 			end       error
-			// wantInProcess is what the Receives return over connectinprocess, and wantHTTP over
-			// connecthttp: a response, the end of the stream, or an error's code.
+			// wantInProcess is what the Receives return over connectinprocess in connect v2.0.2 and
+			// earlier, and wantHTTP otherwise: a response, the end of the stream, or an error's code.
 			wantInProcess, wantHTTP []string
 		}{
 			{
@@ -481,7 +484,7 @@ func TestStreamingClientCallSpan(t *testing.T) {
 							break
 						}
 					}
-					if transport.inProcess {
+					if transport.inProcess && connectV202OrEarlier {
 						require.Equal(t, test.wantInProcess, receives)
 					} else {
 						require.Equal(t, test.wantHTTP, receives)
@@ -505,16 +508,15 @@ func TestStreamingClientCallSpan(t *testing.T) {
 	})
 
 	// A server-streaming call whose request fails to send ends there: connect.Client returns the
-	// error without the stream, which is never closed.
+	// error without the stream, which connect v2.0.2 and earlier never close (later versions close
+	// it, connectrpc/connect-go#1099). TestServerEndsCallFirst covers a Send that returns io.EOF.
 	t.Run("server stream ends when its request fails to send", func(t *testing.T) {
 		for _, test := range []struct {
 			name      string
 			transport testTransport
 			options   []connecthttp.Option
-			// register registers the server-streaming handler; nil registers the test service.
-			register func(*connectrpc.Server)
-			request  any
-			wantCode connectrpc.Code
+			request   any
+			wantCode  connectrpc.Code
 		}{
 			{
 				name: "message too large/connect", transport: connectTransport, request: wrapperspb.String("hello"),
@@ -530,22 +532,10 @@ func TestStreamingClientCallSpan(t *testing.T) {
 			},
 			{name: "not a message/connect", transport: connectTransport, request: "hello", wantCode: connectrpc.CodeInternal},
 			{name: "not a message/grpc", transport: grpcTransport, request: "hello", wantCode: connectrpc.CodeInternal},
-			{
-				// connectinprocess reports a server that has returned before receiving the request as
-				// a plain io.EOF.
-				name: "server returned first/inprocess", transport: inProcessTransport, request: wrapperspb.String("hello"),
-				register: func(server *connectrpc.Server) {
-					server.Register(connectrpc.Method{
-						Spec:    serverStreamSpec,
-						Handler: func(context.Context, connectrpc.Spec, connectrpc.ServerStream) error { return nil },
-					})
-				},
-				wantCode: connectrpc.CodeUnknown,
-			},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				mt := startMockTracer(t)
-				rig := newTestRig(t, test.transport, rigOptions{register: test.register, transportOptions: test.options})
+				rig := newTestRig(t, test.transport, rigOptions{transportOptions: test.options})
 				stream, err := rig.client(NewClientInterceptor()).CallServerStream(context.Background(), serverStreamSpec, test.request)
 				require.Nil(t, stream)
 				require.Error(t, err)
@@ -555,7 +545,7 @@ func TestStreamingClientCallSpan(t *testing.T) {
 				require.Len(t, clients, 1, "the call span is finished once the call returns")
 				assertStatus(t, test.transport, clients[0], test.wantCode)
 				assert.Equal(t, err.Error(), clients[0].Tag(ext.ErrorMsg))
-				// The Send carried the call's only request: its error, even an io.EOF, is the call's.
+				// The Send carried the call's only request: its error is the call's.
 				messages := spansNamed(childrenOf(mt.FinishedSpans(), clients[0]), operationMessage)
 				require.Len(t, messages, 1, "the Send")
 				assertStatus(t, test.transport, messages[0], test.wantCode)
@@ -563,6 +553,52 @@ func TestStreamingClientCallSpan(t *testing.T) {
 			})
 		}
 	})
+
+	// A server stream whose request or end of request fails to send ends there, with that error.
+	// connect v2.0.2 and earlier never close it; later versions close it once
+	// (connectrpc/connect-go#1099), which doesn't finish the call span again.
+	rejected := connectrpc.NewError(connectrpc.CodeUnavailable, "unavailable")
+	for _, test := range []struct {
+		name   string
+		stream *fakeClientStream
+	}{
+		{name: "Send", stream: &fakeClientStream{send: returns(rejected)}},
+		{name: "CloseSend", stream: &fakeClientStream{closeSend: returns(rejected)}},
+	} {
+		t.Run("server stream closed once its "+test.name+" fails", func(t *testing.T) {
+			mt := startMockTracer(t)
+			// A second finish of the call span leaves no trace in the mock tracer, but runs the
+			// error check again.
+			var checks, checksAtClose atomic.Int32
+			countChecks := WithErrorCheck(func(string, error) bool {
+				checks.Add(1)
+				return true
+			})
+			var closes int
+			test.stream.close = func() error {
+				closes++
+				checksAtClose.Store(checks.Load())
+				return nil
+			}
+			client := connectrpc.NewClient(fakeTransport(fakeClientFunc(test.stream, connectrpc.ProtocolNameConnect, fakePeerAddr)), NewClientInterceptor(countChecks))
+			stream, err := client.CallServerStream(context.Background(), serverStreamSpec, wrapperspb.String("hello"))
+			require.Nil(t, stream)
+			require.Equal(t, connectrpc.CodeUnavailable, connectrpc.CodeOf(err), "%v", err)
+			wantCloses := 1
+			if connectV202OrEarlier {
+				wantCloses = 0
+			}
+			assert.Equal(t, wantCloses, closes, "connectrpc/connect-go#1099")
+			if closes > 0 {
+				assert.Equal(t, checksAtClose.Load(), checks.Load(), "Close finished the call span again")
+			}
+
+			clients := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, clients, 1)
+			assertStatus(t, connectTransport, clients[0], connectrpc.CodeUnavailable)
+			assert.Equal(t, err.Error(), clients[0].Tag(ext.ErrorMsg))
+		})
+	}
 
 	// A bidirectional call read to the end of the stream ends there: Close is optional once Receive
 	// has returned io.EOF.
@@ -741,7 +777,8 @@ func TestStreamingClientCallSpan(t *testing.T) {
 	}
 
 	// connecthttp wraps the end of the stream with CodeUnknown, and connectinprocess returns it as
-	// is, or as the cause of the server's remote verdict when the handler returned it.
+	// is, or in connect v2.0.2 and earlier as the cause of the server's remote verdict when the
+	// handler returned it.
 	connectEOF := connectrpc.NewError(connectrpc.CodeUnknown, io.EOF.Error()).WithCause(io.EOF)
 	remoteEOF := connectrpc.NewError(connectrpc.CodeUnknown, "").WithCause(io.EOF).WithRemote()
 	codedEOF := connectrpc.NewError(connectrpc.CodeInternal, "eof").WithCause(io.EOF)
@@ -1026,38 +1063,98 @@ func TestStreamingClientTerminalError(t *testing.T) {
 	nope := connectrpc.NewError(connectrpc.CodeNotFound, "nope")
 	unavailable := connectrpc.NewError(connectrpc.CodeUnavailable, "unavailable")
 	for _, test := range []struct {
-		name     string
-		spec     connectrpc.Spec
-		stream   *fakeClientStream
-		run      func(*clientStream)
-		wantCode any
+		name   string
+		spec   connectrpc.Spec
+		stream *fakeClientStream
+		run    func(*clientStream)
+		// abandoned is set when the caller of a unary or server-streaming RPC abandons the stream
+		// after any failed write, as connect.Client does in connect v2.0.2 and earlier (see
+		// abandonsAfterSendEOF), whatever the connect version under test.
+		abandoned bool
+		wantCode  any
 		// wantError is a substring of the recorded error; empty if none may be recorded.
 		wantError string
 	}{
-		// The caller of a unary or server-streaming RPC abandons the stream after any failed write.
 		{
-			name: "server stream: Send EOF ends the stream", spec: serverStreamSpec,
+			name: "server stream: Send EOF ends an abandoned stream", spec: serverStreamSpec, abandoned: true,
 			stream:   &fakeClientStream{send: returns(io.EOF)},
 			run:      func(c *clientStream) { sendHello(c) },
 			wantCode: "unknown", wantError: "EOF",
 		},
 		{
-			name: "server stream: SendHeaders EOF ends the stream", spec: serverStreamSpec,
+			name: "server stream: SendHeaders EOF ends an abandoned stream", spec: serverStreamSpec, abandoned: true,
 			stream:   &fakeClientStream{sendHeaders: returns(io.EOF)},
 			run:      func(c *clientStream) { _ = c.SendHeaders() },
 			wantCode: "unknown", wantError: "EOF",
 		},
+		{
+			name: "unary: Send EOF ends an abandoned stream", spec: unarySpec, abandoned: true,
+			stream:   &fakeClientStream{send: returns(io.EOF)},
+			run:      func(c *clientStream) { sendHello(c) },
+			wantCode: "unknown", wantError: "EOF",
+		},
+		{
+			name: "unary: SendHeaders EOF ends an abandoned stream", spec: unarySpec, abandoned: true,
+			stream:   &fakeClientStream{sendHeaders: returns(io.EOF)},
+			run:      func(c *clientStream) { _ = c.SendHeaders() },
+			wantCode: "unknown", wantError: "EOF",
+		},
+		// A caller that keeps the stream gets the server's verdict, or the end of the stream, from
+		// Receive.
+		{
+			name: "server stream: Send EOF defers to Receive", spec: serverStreamSpec,
+			stream: &fakeClientStream{send: returns(io.EOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "server stream: Send EOF, then the end of the stream", spec: serverStreamSpec,
+			stream: &fakeClientStream{send: returns(io.EOF)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			},
+		},
+		{
+			name: "server stream: SendHeaders EOF defers to Receive", spec: serverStreamSpec,
+			stream: &fakeClientStream{sendHeaders: returns(io.EOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				_ = c.SendHeaders()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "unary: Send EOF defers to Receive", spec: unarySpec,
+			stream: &fakeClientStream{send: returns(io.EOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "unary: Send EOF, then a response", spec: unarySpec,
+			stream: &fakeClientStream{send: returns(io.EOF), receive: returns(nil)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+				_ = c.Close()
+			},
+		},
+		// Other write errors end the stream of a unary or server-streaming RPC.
 		{
 			name: "server stream: SendHeaders error ends the stream", spec: serverStreamSpec,
 			stream:   &fakeClientStream{sendHeaders: returns(unavailable)},
 			run:      func(c *clientStream) { _ = c.SendHeaders() },
 			wantCode: "unavailable", wantError: "unavailable",
-		},
-		{
-			name: "unary: SendHeaders EOF ends the stream", spec: unarySpec,
-			stream:   &fakeClientStream{sendHeaders: returns(io.EOF)},
-			run:      func(c *clientStream) { _ = c.SendHeaders() },
-			wantCode: "unknown", wantError: "EOF",
 		},
 		{
 			name: "unary: SendHeaders error ends the stream", spec: unarySpec,
@@ -1130,6 +1227,7 @@ func TestStreamingClientTerminalError(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mt := startMockTracer(t)
 			c := newTestClientStream(newConfig(WithStreamMessages(false)), test.spec, test.stream, tracer.StartSpan(operationClient))
+			c.sendEOFEnds = test.abandoned
 			require.NotPanics(t, func() { test.run(c) })
 			require.Len(t, mt.FinishedSpans(), 1)
 			finished := mt.FinishedSpans()[0]
@@ -1140,6 +1238,144 @@ func TestStreamingClientTerminalError(t *testing.T) {
 				assert.Contains(t, finished.Tag(ext.ErrorMsg), test.wantError)
 			}
 		})
+	}
+
+	// The message span of a server stream's Send records io.EOF only when it is the call's error.
+	for _, abandoned := range []bool{true, false} {
+		t.Run(fmt.Sprint("server stream: Send EOF message span/abandoned=", abandoned), func(t *testing.T) {
+			mt := startMockTracer(t)
+			c := newTestClientStream(newConfig(), serverStreamSpec, &fakeClientStream{send: returns(io.EOF)}, tracer.StartSpan(operationClient))
+			c.sendEOFEnds = abandoned
+			sendHello(c)
+			if !abandoned {
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			}
+			spans := mt.FinishedSpans()
+			require.Len(t, spansNamed(spans, operationClient), 1)
+			messages := spansNamed(spans, operationMessage)
+			require.NotEmpty(t, messages)
+			for _, span := range append(messages, spansNamed(spans, operationClient)...) {
+				if abandoned {
+					assert.Contains(t, span.Tag(ext.ErrorMsg), "EOF", span.OperationName())
+				} else {
+					assert.Nil(t, span.Tag(ext.ErrorMsg), span.OperationName())
+				}
+			}
+		})
+	}
+}
+
+// TestAbandonsAfterSendEOF checks that the probe of connect.Client agrees with the connect version
+// under test, and starts no span.
+func TestAbandonsAfterSendEOF(t *testing.T) {
+	mt := startMockTracer(t)
+	for _, streamType := range []connectrpc.StreamType{connectrpc.StreamTypeUnary, connectrpc.StreamTypeServer} {
+		assert.Equal(t, connectV202OrEarlier, probeSendEOF(streamType), methodKind(streamType))
+		assert.Equal(t, connectV202OrEarlier, abandonsAfterSendEOF(streamType), methodKind(streamType))
+	}
+	assert.Empty(t, mt.FinishedSpans())
+	assert.Empty(t, mt.OpenSpans())
+}
+
+// TestServerEndsCallFirst checks the call span of a unary or server-streaming RPC that the server
+// ends before it reads the request. connect v2.0.2 and earlier may then fail the Send with io.EOF,
+// which connect.Client returns; later versions return the server's error, or the end of the
+// stream, from Receive (connectrpc/connect-go#1047). Either way, the call span records what the
+// caller gets.
+func TestServerEndsCallFirst(t *testing.T) {
+	const unregisteredProcedure = "/test.connect.v2.TestService/Unregistered"
+	reject := func(connectrpc.ServerFunc) connectrpc.ServerFunc {
+		return func(context.Context, connectrpc.Spec, connectrpc.ServerStream) error {
+			return connectrpc.NewError(connectrpc.CodeUnauthenticated, "no credentials")
+		}
+	}
+	registerReturning := func(server *connectrpc.Server) {
+		handler := func(context.Context, connectrpc.Spec, connectrpc.ServerStream) error { return nil }
+		server.Register(connectrpc.Method{Spec: unarySpec, Handler: handler}, connectrpc.Method{Spec: serverStreamSpec, Handler: handler})
+	}
+	for _, test := range []struct {
+		name string
+		rig  rigOptions
+		// procedure, if set, replaces the RPC's.
+		procedure string
+		// wantUnary and wantServer are the codes that a unary and a server-streaming call get over
+		// connectinprocess, 0 for the end of the stream, unless connect.Client returns Send's
+		// io.EOF.
+		wantUnary, wantServer connectrpc.Code
+	}{
+		{
+			name:      "an interceptor rejects the call",
+			rig:       rigOptions{serverInterceptors: []connectrpc.ServerInterceptor{reject}},
+			wantUnary: connectrpc.CodeUnauthenticated, wantServer: connectrpc.CodeUnauthenticated,
+		},
+		{
+			name: "an unregistered procedure", procedure: unregisteredProcedure,
+			wantUnary: connectrpc.CodeUnimplemented, wantServer: connectrpc.CodeUnimplemented,
+		},
+		// A unary call without a response fails.
+		{name: "the handler returns", rig: rigOptions{register: registerReturning}, wantUnary: connectrpc.CodeUnimplemented},
+	} {
+		for _, spec := range []connectrpc.Spec{unarySpec, serverStreamSpec} {
+			if test.procedure != "" {
+				spec.Procedure = test.procedure
+			}
+			for _, transport := range testTransports {
+				t.Run(test.name+"/"+methodKind(spec.StreamType)+"/"+transport.name, func(t *testing.T) {
+					mt := startMockTracer(t)
+					client := newTestRig(t, transport, test.rig).client(NewClientInterceptor())
+					var err error
+					want := test.wantUnary
+					if spec.StreamType == connectrpc.StreamTypeUnary {
+						err = client.CallUnary(context.Background(), spec, wrapperspb.String("hello"), &wrapperspb.StringValue{})
+					} else {
+						want = test.wantServer
+						var stream connectrpc.ClientStream
+						if stream, err = client.CallServerStream(context.Background(), spec, wrapperspb.String("hello")); err == nil {
+							for err == nil {
+								err = stream.Receive(&wrapperspb.StringValue{})
+							}
+							if errors.Is(err, io.EOF) {
+								err = nil
+							}
+							_ = stream.Close()
+						}
+						if connectV202OrEarlier {
+							// Send's io.EOF.
+							want = connectrpc.CodeUnknown
+						}
+					}
+					if transport.inProcess {
+						if want == 0 {
+							require.NoError(t, err)
+						} else {
+							require.Equal(t, want, connectrpc.CodeOf(err), "%v", err)
+						}
+					}
+
+					spans := mt.FinishedSpans()
+					clients := spansNamed(spans, operationClient)
+					require.Len(t, clients, 1)
+					var failedMessages int
+					for _, span := range spansNamed(spans, operationMessage) {
+						if span.Tag(ext.ErrorMsg) != nil {
+							failedMessages++
+						}
+					}
+					if err == nil {
+						assert.Nil(t, clients[0].Tag(ext.ErrorMsg))
+						assertStatus(t, transport, clients[0], 0)
+						assert.Zero(t, failedMessages)
+					} else {
+						assert.Equal(t, err.Error(), clients[0].Tag(ext.ErrorMsg))
+						assertStatus(t, transport, clients[0], connectrpc.CodeOf(err))
+						if spec.StreamType == connectrpc.StreamTypeServer {
+							assert.Equal(t, 1, failedMessages, "the Send or the Receive that returned the call's error")
+						}
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -1448,7 +1684,7 @@ func (l *resettingListener) reset() {
 
 // TestStreamingClientConnectionReset checks that a client span records the failure of a call whose
 // connection the server resets: connect v2.0.2 and earlier report it as CodeCanceled, although the
-// caller didn't cancel the call.
+// caller didn't cancel the call, and later versions as CodeUnavailable.
 func TestStreamingClientConnectionReset(t *testing.T) {
 	for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
 		t.Run(transport.name, func(t *testing.T) {
@@ -1484,6 +1720,11 @@ func TestStreamingClientConnectionReset(t *testing.T) {
 			require.NotErrorIs(t, err, io.EOF)
 			_ = stream.Close()
 			t.Logf("the caller got: %v (%v)", err, connectrpc.CodeOf(err))
+			wantCode := connectrpc.CodeUnavailable
+			if connectV202OrEarlier {
+				wantCode = connectrpc.CodeCanceled
+			}
+			require.Equal(t, wantCode, connectrpc.CodeOf(err), "%v", err)
 
 			spans := mt.FinishedSpans()
 			calls := spansNamed(spans, operationClient)

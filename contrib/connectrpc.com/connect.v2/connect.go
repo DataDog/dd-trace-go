@@ -53,22 +53,24 @@
 // A client call span finishes once the RPC has reached a terminal state and no other stream method
 // is still running. The terminal states are Close; any Receive error (including io.EOF); the first
 // successful Receive of a client-streaming RPC, which reads its only response; any CloseSend error;
-// a SendHeaders or Send error other than io.EOF (after which Receive reports the server's error),
-// or any such error on a unary or server-streaming RPC, whose caller abandons the stream; a failure
-// to open the stream; a panic in a stream method; and the end of the RPC's context, whose error is
-// not recorded if a Receive that was running when it ended returns the end of the stream or the
-// RPC's only response. A successful unary response leaves its span open until Close, which
-// connect.Client.CallUnary returns the error of, or the end of the context: if the context ends
-// first, a Close error is not recorded. Close or drain client streams, or cancel their context, as
-// connect requires, or their spans are never finished. Close abandons a stream: the error of a
-// Receive that returns once Close has been called is not recorded, unless that Receive was running
-// when Close was called and returns the server's verdict: an error whose first *connect.Error, as
-// errors.As finds it, reports IsRemote. connecthttp's error for a response whose HTTP status rejects
-// the call, as a proxy's or a load balancer's may, is recorded too: its message starts with
-// "HTTP status ". Other local errors that race Close are not recorded, since they cannot be
-// distinguished reliably from teardown errors. A caller that reads a
-// client-streaming RPC past its only response, which connectinprocess doesn't fail, gets results
-// that the call span doesn't record: the generated CloseAndReceive only reads the first.
+// a SendHeaders or Send error other than io.EOF, after which Receive reports the server's error, or
+// with connect v2.0.2 and earlier any such error on a unary or server-streaming RPC, as
+// connect.Client then abandons the stream; a failure to open the stream; a panic in a stream
+// method; and the end of the RPC's context, whose error is not recorded if a Receive that was
+// running when it ended returns the end of the stream or the RPC's only response. A successful
+// unary response leaves its span open until Close, which connect.Client.CallUnary returns the error
+// of, or the end of the context: if the context ends first, a Close error is not recorded. Close or
+// drain client streams, or cancel their context, as connect requires, or their spans are never
+// finished. Close abandons a stream: the error of a Receive that returns once Close has been called
+// is not recorded, unless that Receive was running when Close was called and returns the server's
+// verdict: an error whose first *connect.Error, as errors.As finds it, reports IsRemote.
+// connecthttp's error for a response whose HTTP status rejects the call, as a proxy's or a load
+// balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it remote, but its message
+// starts with "HTTP status ". Other local errors that race Close are not recorded, since they
+// cannot be distinguished reliably from teardown errors. With connect v2.0.2 and earlier, whose
+// connectinprocess returns all that the server sends on a client-streaming RPC, a caller that reads
+// past the only response gets results that the call span doesn't record: the generated
+// CloseAndReceive only reads the first.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)

@@ -89,7 +89,7 @@ func (l *Library) wireCodeOf(err error, overHTTP bool) Code {
 // connect's normal end-of-stream signal: io.EOF, which a transport may wrap with CodeUnknown. An
 // EOF with any other explicit code is a real error, and so is a remote error: an in-process
 // transport may keep the error that the handler returned, possibly an io.EOF, as the cause of the
-// peer's verdict.
+// peer's verdict, as connect.v2's connectinprocess does in connect v2.0.2 and earlier.
 func (l *Library) isExpectedStreamEOF(err error) bool {
 	if err == nil {
 		return false

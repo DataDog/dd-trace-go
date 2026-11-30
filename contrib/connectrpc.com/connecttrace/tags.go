@@ -45,8 +45,8 @@ var (
 		notModifiedEligible: true,
 	}
 	// inProcessProtocol is tagged like Connect, but a not-modified error is not a 304: a transport
-	// without a wire protocol, such as connect.v2's connectinprocess, keeps the server's
-	// not-modified error.
+	// without a wire protocol may keep the server's not-modified error, as connect.v2's
+	// connectinprocess does in connect v2.0.2 and earlier.
 	inProcessProtocol = func() Protocol {
 		p := connectProtocol
 		p.notModifiedEligible = false

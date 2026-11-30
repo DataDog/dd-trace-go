@@ -104,6 +104,14 @@ var (
 	grpcProtocol    = connecttrace.ProtocolFor(connectrpc.ProtocolNameGRPC)
 )
 
+// connectV202OrEarlier reports whether the connect version under test is v2.0.2 or earlier. Where
+// later versions behave differently, the tests expect each version's own behaviour, which they
+// select by version rather than observe, so that a change in either fails them. They accept more
+// than one outcome only where the version under test races between them.
+//
+// TODO: remove once the go.mod minimum of connect is past v2.0.2.
+var connectV202OrEarlier = slices.Contains([]string{"2.0.0", "2.0.1", "2.0.2"}, connectrpc.Version)
+
 // Request values that make the test service fail, see testHandlerError. Any other value succeeds.
 const (
 	valueNotFound      = "not-found"      // CodeNotFound
