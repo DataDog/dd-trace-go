@@ -289,7 +289,22 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		app.Use("/readonly", func(*fiber.Ctx) error { return fiber.ErrMethodNotAllowed })
 		app.Use("/api", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/pre/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+		// A middleware that routes the request on another path, before the route
+		// (fiber goes on with the routes of the same first three characters).
+		app.Use("/tpx", func(c *fiber.Ctx) error {
+			c.Path("/tp/item/")
+			return c.Next()
+		})
 		app.Use("/tp/:id/", func(c *fiber.Ctx) error { return c.SendString("ok") })
+		// Handlers that change the path without routing the request again.
+		app.Use("/mv/:id/", func(c *fiber.Ctx) error {
+			c.Path(c.Path() + "/")
+			return c.Next()
+		}, func(c *fiber.Ctx) error { return c.SendString("ok") })
+		app.Get("/chg/:id", func(c *fiber.Ctx) error {
+			c.Path("/elsewhere/")
+			return c.SendString("ok")
+		})
 		app.Static("/static", static)
 		// fiber matches a Static prefix as written: ":" is text.
 		app.Static("/assets:v1", static)
@@ -347,6 +362,13 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/tp/item/", http.StatusOK, "/tp/{id}/", nil},
 		{"GET", "/tp/item", http.StatusOK, "/tp/{id}", nil},
 		{"GET", "/tp/item/x", http.StatusOK, "/tp/{id}/{param1}", nil},
+		// The route guards of Wrap record the path that fiber matched. Without
+		// them, a prefix route whose path changed gets no route.
+		{"GET", "/MV/Item", http.StatusOK, "/mv/{id}", []string{"Wrap"}},
+		{"GET", "/MV/Item", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
+		{"GET", "/chg/1", http.StatusOK, "/chg/{id}", nil},
+		{"GET", "/tpx", http.StatusOK, "/tp/{id}/", []string{"Wrap"}},
+		{"GET", "/tpx", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
 		{"GET", "/assets:v1/app.css", http.StatusOK, "/assets%3Av1/{param1}", nil},
 		{"GET", "/grp/missing", http.StatusNotFound, "", nil},
 		{"GET", "/w/x/fixed/rest", http.StatusOK, "/w/{param1}/fixed/{param2}", nil},

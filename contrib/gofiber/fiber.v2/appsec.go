@@ -37,12 +37,21 @@ type appsecRequest struct {
 	blocked atomic.Bool
 	route   *fiber.Route
 	params  map[string]string
+
+	// entryPath is the path when the request reached the tracing middleware, and
+	// path the path when fiber last dispatched it to the route dispatched: a
+	// handler can change the path without routing the request again.
+	entryPath  string
+	dispatched *fiber.Route
+	path       string
 }
 
 // guardRouteParams runs after Fiber's matcher has set the route and parameters,
 // but before the user handler. Every handler is guarded so an ignored blocking
-// error followed by another c.Next() cannot enter a later handler.
-func guardRouteParams(next fiber.Handler) fiber.Handler {
+// error followed by another c.Next() cannot enter a later handler. fiber
+// dispatches a request to the first handler of its route: its guard (first)
+// records the path that fiber matched.
+func guardRouteParams(next fiber.Handler, first bool) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		request, ok := c.Locals(appsecRequestKey{}).(*appsecRequest)
 		if !ok {
@@ -52,6 +61,9 @@ func guardRouteParams(next fiber.Handler) fiber.Handler {
 			return nil
 		}
 		route := c.Route()
+		if first {
+			request.dispatched, request.path = route, strings.Clone(c.Path())
+		}
 		if len(route.Params) != 0 {
 			params := c.AllParams()
 			if route != request.route || !maps.Equal(params, request.params) {
@@ -109,7 +121,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 
 	// A late block must take priority over Fiber's error handler, including
 	// when the application ignores a blocking SDK error and returns another one.
-	request := &appsecRequest{ctx: ctx}
+	request := &appsecRequest{ctx: ctx, entryPath: strings.Clone(c.Path())}
 	previous := c.Locals(appsecRequestKey{})
 	c.Locals(appsecRequestKey{}, request)
 	defer c.Locals(appsecRequestKey{}, previous)
@@ -162,14 +174,27 @@ func reportRoute(ctx context.Context, c *fiber.Ctx, request *appsecRequest, err 
 	}
 	// fiber matches c.Path(), the unescaped path with UnescapePath, where the %
 	// of the route is static text. Without StrictRouting, it matches a prefix
-	// route also without its trailing "/".
+	// route also without its trailing "/". The rest of the path of a prefix
+	// route and its "/" come from the path that fiber matched: the guard of the
+	// route records it. A route without a guard (Middleware without Wrap) was
+	// matched on the path at entry or at return, the path at return if a
+	// middleware routed the request again, the path at entry if the handler
+	// changed it: when they differ, a prefix route gets no route.
 	cfg := c.App().Config()
+	middleware := isMiddlewareRoute(c.App(), route)
+	path := c.Path()
+	if route == request.dispatched {
+		path = request.path
+	} else if middleware && path != request.entryPath {
+		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
+		return
+	}
 	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{
 		Route:                 route.Path,
 		Params:                params,
-		Path:                  c.Path(),
+		Path:                  path,
 		LiteralPercent:        cfg.UnescapePath,
-		OptionalTrailingSlash: !cfg.StrictRouting && isMiddlewareRoute(c.App(), route),
+		OptionalTrailingSlash: !cfg.StrictRouting && middleware,
 	})
 }
 
