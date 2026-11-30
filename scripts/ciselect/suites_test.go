@@ -77,7 +77,7 @@ func TestEveryContribModuleHasASuitesEntry(t *testing.T) {
 	tab, _, root := testTable(t)
 
 	want := map[string]bool{}
-	for _, tree := range []string{contribTree, "instrumentation"} {
+	for _, tree := range []string{contribTree, instrumentationTree} {
 		err := filepath.WalkDir(filepath.Join(root, tree), func(p string, d os.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -599,6 +599,36 @@ integration-suites:
 		want := map[string]bool{"otelc": true, "gls": true, "gin": true, "override-suite": true}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("loadOtelcSuitesOnly() = %v, want %v", got, want)
+		}
+
+		validTable := `
+version: 1
+gates: [otelc]
+groups:
+  everything: [otelc]
+integration-suites:
+  otelc-extra-suites: [otelc, gls]
+  modules:
+    contrib/gin: [gin]
+    contrib/mux: [parent-suite]
+    contrib/mux/otelc: [override-suite]
+components:
+  - id: otelc-integrations
+    discover-otelc-integrations: true
+    gates: [otelc]
+`
+		if err := os.WriteFile(filepath.Join(dir, tableRelPath), []byte(validTable), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		tab, err := loadTable(dir)
+		if err != nil {
+			t.Fatalf("loadTable() = %v", err)
+		}
+		if got := tab.IntegrationSuites.Modules["contrib/gin/otelc"]; !slices.Equal(got, []string{"gin"}) {
+			t.Errorf("loadTable() inherited contrib/gin/otelc = %v, want [gin]", got)
+		}
+		if got := tab.IntegrationSuites.Modules["contrib/mux/otelc"]; !slices.Equal(got, []string{"override-suite"}) {
+			t.Errorf("loadTable() override contrib/mux/otelc = %v, want [override-suite]", got)
 		}
 	})
 

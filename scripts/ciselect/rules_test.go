@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func testTable(t *testing.T) (*table, *workflowGraph, string) {
@@ -513,6 +515,40 @@ components:
 	}
 }
 
+func TestNoRedundantOtelcIntegrationPaths(t *testing.T) {
+	root, err := repoRoot(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, tableRelPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tab table
+	if err := yaml.Unmarshal(raw, &tab); err != nil {
+		t.Fatal(err)
+	}
+	discovered, err := discoverOtelcIntegrationPaths(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discoveredSet := make(map[string]bool, len(discovered))
+	for _, p := range discovered {
+		discoveredSet[p] = true
+	}
+	for _, c := range tab.Components {
+		if !c.DiscoverOtelcIntegrations {
+			continue
+		}
+		for _, p := range c.Paths {
+			if discoveredSet[p] {
+				t.Errorf("component %q statically lists %q in %s, which discover-otelc-integrations already derives; remove the redundant entry",
+					c.ID, p, tableRelPath)
+			}
+		}
+	}
+}
+
 // TestComponentOrdering asserts no component is shadowed by an earlier, broader
 // one. Order is load-bearing: internal/orchestrion/_integration/** only works
 // because it precedes core's internal/**.
@@ -840,7 +876,7 @@ func TestOTelcModulesGateTheOTelcLane(t *testing.T) {
 				t.Fatalf("classify() = %v", err)
 			}
 			if !res.Gates["otelc"] {
-				t.Errorf("%s does not enable the otelc gate (claimed by %q); check discovery and component order in %s",
+				t.Errorf("%s does not enable the otelc gate (claimed by %q); check the contrib-only walk in discoverOtelcIntegrationPaths (scripts/ciselect/suites.go), then earlier components in %s",
 					probe, res.Explain[probe], tableRelPath)
 			}
 		})

@@ -118,7 +118,8 @@ fallback works and where it stops.
 - If `contrib/<name>` has a `go.mod` and a non-empty `integration-suites.modules` entry, do not
   edit `.github/ci-components.yml`. CI derives the `otelc-integrations` path from the hook module's
   `go.mod`, and the hook module inherits the parent's suite list.
-  - If the parent module has no suite list, add a non-empty list for the parent module.
+  - If the parent module has no suite list, add a non-empty list for the parent module. If the
+    parent's list is a deliberate empty list, add an explicit entry for the hook module instead.
   - If the parent has no `go.mod`, add a suite list for the hook module, such as `contrib/os/otelc`.
     The `core` component still claims the parent subtree (such as `contrib/os/**`).
   - If the hook module needs a different suite list, add an explicit override.

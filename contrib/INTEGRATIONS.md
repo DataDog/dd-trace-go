@@ -424,7 +424,8 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    Use the otelc CLI at `OTELC_VERSION` from `.github/workflows/otelc.yml`.
 
 6. Check the suite list for `contrib/<name>` in `.github/ci-components.yml` under
-   `integration-suites.modules`. If the parent module has no suites, add a non-empty list there.
+   `integration-suites.modules`. If the parent module has no suites, add a non-empty list there,
+   or add an explicit entry for the hook module if the parent keeps a deliberate empty list.
    For a standard `contrib/<name>/otelc` with a non-empty parent list, do not edit the file.
    CI derives the `otelc-integrations` path from `contrib/<name>/otelc/go.mod`, and the hook module
    inherits the parent's suite list. Add an explicit entry for a hook module without a parent

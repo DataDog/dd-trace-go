@@ -32,6 +32,7 @@ const (
 const integrationRoot = "internal/orchestrion/_integration"
 
 const contribTree = "contrib"
+const instrumentationTree = "instrumentation"
 
 // otelcExternalAppPrefixes are the inputs of the otelc lane's external-app
 // job: it builds one application and runs no suites. Such a change
@@ -243,10 +244,13 @@ func discoverOtelcModules(root string) ([]string, error) {
 	if err := walkOtelcModuleDirs(root, root, func(otelcDir string) error {
 		set[otelcDir] = true
 		parent, err := otelcParentModule(root, otelcDir)
+		if err != nil {
+			return err
+		}
 		if parent != "" {
 			set[parent] = true
 		}
-		return err
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -254,20 +258,29 @@ func discoverOtelcModules(root string) ([]string, error) {
 }
 
 func discoverOtelcIntegrationPaths(root string) ([]string, error) {
+	otelcDirs, err := collectOtelcModuleDirs(root, filepath.Join(root, contribTree))
+	if err != nil {
+		return nil, err
+	}
+	return otelcIntegrationPaths(root, otelcDirs)
+}
+
+func otelcIntegrationPaths(root string, otelcDirs []string) ([]string, error) {
 	paths := map[string]bool{}
-	if err := walkOtelcModuleDirs(root, filepath.Join(root, contribTree), func(otelcDir string) error {
+	prefix := contribTree + "/"
+	for _, otelcDir := range otelcDirs {
+		if !strings.HasPrefix(otelcDir, prefix) {
+			continue
+		}
 		parent, err := otelcParentModule(root, otelcDir)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if parent != "" {
 			paths[parent+"/**"] = true
 		} else {
 			paths[otelcDir+"/**"] = true
 		}
-		return nil
-	}); err != nil {
-		return nil, err
 	}
 	return slices.Sorted(maps.Keys(paths)), nil
 }
@@ -294,14 +307,18 @@ func expandOtelcModuleSuites(root string, modules map[string][]string) error {
 	if len(modules) == 0 {
 		return nil
 	}
-	var otelcDirs []string
-	if err := walkOtelcModuleDirs(root, root, func(otelcDir string) error {
-		otelcDirs = append(otelcDirs, otelcDir)
-		return nil
-	}); err != nil {
+	otelcDirs, err := collectOtelcModuleDirs(root, root)
+	if err != nil {
 		return err
 	}
-	slices.Sort(otelcDirs)
+	expandOtelcModuleSuitesFromDirs(otelcDirs, modules)
+	return nil
+}
+
+func expandOtelcModuleSuitesFromDirs(otelcDirs []string, modules map[string][]string) {
+	if len(modules) == 0 {
+		return
+	}
 	for _, otelcDir := range otelcDirs {
 		if _, ok := modules[otelcDir]; ok {
 			continue
@@ -311,7 +328,18 @@ func expandOtelcModuleSuites(root string, modules map[string][]string) error {
 			modules[otelcDir] = slices.Clone(suites)
 		}
 	}
-	return nil
+}
+
+func collectOtelcModuleDirs(root, dir string) ([]string, error) {
+	var otelcDirs []string
+	if err := walkOtelcModuleDirs(root, dir, func(otelcDir string) error {
+		otelcDirs = append(otelcDirs, otelcDir)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	slices.Sort(otelcDirs)
+	return otelcDirs, nil
 }
 
 func walkOtelcModuleDirs(root, dir string, visit func(string) error) error {
