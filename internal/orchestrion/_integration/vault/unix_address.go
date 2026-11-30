@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/hashicorp/vault/api"
@@ -26,6 +27,9 @@ type TestCaseUnixAddress struct {
 }
 
 func (tc *TestCaseUnixAddress) Setup(_ context.Context, t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix:// addresses need a Unix socket path")
+	}
 	// os.MkdirTemp keeps the socket path under the 104 byte limit of macOS.
 	dir, err := os.MkdirTemp("", "vault")
 	require.NoError(t, err)

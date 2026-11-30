@@ -22,3 +22,23 @@ aspects:
             vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
           template: |-
             vaulttrace.NewClient({{ index .AST.Args 0 }})
+
+  # These Vault methods panic on a traced client, since they assert the
+  # client's transport to *http.Transport. The helpers have the same names and
+  # use the transport under the tracing wrapper.
+  - id: TransportSettings
+    join-point:
+      all-of:
+        - one-of:
+            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: SetMaxIdleConnections}
+            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: MaxIdleConnections}
+            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: SetDisableKeepAlives}
+            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: DisableKeepAlives}
+        - not:
+            import-path: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+    advice:
+      - wrap-expression:
+          imports:
+            vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+          template: |-
+            vaulttrace.{{ .AST.Fun.Sel.Name }}({{ .AST.Fun.X }}{{ range .AST.Args }}, {{ . }}{{ end }})

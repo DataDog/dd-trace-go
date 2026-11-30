@@ -14,3 +14,11 @@ import (
 func NewClient(addr string) (*api.Client, error) {
 	return api.NewClient(&api.Config{Address: addr})
 }
+
+// Tune sets the idle connection limit of c to idle and disables keep-alives,
+// then returns both settings as c reports them.
+func Tune(c *api.Client, idle int) (int, bool) {
+	c.SetMaxIdleConnections(idle)
+	c.SetDisableKeepAlives(true)
+	return c.MaxIdleConnections(), c.DisableKeepAlives()
+}

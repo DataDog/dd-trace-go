@@ -66,9 +66,11 @@ func NewClient(c *api.Config, opts ...Option) (*api.Client, error) {
 	return client, nil
 }
 
-// transport marks a round tripper traced by this package.
+// transport marks a round tripper traced by this package. base is the round
+// tripper it traces.
 type transport struct {
 	http.RoundTripper
+	base http.RoundTripper
 }
 
 // Unwrap returns the traced round tripper.
@@ -80,7 +82,7 @@ func (t *transport) Unwrap() http.RoundTripper {
 // transport with tracing.
 func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 	if t, ok := c.Transport.(*transport); ok {
-		c.Transport = t.RoundTripper
+		c.Transport = t.base
 	}
 	if c.Transport == nil {
 		c.Transport = http.DefaultTransport
@@ -90,7 +92,8 @@ func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 	for _, o := range opts {
 		o.apply(&conf)
 	}
-	c.Transport = &transport{httptrace.WrapRoundTripper(c.Transport,
+	base := c.Transport
+	c.Transport = &transport{base: base, RoundTripper: httptrace.WrapRoundTripper(base,
 		httptrace.WithSpanOptions(instrumentation.ServiceNameWithSource(conf.serviceName, conf.serviceSource)),
 		httptrace.WithAnalyticsRate(conf.analyticsRate),
 		httptrace.WithSpanNamer(func(_ *http.Request) string {
@@ -125,4 +128,53 @@ func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 		}),
 	)}
 	return c
+}
+
+// nativeTransport returns the *http.Transport under the round tripper that
+// this package put in the client of c, if any.
+func nativeTransport(c *api.Client) (*http.Transport, bool) {
+	t, ok := c.CloneConfig().HttpClient.Transport.(*transport)
+	if !ok {
+		return nil, false
+	}
+	ht, ok := t.base.(*http.Transport)
+	return ht, ok
+}
+
+// SetMaxIdleConnections works like [api.Client.SetMaxIdleConnections],
+// and also on a client traced by this package, where the Vault method panics.
+func SetMaxIdleConnections(c *api.Client, idle int) {
+	if t, ok := nativeTransport(c); ok {
+		t.MaxIdleConns = idle
+		return
+	}
+	c.SetMaxIdleConnections(idle)
+}
+
+// MaxIdleConnections works like [api.Client.MaxIdleConnections],
+// and also on a client traced by this package, where the Vault method panics.
+func MaxIdleConnections(c *api.Client) int {
+	if t, ok := nativeTransport(c); ok {
+		return t.MaxIdleConns
+	}
+	return c.MaxIdleConnections()
+}
+
+// SetDisableKeepAlives works like [api.Client.SetDisableKeepAlives],
+// and also on a client traced by this package, where the Vault method panics.
+func SetDisableKeepAlives(c *api.Client, disable bool) {
+	if t, ok := nativeTransport(c); ok {
+		t.DisableKeepAlives = disable
+		return
+	}
+	c.SetDisableKeepAlives(disable)
+}
+
+// DisableKeepAlives works like [api.Client.DisableKeepAlives],
+// and also on a client traced by this package, where the Vault method panics.
+func DisableKeepAlives(c *api.Client) bool {
+	if t, ok := nativeTransport(c); ok {
+		return t.DisableKeepAlives
+	}
+	return c.DisableKeepAlives()
 }

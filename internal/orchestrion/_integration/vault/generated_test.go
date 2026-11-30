@@ -47,6 +47,18 @@ func TestDependency(t *testing.T) {
 	harness.Run(t, new(TestCaseDependency))
 }
 
+func TestDependencyTransportSettings(t *testing.T) {
+	harness.Run(t, new(TestCaseDependencyTransportSettings))
+}
+
+func TestDisableKeepAlives(t *testing.T) {
+	harness.Run(t, new(TestCaseDisableKeepAlives))
+}
+
+func TestMaxIdleConnections(t *testing.T) {
+	harness.Run(t, new(TestCaseMaxIdleConnections))
+}
+
 func TestNilHTTPClient(t *testing.T) {
 	harness.Run(t, new(TestCaseNilHTTPClient))
 }
@@ -61,6 +73,14 @@ func TestPackageLevelConfig(t *testing.T) {
 
 func TestPointerLiteral(t *testing.T) {
 	harness.Run(t, new(TestCasePointerLiteral))
+}
+
+func TestSetDisableKeepAlives(t *testing.T) {
+	harness.Run(t, new(TestCaseSetDisableKeepAlives))
+}
+
+func TestSetMaxIdleConnections(t *testing.T) {
+	harness.Run(t, new(TestCaseSetMaxIdleConnections))
 }
 
 func TestUnixAddress(t *testing.T) {

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -523,6 +524,9 @@ func TestNewClient(t *testing.T) {
 	})
 
 	t.Run("UnixAddress", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix:// addresses need a Unix socket path")
+		}
 		// os.MkdirTemp keeps the socket path under the 104 byte limit of macOS.
 		dir, err := os.MkdirTemp("", "vault")
 		require.NoError(t, err)
@@ -569,4 +573,36 @@ func TestWrapHTTPClientTwice(t *testing.T) {
 	spans := readSpans(t, c)
 	require.Len(t, spans, 1)
 	assert.Equal(t, "my.vault", spans[0].Tag(ext.ServiceName))
+}
+
+func TestTransportSettings(t *testing.T) {
+	for name, traced := range map[string]bool{"Traced": true, "Untraced": false} {
+		t.Run(name, func(t *testing.T) {
+			ts := startReadServer(t)
+			cfg := &api.Config{Address: ts.URL}
+			newClient := api.NewClient
+			if traced {
+				newClient = func(c *api.Config) (*api.Client, error) { return NewClient(c) }
+			}
+			c, err := newClient(cfg)
+			require.NoError(t, err)
+			_, isTraced := cfg.HttpClient.Transport.(*transport)
+			require.Equal(t, traced, isTraced)
+			tr := baseTransport(t, cfg.HttpClient.Transport)
+
+			SetMaxIdleConnections(c, 7)
+			assert.Equal(t, 7, MaxIdleConnections(c))
+			assert.Equal(t, 7, tr.MaxIdleConns)
+
+			SetDisableKeepAlives(c, true)
+			assert.True(t, DisableKeepAlives(c))
+			assert.True(t, tr.DisableKeepAlives)
+
+			want := 0
+			if traced {
+				want = 1
+			}
+			assert.Len(t, readSpans(t, c), want)
+		})
+	}
 }
