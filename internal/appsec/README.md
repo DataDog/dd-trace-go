@@ -415,18 +415,19 @@ and the sampling key is unchanged. A report of no route gets no tag.
   list the handlers of the aliases of a mount (`/api` and `/api/` for
   `/api/*`): with these semantics, an endpoint on an alias whose middleware
   leaves `/` in `RoutePath` is taken for the mount, and gets no route. chi clears
-  the `*` of the mount that serves the request. The route table of the router
-  tells a mount from a route that ends with `*`, which keeps the value that chi
-  bound, also an empty one: the served handler is the one that `Mount` registers,
-  also when a router with inline middlewares (`With`, `Group`) wraps it. The `*`
-  of a mount whose handler is not a chi router gets the rest of the path that chi
-  matched, from the unexported parameters of its match, from which `Mount` sets
-  `RoutePath`: a middleware that rewrites the routing path before routing is
-  followed, and a middleware that restores it after, or a handler that changes
-  it, changes nothing. A chi router, mounted or in the mounted handler, replaces
-  these parameters when it routes the request: without a route for it, the `*`
-  gets the `RoutePath` that `Mount` set, which a middleware that restores it after
-  the router answered changes.
+  the `*` of the mount that serves the request: an empty `*` gets the value of
+  the `*` of chi's last match, the match of the last pattern, from the unexported
+  parameters from which `Mount` sets `RoutePath`. A route that ends with `*` keeps
+  the value that chi bound, also an empty one, and a mount gets the rest of the
+  path that it matched, also when a wrapper hides the route table of the chi
+  router that mounted it: a middleware that rewrites the routing path before
+  routing is followed, and a middleware that restores it after, or a handler that
+  changes it, changes nothing. A chi router, mounted or in the mounted handler,
+  replaces that match when it routes the request: without a route for it, when
+  the route table shows that the handler that `Mount` registers served the last
+  pattern (also when a router with inline middlewares, `With` or `Group`, wraps
+  it), the `*` gets the `RoutePath` that `Mount` set, as it was when the response
+  started.
 - net/http reports the pattern that `ServeMux.Handler` returns and the path that
   ServeMux matches, before AppSec can block the request, also for a route
   registered on a caller-provided `*http.ServeMux`, which reports no path
@@ -435,16 +436,18 @@ and the sampling key is unchanged. A report of no route gets no tag.
   redirect that ServeMux generates gets the pattern that it leads to, but for the
   trailing-slash redirect of a CONNECT request, whose pattern is the redirect
   path: it gets no route. ServeMux generates a redirect handler for it, so on a
-  CONNECT request, a redirect handler keeps its route only when it is the handler
-  that `ServeMux.Handle` registered for its pattern: one registered directly on
-  the caller-provided `*http.ServeMux` gets no route. A request that ServeMux answers without a pattern
+  CONNECT request, a redirect handler keeps its route only when its pattern is a
+  registered pattern: a ServeMux with only that pattern serves the request with
+  its handler, which the redirect path, the path of the request with a `/`
+  added, never does. A request that ServeMux answers without a pattern
   (`*`), and every request with the matcher of `GODEBUG=httpmuxgo121=1`, whose
   patterns are literal paths, get no route. `WrapHandler` inside a ServeMux
   reports the pattern that the ServeMux matched, with its path values.
 - fiber reports the last route that it ran, also for a blocked request, with the
   path that it matched (`c.Path()`) and `UnescapePath`. Without `StrictRouting`,
   a prefix route matches without its trailing `/`, as fiber matches it: it keeps
-  its `/` when the path starts with it.
+  its `/` when the path starts with the text that the route matched (its static
+  text and the values of its parameters, or the route when they are not known).
 - gorilla/mux reports the route that gorilla matched, as `http.route`: the
   prefix route of a subrouter whose 404 or 405 handler answers, with the rest of
   the path as its catch-all, and a route without a handler, for which gorilla
