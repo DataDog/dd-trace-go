@@ -47,9 +47,9 @@ type ClientCall struct {
 	// finishClaimed is set, under mu, by the one caller that finishes the call span.
 	finishClaimed atomic.Bool
 	terminal      terminalCandidate
-	fallbacks     []error
-	// result, if set, is the error that the call span finishes with (see SetResult).
-	result error
+	fallbacks     []terminalCandidate
+	// result, if its err is set, is the error that the call span finishes with (see SetResult).
+	result terminalCandidate
 }
 
 // terminalCandidate is an error that may end the stream, classified outside of mu because
@@ -58,6 +58,8 @@ type terminalCandidate struct {
 	err        error
 	isPanic    bool
 	suppressed bool
+	// mode classifies err as of when the stream returned it.
+	mode FinishMode
 }
 
 // Init prepares s for a stream whose call span is span, or nil without one. f classifies the
@@ -136,8 +138,9 @@ func (s *ClientCall) EndUnaryReceive(err error, isPanic bool) {
 // it from an operation started by Begin, before the operation ends, once the caller's result no
 // longer depends on how the stream ends.
 func (s *ClientCall) SetResult(err error) {
+	result := terminalCandidate{err: err, mode: s.finish.modeFor(err)}
 	s.mu.Lock()
-	s.result = err
+	s.result = result
 	s.mu.Unlock()
 }
 
@@ -178,9 +181,22 @@ func (s *ClientCall) end(err error, isPanic, terminal, keepEOF, ended bool) (fin
 	if !claimed {
 		return false
 	}
-	if s.stopContextDone != nil && !s.stopContextDone() {
+	if s.stopContextDone == nil {
+		return true
+	}
+	// Go closes a context's Done channel before it runs the context's AfterFunc callbacks, so an
+	// operation may see the context end, and the finish be claimed, before the watcher runs; stopping
+	// the watcher then succeeds. With a CallContext, the end is then recorded here, as the watcher
+	// would have recorded it. ctxErr is read first, so that an end after the watcher stops is not.
+	var ctxErr error
+	if s.finish.CallContext != nil {
+		ctxErr = s.ctx.Err()
+	}
+	if !s.stopContextDone() {
 		// The watcher is running or has run: wait until it is done with the terminal state.
 		s.watcherDone.Wait()
+	} else if ctxErr != nil {
+		s.recordContextEnd(ctxErr)
 	}
 	return true
 }
@@ -219,15 +235,29 @@ func (s *ClientCall) requestFinish(err error) {
 	})
 }
 
+// recordContextEnd records err, the error of the context's end, as the watcher would once the
+// finish is claimed. The caller has claimed the finish and stopped the watcher before it ran.
+func (s *ClientCall) recordContextEnd(err error) {
+	candidate, record := s.newTerminalCandidate(s.cfg.lib.normalizeError(err), false, false)
+	s.mu.Lock()
+	// Unless the caller already has the RPC's result.
+	if record && !s.responseEnded {
+		s.recordTerminal(candidate)
+	}
+	s.mu.Unlock()
+}
+
 // newTerminalCandidate reports whether err ends the stream with an error, and classifies it.
 func (s *ClientCall) newTerminalCandidate(err error, isPanic, keepEOF bool) (terminalCandidate, bool) {
 	if err == nil || (!isPanic && !keepEOF && s.cfg.lib.isExpectedStreamEOF(err)) {
 		return terminalCandidate{}, false
 	}
+	mode := s.finish.modeFor(err)
 	return terminalCandidate{
 		err:        err,
 		isPanic:    isPanic,
-		suppressed: !isPanic && s.cfg.isSuppressedTerminalError(err, s.finish.Mode),
+		suppressed: !isPanic && s.cfg.isSuppressedTerminalError(err, mode),
+		mode:       mode,
 	}, true
 }
 
@@ -246,7 +276,7 @@ func (s *ClientCall) recordTerminal(candidate terminalCandidate) {
 	case s.terminal.suppressed:
 		s.terminal = candidate
 	case !candidate.suppressed:
-		s.fallbacks = append(s.fallbacks, candidate.err)
+		s.fallbacks = append(s.fallbacks, candidate)
 	}
 }
 
@@ -264,11 +294,11 @@ func (s *ClientCall) recordContextCandidate() {
 func (s *ClientCall) finishCall() {
 	s.mu.Lock()
 	terminal, fallbacks := s.terminal, s.fallbacks
-	if s.result != nil && !terminal.isPanic {
-		terminal, fallbacks = terminalCandidate{err: s.result}, nil
+	if s.result.err != nil && !terminal.isPanic {
+		terminal, fallbacks = s.result, nil
 	}
 	s.mu.Unlock()
-	if panicked, value := s.cfg.finishTerminal(s.span, terminal.err, terminal.isPanic, fallbacks, s.finish); panicked {
+	if panicked, value := s.cfg.finishTerminal(s.span, terminal, fallbacks, s.finish); panicked {
 		panic(value)
 	}
 }

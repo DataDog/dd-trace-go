@@ -24,7 +24,7 @@ func TestGuard(t *testing.T) {
 		wantGuard Guard  // the guard that a function deferred by Run's caller sees
 		wantStack string // a substring of the stack trace taken there
 	}{
-		{name: "return", op: func() {}},
+		{name: "return", op: func() {}, wantGuard: Guard{returned: true}},
 		{
 			name: "panic", op: func() { _ = panicSite() }, want: callOutcome{panicked: true, value: "panic site"},
 			wantGuard: Guard{panicked: true, value: "panic site"}, wantStack: "connecttrace.panicSite",

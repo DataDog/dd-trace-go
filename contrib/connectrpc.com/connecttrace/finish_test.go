@@ -563,6 +563,8 @@ func TestIsSuppressedTerminalError(t *testing.T) {
 		{name: "not modified without a 304", err: notModifiedError()},
 		{name: "remote error suppressed by code", err: remoteCanceled, want: true},
 		{name: "remote error on a server", err: remoteCanceled, mode: FinishMode{Wire: true}},
+		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
+		{name: "remote cancellation of a live call", err: remoteCanceled, mode: FinishMode{liveCall: true}, want: true},
 		{
 			name: "the error check is not called", err: boom,
 			setters: []func(*Config){errorCheck(func(string, error) bool { panic("error check called") })},
@@ -953,6 +955,163 @@ func TestFinishOnOpenPanic(t *testing.T) {
 		assert.Equal(t, callOutcome{panicked: true}, o)
 		assert.Equal(t, "panic: <nil>", requireFinished(t, mt).Tag(ext.ErrorMsg))
 	})
+
+	// connect v1 keeps this behaviour; FinishOnOpenAbort finishes the span.
+	t.Run("runtime.Goexit leaves the span open", func(t *testing.T) {
+		mt := startMockTracer(t)
+		span := tracer.StartSpan("call")
+		o := outcomeOf(t, func() {
+			var guard Guard
+			defer newTestConfig().FinishOnOpenPanic(&guard, &span, func() *Protocol { panic("protocol called") }, unaryProcedure)
+			guard.Run(runtime.Goexit)
+		})
+		assert.Equal(t, callOutcome{goexit: true}, o)
+		assert.Empty(t, mt.FinishedSpans())
+		span.Finish()
+	})
+}
+
+func TestFinishOnOpenAbort(t *testing.T) {
+	// open runs a call that registers FinishOnOpenAbort with span and runs op.
+	open := func(t *testing.T, span *tracer.Span, protocol func() *Protocol, op func()) callOutcome {
+		return outcomeOf(t, func() {
+			var guard Guard
+			defer newTestConfig().FinishOnOpenAbort(&guard, &span, protocol, unaryProcedure)
+			guard.Run(op)
+		})
+	}
+
+	t.Run("return", func(t *testing.T) {
+		mt := startMockTracer(t)
+		span := tracer.StartSpan("call")
+		assert.Equal(t, callOutcome{}, open(t, span, func() *Protocol { panic("protocol called") }, func() {}))
+		assert.Empty(t, mt.FinishedSpans())
+		span.Finish()
+	})
+
+	t.Run("panic", func(t *testing.T) {
+		mt := startMockTracer(t)
+		boom := newTestError(CodeInternal, "boom")
+		o := open(t, tracer.StartSpan("call"), func() *Protocol { return &grpcProtocol }, func() { panic(boom) })
+		assert.Equal(t, callOutcome{panicked: true, value: boom}, o)
+		finished := requireFinished(t, mt)
+		assert.EqualValues(t, uint32(CodeInternal), finished.Tag(tagGRPCStatusCode))
+		assert.Contains(t, finished.Tag(ext.ErrorMsg), "boom")
+	})
+
+	t.Run("panic(nil)", func(t *testing.T) {
+		if !runsWithPanicNil(t) {
+			return
+		}
+		mt := startMockTracer(t)
+		o := open(t, tracer.StartSpan("call"), func() *Protocol { return &connectProtocol }, func() { panicWith(nil) })
+		assert.Equal(t, callOutcome{panicked: true}, o)
+		assert.Equal(t, "panic: <nil>", requireFinished(t, mt).Tag(ext.ErrorMsg))
+	})
+
+	// No stream will finish the span: it finishes as FinishOnReturn finishes it on a Goexit.
+	goexit := func(t *testing.T) {
+		mt := startMockTracer(t)
+		var calls int
+		o := open(t, tracer.StartSpan("call"), func() *Protocol {
+			calls++
+			return &grpcProtocol
+		}, runtime.Goexit)
+		assert.Equal(t, callOutcome{goexit: true}, o)
+		assert.Equal(t, 1, calls)
+		finished := requireFinished(t, mt)
+		assert.Nil(t, finished.Tag(ext.ErrorMsg))
+		assert.EqualValues(t, uint32(0), finished.Tag(tagGRPCStatusCode))
+		assert.Empty(t, mt.OpenSpans())
+	}
+	t.Run("runtime.Goexit", goexit)
+	t.Run("runtime.Goexit with panicnil", func(t *testing.T) {
+		if runsWithPanicNil(t) {
+			goexit(t)
+		}
+	})
+
+	t.Run("runtime.Goexit with a nil span", func(t *testing.T) {
+		mt := startMockTracer(t)
+		o := open(t, nil, func() *Protocol { return &connectProtocol }, runtime.Goexit)
+		assert.Equal(t, callOutcome{goexit: true}, o)
+		assert.Empty(t, mt.FinishedSpans())
+	})
+}
+
+// TestSpanFinishCallContext checks that a local CodeCanceled that a client call returns while its
+// context isn't done is not suppressed as a cancellation, and that other cancellations still are.
+func TestSpanFinishCallContext(t *testing.T) {
+	localCanceled := newTestError(CodeCanceled, "connection reset")
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name    string
+		err     error
+		ctx     context.Context
+		setters []func(*Config)
+		// suppressed is the verdict of the code-based rules, and wantError whether the span records
+		// the error.
+		suppressed, wantError bool
+	}{
+		{name: "local cancellation without a call context", err: localCanceled, suppressed: true},
+		{name: "local cancellation of a live call", err: localCanceled, ctx: context.Background(), wantError: true},
+		{name: "local cancellation of a done call", err: localCanceled, ctx: done, suppressed: true},
+		{name: "wrapped local cancellation of a live call", err: fmt.Errorf("read: %w", localCanceled), ctx: context.Background(), wantError: true},
+		{name: "remote cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withRemote(), ctx: context.Background(), suppressed: true},
+		{name: "uncoded cancellation of a live call", err: context.Canceled, ctx: context.Background(), suppressed: true},
+		{
+			name: "the error check still applies", err: localCanceled, ctx: context.Background(),
+			setters: []func(*Config){errorCheck(func(string, error) bool { return false })},
+		},
+		{
+			name: "other non-error codes still apply", err: newTestError(codeNotFound, "nope"), ctx: context.Background(),
+			setters: []func(*Config){nonErrorCodes(codeNotFound)}, suppressed: true,
+		},
+		{
+			name: "without CodeCanceled in the non-error codes", err: localCanceled, ctx: done,
+			setters: []func(*Config){nonErrorCodes(codeNotFound)}, wantError: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := newTestConfig(test.setters...)
+			f := SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol, CallContext: test.ctx}
+			assert.Equal(t, test.suppressed, cfg.isSuppressedTerminalError(test.err, f.modeFor(test.err)))
+
+			t.Run("FinishSpan", func(t *testing.T) {
+				mt := startMockTracer(t)
+				cfg.FinishSpan(tracer.StartSpan("call"), test.err, f)
+				assert.Equal(t, test.wantError, requireFinished(t, mt).Tag(ext.ErrorMsg) != nil)
+			})
+			t.Run("FinishOnReturn", func(t *testing.T) {
+				mt := startMockTracer(t)
+				calls, o := traceOp(t, cfg, &f, true, func() error { return test.err })
+				assert.Equal(t, callOutcome{}, o)
+				assert.Equal(t, test.wantError, requireFinished(t, mt).Tag(ext.ErrorMsg) != nil)
+				assert.Equal(t, []afterCall{{err: test.err}}, calls)
+			})
+		})
+	}
+
+	// The context's state when the call returned the error decides, not its state when the span
+	// finishes.
+	t.Run("a client stream classifies its terminal error as of when it was returned", func(t *testing.T) {
+		mt := startMockTracer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var call ClientCall
+		span := tracer.StartSpan("call")
+		call.Init(ctx, newTestConfig(), span, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol, CallContext: ctx})
+		// A first operation stays in flight, so that the second one doesn't finish the span.
+		require.True(t, call.Begin())
+		require.True(t, call.Begin())
+		call.EndReceive(localCanceled, false, false)
+		cancel()
+		call.End(context.Canceled, false, true, false)
+		finished := requireFinished(t, mt)
+		assert.Equal(t, "canceled", finished.Tag(tagConnectErrorCode))
+		assert.Equal(t, localCanceled.Error(), finished.Tag(ext.ErrorMsg))
+	})
 }
 
 func TestFinishTerminal(t *testing.T) {
@@ -1000,9 +1159,14 @@ func TestFinishTerminal(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			mt := startMockTracer(t)
 			f := SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol, Mode: test.mode}
+			terminal := terminalCandidate{err: test.err, isPanic: test.isPanic, mode: test.mode}
+			var fallbacks []terminalCandidate
+			for _, fallback := range test.fallbacks {
+				fallbacks = append(fallbacks, terminalCandidate{err: fallback, mode: test.mode})
+			}
 			var panicked bool
 			o := outcomeOf(t, func() {
-				panicked, _ = newTestConfig(test.setters...).finishTerminal(tracer.StartSpan("call"), test.err, test.isPanic, test.fallbacks, f)
+				panicked, _ = newTestConfig(test.setters...).finishTerminal(tracer.StartSpan("call"), terminal, fallbacks, f)
 			})
 			assert.Equal(t, callOutcome{}, o)
 			assert.False(t, panicked)
@@ -1025,7 +1189,7 @@ func TestFinishTerminal(t *testing.T) {
 		var panicked bool
 		var value any
 		require.NotPanics(t, func() {
-			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), boom, false, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
+			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), terminalCandidate{err: boom}, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
 		})
 		assert.True(t, panicked)
 		assert.Equal(t, "error check", value)
@@ -1040,7 +1204,7 @@ func TestFinishTerminal(t *testing.T) {
 		var panicked bool
 		var value any
 		o := outcomeOf(t, func() {
-			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), boom, false, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
+			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), terminalCandidate{err: boom}, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
 		})
 		assert.Equal(t, callOutcome{}, o)
 		assert.True(t, panicked)
@@ -1057,7 +1221,7 @@ func TestFinishTerminal(t *testing.T) {
 		var panicked bool
 		value := any("unset")
 		o := outcomeOf(t, func() {
-			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), boom, false, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
+			panicked, value = cfg.finishTerminal(tracer.StartSpan("call"), terminalCandidate{err: boom}, nil, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
 		})
 		assert.Equal(t, callOutcome{}, o)
 		assert.True(t, panicked)
@@ -1080,6 +1244,7 @@ func TestClassificationAllocs(t *testing.T) {
 		{name: "remote error on a server", err: newTestError(codeNotFound, "upstream").withRemote(), mode: FinishMode{Wire: true}},
 		{name: "uncoded os deadline on an HTTP server", err: fmt.Errorf("query: %w", os.ErrDeadlineExceeded), mode: FinishMode{Wire: true, HTTP: true}},
 		{name: "uncoded cancellation", err: context.Canceled},
+		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() {

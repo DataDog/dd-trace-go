@@ -63,7 +63,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	}
 	var protocol *connecttrace.Protocol
 	var guard connecttrace.Guard
-	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connecttrace.Protocol {
+	defer cfg.core.FinishOnOpenAbort(&guard, &span, func() *connecttrace.Protocol {
 		if protocol == nil {
 			protocol = openedProtocol(span, spec, info)
 		}
@@ -101,7 +101,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		}
 	})
 	if err != nil {
-		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
+		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx})
 	}
 	return stream, err
 }
@@ -168,13 +168,13 @@ func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientS
 		traceMessages:  !unary && cfg.core.StreamMessages(),
 		singleRequest:  unary || spec.StreamType == connectrpc.StreamTypeServer,
 		singleResponse: unary || spec.StreamType == connectrpc.StreamTypeClient,
-		messageFinish:  connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
-		singleFinish:   connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol},
+		messageFinish:  connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
+		singleFinish:   connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx},
 	}
 	if s.traceMessages {
 		s.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
-	callFinish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
+	callFinish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx}
 	if unary {
 		// connecthttp reports a not-modified error only for a Connect GET answered with a 304, so
 		// the request's HTTP method is GET whenever one is reported.

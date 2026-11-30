@@ -790,6 +790,131 @@ func TestClientCallContextWatcher(t *testing.T) {
 	})
 }
 
+// endingContext is a context that its end method ends with its deadline. Like a cancelCtx, it
+// closes its Done channel before it runs the callbacks that context.AfterFunc registers with its
+// AfterFunc method, here only once runCallbacks is called: an operation may see it end, and end the
+// stream, in between.
+type endingContext struct {
+	context.Context
+	done      chan struct{}
+	callbacks []func()
+}
+
+func newEndingContext() *endingContext {
+	return &endingContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *endingContext) end()                  { close(c.done) }
+func (c *endingContext) Done() <-chan struct{} { return c.done }
+
+func (c *endingContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// AfterFunc registers f. context.AfterFunc's own stop function keeps f from running the watcher,
+// and ignores this one's result.
+func (c *endingContext) AfterFunc(f func()) (stop func() bool) {
+	c.callbacks = append(c.callbacks, f)
+	return func() bool { return true }
+}
+
+func (c *endingContext) runCallbacks() {
+	for _, f := range c.callbacks {
+		f()
+	}
+}
+
+// TestClientCallContextEndBeforeWatcher checks the end of the context that an operation sees, and
+// ends the stream with, before the context watcher runs: Go closes a context's Done channel before
+// it runs the context's AfterFunc callbacks, so the operation then stops the watcher before it ran.
+// With a CallContext, as connect.v2 sets it, the call span records the end once, as the watcher
+// would have (see TestClientCallContextWatcher); without one, as for connect v1, only the
+// operations' own errors.
+func TestClientCallContextEndBeforeWatcher(t *testing.T) {
+	endsWithoutError := func(c *ClientCall) { c.End(nil, false, true, false) }
+	endsWithSuppressedError := func(c *ClientCall) {
+		c.End(newTestError(CodeCanceled, "send canceled"), false, true, false)
+	}
+	for _, test := range []struct {
+		name        string
+		callContext bool
+		// watcherRan runs the watcher before the operation ends the stream.
+		watcherRan bool
+		end        func(*ClientCall)
+		// wantCode is the recorded code, and wantError whether the span records an error.
+		wantCode  any
+		wantError bool
+	}{
+		{
+			name:        "an operation ends the stream without an error",
+			callContext: true,
+			end:         endsWithoutError,
+			wantCode:    "deadline_exceeded", wantError: true,
+		},
+		{
+			name:        "an operation ends the stream with a suppressed error",
+			callContext: true,
+			end:         endsWithSuppressedError,
+			wantCode:    "deadline_exceeded", wantError: true,
+		},
+		{
+			name:        "the end of the response still wins",
+			callContext: true,
+			end:         func(c *ClientCall) { c.EndReceive(io.EOF, false, false) },
+		},
+		{
+			name:        "the response of a single-response stream still wins",
+			callContext: true,
+			end:         func(c *ClientCall) { c.EndReceive(nil, false, true) },
+		},
+		{
+			name:        "the end that the watcher recorded is not recorded again",
+			callContext: true,
+			watcherRan:  true,
+			end:         endsWithoutError,
+			wantCode:    "deadline_exceeded", wantError: true,
+		},
+		{
+			name: "without a call context, an operation ends the stream without an error",
+			end:  endsWithoutError,
+		},
+		{
+			name:     "without a call context, an operation ends the stream with a suppressed error",
+			end:      endsWithSuppressedError,
+			wantCode: "canceled",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			ctx := newEndingContext()
+			f := testCallFinish
+			if test.callContext {
+				f.CallContext = ctx
+			}
+			c := new(ClientCall)
+			c.Init(ctx, newTestConfig(), tracer.StartSpan(operationClient), f)
+			require.NotNil(t, c.stopContextDone)
+			c.Begin()
+			ctx.end()
+			if test.watcherRan {
+				ctx.runCallbacks()
+				c.watcherDone.Wait()
+			}
+			test.end(c)
+
+			finished := requireFinished(t, mt)
+			assert.Equal(t, test.wantCode, finished.Tag(tagConnectErrorCode))
+			assert.Equal(t, test.wantError, finished.Tag(ext.ErrorMsg) != nil, "error: %v", finished.Tag(ext.ErrorMsg))
+			assert.Empty(t, c.fallbacks)
+		})
+	}
+}
+
 func TestClientCallMetadata(t *testing.T) {
 	header := map[string][]string{"X-Meta": {"early"}, "Authorization": {"secret"}}
 	wantTags := map[string]any{"rpc.request.metadata.x-meta.0": "early"}

@@ -6,6 +6,7 @@
 package connecttrace
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
@@ -33,6 +34,9 @@ type FinishMode struct {
 	HTTP bool
 	// allowNotModified makes a not-modified error a 304 response rather than an error.
 	allowNotModified bool
+	// liveCall is set by SpanFinish.modeFor for an error that a client call returned while its
+	// CallContext wasn't done.
+	liveCall bool
 }
 
 // UnaryFinishMode returns the finish mode of a unary call span over protocol whose request used
@@ -73,6 +77,22 @@ type SpanFinish struct {
 	Protocol *Protocol
 	// Mode selects the non-error outcomes and the reported code.
 	Mode FinishMode
+	// CallContext, if set, is the context of the client call that the span is part of. A local
+	// *connect.Error with CodeCanceled that the call returns while CallContext isn't done is then
+	// not the call's cancellation, so the non-error codes don't suppress it: connecthttp reports a
+	// peer's RST_STREAM(CANCEL) with that code, and so do connect v2.0.2 and earlier for a
+	// connection reset, a broken pipe or a closed HTTP/2 stream. A ClientCall initialized with it
+	// also records an end of the stream's context that an operation saw before the context watcher
+	// could run.
+	CallContext context.Context
+}
+
+// modeFor returns the finish mode of err, which the call returns now: its CallContext may be done
+// by the time a client stream classifies its terminal error.
+func (f *SpanFinish) modeFor(err error) FinishMode {
+	mode := f.Mode
+	mode.liveCall = err != nil && f.CallContext != nil && f.CallContext.Err() == nil
+	return mode
 }
 
 type finishOutcome struct {
@@ -93,7 +113,7 @@ func (c *Config) finishOutcomeFor(err error, procedure string, mode FinishMode) 
 		notModified: mode.allowNotModified && c.lib.isNotModified(err),
 	}
 	switch {
-	case out.expectedEOF, out.notModified, c.lib.isUncodedCancellation(err), c.nonErrorCodes[out.code]:
+	case out.expectedEOF, out.notModified, c.lib.isUncodedCancellation(err), c.isNonErrorCode(err, out.code, mode):
 	case c.errCheck != nil && !c.errCheck(procedure, err):
 	default:
 		out.recorded = err
@@ -106,7 +126,20 @@ func (c *Config) finishOutcomeFor(err error, procedure string, mode FinishMode) 
 // without calling it.
 func (c *Config) isSuppressedTerminalError(err error, mode FinishMode) bool {
 	return err == nil || (mode.allowNotModified && c.lib.isNotModified(err)) ||
-		c.lib.isUncodedCancellation(err) || c.nonErrorCodes[mode.codeOf(c.lib, err)]
+		c.lib.isUncodedCancellation(err) || c.isNonErrorCode(err, mode.codeOf(c.lib, err), mode)
+}
+
+// isNonErrorCode reports whether code, err's code under mode, is one of the non-error codes, which
+// a local CodeCanceled of a live client call is not (see SpanFinish.CallContext).
+func (c *Config) isNonErrorCode(err error, code Code, mode FinishMode) bool {
+	if !c.nonErrorCodes[code] {
+		return false
+	}
+	if code != CodeCanceled || !mode.liveCall {
+		return true
+	}
+	info := c.lib.inspect(err)
+	return !info.Coded || info.Remote
 }
 
 // IsExpectedStreamEOF reports whether err is connect's normal end-of-stream signal. err must be
@@ -131,7 +164,9 @@ func (c *Config) FinishSpan(span *tracer.Span, err error, f SpanFinish) {
 	err = c.lib.normalizeError(err)
 	var recorded error
 	if panicked, value := recoverPanic(
-		func() { recorded = c.tagOutcome(span, err, c.finishOutcomeFor(err, f.Procedure, f.Mode), f.Protocol) },
+		func() {
+			recorded = c.tagOutcome(span, err, c.finishOutcomeFor(err, f.Procedure, f.modeFor(err)), f.Protocol)
+		},
 		func(value any) { c.finishPanic(span, c.lib.panicError(value), f) },
 	); panicked {
 		panic(value)
@@ -250,7 +285,7 @@ func (c *Config) FinishOnReturn(guard *Guard, span **tracer.Span, err *error, f 
 		var recorded error
 		if panicked, value := recoverPanic(
 			func() {
-				recorded = c.tagOutcome(*span, opErr, c.finishOutcomeFor(opErr, f.Procedure, f.Mode), f.Protocol)
+				recorded = c.tagOutcome(*span, opErr, c.finishOutcomeFor(opErr, f.Procedure, f.modeFor(opErr)), f.Protocol)
 			},
 			func(value any) { c.finishPanic(*span, c.lib.panicError(value), *f) },
 		); panicked {
@@ -270,7 +305,8 @@ func (c *Config) FinishOnReturn(guard *Guard, span **tracer.Span, err *error, f 
 // FinishOnOpenPanic finishes *span with the panic of the code that guard ran to open the stream of
 // a call to procedure, if it panicked. It must be deferred by the function that runs that code with
 // guard.Run, which re-raises the panic. protocol is only called then, and returns the protocol to
-// tag the status with.
+// tag the status with. If that code calls runtime.Goexit, *span is left open: connect v1 keeps
+// that behaviour, and FinishOnOpenAbort finishes it.
 func (c *Config) FinishOnOpenPanic(guard *Guard, span **tracer.Span, protocol func() *Protocol, procedure string) {
 	if !guard.panicked {
 		return
@@ -279,20 +315,35 @@ func (c *Config) FinishOnOpenPanic(guard *Guard, span **tracer.Span, protocol fu
 	c.finishPanic(*span, c.lib.panicError(guard.value), f)
 }
 
-// finishTerminal finishes a client stream's call span with its terminal error err as f classifies
-// it or, while the error check rejects the error chosen so far, with each of fallbacks in arrival
-// order. A panic, as err or from the error check, is always recorded; one from the error check is
-// returned for the caller to re-raise, so that the runtime reports it as a new panic rather than
-// as a recovered and re-raised one.
-func (c *Config) finishTerminal(span *tracer.Span, err error, isPanic bool, fallbacks []error, f SpanFinish) (panicked bool, value any) {
-	if isPanic {
-		c.finishPanic(span, err, f)
+// FinishOnOpenAbort is FinishOnOpenPanic, except that it also finishes *span if the code that guard
+// ran calls runtime.Goexit, as t.FailNow does in an interceptor or fake transport: without an
+// error, as FinishOnReturn does, since no stream will ever finish the span.
+func (c *Config) FinishOnOpenAbort(guard *Guard, span **tracer.Span, protocol func() *Protocol, procedure string) {
+	if guard.returned {
+		return
+	}
+	if guard.panicked {
+		c.FinishOnOpenPanic(guard, span, protocol, procedure)
+		return
+	}
+	c.FinishSpan(*span, nil, SpanFinish{Procedure: procedure, Protocol: protocol()})
+}
+
+// finishTerminal finishes a client stream's call span with its terminal error or, while the error
+// check rejects the error chosen so far, with each of fallbacks in arrival order, each classified
+// as f does with the mode of the operation that returned it. A panic, as the terminal error or from
+// the error check, is always recorded; one from the error check is returned for the caller to
+// re-raise, so that the runtime reports it as a new panic rather than as a recovered and re-raised
+// one.
+func (c *Config) finishTerminal(span *tracer.Span, terminal terminalCandidate, fallbacks []terminalCandidate, f SpanFinish) (panicked bool, value any) {
+	if terminal.isPanic {
+		c.finishPanic(span, terminal.err, f)
 		return false, nil
 	}
 	var recorded error
 	if panicked, value = recoverPanic(
 		func() {
-			chosen, out := c.classifyTerminal(err, fallbacks, f)
+			chosen, out := c.classifyTerminal(terminal, fallbacks, f.Procedure)
 			recorded = c.tagOutcome(span, chosen, out, f.Protocol)
 		},
 		func(value any) { c.finishPanic(span, c.lib.panicError(value), f) },
@@ -304,18 +355,18 @@ func (c *Config) finishTerminal(span *tracer.Span, err error, isPanic bool, fall
 	return false, nil
 }
 
-// classifyTerminal classifies err and, while the error check rejects the chosen error, each
+// classifyTerminal classifies terminal and, while the error check rejects the chosen error, each
 // fallback in arrival order.
-func (c *Config) classifyTerminal(err error, fallbacks []error, f SpanFinish) (error, finishOutcome) {
-	err = c.lib.normalizeError(err)
-	out := c.finishOutcomeFor(err, f.Procedure, f.Mode)
+func (c *Config) classifyTerminal(terminal terminalCandidate, fallbacks []terminalCandidate, procedure string) (error, finishOutcome) {
+	err := c.lib.normalizeError(terminal.err)
+	out := c.finishOutcomeFor(err, procedure, terminal.mode)
 	for _, fallback := range fallbacks {
 		if out.recorded != nil {
 			break
 		}
-		fallback = c.lib.normalizeError(fallback)
-		if fallbackOut := c.finishOutcomeFor(fallback, f.Procedure, f.Mode); fallbackOut.recorded != nil {
-			err, out = fallback, fallbackOut
+		fallbackErr := c.lib.normalizeError(fallback.err)
+		if fallbackOut := c.finishOutcomeFor(fallbackErr, procedure, fallback.mode); fallbackOut.recorded != nil {
+			err, out = fallbackErr, fallbackOut
 		}
 	}
 	return err, out
