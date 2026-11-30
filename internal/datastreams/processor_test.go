@@ -351,6 +351,121 @@ func TestSetCheckpoint(t *testing.T) {
 	assert.Equal(t, statsPt2.hash, pathway.GetHash())
 }
 
+func TestSetCheckpointSameDirection(t *testing.T) {
+	start := time.Now()
+	newProcessor := func() (*Processor, func(time.Duration)) {
+		now := start
+		p := &Processor{
+			hashCache:  newHashCache(),
+			stopped:    1,
+			in:         newFastQueue(defaultQueueSize),
+			service:    "service-1",
+			env:        "env",
+			timeSource: func() time.Time { return now },
+		}
+		return p, func(d time.Duration) { now = now.Add(d) }
+	}
+	consume := []string{"direction:in", "topic:in", "type:kafka"}
+	produceA := []string{"direction:out", "topic:a", "type:kafka"}
+	produceB := []string{"direction:out", "topic:b", "type:kafka"}
+
+	t.Run("two produces in a row share the parent", func(t *testing.T) {
+		p, advance := newProcessor()
+		consumed := p.SetCheckpoint(context.Background(), consume...)
+		advance(time.Second)
+		afterA := p.SetCheckpoint(consumed, produceA...)
+		advance(time.Second)
+		afterB := p.SetCheckpoint(afterA, produceB...)
+		ptConsume, ptA, ptB := p.in.pop().point, p.in.pop().point, p.in.pop().point
+
+		assert.Equal(t, ptConsume.hash, ptA.parentHash)
+		assert.Equal(t, ptConsume.hash, ptB.parentHash)
+
+		// The second produce records what it would have recorded on the consume's context.
+		p2, advance2 := newProcessor()
+		consumed2 := p2.SetCheckpoint(context.Background(), consume...)
+		advance2(2 * time.Second)
+		want, _ := PathwayFromContext(p2.SetCheckpoint(consumed2, produceB...))
+		p2.in.pop()
+		ptWant := p2.in.pop().point
+		assert.Equal(t, ptWant, ptB)
+		got, _ := PathwayFromContext(afterB)
+		assert.Equal(t, want.GetHash(), got.GetHash())
+	})
+
+	t.Run("repeats on a context without a pathway stay at the root", func(t *testing.T) {
+		for _, edgeTags := range [][]string{consume, produceA} {
+			p, advance := newProcessor()
+			ctx := context.Background()
+			var first statsPoint
+			for i := range 5 {
+				ctx = p.SetCheckpoint(ctx, edgeTags...)
+				pt := p.in.pop().point
+				if i == 0 {
+					first = pt
+				}
+				assert.Equal(t, uint64(0), pt.parentHash)
+				assert.Equal(t, first.hash, pt.hash)
+				assert.Zero(t, pt.pathwayLatency)
+				advance(time.Second)
+			}
+		}
+	})
+
+	t.Run("a direction change still chains", func(t *testing.T) {
+		p, _ := newProcessor()
+		ctx := p.SetCheckpoint(context.Background(), produceA...)
+		ctx = p.SetCheckpoint(ctx, consume...)
+		ctx = p.SetCheckpoint(ctx, produceA...)
+		p.SetCheckpoint(ctx, consume...)
+		parent := uint64(0)
+		for range 4 {
+			pt := p.in.pop().point
+			assert.Equal(t, parent, pt.parentHash)
+			assert.NotEqual(t, parent, pt.hash)
+			parent = pt.hash
+		}
+	})
+
+	t.Run("a run of produces after a consume collapses onto the consume", func(t *testing.T) {
+		p, _ := newProcessor()
+		ctx := p.SetCheckpoint(context.Background(), consume...)
+		for range 3 {
+			ctx = p.SetCheckpoint(ctx, produceA...)
+		}
+		ctx = p.SetCheckpoint(ctx, consume...)
+		p.SetCheckpoint(ctx, produceB...)
+		pts := make([]statsPoint, 6)
+		for i := range pts {
+			pts[i] = p.in.pop().point
+		}
+		for _, pt := range pts[1:4] {
+			assert.Equal(t, pts[0].hash, pt.parentHash)
+			assert.Equal(t, pts[1].hash, pt.hash)
+		}
+		assert.Equal(t, pts[3].hash, pts[4].parentHash, "the next consume chains onto the produce")
+		assert.Equal(t, pts[4].hash, pts[5].parentHash)
+	})
+
+	t.Run("checkpoints without a direction still chain", func(t *testing.T) {
+		p, _ := newProcessor()
+		ctx := p.SetCheckpoint(context.Background(), "topic:a")
+		p.SetCheckpoint(ctx, "topic:a")
+		pt1, pt2 := p.in.pop().point, p.in.pop().point
+		assert.Equal(t, pt1.hash, pt2.parentHash)
+	})
+
+	t.Run("a decoded pathway has no direction", func(t *testing.T) {
+		p, _ := newProcessor()
+		produced, _ := PathwayFromContext(p.SetCheckpoint(context.Background(), produceA...))
+		_, ctx, err := DecodeBase64(context.Background(), produced.EncodeBase64())
+		require.NoError(t, err)
+		p.SetCheckpoint(ctx, produceB...)
+		p.in.pop()
+		assert.Equal(t, produced.GetHash(), p.in.pop().point.parentHash)
+	})
+}
+
 func TestSetCheckpointDoesNotMutateEdgeTags(t *testing.T) {
 	newTestProcessor := func() *Processor {
 		return &Processor{
