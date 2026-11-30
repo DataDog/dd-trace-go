@@ -112,7 +112,8 @@ func routeInferred(c *echo.Context) bool {
 }
 
 // findsRoute reports that the router of e finds route for u with each method of
-// allow.
+// allow: a route of the method, but for OPTIONS, which the router answers itself.
+// A route removed since the router answered the request (Remove) is not found.
 func findsRoute(e *echo.Echo, req *http.Request, allow string, u *url.URL, route string) bool {
 	for method := range strings.SplitSeq(allow, ",") {
 		probeReq := req.WithContext(req.Context())
@@ -121,6 +122,10 @@ func findsRoute(e *echo.Echo, req *http.Request, allow string, u *url.URL, route
 		probe := e.NewContext(probeReq, nil)
 		e.Router().Route(probe)
 		if probe.Path() != route {
+			return false
+		}
+		if name := probe.RouteInfo().Name; probeReq.Method != http.MethodOptions &&
+			(name == echo.MethodNotAllowedRouteName || name == echo.NotFoundRouteName) {
 			return false
 		}
 	}

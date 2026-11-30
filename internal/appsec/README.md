@@ -455,7 +455,8 @@ and the sampling key is unchanged. A report of no route gets no tag.
   path is marked as no route (`httpsec.Config.RouteInferred`): the routes name
   their parameters differently (`/jobs/:id` and `/jobs/:jobID`), or neither path
   leads to them (a middleware changed the path of the request after routing, and
-  a static route matches the text of the route, as `/jobs/\:id`). With host
+  a static route matches the text of the route, as `/jobs/\:id`), or a route of
+  these methods was removed since the router answered (echo v5). With host
   routers (echo v4), whose host a middleware can change, it is always marked as
   no route.
 

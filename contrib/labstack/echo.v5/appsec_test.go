@@ -822,6 +822,28 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		}
 	}
 
+	// A route removed after the router answered the request: its method no longer
+	// finds the path, which cannot be confirmed.
+	removed := echo.New()
+	removed.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+		return func(c *echo.Context) error {
+			if c.Request().Method == http.MethodPost {
+				require.NoError(t, removed.Router().Remove(http.MethodGet, "/race/:id"))
+			}
+			return next(c)
+		}
+	}, Middleware())
+	removed.GET("/race/:id", ok)
+	removed.PUT("/race/:raceID", ok)
+	mt := mocktracer.Start()
+	rec := httptest.NewRecorder()
+	removed.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/race/7", nil))
+	spans := mt.FinishedSpans()
+	mt.Stop()
+	require.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	require.Len(t, spans, 1)
+	assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"))
+
 	// A middleware changes the path of the request after routing: the router
 	// checks the path of the route.
 	stripped := echo.New()
