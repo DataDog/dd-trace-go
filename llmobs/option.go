@@ -206,7 +206,8 @@ func WithAnnotatedPrompt(prompt Prompt) AnnotateOption {
 }
 
 // WithAnnotatedToolDefinitions sets the tool definitions for the span annotation.
-// Only applicable to LLM spans.
+// On LLM spans these are the tools offered to the model. On tool spans this is the called tool's definition.
+// Only applicable to LLM and tool spans.
 func WithAnnotatedToolDefinitions(toolDefinitions []ToolDefinition) AnnotateOption {
 	return func(a *illmobs.SpanAnnotations) {
 		a.ToolDefinitions = toolDefinitions
