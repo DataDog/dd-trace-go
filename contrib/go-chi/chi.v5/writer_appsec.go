@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
@@ -59,6 +60,11 @@ type commitTracker struct {
 	flushed  bool
 	hijacked bool
 
+	// rctx is the routing context of the request, whose RoutePath the tracker
+	// records in routePath when the response starts (see routedPath).
+	rctx      *chi.Context
+	routePath *string
+
 	// flushStatus is the status of the response at the first successful flush: the
 	// status that chi had, or 200 (what the client got). A later WriteHeader does
 	// not change it: the wire already has the status.
@@ -71,6 +77,36 @@ type trackerCarrier interface {
 }
 
 func (t *commitTracker) tracker() *commitTracker { return t }
+
+// WriteHeader records the routing path, then sends the status of the response.
+func (t *commitTracker) WriteHeader(code int) {
+	t.recordRoutePath()
+	t.WrapResponseWriter.WriteHeader(code)
+}
+
+// Write records the routing path, then sends b.
+func (t *commitTracker) Write(b []byte) (int, error) {
+	t.recordRoutePath()
+	return t.WrapResponseWriter.Write(b)
+}
+
+// recordRoutePath records RoutePath when the response starts: a middleware can
+// restore it after the handler.
+func (t *commitTracker) recordRoutePath() {
+	if t.rctx != nil && t.routePath == nil {
+		path := t.rctx.RoutePath
+		t.routePath = &path
+	}
+}
+
+// routedPath returns RoutePath as it was when the response that the tracker w
+// records started, or as it is when it did not start.
+func routedPath(w http.ResponseWriter, rctx *chi.Context) string {
+	if tc, ok := w.(trackerCarrier); ok && tc.tracker().routePath != nil {
+		return *tc.tracker().routePath
+	}
+	return rctx.RoutePath
+}
 
 // Committed reports whether the response is sent (or recorded as sent by a
 // writer that it can see). httpsec uses it to decide if a block response can

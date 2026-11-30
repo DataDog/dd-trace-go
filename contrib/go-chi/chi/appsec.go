@@ -57,6 +57,10 @@ func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.
 			httpsec.WrapHandler(next, span, cfg).ServeHTTP(tw, r)
 			return
 		}
+		tracked := tw
+		if tc, ok := tracked.(trackerCarrier); ok {
+			tc.tracker().rctx = rctx
+		}
 
 		// What chi knows now (for example with r.With(Middleware())): the input of
 		// AppSec before the route was reported.
@@ -65,13 +69,13 @@ func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.
 
 		tw, tr, afterHandle, handled := httpsec.BeforeHandle(tw, r, span, cfg)
 		defer afterHandle()
-		reportDeclaredRoute(tr.Context(), rctx, mounts)
+		reportDeclaredRoute(tr.Context(), rctx, mounts, rctx.RoutePath)
 		if handled {
 			return
 		}
 		// Deferred, so that the normalized route of a request whose handler panics
 		// is the route that chi selected.
-		defer reportDeclaredRoute(tr.Context(), rctx, mounts)
+		defer func() { reportDeclaredRoute(tr.Context(), rctx, mounts, routedPath(tracked, rctx)) }()
 		next.ServeHTTP(tw, tr)
 
 		if finalRoute := rctx.RoutePattern(); finalRoute != route {
@@ -84,9 +88,9 @@ func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.
 
 // reportDeclaredRoute reports the route that chi selected so far, as its patterns
 // declare it, with its parameters, to API Security only.
-func reportDeclaredRoute(ctx context.Context, rctx *chi.Context, mounts *sync.Map) {
+func reportDeclaredRoute(ctx context.Context, rctx *chi.Context, mounts *sync.Map, missPath string) {
 	route := declaredRoute(rctx)
-	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: route, Params: selectedParams(rctx, route, mounts)})
+	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: route, Params: selectedParams(rctx, route, mounts, missPath)})
 }
 
 // declaredRoute returns the route that chi selected, as its patterns declare it.
@@ -118,11 +122,13 @@ func declaredRoute(rctx *chi.Context) string {
 // selectedParams returns the parameters of route, the route that chi selected,
 // when it ends with "*": the normalized route needs no other value. As
 // knownParams does, the catch-all of a route in a mounted router is the last
-// "*". A route that ends with "*" keeps the value that chi bound, also an empty
-// one. When the route table shows that the mount of the last pattern served the
-// request, chi cleared its "*": it gets the rest of the path that the mount
-// matched.
-func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[string]string {
+// "*". chi clears the "*" of a mount for the mounted handler: an empty "*" gets
+// the value of the "*" of chi's last match, the match of the last pattern, which
+// a route that ends with "*" keeps, also when it is empty. A chi router that
+// routes the request after it and has no route for it replaces that match: when
+// the route table shows that a mount served the last pattern, the "*" gets
+// missPath, the RoutePath that Mount set, as it was when the response started.
+func selectedParams(rctx *chi.Context, route string, mounts *sync.Map, missPath string) map[string]string {
 	if !strings.HasSuffix(route, "*") {
 		return nil
 	}
@@ -130,27 +136,14 @@ func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[strin
 	if params == nil {
 		return nil
 	}
-	if served := servedMount(rctx, mounts); served.mount {
-		params["*"] = mountRest(rctx, served.router)
-	}
-	return params
-}
-
-// mountRest returns the rest of the path that the "*" of the mount that served
-// the request matched. Mount gives it to the mounted handler, after a "/", in
-// RoutePath, which a middleware or the handler can change after. chi keeps it in
-// the parameters of its last match, which it does not export: Mount computes
-// RoutePath from them, and nothing changes them after. A chi router, mounted or in
-// the mounted handler, replaces them when it routes the request: when it has no
-// route for it, its parameters have no "*", and its RoutePath is the one that Mount
-// set.
-func mountRest(rctx *chi.Context, router bool) string {
-	if !router {
+	if params["*"] == "" {
 		if rest, ok := matchedRest(rctx); ok {
-			return rest
+			params["*"] = rest
+		} else if servesMount(rctx, mounts) {
+			params["*"] = strings.TrimPrefix(missPath, "/")
 		}
 	}
-	return strings.TrimPrefix(rctx.RoutePath, "/")
+	return params
 }
 
 // matchedRest returns the value of the "*" that ends the last match of chi, when
@@ -171,35 +164,30 @@ func matchedRest(rctx *chi.Context) (string, bool) {
 	return values.Index(n).String(), true
 }
 
-// mountServed tells, for the last pattern that chi matched, whether chi served
-// the request with the handler that Mount registers, and whether that mount is a
-// chi router.
-type mountServed struct{ mount, router bool }
-
-// servedMount returns what served the last pattern that chi matched, which ends
-// with "*", as the route tables of rctx.Routes and of the routers mounted in it
-// tell. The answer is cached per method and patterns: Routes builds the route
-// table of a router on each call.
-func servedMount(rctx *chi.Context, mounts *sync.Map) mountServed {
+// servesMount reports that chi served the last pattern that it matched, which
+// ends with "*", with the handler that Mount registers, as the route tables of
+// rctx.Routes and of the routers mounted in it tell. The answer is cached per
+// method and patterns: Routes builds the route table of a router on each call.
+func servesMount(rctx *chi.Context, mounts *sync.Map) bool {
 	// NUL is never in a method or a pattern.
 	key := rctx.RouteMethod + "\x00" + strings.Join(rctx.RoutePatterns, "\x00")
-	if served, ok := mounts.Load(key); ok {
-		return served.(mountServed)
+	if mount, ok := mounts.Load(key); ok {
+		return mount.(bool)
 	}
-	var served mountServed
+	mount := false
 	routes := rctx.Routes
 	for i, pattern := range rctx.RoutePatterns {
 		route, ok := findRoute(routes, pattern)
 		if !ok {
 			break
 		}
-		if i == len(rctx.RoutePatterns)-1 && isMountHandler(route.Handlers[rctx.RouteMethod]) {
-			served = mountServed{mount: true, router: route.SubRoutes != nil}
+		if i == len(rctx.RoutePatterns)-1 {
+			mount = isMountHandler(route.Handlers[rctx.RouteMethod])
 		}
 		routes = route.SubRoutes
 	}
-	mounts.Store(key, served)
-	return served
+	mounts.Store(key, mount)
+	return mount
 }
 
 // findRoute returns the route of pattern in the route table of routes. The table

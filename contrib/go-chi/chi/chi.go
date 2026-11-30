@@ -53,7 +53,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		tracer.Tag(ext.SpanKind, ext.SpanKindServer))
 	return func(next http.Handler) http.Handler {
 		// The cache of method and pattern chain -> served by a mount handler (see
-		// servedMount), scoped to this handler: a chain is only meaningful relative
+		// servesMount), scoped to this handler: a chain is only meaningful relative
 		// to the router that recorded it.
 		var mountCache sync.Map
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

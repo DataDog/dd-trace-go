@@ -608,13 +608,18 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	restored.Mount("/opaque", http.HandlerFunc(okHandler))
 	restored.Mount("/omut", setRoutePath(""))
 	restored.Mount("/oroot", setRoutePath("/"))
+	restoredSub := chi.NewRouter()
+	restoredSub.Get("/known", okHandler)
+	restored.Mount("/sub", restoredSub)
 	for target, want := range map[string]string{
-		"/files/":   "/files/",
-		"/files/a":  "/files/{param1}",
-		"/opaque/x": "/opaque/{param1}",
-		"/opaque/":  "/opaque/",
-		"/omut/x":   "/omut/{param1}",
-		"/oroot/x":  "/oroot/{param1}",
+		"/sub/missing": "/sub/{param1}",
+		"/sub/known":   "/sub/known",
+		"/files/":      "/files/",
+		"/files/a":     "/files/{param1}",
+		"/opaque/x":    "/opaque/{param1}",
+		"/opaque/":     "/opaque/",
+		"/omut/x":      "/omut/{param1}",
+		"/oroot/x":     "/oroot/{param1}",
 	} {
 		assert.Equal(t, want, requestTags(t, restored, target)["_dd.appsec.normalized_route"], target)
 	}
@@ -642,6 +647,15 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		"/outer/known":   "/outer/known",
 		"/outer/missing": "/outer/{param1}",
 		"/outer/":        "/outer/",
+	} {
+		assert.Equal(t, want, requestTags(t, outer, target)["_dd.appsec.normalized_route"], target)
+	}
+	// A mount of that chi router, which the route table of the outer router does
+	// not show: chi's last match has its rest.
+	inner.Mount("/files", http.HandlerFunc(okHandler))
+	for target, want := range map[string]string{
+		"/outer/files/readme": "/outer/files/{param1}",
+		"/outer/files/":       "/outer/files/",
 	} {
 		assert.Equal(t, want, requestTags(t, outer, target)["_dd.appsec.normalized_route"], target)
 	}

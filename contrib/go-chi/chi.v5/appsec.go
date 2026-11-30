@@ -62,6 +62,10 @@ func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mou
 			httpsec.WrapHandler(next, span, &appsecCfg).ServeHTTP(tw, r)
 			return
 		}
+		tracked := tw
+		if tc, ok := tracked.(trackerCarrier); ok {
+			tc.tracker().rctx = rctx
+		}
 
 		// What chi knows now (for example with r.With(Middleware())): the input of
 		// AppSec before the route was reported.
@@ -70,13 +74,13 @@ func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mou
 
 		tw, tr, afterHandle, handled := httpsec.BeforeHandle(tw, r, span, &appsecCfg)
 		defer afterHandle()
-		reportDeclaredRoute(tr.Context(), rctx, cfg, mounts)
+		reportDeclaredRoute(tr.Context(), rctx, cfg, mounts, rctx.RoutePath)
 		if handled {
 			return
 		}
 		// Deferred, so that the normalized route of a request whose handler panics
 		// is the route that chi selected.
-		defer reportDeclaredRoute(tr.Context(), rctx, cfg, mounts)
+		defer func() { reportDeclaredRoute(tr.Context(), rctx, cfg, mounts, routedPath(tracked, rctx)) }()
 		next.ServeHTTP(tw, tr)
 
 		if finalRoute := reportedRoute(rctx, cfg, cache); finalRoute != route {
@@ -92,13 +96,13 @@ func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mou
 // semantics, a request that stops at a mounted chi router with no route for it
 // gets no route, as it gets no http.route; an endpoint on the pattern of the mount
 // that serves the request keeps its route.
-func reportDeclaredRoute(ctx context.Context, rctx *chi.Context, cfg *config, mounts *sync.Map) {
+func reportDeclaredRoute(ctx context.Context, rctx *chi.Context, cfg *config, mounts *sync.Map, missPath string) {
 	if cfg.otelEnabled && servedMount(rctx, mounts).router {
 		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
 		return
 	}
 	route := declaredRoute(rctx)
-	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: route, Params: selectedParams(rctx, route, mounts)})
+	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: route, Params: selectedParams(rctx, route, mounts, missPath)})
 }
 
 // declaredRoute returns the route that chi selected, as its patterns declare it.
@@ -130,11 +134,14 @@ func declaredRoute(rctx *chi.Context) string {
 // selectedParams returns the parameters of route, the route that chi selected,
 // when it ends with "*": the normalized route needs no other value. The last
 // value of a name that is used at several levels wins: the catch-all of a route
-// in a mounted router is the last "*". A route that ends with "*" keeps the value
-// that chi bound, also an empty one. When the route table shows that the mount
-// of the last pattern served the request, chi cleared its "*": it gets the rest
-// of the path that the mount matched.
-func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[string]string {
+// in a mounted router is the last "*". chi clears the "*" of a mount for the
+// mounted handler: an empty "*" gets the value of the "*" of chi's last match,
+// the match of the last pattern, which a route that ends with "*" keeps, also
+// when it is empty. A chi router that routes the request after it and has no
+// route for it replaces that match: when the route table shows that a mount
+// served the last pattern, the "*" gets missPath, the RoutePath that Mount set,
+// as it was when the response started.
+func selectedParams(rctx *chi.Context, route string, mounts *sync.Map, missPath string) map[string]string {
 	keys, values := rctx.URLParams.Keys, rctx.URLParams.Values
 	if !strings.HasSuffix(route, "*") || len(keys) == 0 || len(keys) != len(values) {
 		return nil
@@ -143,27 +150,14 @@ func selectedParams(rctx *chi.Context, route string, mounts *sync.Map) map[strin
 	for i, key := range keys {
 		params[key] = values[i]
 	}
-	if served := servedMount(rctx, mounts); served.mount {
-		params["*"] = mountRest(rctx, served.router)
-	}
-	return params
-}
-
-// mountRest returns the rest of the path that the "*" of the mount that served
-// the request matched. Mount gives it to the mounted handler, after a "/", in
-// RoutePath, which a middleware or the handler can change after. chi keeps it in
-// the parameters of its last match, which it does not export: Mount computes
-// RoutePath from them, and nothing changes them after. A chi router, mounted or in
-// the mounted handler, replaces them when it routes the request: when it has no
-// route for it, its parameters have no "*", and its RoutePath is the one that Mount
-// set.
-func mountRest(rctx *chi.Context, router bool) string {
-	if !router {
+	if params["*"] == "" {
 		if rest, ok := matchedRest(rctx); ok {
-			return rest
+			params["*"] = rest
+		} else if servedMount(rctx, mounts).mount {
+			params["*"] = strings.TrimPrefix(missPath, "/")
 		}
 	}
-	return strings.TrimPrefix(rctx.RoutePath, "/")
+	return params
 }
 
 // matchedRest returns the value of the "*" that ends the last match of chi, when
