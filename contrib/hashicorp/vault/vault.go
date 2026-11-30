@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 
 	httptrace "github.com/DataDog/dd-trace-go/contrib/net/http/v2"
 
@@ -67,10 +68,12 @@ func NewClient(c *api.Config, opts ...Option) (*api.Client, error) {
 }
 
 // transport marks a round tripper traced by this package. base is the round
-// tripper it traces.
+// tripper it traces. mu guards the settings that the helpers below read and
+// write on base, since they cannot take the lock of the Vault config.
 type transport struct {
 	http.RoundTripper
 	base http.RoundTripper
+	mu   sync.Mutex
 }
 
 // Unwrap returns the traced round tripper.
@@ -130,22 +133,27 @@ func WrapHTTPClient(c *http.Client, opts ...Option) *http.Client {
 	return c
 }
 
-// nativeTransport returns the *http.Transport under the round tripper that
-// this package put in the client of c, if any.
-func nativeTransport(c *api.Client) (*http.Transport, bool) {
+// nativeTransport returns the round tripper that this package put in the
+// client of c and the *http.Transport under it, if any.
+func nativeTransport(c *api.Client) (*transport, *http.Transport, bool) {
 	t, ok := c.CloneConfig().HttpClient.Transport.(*transport)
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	ht, ok := t.base.(*http.Transport)
-	return ht, ok
+	return t, ht, ok
 }
 
 // SetMaxIdleConnections works like [api.Client.SetMaxIdleConnections],
 // and also on a client traced by this package, where the Vault method panics.
+// Orchestrion and otelc rewrite direct calls of the Vault method to this
+// helper. Calls through a method value, a method expression or an interface
+// are not rewritten and still panic on a traced client.
 func SetMaxIdleConnections(c *api.Client, idle int) {
-	if t, ok := nativeTransport(c); ok {
-		t.MaxIdleConns = idle
+	if t, ht, ok := nativeTransport(c); ok {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		ht.MaxIdleConns = idle
 		return
 	}
 	c.SetMaxIdleConnections(idle)
@@ -153,18 +161,28 @@ func SetMaxIdleConnections(c *api.Client, idle int) {
 
 // MaxIdleConnections works like [api.Client.MaxIdleConnections],
 // and also on a client traced by this package, where the Vault method panics.
+// Orchestrion and otelc rewrite direct calls of the Vault method to this
+// helper. Calls through a method value, a method expression or an interface
+// are not rewritten and still panic on a traced client.
 func MaxIdleConnections(c *api.Client) int {
-	if t, ok := nativeTransport(c); ok {
-		return t.MaxIdleConns
+	if t, ht, ok := nativeTransport(c); ok {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return ht.MaxIdleConns
 	}
 	return c.MaxIdleConnections()
 }
 
 // SetDisableKeepAlives works like [api.Client.SetDisableKeepAlives],
 // and also on a client traced by this package, where the Vault method panics.
+// Orchestrion and otelc rewrite direct calls of the Vault method to this
+// helper. Calls through a method value, a method expression or an interface
+// are not rewritten and still panic on a traced client.
 func SetDisableKeepAlives(c *api.Client, disable bool) {
-	if t, ok := nativeTransport(c); ok {
-		t.DisableKeepAlives = disable
+	if t, ht, ok := nativeTransport(c); ok {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		ht.DisableKeepAlives = disable
 		return
 	}
 	c.SetDisableKeepAlives(disable)
@@ -172,9 +190,14 @@ func SetDisableKeepAlives(c *api.Client, disable bool) {
 
 // DisableKeepAlives works like [api.Client.DisableKeepAlives],
 // and also on a client traced by this package, where the Vault method panics.
+// Orchestrion and otelc rewrite direct calls of the Vault method to this
+// helper. Calls through a method value, a method expression or an interface
+// are not rewritten and still panic on a traced client.
 func DisableKeepAlives(c *api.Client) bool {
-	if t, ok := nativeTransport(c); ok {
-		return t.DisableKeepAlives
+	if t, ht, ok := nativeTransport(c); ok {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		return ht.DisableKeepAlives
 	}
 	return c.DisableKeepAlives()
 }

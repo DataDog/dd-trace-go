@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -605,4 +606,26 @@ func TestTransportSettings(t *testing.T) {
 			assert.Len(t, readSpans(t, c), want)
 		})
 	}
+}
+
+func TestTransportSettingsConcurrent(t *testing.T) {
+	ts := startReadServer(t)
+	c, err := NewClient(&api.Config{Address: ts.URL})
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			SetMaxIdleConnections(c, i)
+			SetDisableKeepAlives(c, i%2 == 0)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = MaxIdleConnections(c)
+			_ = DisableKeepAlives(c)
+		}()
+	}
+	wg.Wait()
 }

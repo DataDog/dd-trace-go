@@ -21,7 +21,8 @@ new_client:
 
 # These Vault methods panic on a traced client, since they assert the client's
 # transport to *http.Transport. The helpers use the transport under the
-# tracing wrapper.
+# tracing wrapper. method_call does not match method expressions, so
+# (*api.Client).SetMaxIdleConnections(c, 7) is left unchanged.
 set_max_idle_connections:
   target:
     - "**"

@@ -25,14 +25,33 @@ aspects:
 
   # These Vault methods panic on a traced client, since they assert the
   # client's transport to *http.Transport. The helpers have the same names and
-  # use the transport under the tracing wrapper.
-  - id: TransportSettings
+  # use the transport under the tracing wrapper. A method expression, such as
+  # (*api.Client).SetMaxIdleConnections(c, 7), passes the receiver as one more
+  # argument and is left unchanged.
+  - id: TransportSetters
     join-point:
       all-of:
         - one-of:
             - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: SetMaxIdleConnections}
-            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: MaxIdleConnections}
             - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: SetDisableKeepAlives}
+        - not:
+            import-path: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+    advice:
+      - wrap-expression:
+          imports:
+            vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+          template: |-
+            {{- if eq (len .AST.Args) 1 -}}
+            vaulttrace.{{ .AST.Fun.Sel.Name }}({{ .AST.Fun.X }}, {{ index .AST.Args 0 }})
+            {{- else -}}
+            {{ . }}
+            {{- end -}}
+
+  - id: TransportGetters
+    join-point:
+      all-of:
+        - one-of:
+            - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: MaxIdleConnections}
             - method-call: {receiver: github.com/hashicorp/vault/api.Client, name: DisableKeepAlives}
         - not:
             import-path: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
@@ -41,4 +60,8 @@ aspects:
           imports:
             vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
           template: |-
-            vaulttrace.{{ .AST.Fun.Sel.Name }}({{ .AST.Fun.X }}{{ range .AST.Args }}, {{ . }}{{ end }})
+            {{- if eq (len .AST.Args) 0 -}}
+            vaulttrace.{{ .AST.Fun.Sel.Name }}({{ .AST.Fun.X }})
+            {{- else -}}
+            {{ . }}
+            {{- end -}}

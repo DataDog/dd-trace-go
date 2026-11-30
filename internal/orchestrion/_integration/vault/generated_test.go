@@ -59,6 +59,10 @@ func TestMaxIdleConnections(t *testing.T) {
 	harness.Run(t, new(TestCaseMaxIdleConnections))
 }
 
+func TestMethodExpression(t *testing.T) {
+	harness.Run(t, new(TestCaseMethodExpression))
+}
+
 func TestNilHTTPClient(t *testing.T) {
 	harness.Run(t, new(TestCaseNilHTTPClient))
 }
