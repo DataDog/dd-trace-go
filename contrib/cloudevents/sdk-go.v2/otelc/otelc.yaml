@@ -1,0 +1,117 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# Call-site rules, not hooks: the rewritten package imports the contrib, so it
+# is initialized before a client built in a package-level var or init.
+#
+# WrapClient takes the constructor's results, so every argument form builds.
+# The library's own constructors call client.New, and the library is excluded,
+# so each public constructor has its own rule. Most of them are package vars
+# that hold a function, which function_call also matches. The contrib is
+# excluded because its NewClient already adds the service, and rewriting it
+# makes an import cycle with this module.
+client_new:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2/client.New
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+client_new_observed:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2/client.NewObserved
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+client_new_http:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2/client.NewHTTP
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+client_new_default:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2/client.NewDefault
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+new_client:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2.NewClient
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+new_client_observed:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2.NewClientObserved
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+new_client_http:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2.NewClientHTTP
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2
+
+new_default_client:
+  target:
+    - "**"
+    - not: "github.com/cloudevents/sdk-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/cloudevents/**"
+  where:
+    function_call: github.com/cloudevents/sdk-go/v2.NewDefaultClient
+  do:
+    - wrap_call:
+        replace: __dd_cloudeventsotelc.WrapClient({{ . }})
+  imports:
+    __dd_cloudeventsotelc: github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2

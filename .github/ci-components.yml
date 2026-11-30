@@ -123,6 +123,7 @@ integration-suites:
     contrib/cloud.google.com/go/pubsub.v2: [ gcp_pubsub.v2 ]
     contrib/cloud.google.com/go/pubsub.v2/otelc: [ gcp_pubsub.v2 ]
     contrib/cloudevents/sdk-go.v2: [ cloudevents ]
+    contrib/cloudevents/sdk-go.v2/otelc: [ cloudevents ]
     contrib/confluentinc/confluent-kafka-go/kafka: [ confluent-kafka-go.v1 ]
     contrib/confluentinc/confluent-kafka-go/kafka.v2: [ confluent-kafka-go.v2 ]
     contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc: [ confluent-kafka-go.v2 ]
@@ -518,6 +519,7 @@ components:
       - contrib/aws/aws-sdk-go/**
       - contrib/cloud.google.com/go/pubsub.v1/**
       - contrib/cloud.google.com/go/pubsub.v2/**
+      - contrib/cloudevents/sdk-go.v2/**
       - contrib/confluentinc/confluent-kafka-go/kafka/**
       - contrib/confluentinc/confluent-kafka-go/kafka.v2/**
       - contrib/database/sql/**
