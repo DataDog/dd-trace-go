@@ -93,8 +93,8 @@ func (mux *ServeMux) HandleFunc(pttrn string, handlerFunc func(http.ResponseWrit
 // path, which is request data, and gets no route. A request that ServeMux answers
 // without a pattern ("*") gets no route, as all requests with
 // GODEBUG=httpmuxgo121=1, whose patterns are literal paths.
-func matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
-	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !isPattern(r, h, pttrn) {
+func matchedRoute(mux *http.ServeMux, r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
+	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !isPattern(mux, r, h, pttrn) {
 		return httpsec.MatchedRoute{}
 	}
 	path := r.URL.EscapedPath()
@@ -104,16 +104,29 @@ func matchedRoute(r *http.Request, h http.Handler, pttrn string) httpsec.Matched
 	return httpsec.MatchedRoute{Route: pattern.Route(pttrn), Path: path}
 }
 
-// isPattern reports that pttrn, which ServeMux.Handler returns with h for the
+// isPattern reports that pttrn, which mux.Handler returns with h for the
 // CONNECT request r, is a registered pattern. ServeMux generates a redirect
 // handler for the trailing-slash redirect of a CONNECT request, with the redirect
 // path as its pattern, which is request data. A registered pattern matches r: a
-// ServeMux with only that pattern serves r with its handler. The redirect path
-// is r's path with a "/" added, so it never matches r: that ServeMux redirects r
-// again, or rejects the path as a pattern.
-func isPattern(r *http.Request, h http.Handler, pttrn string) (registered bool) {
+// ServeMux with only that pattern serves r with its handler. From Go 1.27, the
+// redirect path is r's escaped path with a "/" added, so it never matches r: that
+// ServeMux redirects r again, or rejects the path as a pattern. Before, it is r's
+// cleaned path with a "/" added, which matches r when cleaning shortens the path
+// (/a/b/.. redirects to /a/), as a registered pattern /a/ does. ServeMux redirects
+// when r's path with a "/" added matches a pattern exactly: a registered pattern
+// serves that path itself.
+func isPattern(mux *http.ServeMux, r *http.Request, h http.Handler, pttrn string) (registered bool) {
 	if reflect.TypeOf(h) != redirectHandlerType {
 		return true
+	}
+	if cleaned := cleanPath(r.URL.Path); cleaned != r.URL.Path && pttrn == cleaned+"/" {
+		slashed := r.Clone(r.Context())
+		slashed.URL.Path += "/"
+		if slashed.URL.RawPath != "" {
+			slashed.URL.RawPath += "/"
+		}
+		_, served := mux.Handler(slashed)
+		return served == pttrn
 	}
 	defer func() {
 		if recover() != nil {
@@ -185,7 +198,7 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	so := make([]tracer.StartSpanOption, len(mux.cfg.SpanOpts), len(mux.cfg.SpanOpts)+1)
 	copy(so, mux.cfg.SpanOpts)
 	so = append(so, httptrace.HeaderTagsFromRequest(r, mux.cfg.HeaderTags))
-	matched := matchedRoute(r, h, pttrn)
+	matched := matchedRoute(mux.ServeMux, r, h, pttrn)
 	traceAndServe(mux.ServeMux, w, r, &httptrace.ServeConfig{
 		Service:              mux.cfg.ServiceName,
 		ServiceSource:        mux.cfg.ServiceSource,

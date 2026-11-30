@@ -413,6 +413,10 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	// A redirect handler registered on the caller-provided *http.ServeMux.
 	underlying.Handle("CONNECT /redir/{path...}", http.RedirectHandler("/next", http.StatusFound))
 	underlying.Handle("/usub/", http.RedirectHandler("/usub/", http.StatusTemporaryRedirect))
+	// With a pattern that the path with a "/" added matches exactly, ServeMux
+	// generates a redirect for /esub/x/.., but not for its escaped form.
+	underlying.Handle("/esub/", http.RedirectHandler("/esub/", http.StatusTemporaryRedirect))
+	underlying.HandleFunc("/esub/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	mux := NewServeMux(WithServeMux(underlying))
 	// A redirect handler registered for a pattern is not a redirect of ServeMux,
 	// wherever it redirects to.
@@ -443,6 +447,8 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	})
 
 	mux.HandleFunc("/users/{id}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/x/{id}", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/pair/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/sub/", func(http.ResponseWriter, *http.Request) {})
@@ -469,6 +475,10 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 		{http.MethodConnect, "/users/x%20%2Fadmin", "", true},
 		{http.MethodConnect, "/users/s3cr3t%2F..%2Ftoken", "", true},
 		{http.MethodConnect, "/users/.%2Fs3cr3t", "", true},
+		// Before Go 1.27, the redirect path is cleaned: /users/s3cr3t-token/.
+		{http.MethodConnect, "/users/s3cr3t-token/.", "", true},
+		{http.MethodConnect, "/users/s3cr3t-token/x/..", "", true},
+		{http.MethodConnect, "/users/s3cr3t-token/x%2F%2E%2E", "", true},
 		// ServeMux does not clean the path of a CONNECT request.
 		{http.MethodConnect, "/pair/../s3cr3t", "", true},
 		{http.MethodConnect, "/pair/%2e%2e/s3cr3t", "", true},
@@ -477,6 +487,8 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 		{http.MethodConnect, "/redir/a", "/redir/{path}", true},
 		{http.MethodConnect, "/usub/x/..", "/usub/{param1}", true},
 		{http.MethodConnect, "/usub", "", true},
+		{http.MethodConnect, "/esub/x%2F%2E%2E", "/esub/{param1}", true},
+		{http.MethodConnect, "/esub/x/..", "", true},
 		{http.MethodConnect, "/credir/a", "/credir/{path}", true},
 		{http.MethodConnect, "/rsub", "", true},
 		{http.MethodConnect, "/rsub/", "/rsub/", true},
@@ -549,9 +561,14 @@ func TestAppsecNormalizedRouteBlocked(t *testing.T) {
 
 	mux := NewServeMux()
 	mux.HandleFunc("/users/{id}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	for _, tc := range []struct {
 		method, target, want string // want empty: no tag
 	}{
+		{http.MethodConnect, "/users/s3cr3t-token/.?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t-token/x/..?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t-token/x%2F%2E%2E?x=$globals", ""},
 		{http.MethodConnect, "/users/s3cr3t-token?x=$globals", ""},
 		{http.MethodConnect, "/users/s3cr3t%2F..%2Ftoken?x=$globals", ""},
 		{http.MethodConnect, "/users/.%2Fs3cr3t?x=$globals", ""},
