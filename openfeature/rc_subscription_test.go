@@ -117,12 +117,12 @@ func TestStartWithRemoteConfigFastPath(t *testing.T) {
 	data, err := json.Marshal(&config)
 	require.NoError(t, err)
 
-	internalffe.SetSubscribedForTest(true)
+	require.NoError(t, internalffe.SubscribeProvider())
 	t.Cleanup(remoteconfig.Stop)
 	internalffe.SetBufferedForTest(remoteconfig.ProductUpdate{"path/fast": data})
 
-	// Verify SubscribeProvider returns fast path (tracer subscribed)
-	// without touching global remoteconfig state.
+	// The subscription is live on the current client, so SubscribeProvider
+	// takes the fast path and keeps the buffered config.
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 	require.NoError(t, internalffe.SubscribeProvider())
@@ -163,7 +163,7 @@ func TestStartWithRemoteConfig_ConfiguresAgentEVP(t *testing.T) {
 func TestStartWithRemoteConfigSeveralProviders(t *testing.T) {
 	internalffe.ResetForTest()
 	defer internalffe.ResetForTest()
-	internalffe.SetSubscribedForTest(true)
+	require.NoError(t, internalffe.SubscribeProvider())
 	t.Cleanup(remoteconfig.Stop)
 
 	encode := func(key string) []byte {

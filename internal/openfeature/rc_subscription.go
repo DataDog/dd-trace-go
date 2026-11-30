@@ -42,8 +42,9 @@ var rcState struct {
 	callbacks  map[uint64]Callback
 	nextID     uint64
 	// buffered holds, per path, the last configuration the attached providers
-	// accepted. RC sends only changed files and nil for removed ones, so each
-	// update is merged in. It is replayed to each provider that attaches later.
+	// accepted from the current RC client. RC sends only changed files and nil
+	// for removed ones, so each update is merged in. It is replayed to each
+	// provider that attaches later, and cleared when a new client subscribes.
 	buffered remoteconfig.ProductUpdate
 	// capabilityUnregistered records that the last provider detached and
 	// unregistered FFE_FLAGS evaluation, so the next one registers it again.
@@ -79,6 +80,9 @@ func SubscribeRC() error {
 
 	rcState.subscribed = true
 	rcState.capabilityUnregistered = false
+	// A new client resends every current path and never reports deletions for
+	// paths only the previous client delivered, so drop them.
+	rcState.buffered = nil
 	log.Debug("openfeature: subscribed to RC product %s via tracer", FFEProductName)
 	return nil
 }
@@ -211,6 +215,8 @@ func SubscribeProvider() error {
 
 	rcState.subscribed = true
 	rcState.capabilityUnregistered = false
+	// See SubscribeRC: the new client's paths replace the previous client's.
+	rcState.buffered = nil
 	log.Debug("openfeature: provider subscribed to RC product %s", FFEProductName)
 	return nil
 }

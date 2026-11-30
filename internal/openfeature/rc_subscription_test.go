@@ -307,3 +307,38 @@ func TestForwardingCallbackMergesUpdatesIntoBuffer(t *testing.T) {
 	forwardingCallback(remoteconfig.ProductUpdate{"path/a": nil})
 	assert.Empty(t, GetBufferedForTest())
 }
+
+// A new RC client never reports deletions for paths only the previous client
+// delivered, so a provider attaching after the client is replaced must get
+// only what the current client sent.
+func TestReplayAfterRCClientReplacement(t *testing.T) {
+	for name, subscribe := range map[string]func() error{
+		"SubscribeProvider": SubscribeProvider,
+		"SubscribeRC": func() error {
+			if err := remoteconfig.Start(remoteconfig.DefaultClientConfig()); err != nil {
+				return err
+			}
+			return SubscribeRC()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ResetForTest()
+			defer ResetForTest()
+			defer remoteconfig.Reset()
+
+			require.NoError(t, subscribe())
+			forwardingCallback(remoteconfig.ProductUpdate{"path/a": []byte("old")})
+
+			remoteconfig.Stop()
+			require.NoError(t, subscribe())
+			forwardingCallback(remoteconfig.ProductUpdate{"path/b": []byte("new")})
+
+			var received []remoteconfig.ProductUpdate
+			detach, ok := AttachCallback(rejectingCallback(&received))
+			require.True(t, ok)
+			defer detach()
+			require.Len(t, received, 1)
+			assert.Equal(t, remoteconfig.ProductUpdate{"path/b": []byte("new")}, received[0])
+		})
+	}
+}
