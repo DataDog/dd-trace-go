@@ -170,6 +170,7 @@ integration-suites:
     contrib/gorm.io/gorm.v1/otelc: [ gorm ]
     contrib/graph-gophers/graphql-go: [ graph-gophers ]
     contrib/graphql-go/graphql: [ graphql-go ]
+    contrib/graphql-go/graphql/otelc: [ graphql-go ]
     contrib/haproxy/stream-processing-offload: []
     contrib/hashicorp/consul: []
     contrib/hashicorp/vault: [ vault ]
@@ -195,18 +196,22 @@ integration-suites:
     contrib/net/http/otelc: [ net_http ]
     contrib/olivere/elastic.v5: []
     contrib/opensearch-project/opensearch-go.v4: [ opensearch-go.v4 ]
+    contrib/os/otelc: [ os ]
     contrib/redis/go-redis.v9: [ go-redis.v9 ]
     contrib/redis/go-redis.v9/otelc: [ go-redis.v9 ]
     contrib/redis/rueidis: [ rueidis ]
+    contrib/redis/rueidis/otelc: [ rueidis ]
     contrib/rs/zerolog: [ zerolog ]
     contrib/rs/zerolog/otelc: [ zerolog ]
     contrib/segmentio/kafka-go: [ segmentio_kafka.v0 ]
     contrib/segmentio/kafka-go/otelc: [ segmentio_kafka.v0 ]
     contrib/Shopify/sarama: [ shopify_sarama ]
     contrib/sirupsen/logrus: [ logrus ]
+    contrib/sirupsen/logrus/otelc: [ logrus ]
     contrib/syndtr/goleveldb: []
     contrib/tidwall/buntdb: []
     contrib/twitchtv/twirp: [ twirp ]
+    contrib/twitchtv/twirp/otelc: [ twirp, twirp_quantize ]
     contrib/twmb/franz-go: [ twmb_franz_go ]
     contrib/twmb/franz-go/otelc: [ twmb_franz_go ]
     contrib/uptrace/bun: []
@@ -537,6 +542,7 @@ components:
       - contrib/google.golang.org/grpc/**
       - contrib/gorilla/mux/**
       - contrib/gorm.io/gorm.v1/**
+      - contrib/graphql-go/graphql/**
       - contrib/jackc/pgx.v5/**
       - contrib/julienschmidt/httprouter/**
       - contrib/k8s.io/client-go/**
@@ -544,9 +550,13 @@ components:
       - contrib/labstack/echo.v5/**
       - contrib/log/slog/**
       - contrib/net/http/**
+      - contrib/os/otelc/**
+      - contrib/sirupsen/logrus/**
       - contrib/segmentio/kafka-go/**
+      - contrib/twitchtv/twirp/**
       - contrib/rs/zerolog/**
       - contrib/redis/go-redis.v9/**
+      - contrib/redis/rueidis/**
       - contrib/twmb/franz-go/**
       - contrib/valyala/fasthttp/**
     module-scoped: true
