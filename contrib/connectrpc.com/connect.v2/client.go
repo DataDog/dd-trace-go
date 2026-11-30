@@ -142,9 +142,11 @@ type clientStream struct {
 	// single-response stream's first Receive: they carry the call's only request or response, so
 	// an io.EOF is an error.
 	singleFinish connecttrace.SpanFinish
-	// receiveStarted is set by the first Receive of a single-response stream.
-	receiveStarted atomic.Bool
-	closing        atomic.Bool
+	// receiveStarted is set by the first Receive of a single-response stream. Only that Receive
+	// uses responseDropped, which it sets if Close made it drop its error: it read no response.
+	receiveStarted  atomic.Bool
+	responseDropped bool
+	closing         atomic.Bool
 	// prepareOnce runs prepare once, in the first operation that may send the request header.
 	prepareOnce sync.Once
 	// injectCtx holds the span that the trace headers are injected from, and injected the value
@@ -236,8 +238,9 @@ func (s *clientStream) Receive(message any) (err error) {
 	var span *tracer.Span
 	// outcome is the error that the spans see.
 	var outcome error
+	response := s.singleResponse && !s.receiveStarted.Swap(true)
 	finish, end := &s.messageFinish, s.endReceive
-	if s.singleResponse && !s.receiveStarted.Swap(true) {
+	if response {
 		finish, end = &s.singleFinish, s.endResponse
 	}
 	var guard connecttrace.Guard
@@ -261,6 +264,8 @@ func (s *clientStream) Receive(message any) (err error) {
 		// calling it.
 		if !s.closing.Load() || (!closedBefore && (s.cfg.core.IsRemoteError(err) || isHTTPStatusError(err))) {
 			outcome = err
+		} else if response && err != nil {
+			s.responseDropped = true
 		}
 		s.call.TagPendingMetadata(span)
 	})
@@ -306,13 +311,18 @@ func (s *clientStream) endReceive(err error, isPanic bool) {
 // endResponse ends the first Receive of a single-response stream, which reads its only response:
 // an io.EOF means that the server sent none. A client stream ends there, as its caller may never
 // call Close (the generated CloseAndReceive doesn't). A unary stream's response doesn't end it:
-// connect.Client.CallUnary always calls Close, and returns its error too.
+// connect.Client.CallUnary always calls Close, and returns its error too. A Receive whose error
+// Close made it drop read no response either: it ends the stream as Close does, so that the end of
+// the context while it ran is still recorded.
 func (s *clientStream) endResponse(err error, isPanic bool) {
-	if s.spec.StreamType == connectrpc.StreamTypeUnary {
+	switch {
+	case s.responseDropped:
+		s.endAlways(err, isPanic)
+	case s.spec.StreamType == connectrpc.StreamTypeUnary:
 		s.call.EndUnaryReceive(err, isPanic)
-		return
+	default:
+		s.call.EndReceive(err, isPanic, true)
 	}
-	s.call.EndReceive(err, isPanic, true)
 }
 
 func (s *clientStream) endAlways(err error, isPanic bool) {

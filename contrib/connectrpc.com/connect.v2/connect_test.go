@@ -1005,6 +1005,49 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 			})
 		}
 	}
+
+	// Unlike the end of a context that an inner interceptor gave the transport, the RPC's deadline
+	// is recorded. Up to connect v2.0.2, connecthttp's Close waits for the response headers, so the
+	// Close of a call whose server never answers returns with the pending Receive once the deadline
+	// has passed. Later versions abort the call instead, which abandons it before its deadline.
+	for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
+		t.Run("close while a receive waits for the RPC's deadline/"+transport.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			rig := newTestRig(t, transport, rigOptions{register: func(server *connectrpc.Server) {
+				server.Register(connectrpc.Method{Spec: clientStreamSpec, Handler: func(ctx context.Context, _ connectrpc.Spec, _ connectrpc.ServerStream) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}})
+			}})
+			receiving := make(chan struct{}, 1)
+			client := rig.client(NewClientInterceptor(), signalReceives(receiving))
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			stream, err := client.CallClientStream(ctx, clientStreamSpec)
+			require.NoError(t, err)
+			require.NoError(t, stream.Send(wrapperspb.String("hello")))
+			require.NoError(t, stream.CloseSend())
+			received := make(chan error, 1)
+			go func() { received <- stream.Receive(&wrapperspb.StringValue{}) }()
+			<-receiving
+			requireReturns(t, "Close", func() { _ = stream.Close() })
+			var receiveErr error
+			requireReturns(t, "Receive", func() { receiveErr = <-received })
+
+			clients := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, clients, 1)
+			switch code := connectrpc.CodeOf(receiveErr); code {
+			case connectrpc.CodeDeadlineExceeded:
+				assertStatus(t, transport, clients[0], code)
+				assert.NotNil(t, clients[0].Tag(ext.ErrorMsg))
+			case connectrpc.CodeCanceled:
+				assertStatus(t, transport, clients[0], 0)
+				assert.Nil(t, clients[0].Tag(ext.ErrorMsg))
+			default:
+				t.Fatalf("Receive: %v", receiveErr)
+			}
+		})
+	}
 }
 
 // closeRaceSetup is what a test of a Receive that returns once Close has started runs on.

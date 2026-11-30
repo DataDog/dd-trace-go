@@ -911,6 +911,83 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		})
 	}
 
+	// A Receive that Close interrupts drops its error, but one that was running when the context
+	// ended then returned neither the end of the stream nor the RPC's only response: the end of the
+	// context is recorded. A single-response stream's response is still the RPC's result, and Close
+	// alone abandons the stream.
+	torn := connectrpc.NewError(connectrpc.CodeInternal, "protocol error: incomplete envelope: http2: response body closed")
+	deadlineErr := connectrpc.NewError(connectrpc.CodeDeadlineExceeded, context.DeadlineExceeded.Error()).WithCause(context.DeadlineExceeded)
+	for _, spec := range []connectrpc.Spec{unarySpec, clientStreamSpec, serverStreamSpec, bidiSpec} {
+		singleResponse := spec.StreamType == connectrpc.StreamTypeUnary || spec.StreamType == connectrpc.StreamTypeClient
+		for _, test := range []struct {
+			name string
+			// deadline ends the context with its deadline, and cancel cancels it, before Close.
+			deadline, cancel bool
+			// receive is what the Receive returns once Close has been called.
+			receive error
+			// recorded is set if the call span records the end of the context.
+			recorded bool
+		}{
+			{name: "deadline then teardown", deadline: true, receive: torn, recorded: true},
+			{name: "deadline then its error", deadline: true, receive: deadlineErr, recorded: true},
+			{name: "cancellation then teardown", cancel: true, receive: torn, recorded: true},
+			{name: "deadline then a message", deadline: true, recorded: !singleResponse},
+			{name: "teardown", receive: torn},
+		} {
+			t.Run("close interrupts a receive/"+spec.StreamType.String()+"/"+test.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					mt := startMockTracer(t)
+					ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+					defer cancel()
+					closed := make(chan struct{})
+					stream, err := traceFakeClient(ctx, spec, &fakeClientStream{
+						receive: func() error {
+							<-closed
+							return test.receive
+						},
+						close: func() error {
+							close(closed)
+							return nil
+						},
+					})
+					require.NoError(t, err)
+					received := make(chan error, 1)
+					go func() { received <- stream.Receive(&wrapperspb.StringValue{}) }()
+					// The Receive waits for Close.
+					synctest.Wait()
+					switch {
+					case test.deadline:
+						<-ctx.Done()
+					case test.cancel:
+						cancel()
+					}
+					// The context watcher has run.
+					synctest.Wait()
+					require.NoError(t, stream.Close())
+					assert.Equal(t, test.receive, <-received)
+
+					spans := mt.FinishedSpans()
+					clients := spansNamed(spans, operationClient)
+					require.Len(t, clients, 1)
+					var wantCode connectrpc.Code
+					switch {
+					case !test.recorded:
+					case test.deadline:
+						wantCode = connectrpc.CodeDeadlineExceeded
+					default:
+						wantCode = connectrpc.CodeCanceled
+					}
+					assertStatus(t, connectTransport, clients[0], wantCode)
+					// A cancellation is not an error.
+					assert.Equal(t, wantCode == connectrpc.CodeDeadlineExceeded, clients[0].Tag(ext.ErrorMsg) != nil, "error: %v", clients[0].Tag(ext.ErrorMsg))
+					for _, span := range spansNamed(spans, operationMessage) {
+						assert.Nil(t, span.Tag(ext.ErrorMsg), "message span")
+					}
+				})
+			})
+		}
+	}
+
 	// A later call that reuses the CallInfo resets it, and its transport fills it in again.
 	t.Run("reads the CallInfo once, when the stream opens", func(t *testing.T) {
 		mt := startMockTracer(t)
