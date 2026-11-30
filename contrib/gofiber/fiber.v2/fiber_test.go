@@ -445,6 +445,72 @@ func TestFinishedSpanTagsChangeWhenFasthttpReusesConnectionBuffer(t *testing.T) 
 		assert.Equal(t, "test-value", spans[0].Tag(tagName),
 			"first request's security-testing header tag changed after being served: it aliases fasthttp's reused connection buffer instead of holding a copy")
 	})
+
+	t.Run("propagated-values", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := fiber.New()
+		router.Use(Middleware(WithService("foobar")))
+		router.Use(func(c *fiber.Ctx) error {
+			return c.SendString("ok")
+		})
+
+		conn := serveOnPipe(t, router)
+
+		// The second request has the same header layout with different values of
+		// the same length, so it overwrites the first request's bytes in place.
+		sendRequest(t, conn, "GET", "/first",
+			"X-Datadog-Trace-Id: 1111", "X-Datadog-Parent-Id: 2222",
+			"X-Datadog-Origin: synthetics", "X-Datadog-Tags: _dd.p.usr=aaaa",
+			"Baggage: key1=val1")
+		sendRequest(t, conn, "PUT", "/secnd",
+			"X-Datadog-Trace-Id: 3333", "X-Datadog-Parent-Id: 4444",
+			"X-Datadog-Origin: zzzzzzzzzz", "X-Datadog-Tags: _dd.p.zzz=zzzz",
+			"Baggage: zzzz=zzzz")
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		for i, want := range []struct{ method, origin, tagKey, tagValue, baggageKey, baggageValue string }{
+			{"GET", "synthetics", "_dd.p.usr", "aaaa", "key1", "val1"},
+			{"PUT", "zzzzzzzzzz", "_dd.p.zzz", "zzzz", "zzzz", "zzzz"},
+		} {
+			span := spans[i]
+			assert.Equal(t, want.method, span.Tag(ext.HTTPMethod), "span %d", i)
+			assert.Equal(t, want.origin, span.Tag("_dd.origin"), "span %d", i)
+			assert.Equal(t, want.tagValue, span.Tag(want.tagKey), "span %d", i)
+			baggage := map[string]string{}
+			span.Context().ForeachBaggageItem(func(k, v string) bool {
+				baggage[k] = v
+				return true
+			})
+			assert.Equal(t, map[string]string{want.baggageKey: want.baggageValue}, baggage, "span %d", i)
+		}
+	})
+
+	t.Run("custom-resource-namer", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := fiber.New()
+		// OriginalURL is a zero-copy view of fasthttp's per-connection header
+		// buffer, so it is reused even when the race detector drops pooled
+		// fiber.Ctx values (which back c.Path()).
+		router.Use(Middleware(WithResourceNamer(func(c *fiber.Ctx) string { return c.OriginalURL() })))
+		router.Use(func(c *fiber.Ctx) error {
+			return c.SendString("ok")
+		})
+
+		conn := serveOnPipe(t, router)
+
+		sendRequest(t, conn, "GET", "/first")
+		sendRequest(t, conn, "GET", "/secnd")
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Equal(t, "/first", spans[0].Tag(ext.ResourceName))
+		assert.Equal(t, "/secnd", spans[1].Tag(ext.ResourceName))
+	})
 }
 
 // pipedConn is a real, single keep-alive connection to router's underlying

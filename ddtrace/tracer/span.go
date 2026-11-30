@@ -467,6 +467,10 @@ func safeErrorDetails(err error) (details string) {
 }
 
 // SetTag adds a set of key/value metadata to the span.
+//
+// String keys and values are retained and encoded after SetTag returns, so
+// their bytes must not change afterwards. Copy strings that view reused
+// buffers (for example, unsafe.String over a request buffer) before passing them.
 func (s *Span) SetTag(key string, value any) {
 	if s == nil {
 		return
