@@ -117,3 +117,45 @@ func TestConfigMapInputs(t *testing.T) {
 		}
 	}
 }
+
+func TestSamplingRuleBindings(t *testing.T) {
+	cfg := &supportedConfiguration{SupportedConfigurations: map[string][]configurationImplementation{
+		"DD_TRACE_SAMPLING_RULES": {{
+			Type: "json", InternalInputType: "key-and-default",
+			ConfigurationNames: []string{"samplingRules"},
+		}},
+		"DD_SPAN_SAMPLING_RULES": {{
+			Type: "json", InternalInputType: "key-and-default",
+			ConfigurationNames: []string{"spanSamplingRules"},
+		}},
+		"DD_TRACE_SAMPLING_RULES_FILE": {{Type: "string", InternalInputType: "key", InternalInputName: "samplingRulesFile"}},
+	}}
+	var settings map[string]compiledSetting
+	if err := json.Unmarshal([]byte(`{
+		"DD_TRACE_SAMPLING_RULES":{"name":"DD_TRACE_SAMPLING_RULES","property":"samplingRules","resolved":{"value":{"value":"[{\"sample_rate\":0.3}]"}}},
+		"DD_SPAN_SAMPLING_RULES":{"name":"DD_SPAN_SAMPLING_RULES","property":"spanSamplingRules"},
+		"DD_TRACE_SAMPLING_RULES_FILE":{"name":"DD_TRACE_SAMPLING_RULES_FILE"}
+	}`), &settings); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{"DD_SPAN_SAMPLING_RULES", "DD_TRACE_SAMPLING_RULES", "DD_TRACE_SAMPLING_RULES_FILE"}
+	generated, err := configInitializers(cfg, settings, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source bytes.Buffer
+	if err := generated.Render(&source); err != nil {
+		t.Fatal(err)
+	}
+	for _, declaration := range []string{
+		`const samplingRulesKey = "DD_TRACE_SAMPLING_RULES"`,
+		`const spanSamplingRulesKey = "DD_SPAN_SAMPLING_RULES"`,
+		`const samplingRulesFileKey = "DD_TRACE_SAMPLING_RULES_FILE"`,
+		`const defaultSamplingRules = "[{\"sample_rate\":0.3}]"`,
+		`const defaultSpanSamplingRules = ""`,
+	} {
+		if !strings.Contains(source.String(), declaration) {
+			t.Errorf("missing %q from generated source:\n%s", declaration, source.String())
+		}
+	}
+}

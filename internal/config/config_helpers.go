@@ -438,21 +438,25 @@ func buildOTLPTraceHeaders(headers map[string]string) map[string]string {
 	return headers
 }
 
-// samplingRulesFromSource resolves rules for key, falling back to the key+"_FILE" path
-// when the inline value is empty; file-derived rules are still reported as OriginEnvVar.
-func samplingRulesFromSource(p *provider.Provider, key string, spanType samplingrules.SamplingRuleType) ([]samplingrules.SamplingRule, telemetry.Origin) {
-	raw, origin := p.GetStringWithOrigin(key, "")
-	rulesFile := p.GetString(key+"_FILE", "")
-	if raw != "" && rulesFile != "" {
-		log.Warn("DIAGNOSTICS Error(s): %s is available and will take precedence over %s_FILE", key, key) //errtrack:ignore conflicting user configuration
-	} else if raw == "" && rulesFile != "" {
+// samplingRulesFromSource resolves configured inline rules, then a configured
+// rule file, then the manifest default.
+func samplingRulesFromSource(p *provider.Provider, key, fileKey, fallback string, spanType samplingrules.SamplingRuleType) ([]samplingrules.SamplingRule, telemetry.Origin) {
+	raw, origin := p.GetStringWithOrigin(key, fallback)
+	rulesFile, fileOrigin := p.GetStringWithOrigin(fileKey, "")
+	if origin != telemetry.OriginDefault && rulesFile != "" {
+		log.Warn("DIAGNOSTICS Error(s): %s is available and will take precedence over %s", key, fileKey) //errtrack:ignore conflicting user configuration
+	} else if rulesFile != "" {
 		b, err := os.ReadFile(rulesFile)
 		if err != nil {
-			log.Warn("DIAGNOSTICS Error(s): couldn't read file from %s_FILE: %s", key, err) //errtrack:ignore user configuration file failure
+			log.Warn("DIAGNOSTICS Error(s): couldn't read file from %s: %s", fileKey, err) //errtrack:ignore user configuration file failure
 		} else {
 			raw = string(b)
-			origin = telemetry.OriginEnvVar
+			origin = fileOrigin
 		}
+	}
+	// The empty manifest default represents an unset rule set.
+	if origin == telemetry.OriginDefault && raw == "[]" {
+		return nil, origin
 	}
 	rules, err := samplingrules.UnmarshalSamplingRules([]byte(raw), spanType)
 	if err != nil {

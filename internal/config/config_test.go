@@ -2505,6 +2505,23 @@ func TestSamplingRulesFileFallback(t *testing.T) {
 		return f.Name()
 	}
 
+	t.Run("no configured rules keep nil defaults", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		for _, name := range []string{
+			"DD_TRACE_SAMPLING_RULES", "DD_TRACE_SAMPLING_RULES_FILE",
+			"DD_SPAN_SAMPLING_RULES", "DD_SPAN_SAMPLING_RULES_FILE",
+		} {
+			t.Setenv(name, "")
+		}
+		cfg := Get()
+		rules, origin := cfg.TraceSamplingRulesConfig().Baseline()
+		assert.Nil(t, rules)
+		assert.Equal(t, telemetry.OriginDefault, origin)
+		assert.Nil(t, cfg.SpanSamplingRules())
+	})
+
 	t.Run("DD_TRACE_SAMPLING_RULES_FILE is used when inline is unset", func(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
@@ -2529,6 +2546,24 @@ func TestSamplingRulesFileFallback(t *testing.T) {
 		require.NotNil(t, cfg)
 		require.Len(t, cfg.TraceSamplingRules(), 1)
 		assert.True(t, cfg.TraceSamplingRules()[0].Name.MatchString("web.request"))
+	})
+
+	t.Run("an explicitly empty list suppresses file and code rules", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		path := writeRulesFile(t, `[{"name": "from-file", "sample_rate": 1.0}]`)
+		t.Setenv("DD_TRACE_SAMPLING_RULES_FILE", path)
+		t.Setenv("DD_TRACE_SAMPLING_RULES", "[]")
+
+		cfg := Get()
+		rules, origin := cfg.TraceSamplingRulesConfig().Baseline()
+		require.NotNil(t, rules)
+		assert.Empty(t, rules)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+
+		cfg.SetTraceSamplingRules(samplingrules.TraceSamplingRules(samplingrules.Rule{Rate: 0.9}), telemetry.OriginCode, ProductTracer)
+		assert.Empty(t, cfg.TraceSamplingRules())
 	})
 
 	t.Run("DD_SPAN_SAMPLING_RULES_FILE is used when inline is unset", func(t *testing.T) {

@@ -138,6 +138,11 @@ func (c *Config) loadSite(p *provider.Provider) {
 	c.site = p.GetString("DD_SITE", "datadoghq.com")
 }
 
+const spanSamplingRulesKey = "DD_SPAN_SAMPLING_RULES"
+const defaultSpanSamplingRules = ""
+
+const spanSamplingRulesFileKey = "DD_SPAN_SAMPLING_RULES_FILE"
+
 func readGlobalTags(p *provider.Provider) (string, telemetry.Origin) {
 	return p.GetStringWithOrigin("DD_TAGS", "")
 }
@@ -273,6 +278,11 @@ func readRetryInterval(p *provider.Provider) time.Duration {
 func readGlobalSampleRate(p *provider.Provider, validate func(float64) bool) (float64, telemetry.Origin) {
 	return p.GetFloatWithValidatorOrigin("DD_TRACE_SAMPLE_RATE", math.NaN(), validate)
 }
+
+const samplingRulesKey = "DD_TRACE_SAMPLING_RULES"
+const defaultSamplingRules = "[]"
+
+const samplingRulesFileKey = "DD_TRACE_SAMPLING_RULES_FILE"
 
 const defaultSendRetries = 0
 

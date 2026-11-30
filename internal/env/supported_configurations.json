@@ -1199,14 +1199,20 @@
     "DD_SPAN_SAMPLING_RULES": [
       {
         "implementation": "A",
-        "type": "array",
-        "default": "[]"
+        "type": "json",
+        "configurationNames": [
+          "spanSamplingRules"
+        ],
+        "internalInputType": "key-and-default",
+        "default": null
       }
     ],
     "DD_SPAN_SAMPLING_RULES_FILE": [
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "spanSamplingRulesFile",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2051,14 +2057,20 @@
     "DD_TRACE_SAMPLING_RULES": [
       {
         "implementation": "C",
-        "type": "string",
-        "default": ""
+        "type": "json",
+        "configurationNames": [
+          "samplingRules"
+        ],
+        "internalInputType": "key-and-default",
+        "default": "[]"
       }
     ],
     "DD_TRACE_SAMPLING_RULES_FILE": [
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "samplingRulesFile",
+        "internalInputType": "key",
         "default": null
       }
     ],

@@ -255,6 +255,10 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 		setting := settings[key]
 		for _, implementation := range cfg.SupportedConfigurations[key] {
 			field, input := implementation.InternalPropertyName, implementation.InternalInputName
+			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
+			if declaration && input == "" && len(implementation.ConfigurationNames) > 0 {
+				input = implementation.ConfigurationNames[0]
+			}
 			if implementation.InternalInputType != "" && input == "" {
 				return nil, fmt.Errorf("%q declares an input type without an input name", key)
 			}
@@ -275,7 +279,6 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 				return nil, fmt.Errorf("invalid Config binding %q for %q", name, key)
 			}
 			stem := string(unicode.ToUpper(first)) + name[size:]
-			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
 			if declaration {
 				name += "Key"
 			} else {
@@ -341,11 +344,11 @@ func reserveConfigBinding(names map[string]string, name, key string) error {
 }
 
 func configDefaultLiteral(kind string, value json.RawMessage) (*jen.Statement, error) {
-	if string(value) == "null" {
+	if string(value) == "null" && kind != "json" {
 		return nil, errors.New("missing compiled default")
 	}
 	switch kind {
-	case "string":
+	case "string", "json":
 		var fallback string
 		err := json.Unmarshal(value, &fallback)
 		return jen.Lit(fallback), err

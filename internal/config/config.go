@@ -708,11 +708,15 @@ func loadConfig() *Config {
 
 	cfg.loadApiKey(p)
 
-	traceRules, traceOrigin := samplingRulesFromSource(p, "DD_TRACE_SAMPLING_RULES", samplingrules.SamplingRuleTrace)
+	traceRules, traceOrigin := samplingRulesFromSource(
+		p, samplingRulesKey, samplingRulesFileKey, defaultSamplingRules, samplingrules.SamplingRuleTrace,
+	)
 	cfg.traceSamplingRules = newDynamicConfig("trace_sample_rules", traceRules, traceOrigin, samplingrules.EqualsFalseNegative, nil)
 	configtelemetry.ReportDefault("trace_sample_rules", traceRules)
 
-	spanRules, spanOrigin := samplingRulesFromSource(p, "DD_SPAN_SAMPLING_RULES", samplingrules.SamplingRuleSpan)
+	spanRules, spanOrigin := samplingRulesFromSource(
+		p, spanSamplingRulesKey, spanSamplingRulesFileKey, defaultSpanSamplingRules, samplingrules.SamplingRuleSpan,
+	)
 	cfg.spanSamplingRules = spanRules
 	cfg.spanSamplingRulesOrigin = spanOrigin
 	configtelemetry.ReportDefault("span_sample_rules", spanRules)
@@ -2381,10 +2385,10 @@ func (c *Config) SetTraceSamplingRules(rules []samplingrules.SamplingRule, origi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, baselineOrigin := c.traceSamplingRules.Baseline()
-	if samplingRulesBlockedByPrecedence("DD_TRACE_SAMPLING_RULES", baselineOrigin, origin) {
+	if samplingRulesBlockedByPrecedence(samplingRulesKey, baselineOrigin, origin) {
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_SAMPLING_RULES", origin, rules, product...) {
+	if c.checkProductConflict(samplingRulesKey, origin, rules, product...) {
 		return
 	}
 	c.traceSamplingRules.setBaseline(rules, origin)
@@ -2400,10 +2404,10 @@ func (c *Config) SpanSamplingRules() []samplingrules.SamplingRule {
 func (c *Config) SetSpanSamplingRules(rules []samplingrules.SamplingRule, origin telemetry.Origin, product ...Product) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if samplingRulesBlockedByPrecedence("DD_SPAN_SAMPLING_RULES", c.spanSamplingRulesOrigin, origin) {
+	if samplingRulesBlockedByPrecedence(spanSamplingRulesKey, c.spanSamplingRulesOrigin, origin) {
 		return
 	}
-	if c.checkProductConflict("DD_SPAN_SAMPLING_RULES", origin, rules, product...) {
+	if c.checkProductConflict(spanSamplingRulesKey, origin, rules, product...) {
 		return
 	}
 	c.spanSamplingRules = rules
