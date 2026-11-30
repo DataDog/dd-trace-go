@@ -6,6 +6,7 @@
 package llmobs
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs/transport"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -281,6 +283,7 @@ func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
 		span.integration,
 	))
 	maps.Copy(tags, span.llmCtx.tags)
+	setClientIPTags(tags, span)
 
 	setMetadataCostTags(metadata, validateCostTags(span, tags))
 	if len(metadata) > 0 {
@@ -428,4 +431,18 @@ func DropSpanEventIO(ev *transport.LLMObsSpanEvent) bool {
 		log.Debug("llmobs: attempted to drop span event IO but it was not present")
 	}
 	return droppedIO
+}
+
+// setClientIPTags adds http.client_ip and network.client.ip to tags. The local root span
+// tags (set by AppSec or DD_TRACE_CLIENT_IP_ENABLED) take precedence over the IPs stashed
+// in the context by the HTTP server instrumentation.
+func setClientIPTags(tags map[string]string, span *Span) {
+	for key, stashed := range map[string]string{
+		ext.HTTPClientIP:    span.stashedIPs.clientIP,
+		ext.NetworkClientIP: span.stashedIPs.peerIP,
+	} {
+		if v := cmp.Or(span.apm.LocalRootTag(key), stashed); v != "" {
+			tags[key] = v
+		}
+	}
 }
