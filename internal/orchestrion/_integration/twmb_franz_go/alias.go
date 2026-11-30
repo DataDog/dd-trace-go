@@ -26,11 +26,13 @@ func (tc *TestCaseAliasedImport) Setup(_ context.Context, t *testing.T) {
 func (tc *TestCaseAliasedImport) Run(ctx context.Context, t *testing.T) {
 	producer, err := franzkgo.NewClient(franzkgo.SeedBrokers(tc.addr))
 	require.NoError(t, err)
+	tc.track(t, producer)
 	consumer, err := franzkgo.NewClient(
 		franzkgo.SeedBrokers(tc.addr),
 		franzkgo.ConsumeTopics(tc.topic),
 		franzkgo.ConsumerGroup(tc.group),
 	)
 	require.NoError(t, err)
+	tc.track(t, consumer)
 	tc.roundTrip(ctx, t, producer, consumer)
 }

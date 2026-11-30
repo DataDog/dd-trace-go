@@ -9,6 +9,7 @@ package twmb_franz_go
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -41,8 +42,11 @@ func (tc *TestCaseGroupTransactSession) Run(ctx context.Context, t *testing.T) {
 		kgo.ConsumeTopics(tc.topic),
 	)
 	require.NoError(t, err)
+	closeSess := sync.OnceFunc(sess.Close)
+	t.Cleanup(closeSess)
 	consumer, err := kgo.NewClient(append(tc.consumerOpts(), kgo.FetchIsolationLevel(kgo.ReadCommitted()))...)
 	require.NoError(t, err)
+	tc.track(t, consumer)
 
 	span, ctx := tracer.StartSpanFromContext(ctx, "test.root")
 	require.NoError(t, sess.Begin())
@@ -51,7 +55,7 @@ func (tc *TestCaseGroupTransactSession) Run(ctx context.Context, t *testing.T) {
 	endCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	committed, endErr := sess.End(endCtx, kgo.TryCommit)
-	sess.Close()
+	closeSess()
 	span.Finish()
 	require.NoError(t, err)
 	require.NoError(t, endErr)

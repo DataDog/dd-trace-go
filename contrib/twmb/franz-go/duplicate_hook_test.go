@@ -63,11 +63,11 @@ func TestWithTracingTwiceFunctional(t *testing.T) {
 
 	producer, err := kgo.NewClient(kgo.SeedBrokers(kafkaBrokers...), WithTracing(), WithTracing())
 	require.NoError(t, err)
+	defer producer.Close()
 	root, ctx := tracer.StartSpanFromContext(context.Background(), "root")
 	record := &kgo.Record{Topic: topic, Key: []byte("key1"), Value: []byte("value1")}
 	require.NoError(t, producer.ProduceSync(ctx, record).FirstErr())
 	root.Finish()
-	producer.Close()
 
 	consumer, err := kgo.NewClient(
 		kgo.SeedBrokers(kafkaBrokers...),
@@ -80,9 +80,9 @@ func TestWithTracingTwiceFunctional(t *testing.T) {
 	fetchCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	fetches := consumer.PollFetches(fetchCtx)
+	consumer.Close()
 	require.NoError(t, fetches.Err())
 	require.Len(t, fetches.Records(), 1)
-	consumer.Close()
 
 	ops := map[string]int{}
 	for _, s := range mt.FinishedSpans() {

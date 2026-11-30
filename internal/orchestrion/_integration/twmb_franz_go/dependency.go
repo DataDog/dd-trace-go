@@ -27,7 +27,9 @@ func (tc *TestCaseDependency) Setup(_ context.Context, t *testing.T) {
 func (tc *TestCaseDependency) Run(ctx context.Context, t *testing.T) {
 	producer, err := client.New(kgo.SeedBrokers(tc.addr))
 	require.NoError(t, err)
+	tc.track(t, producer)
 	consumer, err := client.New(tc.consumerOpts()...)
 	require.NoError(t, err)
+	tc.track(t, consumer)
 	tc.roundTrip(ctx, t, producer, consumer)
 }

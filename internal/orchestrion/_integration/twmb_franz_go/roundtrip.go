@@ -9,6 +9,7 @@ package twmb_franz_go
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ func (tc *TestCase) roundTrip(ctx context.Context, t *testing.T, producer, consu
 	span, ctx := tracer.StartSpanFromContext(ctx, "test.root")
 	record := &kgo.Record{Topic: tc.topic, Key: []byte("key1"), Value: []byte("Hello World!")}
 	err := producer.ProduceSync(ctx, record).FirstErr()
-	producer.Close()
+	tc.closeClient(producer)
 	span.Finish()
 	require.NoError(t, err)
 
@@ -35,7 +36,7 @@ func (tc *TestCase) roundTrip(ctx context.Context, t *testing.T, producer, consu
 // poll polls the record roundTrip produced with consumer, then closes it.
 func (tc *TestCase) poll(t *testing.T, consumer *kgo.Client) {
 	t.Helper()
-	defer consumer.Close()
+	defer tc.closeClient(consumer)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	fetches := consumer.PollFetches(ctx)
@@ -43,6 +44,24 @@ func (tc *TestCase) poll(t *testing.T, consumer *kgo.Client) {
 	records := fetches.Records()
 	require.Len(t, records, 1)
 	require.Equal(t, "Hello World!", string(records[0].Value))
+}
+
+// track closes cl when the test ends, unless closeClient closed it first.
+func (tc *TestCase) track(t *testing.T, cl *kgo.Client) {
+	if tc.closers == nil {
+		tc.closers = make(map[*kgo.Client]func())
+	}
+	closeOnce := sync.OnceFunc(cl.Close)
+	tc.closers[cl] = closeOnce
+	t.Cleanup(closeOnce)
+}
+
+func (tc *TestCase) closeClient(cl *kgo.Client) {
+	if closeOnce, ok := tc.closers[cl]; ok {
+		closeOnce()
+		return
+	}
+	cl.Close()
 }
 
 func (tc *TestCase) consumerOpts() []kgo.Opt {

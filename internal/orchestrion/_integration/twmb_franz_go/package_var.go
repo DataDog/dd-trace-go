@@ -40,8 +40,10 @@ func (tc *TestCasePackageVar) Run(ctx context.Context, t *testing.T) {
 		producer, err = pkgProducerExact, pkgProducerExactErr
 	}
 	require.NoError(t, err)
+	tc.track(t, producer)
 	require.NoError(t, producer.UpdateSeedBrokers(tc.addr))
 	consumer, err := kgo.NewClient(tc.consumerOpts()...)
 	require.NoError(t, err)
+	tc.track(t, consumer)
 	tc.roundTrip(ctx, t, producer, consumer)
 }
