@@ -2153,9 +2153,9 @@
     ],
     "OTEL_EXPORTER_OTLP_COMPRESSION": [
       {
-        "implementation": "B",
+        "implementation": "A",
         "type": "string",
-        "default": "none"
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_ENDPOINT": [
@@ -2182,9 +2182,9 @@
     ],
     "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION": [
       {
-        "implementation": "B",
+        "implementation": "A",
         "type": "string",
-        "default": "none"
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": [
@@ -2218,9 +2218,9 @@
     ],
     "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": [
       {
-        "implementation": "B",
+        "implementation": "A",
         "type": "string",
-        "default": "none"
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION": [
