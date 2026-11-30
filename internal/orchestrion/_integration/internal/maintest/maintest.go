@@ -117,8 +117,9 @@ func RequireOtelc(t *testing.T) {
 
 // Build builds pkg, a path relative to the module root such as
 // "./otelc-autostart", with otelc when withOtelc is true and with go otherwise,
-// and returns the binary. An otelc build calls RequireOtelc first.
-func Build(t *testing.T, pkg string, withOtelc bool) string {
+// and returns the binary. An otelc build calls RequireOtelc first. buildArgs,
+// such as -tags, are passed to go build.
+func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string {
 	t.Helper()
 	if withOtelc {
 		RequireOtelc(t)
@@ -133,13 +134,14 @@ func Build(t *testing.T, pkg string, withOtelc bool) string {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
+	args := append(append([]string{"go", "build", "-o", bin}, buildArgs...), pkg)
 	var build *exec.Cmd
 	if withOtelc {
 		// A private work dir keeps this build from fighting over .otelc-build
 		// with whatever invoked the test.
-		build = exec.Command("otelc", "--work-dir", t.TempDir(), "go", "build", "-o", bin, pkg)
+		build = exec.Command("otelc", append([]string{"--work-dir", t.TempDir()}, args...)...)
 	} else {
-		build = exec.Command("go", "build", "-o", bin, pkg)
+		build = exec.Command(args[0], args[1:]...)
 	}
 	build.Dir = moduleDir
 	// Workspace mode resolves modules differently from the module graph otelc

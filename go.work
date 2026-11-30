@@ -16,6 +16,7 @@ use (
 	./contrib/aws/aws-sdk-go-v2
 	./contrib/aws/aws-sdk-go-v2/otelc
 	./contrib/aws/datadog-lambda-go
+	./contrib/aws/datadog-lambda-go/otelc
 	./contrib/bradfitz/gomemcache
 	./contrib/cloud.google.com/go/pubsub.v1
 	./contrib/cloud.google.com/go/pubsub.v1/otelc
