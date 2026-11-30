@@ -733,35 +733,42 @@ func TestAppSecRequestLocalHandler(t *testing.T) {
 }
 
 // TestAppSecNormalizedRouteRouterMiss checks that the 405 and the OPTIONS answer
-// of the echo router, for a path whose route has another method, get no
-// normalized route.
+// of the echo router, for a path whose route has another method, get the route
+// of that path, unless the routes of the path name their parameters differently.
+// A path without a route gets no normalized route.
 func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	t.Setenv("DD_API_SECURITY_ENABLED", "true")
 	testutils.StartAppSec(t)
 
 	e := echo.New()
 	e.Use(Middleware())
-	e.GET("/jobs/:id", func(c echo.Context) error { return c.String(http.StatusOK, "ok") })
+	ok := func(c echo.Context) error { return c.String(http.StatusOK, "ok") }
+	e.GET("/jobs/:id", ok)
+	e.GET("/tasks/:id", ok)
+	e.PUT("/tasks/:taskID", ok)
 	for _, tc := range []struct {
-		method string
-		status int
-		want   string // empty: no tag
+		method, target string
+		status         int
+		want           string // empty: no tag
 	}{
-		{http.MethodGet, http.StatusOK, "/jobs/{id}"},
-		{http.MethodPost, http.StatusMethodNotAllowed, ""},
-		{http.MethodOptions, http.StatusNoContent, ""},
+		{http.MethodGet, "/jobs/7", http.StatusOK, "/jobs/{id}"},
+		{http.MethodPost, "/jobs/7", http.StatusMethodNotAllowed, "/jobs/{id}"},
+		{http.MethodOptions, "/jobs/7", http.StatusNoContent, "/jobs/{id}"},
+		{http.MethodGet, "/nope/7", http.StatusNotFound, ""},
+		{http.MethodPost, "/tasks/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodPut, "/tasks/7", http.StatusOK, "/tasks/{taskID}"},
 	} {
 		mt := mocktracer.Start()
 		rec := httptest.NewRecorder()
-		e.ServeHTTP(rec, httptest.NewRequest(tc.method, "/jobs/7", nil))
+		e.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
 		spans := mt.FinishedSpans()
 		mt.Stop()
-		require.Equal(t, tc.status, rec.Code, tc.method)
-		require.Len(t, spans, 1, tc.method)
+		require.Equal(t, tc.status, rec.Code, tc.method+" "+tc.target)
+		require.Len(t, spans, 1, tc.method+" "+tc.target)
 		if tc.want == "" {
-			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
 		} else {
-			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
 		}
 	}
 }

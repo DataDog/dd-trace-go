@@ -7,6 +7,7 @@ package echo
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
 	"github.com/DataDog/dd-trace-go/v2/appsec/events"
@@ -37,11 +38,9 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 		})
 		// Wrap the echo response to allow monitoring of the response status code in httpsec.WrapHandler()
 		httpsec.WrapHandler(handler, span, &httpsec.Config{
-			Framework: "github.com/labstack/echo/v4",
-			Route:     c.Path(),
-			// The router answers 405 or OPTIONS for a path without a route for the
-			// method: c.Path() is then the path of another route.
-			RouteInferred: c.Get(echo.ContextKeyHeaderAllow) != nil,
+			Framework:     "github.com/labstack/echo/v4",
+			Route:         c.Path(),
+			RouteInferred: routeInferred(c),
 			RouteParams:   params,
 		}).ServeHTTP(&statusResponseWriter{Response: c.Response()}, c.Request())
 		// If an error occurred, wrap it under an echo.HTTPError. We need to do this so that APM doesn't override
@@ -54,6 +53,51 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 		return err
 	}
 
+}
+
+// routeInferred reports that c.Path() is not the route of the request. The router
+// answers 405, or OPTIONS, for a path whose routes have other methods, with the
+// path of the last of these routes that was added. It is the route of the request
+// unless the routes of that path name their parameters differently
+// (/jobs/:id and /jobs/:jobID).
+func routeInferred(c echo.Context) bool {
+	if c.Get(echo.ContextKeyHeaderAllow) == nil {
+		return false
+	}
+	e, path := c.Echo(), c.Path()
+	router := e.Router()
+	if r, ok := e.Routers()[c.Request().Host]; ok {
+		router = r
+	}
+	shape := routeShape(path)
+	for _, route := range router.Routes() {
+		if route.Path != path && routeShape(route.Path) == shape {
+			return true
+		}
+	}
+	return false
+}
+
+// routeShape returns route without the names of its parameters: echo adds the
+// routes with the same shape to the same node of its router. A parameter name
+// runs to the next "/", or to an escaped colon ("\:").
+func routeShape(route string) string {
+	var shape strings.Builder
+	for i := 0; i < len(route); i++ {
+		shape.WriteByte(route[i])
+		switch route[i] {
+		case '\\':
+			if i+1 < len(route) {
+				i++
+				shape.WriteByte(route[i])
+			}
+		case ':':
+			for i+1 < len(route) && route[i+1] != '/' && route[i+1] != '\\' {
+				i++
+			}
+		}
+	}
+	return shape.String()
 }
 
 // statusResponseWriter wraps an echo response to allow tracking/retrieving its status code through a Status() method

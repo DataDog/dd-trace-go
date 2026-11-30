@@ -8,6 +8,7 @@ package echo
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
 	"github.com/DataDog/dd-trace-go/v2/appsec/events"
@@ -64,11 +65,9 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 		})
 		// Wrap the echo response to allow monitoring of the response status code in httpsec.WrapHandler()
 		httpsec.WrapHandler(handler, span, &httpsec.Config{
-			Framework: "github.com/labstack/echo/v5",
-			Route:     c.Path(),
-			// The router answers 405 or OPTIONS for a path without a route for the
-			// method: c.Path() is then the path of another route.
-			RouteInferred: c.RouteInfo().Name == echo.MethodNotAllowedRouteName,
+			Framework:     "github.com/labstack/echo/v5",
+			Route:         c.Path(),
+			RouteInferred: routeInferred(c),
 			RouteParams:   params,
 		}).ServeHTTP(&statusResponseWriter{c.Response()}, c.Request())
 		// If an error occurred, wrap it under an echo.HTTPError so APM doesn't
@@ -86,6 +85,47 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 		}
 		return err
 	}
+}
+
+// routeInferred reports that c.Path() is not the route of the request. The router
+// answers 405, or OPTIONS, for a path whose routes have other methods, with the
+// path of the last of these routes that was added. It is the route of the request
+// unless the routes of that path name their parameters differently
+// (/jobs/:id and /jobs/:jobID).
+func routeInferred(c *echo.Context) bool {
+	if c.RouteInfo().Name != echo.MethodNotAllowedRouteName {
+		return false
+	}
+	path := c.Path()
+	shape := routeShape(path)
+	for _, route := range c.Echo().Router().Routes() {
+		if route.Path != path && routeShape(route.Path) == shape {
+			return true
+		}
+	}
+	return false
+}
+
+// routeShape returns route without the names of its parameters: echo adds the
+// routes with the same shape to the same node of its router. A parameter name
+// runs to the next "/", or to an escaped colon ("\:").
+func routeShape(route string) string {
+	var shape strings.Builder
+	for i := 0; i < len(route); i++ {
+		shape.WriteByte(route[i])
+		switch route[i] {
+		case '\\':
+			if i+1 < len(route) {
+				i++
+				shape.WriteByte(route[i])
+			}
+		case ':':
+			for i+1 < len(route) && route[i+1] != '/' && route[i+1] != '\\' {
+				i++
+			}
+		}
+	}
+	return shape.String()
 }
 
 // statusResponseWriter wraps an http.ResponseWriter to allow tracking/retrieving its status code through a Status() method
