@@ -101,6 +101,7 @@ func retainedPerSpan(cm *event.CommandMonitor, evt event.CommandStartedEvent, n 
 	}
 	runtime.GC()
 	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(evt.Command)
 	runtime.KeepAlive(cm)
 	return float64(int64(after.HeapAlloc)-int64(before.HeapAlloc)) / float64(n)
 }
