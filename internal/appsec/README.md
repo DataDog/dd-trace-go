@@ -427,8 +427,9 @@ and the sampling key is unchanged. A report of no route gets no tag.
   the route table shows that the handler that `Mount` registers served the last
   pattern (also when a router with inline middlewares, `With` or `Group`, wraps
   it), the `*` gets the `RoutePath` that `Mount` set, as it was when the final
-  response started: an informational status (`1xx` but `101`, such as `103`
-  Early Hints) does not start it.
+  response started (`WriteHeader`, `Write` or a flush that the tracker sees on
+  the wire): an informational status (`1xx` but `101`, such as `103` Early
+  Hints) does not start it.
 - net/http reports the pattern that `ServeMux.Handler` returns and the path that
   ServeMux matches, before AppSec can block the request, also for a route
   registered on a caller-provided `*http.ServeMux`, which reports no path
@@ -453,6 +454,11 @@ and the sampling key is unchanged. A report of no route gets no tag.
   a prefix route matches without its trailing `/`, as fiber matches it: it keeps
   its `/` when the path starts with the text that the route matched (its static
   text and the values of its parameters, or the route when they are not known).
+  The route guards of `Wrap` record the path when fiber runs the route, which a
+  handler that changes `c.Path()` without routing the request again does not
+  change. Without them (`Middleware` without `Wrap`), a prefix route whose path
+  changed while the request was served gets no route: fiber matched the path of
+  the request, or the path that a middleware set before routing it again.
 - gorilla/mux reports the route that gorilla matched, as `http.route`: the
   prefix route of a subrouter whose 404 or 405 handler answers, with the rest of
   the path as its catch-all, and a route without a handler, for which gorilla
