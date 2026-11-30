@@ -26,6 +26,12 @@ var (
 	parsedJSONPool sync.Pool
 )
 
+// parsedJSONCache is the subset of [sync.Pool] used by Encode, so tests can control which *json.ParsedJson is reused.
+type parsedJSONCache interface {
+	Get() any
+	Put(any)
+}
+
 func NewEncodableFromData(data []byte, truncated bool) libddwaf.Encodable {
 	return &Encodable{
 		truncated: truncated,
@@ -34,16 +40,20 @@ func NewEncodableFromData(data []byte, truncated bool) libddwaf.Encodable {
 }
 
 func (e *Encodable) Encode(enc *libddwaf.Encoder, obj *libddwaf.WAFObject, remainingDepth int) error {
+	return e.encode(&parsedJSONPool, enc, obj, remainingDepth)
+}
+
+func (e *Encodable) encode(pool parsedJSONCache, enc *libddwaf.Encoder, obj *libddwaf.WAFObject, remainingDepth int) error {
 	// Parse here rather than in NewEncodableFromData, so the pooled ParsedJson is borrowed and returned by the same
 	// call and an Encodable that is never encoded holds nothing from the pool.
-	reuse, _ := parsedJSONPool.Get().(*json.ParsedJson)
+	reuse, _ := pool.Get().(*json.ParsedJson)
 	pj, err := json.Parse(e.data, reuse, json.WithCopyStrings(false))
 	if err != nil {
 		// This can happen if a trivial JSON type is found like a string or number, if the input is truncated, or if
 		// the CPU is not supported by simdjson. In these cases, fall back to the jsoniter encoder.
 		return newJSONIterEncodableFromData(e.data, e.truncated).Encode(enc, obj, remainingDepth)
 	}
-	defer parsedJSONPool.Put(pj)
+	defer putParsedJSON(pool, pj)
 
 	encoder := &encoder{
 		Encodable: e,
@@ -62,6 +72,20 @@ func (e *Encodable) Encode(enc *libddwaf.Encoder, obj *libddwaf.WAFObject, remai
 	}
 
 	return nil
+}
+
+// putParsedJSON returns pj to pool, keeping its buffers for the next Parse except one the WAF may still read.
+//
+// Strings and keys are passed to the WAF without copying, and the WAF context keeps reading them until it is
+// destroyed, long after Encode returns. Strings without escapes point into e.data, which the caller owns. Strings with
+// escapes are unescaped into pj.Strings, which the next Parse on pj truncates and overwrites. So pj.Strings is dropped
+// rather than reused when it holds any string, and the pinned WAF objects keep it alive. Bodies without escaped strings
+// keep the whole ParsedJson.
+func putParsedJSON(pool parsedJSONCache, pj *json.ParsedJson) {
+	if pj.Strings != nil && len(pj.Strings.B) > 0 {
+		pj.Strings = nil
+	}
+	pool.Put(pj)
 }
 
 type encoder struct {
