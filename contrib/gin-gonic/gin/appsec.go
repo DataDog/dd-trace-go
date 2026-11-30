@@ -7,6 +7,7 @@ package gin
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
 	"github.com/DataDog/dd-trace-go/v2/appsec/events"
@@ -72,11 +73,39 @@ func useAppSec(c *gin.Context, span trace.TagSetter) {
 		c.Next()
 	})
 	httpsec.WrapHandler(httpWrapper, span, &httpsec.Config{
-		Framework:   "github.com/gin-gonic/gin",
-		OnBlock:     []func(){func() { c.Abort() }},
-		Route:       c.FullPath(),
-		RouteParams: params,
+		Framework: "github.com/gin-gonic/gin",
+		OnBlock:   []func(){func() { c.Abort() }},
+		Route:     c.FullPath(),
+		// The route is still the API Security sampling key.
+		RouteInferred: hidesEscapedColon(c.FullPath(), c.Params),
+		RouteParams:   params,
 	}).ServeHTTP(c.Writer, c.Request)
+}
+
+// hidesEscapedColon reports that route, as gin reports it, has ":name" more times
+// than gin bound name: gin (v1.11+) reports an escaped "\:" as ":", so the
+// escaped text cannot be told from the parameter (/build\:id/:id is
+// /build:id/:id). A name that gin did not bind is text.
+func hidesEscapedColon(route string, params gin.Params) bool {
+	if strings.Count(route, ":") <= len(params) {
+		return false
+	}
+	bound := make(map[string]int, len(params))
+	for _, p := range params {
+		bound[p.Key]++
+	}
+	seen := make(map[string]int, len(bound))
+	for rest := route; ; {
+		i := strings.IndexByte(rest, ':')
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+1:]
+		name, _, _ := strings.Cut(rest, "/")
+		if seen[name]++; bound[name] > 0 && seen[name] > bound[name] {
+			return true
+		}
+	}
 }
 
 // AsciiJSON is a wrapper around the [gin.Context.AsciiJSON] method that also performs
