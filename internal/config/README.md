@@ -19,6 +19,8 @@ For settings read by several pipelines, use `internalInputName` with `internalIn
 
 Use `dd-map` for service maps. The generated reader uses the provider's Datadog tag parser and the compiled default. The first `configurationNames` entry names the key shared by the reader and programmatic setters.
 
+AppSec resolves enablement through the existing Stable Config reader when it starts. The singleton records the selected value, source ID, and any parse error. `WithAppSecEnabled` supplies the code value before this step, and the AppSec startup code uses the setting to select its activation mode.
+
 Sample migration PR: https://github.com/DataDog/dd-trace-go/pull/4214
 
 ## Runtime metrics

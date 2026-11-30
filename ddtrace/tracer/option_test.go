@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -38,6 +39,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/namingschema"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 )
@@ -1722,6 +1724,21 @@ func TestVersionConfig(t *testing.T) {
 		assert.NoError(err)
 		assert.Equal("1.1.4", c.internalConfig.Version())
 	})
+}
+
+func TestAppSecCodeConfig(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	client := new(telemetrytest.RecordClient)
+	defer telemetry.MockClient(client)()
+
+	cfg, err := newTestConfig(WithAppSecEnabled(false), WithAppSecEnabled(true))
+	require.NoError(t, err)
+	require.True(t, cfg.internalConfig.AppSecEnablement().Enabled)
+	require.Equal(t, telemetry.OriginCode, cfg.internalConfig.AppSecEnablement().Origin)
+	require.True(t, slices.ContainsFunc(client.Configuration, func(config telemetry.Configuration) bool {
+		return config.Name == "appsec_enabled" && config.Origin == telemetry.OriginCode &&
+			config.Value == true && config.SeqID > 0
+	}), "AppSec code option must be recorded by the startup configuration")
 }
 
 func TestGlobalServiceNameConfig(t *testing.T) {

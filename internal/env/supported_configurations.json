@@ -169,6 +169,14 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "appsec.enabled",
+          "appsec",
+          "experimental.appsec.enabled",
+          "experimental.appsec"
+        ],
+        "internalInputName": "appSecEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],

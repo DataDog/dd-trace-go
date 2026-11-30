@@ -6,12 +6,14 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 )
@@ -163,6 +165,56 @@ func TestIsEnabledByEnvironment(t *testing.T) {
 		require.False(t, enabled)
 		require.False(t, set)
 	})
+}
+
+func TestTracerEnablement(t *testing.T) {
+	enabled, disabled := true, false
+	for _, tc := range []struct {
+		name         string
+		env          string
+		unset        bool
+		code         *bool
+		wantMode     EnablementMode
+		wantOrigin   telemetry.Origin
+		wantParseErr bool
+	}{
+		{name: "unset", unset: true, wantMode: RCStandby, wantOrigin: telemetry.OriginDefault},
+		{name: "empty", wantMode: RCStandby, wantOrigin: telemetry.OriginDefault, wantParseErr: true},
+		{name: "invalid", env: "invalid", wantMode: ForcedOff, wantOrigin: telemetry.OriginEnvVar, wantParseErr: true},
+		{name: "enabled", env: "true", wantMode: ForcedOn, wantOrigin: telemetry.OriginEnvVar},
+		{name: "disabled", env: "false", wantMode: ForcedOff, wantOrigin: telemetry.OriginEnvVar},
+		{name: "code enables", env: "invalid", code: &enabled, wantMode: ForcedOn, wantOrigin: telemetry.OriginCode},
+		{name: "code disables", env: "true", code: &disabled, wantMode: ForcedOff, wantOrigin: telemetry.OriginCode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(EnvEnabled, tc.env)
+			if tc.unset {
+				require.NoError(t, os.Unsetenv(EnvEnabled))
+			}
+			snapshot := internalconfig.CreateNew()
+			if tc.code != nil {
+				snapshot.SetAppSecEnabled(*tc.code, telemetry.OriginCode, internalconfig.ProductTracer)
+				snapshot.SetAppSecEnabled(!*tc.code, telemetry.OriginCode, internalconfig.ProductProfiler)
+				snapshot.ApplyAppSecEnablement(internalconfig.AppSecEnablement{
+					Enabled: !*tc.code, Explicit: true, Origin: telemetry.OriginEnvVar,
+				})
+			}
+
+			mode, origin, err := NewStartConfig(WithTracerEnablement(snapshot)).EnablementMode()
+
+			require.Equal(t, tc.wantMode, mode)
+			require.Equal(t, tc.wantOrigin, origin)
+			if tc.wantParseErr {
+				require.ErrorContains(t, err, "non-boolean value for DD_APPSEC_ENABLED")
+			} else {
+				require.NoError(t, err)
+			}
+			setting := snapshot.AppSecEnablement()
+			require.Equal(t, tc.wantMode == ForcedOn, setting.Enabled)
+			require.Equal(t, tc.wantMode != RCStandby, setting.Explicit)
+			require.ErrorIs(t, setting.Err, err)
+		})
+	}
 }
 
 func TestDisabledFeaturesFromEnv(t *testing.T) {

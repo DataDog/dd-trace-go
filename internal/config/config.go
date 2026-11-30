@@ -193,7 +193,9 @@ type Config struct {
 	headerAsTags *DynamicConfig[[]string]
 	// tracingEnabled controls whether tracing is active. RC can only disable it,
 	// never re-enable it once disabled by a local source.
-	tracingEnabled *DynamicConfig[bool]
+	tracingEnabled   *DynamicConfig[bool]
+	appSecEnablement AppSecEnablement
+
 	// ciVisibilityEnabled controls if the tracer is loaded with CI Visibility mode. default false
 	ciVisibilityEnabled    bool
 	ciVisibilityAgentless  bool
@@ -415,7 +417,8 @@ func (c *Config) checkProductConflict(field string, origin telemetry.Origin, val
 // This function is NOT thread-safe and should only be called once through Get's sync.Once.
 func loadConfig() *Config {
 	cfg := &Config{
-		overrides: make(map[string]programmaticOverride),
+		overrides:        make(map[string]programmaticOverride),
+		appSecEnablement: AppSecEnablement{Enabled: defaultAppSecEnabled, Origin: telemetry.OriginDefault},
 	}
 	p := provider.New()
 
@@ -1709,6 +1712,50 @@ func (c *Config) SetRemoveIntegrationServiceNames(enabled bool, origin telemetry
 	}
 	c.removeIntegrationServiceNames = enabled
 	configtelemetry.Report(removeIntegrationServiceNamesKey, enabled, origin)
+}
+
+const (
+	// AppSecEnabledKey is the configuration key for AppSec enablement.
+	AppSecEnabledKey = appSecEnabledKey
+	// DefaultAppSecEnabled is the compiled boolean default for the source reader.
+	DefaultAppSecEnabled = defaultAppSecEnabled
+)
+
+// AppSecEnablement holds the startup selection and the source that supplied it.
+type AppSecEnablement struct {
+	Enabled  bool
+	Explicit bool
+	Origin   telemetry.Origin
+	ConfigID string
+	Err      error
+}
+
+// AppSecEnablement returns the startup setting for AppSec.
+func (c *Config) AppSecEnablement() AppSecEnablement {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.appSecEnablement
+}
+
+// SetAppSecEnabled sets the explicit AppSec enablement option.
+func (c *Config) SetAppSecEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(appSecEnabledKey, origin, enabled, product...) {
+		return
+	}
+	c.appSecEnablement = AppSecEnablement{Enabled: enabled, Explicit: true, Origin: origin}
+	configtelemetry.Report(telemetry.EnvToTelemetryName(appSecEnabledKey), enabled, origin)
+}
+
+// ApplyAppSecEnablement stores the selection already reported by Stable Config.
+func (c *Config) ApplyAppSecEnablement(setting AppSecEnablement) AppSecEnablement {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.appSecEnablement.Origin != telemetry.OriginCode {
+		c.appSecEnablement = setting
+	}
+	return c.appSecEnablement
 }
 
 // MaxTagsHeaderLen returns the configured cap on the x-datadog-tags header value

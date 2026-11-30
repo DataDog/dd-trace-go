@@ -32,7 +32,6 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal"
-	appsecconfig "github.com/DataDog/dd-trace-go/v2/internal/appsec/config"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
@@ -128,9 +127,6 @@ const (
 type config struct {
 	// internalConfig holds a reference to the global configuration singleton.
 	internalConfig *internalconfig.Config
-
-	// appsecStartOptions controls the options used when starting appsec features.
-	appsecStartOptions []appsecconfig.StartOption
 
 	// agent holds the capabilities of the agent and determines some
 	// of the behaviour of the tracer. It is updated atomically so that
@@ -948,12 +944,8 @@ func withNoopStats() StartOption {
 // Using this option to explicitly disable appsec also prevents it from being
 // remote activated.
 func WithAppSecEnabled(enabled bool) StartOption {
-	mode := appsecconfig.ForcedOff
-	if enabled {
-		mode = appsecconfig.ForcedOn
-	}
 	return func(c *config) {
-		c.appsecStartOptions = append(c.appsecStartOptions, appsecconfig.WithEnablementMode(mode))
+		c.internalConfig.SetAppSecEnabled(enabled, telemetry.OriginCode, internalconfig.ProductTracer)
 	}
 }
 

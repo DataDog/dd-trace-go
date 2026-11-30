@@ -11,7 +11,7 @@ import (
 	"time"
 
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
-	"github.com/DataDog/dd-trace-go/v2/internal/env"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/remoteconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/stableconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
@@ -43,7 +43,7 @@ func registerAgenticOnboardingTelemetry() {
 // The following environment variables dictate the enablement of different the ASM products.
 const (
 	// EnvEnabled controls ASM Threats Protection's enablement.
-	EnvEnabled = "DD_APPSEC_ENABLED"
+	EnvEnabled = internalconfig.AppSecEnabledKey
 	// EnvSCAEnabled controls ASM Software Composition Analysis (SCA)'s enablement.
 	EnvSCAEnabled = "DD_APPSEC_SCA_ENABLED"
 	// EnvAgenticOnboarding is set by Datadog's agentic onboarding solution when it configures App &
@@ -87,20 +87,8 @@ const (
 
 func NewStartConfig(opts ...StartOption) *StartConfig {
 	c := &StartConfig{
-		EnablementMode: func() (mode EnablementMode, origin telemetry.Origin, err error) {
-			enabled, set, err := IsEnabledByEnvironment()
-			if set {
-				origin = telemetry.OriginEnvVar
-				if enabled {
-					mode = ForcedOn
-				} else {
-					mode = ForcedOff
-				}
-			} else {
-				origin = telemetry.OriginDefault
-				mode = RCStandby
-			}
-			return mode, origin, err
+		EnablementMode: func() (EnablementMode, telemetry.Origin, error) {
+			return startupEnablementMode(environmentEnablement())
 		},
 	}
 	for _, opt := range opts {
@@ -117,6 +105,34 @@ func WithEnablementMode(mode EnablementMode) StartOption {
 			return mode, telemetry.OriginCode, nil
 		}
 	}
+}
+
+// WithTracerEnablement records the startup selection on the tracer's config.
+func WithTracerEnablement(snapshot *internalconfig.Config) StartOption {
+	return func(c *StartConfig) {
+		c.EnablementMode = func() (EnablementMode, telemetry.Origin, error) {
+			setting := snapshot.AppSecEnablement()
+			if setting.Origin != telemetry.OriginCode {
+				setting = snapshot.ApplyAppSecEnablement(environmentEnablement())
+			}
+			return startupEnablementMode(setting)
+		}
+	}
+}
+
+func startupEnablementMode(setting internalconfig.AppSecEnablement) (EnablementMode, telemetry.Origin, error) {
+	if !setting.Explicit {
+		return RCStandby, telemetry.OriginDefault, setting.Err
+	}
+	mode := ForcedOff
+	if setting.Enabled {
+		mode = ForcedOn
+	}
+	if setting.Origin == telemetry.OriginCode {
+		return mode, telemetry.OriginCode, setting.Err
+	}
+	// Activation metrics use the environment origin for all explicit non-code inputs.
+	return mode, telemetry.OriginEnvVar, setting.Err
 }
 
 // WithRCConfig sets the AppSec remote config client configuration to the specified cfg
@@ -210,16 +226,21 @@ func (set AddressSet) AnyOf(anyOf ...string) bool {
 // If the [EnvEnabled] variable is set to a value that is not a valid boolean (according to
 // [strconv.ParseBool]), it is considered false-y, and a detailed error is also returned.
 func IsEnabledByEnvironment() (enabled bool, set bool, err error) {
-	enabled, origin, err := stableconfig.Bool(EnvEnabled, false)
-	// A non-default origin means a valid value was provided. A non-nil error together with a non-empty
-	// raw value means a value was provided but was not a valid boolean (stableconfig.Bool then reports
-	// OriginDefault): in both cases the variable was explicitly set and must be treated as an explicit
-	// (false-y) value rather than unset, so an invalid local value is not silently overridden by remote
-	// config. An empty value is treated as unset, matching the env conventions used elsewhere.
-	if origin != telemetry.OriginDefault || (err != nil && env.Get(EnvEnabled) != "") {
-		set = true
+	setting := environmentEnablement()
+	return setting.Enabled, setting.Explicit, setting.Err
+}
+
+func environmentEnablement() internalconfig.AppSecEnablement {
+	enabled, source, invalidEnv, err := stableconfig.BoolWithSource(EnvEnabled, internalconfig.DefaultAppSecEnabled)
+	// A rejected nonempty environment value is still an explicit choice.
+	// Without a valid source, it forces AppSec off and prevents remote activation.
+	return internalconfig.AppSecEnablement{
+		Enabled:  enabled,
+		Explicit: source.Origin != telemetry.OriginDefault || invalidEnv,
+		Origin:   source.Origin,
+		ConfigID: source.ConfigID,
+		Err:      err,
 	}
-	return enabled, set, err
 }
 
 // NewConfig returns a fresh appsec configuration read from the env

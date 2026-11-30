@@ -19,6 +19,9 @@ func (c *Config) loadApiKey(p *provider.Provider) {
 	c.apiKey = p.GetString("DD_API_KEY", "")
 }
 
+const appSecEnabledKey = "DD_APPSEC_ENABLED"
+const defaultAppSecEnabled = false
+
 func (c *Config) loadAppKey(p *provider.Provider) {
 	c.appKey = p.GetString("DD_APP_KEY", "")
 }
