@@ -13,7 +13,7 @@ import (
 	connectrpc "connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
@@ -40,9 +40,9 @@ func (cfg *config) traceServer(ctx context.Context, spec connectrpc.Spec, unreco
 		ctx = cfg.core.MarkHandled(ctx, instrumentation.ComponentServer, spec.Procedure, call)
 		return next(ctx, spec, cfg.messageStream(ctx, tagged, stream, protocol, header))
 	}
-	finish := connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: handlerFinishMode(ctx, protocol, unary)}
+	finish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: handlerFinishMode(ctx, protocol, unary)}
 	span, ctx := cfg.core.StartServerCall(ctx, tagged, protocol, call, headerCarrier{header: header})
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer cfg.core.FinishOnReturn(&guard, &span, &err, &finish, nil)
 	guard.Run(func() {
 		cfg.core.SetMetadataTags(span, header.All())
@@ -60,17 +60,17 @@ func (cfg *config) traceServer(ctx context.Context, spec connectrpc.Spec, unreco
 // handlerFinishMode returns the finish mode of a handler's call span. Only connecthttp reports an
 // HTTP method: it answers a Connect GET of a unary RPC with a 304, and sends an uncoded error that
 // wraps os.ErrDeadlineExceeded as CodeDeadlineExceeded.
-func handlerFinishMode(ctx context.Context, protocol *connectshared.Protocol, unary bool) connectshared.FinishMode {
+func handlerFinishMode(ctx context.Context, protocol *connecttrace.Protocol, unary bool) connecttrace.FinishMode {
 	httpInfo, overHTTP := connecthttp.ServerInfoForContext(ctx)
 	if !unary {
-		return connectshared.FinishMode{Wire: true, HTTP: overHTTP}
+		return connecttrace.FinishMode{Wire: true, HTTP: overHTTP}
 	}
-	return connectshared.UnaryFinishMode(protocol, httpInfo.HTTPMethod(), true)
+	return connecttrace.UnaryFinishMode(protocol, httpInfo.HTTPMethod(), true)
 }
 
 // messageStream returns the stream that the handler gets: stream, wrapped if its messages are
 // traced.
-func (cfg *config) messageStream(ctx context.Context, spec connectshared.Spec, stream connectrpc.ServerStream, protocol *connectshared.Protocol, header *connectrpc.Header) connectrpc.ServerStream {
+func (cfg *config) messageStream(ctx context.Context, spec connecttrace.Spec, stream connectrpc.ServerStream, protocol *connecttrace.Protocol, header *connectrpc.Header) connectrpc.ServerStream {
 	if !cfg.core.StreamMessages() {
 		return stream
 	}
@@ -83,7 +83,7 @@ type unaryServerStream struct {
 	connectrpc.ServerStream
 	cfg      *config
 	span     *tracer.Span
-	protocol *connectshared.Protocol
+	protocol *connecttrace.Protocol
 }
 
 func (s *unaryServerStream) Receive(message any) error {
@@ -99,7 +99,7 @@ func (s *unaryServerStream) Receive(message any) error {
 type serverStream struct {
 	connectrpc.ServerStream
 	cfg      *config
-	messages connectshared.ServerMessages
+	messages connecttrace.ServerMessages
 	// header is a copy of the request headers when there is no call span, taken before the handler
 	// runs: message spans extract their parent from it, and the first one is tagged with its
 	// metadata. Send and Receive don't read the CallInfo, as the handler may modify its headers
@@ -107,7 +107,7 @@ type serverStream struct {
 	header *connectrpc.Header
 }
 
-func newServerStream(ctx context.Context, cfg *config, stream connectrpc.ServerStream, spec connectshared.Spec, protocol *connectshared.Protocol, header *connectrpc.Header) *serverStream {
+func newServerStream(ctx context.Context, cfg *config, stream connectrpc.ServerStream, spec connecttrace.Spec, protocol *connecttrace.Protocol, header *connectrpc.Header) *serverStream {
 	s := &serverStream{ServerStream: stream, cfg: cfg}
 	if !cfg.core.StreamCalls() {
 		s.header = cloneHeader(header)
@@ -118,7 +118,7 @@ func newServerStream(ctx context.Context, cfg *config, stream connectrpc.ServerS
 
 func (s *serverStream) Receive(message any) (err error) {
 	var span *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, s.messages.SpanFinish(), nil)
 	guard.Run(func() {
 		span = s.startMessageSpan()
@@ -135,7 +135,7 @@ func (s *serverStream) Send(message any) (err error) {
 		return s.ServerStream.Send(message)
 	}
 	var span *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, s.messages.SpanFinish(), nil)
 	guard.Run(func() {
 		span = s.startMessageSpan()

@@ -26,7 +26,7 @@ import (
 
 	connectrpc "connectrpc.com/connect"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -69,8 +69,8 @@ var (
 	bidiSpec       = connectrpc.Spec{Procedure: bidiProcedure, StreamType: connectrpc.StreamTypeBidi}
 	bidiClientSpec = connectrpc.Spec{Procedure: bidiProcedure, StreamType: connectrpc.StreamTypeBidi, IsClient: true}
 
-	connectProtocol = connectshared.ProtocolFor(connectrpc.ProtocolConnect)
-	grpcProtocol    = connectshared.ProtocolFor(connectrpc.ProtocolGRPC)
+	connectProtocol = connecttrace.ProtocolFor(connectrpc.ProtocolConnect)
+	grpcProtocol    = connecttrace.ProtocolFor(connectrpc.ProtocolGRPC)
 )
 
 // testProtocols are the wire protocols that end-to-end tests run over.
@@ -346,11 +346,11 @@ func startAllSpanKinds(ctx context.Context, cfg *config) {
 	for _, component := range []instrumentation.Component{instrumentation.ComponentClient, instrumentation.ComponentServer} {
 		call, callCtx := cfg.core.StartCallSpan(ctx, component, sharedSpec(bidiSpec), grpcProtocol, nil)
 		if component == instrumentation.ComponentClient {
-			var messages connectshared.ClientMessages
-			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, connectshared.PeerTags{})
+			var messages connecttrace.ClientMessages
+			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, connecttrace.PeerTags{})
 			messages.Start().Finish()
 		} else {
-			var messages connectshared.ServerMessages
+			var messages connecttrace.ServerMessages
 			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, tracer.TextMapCarrier{})
 			span, _ := messages.Start()
 			span.Finish()
@@ -1542,30 +1542,30 @@ func (sideCallInterceptor) WrapStreamingHandler(next connectrpc.StreamingHandler
 	return next
 }
 
-// TestLibrary checks that connectshared mirrors connect's codes, stream types and protocol names,
+// TestLibrary checks that connecttrace mirrors connect's codes, stream types and protocol names,
 // and that library reports what connect's errors are.
 func TestLibrary(t *testing.T) {
 	t.Run("codes", func(t *testing.T) {
 		for code := range connectrpc.Code(21) {
-			assert.Equal(t, code.String(), connectshared.Code(code).String(), "code %d", code)
+			assert.Equal(t, code.String(), connecttrace.Code(code).String(), "code %d", code)
 		}
-		assert.EqualValues(t, connectrpc.CodeCanceled, connectshared.CodeCanceled)
-		assert.EqualValues(t, connectrpc.CodeUnknown, connectshared.CodeUnknown)
-		assert.EqualValues(t, connectrpc.CodeDeadlineExceeded, connectshared.CodeDeadlineExceeded)
-		assert.EqualValues(t, connectrpc.CodeInternal, connectshared.CodeInternal)
+		assert.EqualValues(t, connectrpc.CodeCanceled, connecttrace.CodeCanceled)
+		assert.EqualValues(t, connectrpc.CodeUnknown, connecttrace.CodeUnknown)
+		assert.EqualValues(t, connectrpc.CodeDeadlineExceeded, connecttrace.CodeDeadlineExceeded)
+		assert.EqualValues(t, connectrpc.CodeInternal, connecttrace.CodeInternal)
 	})
 
 	t.Run("stream types", func(t *testing.T) {
-		assert.EqualValues(t, connectrpc.StreamTypeUnary, connectshared.StreamTypeUnary)
-		assert.EqualValues(t, connectrpc.StreamTypeClient, connectshared.StreamTypeClient)
-		assert.EqualValues(t, connectrpc.StreamTypeServer, connectshared.StreamTypeServer)
-		assert.EqualValues(t, connectrpc.StreamTypeBidi, connectshared.StreamTypeBidi)
+		assert.EqualValues(t, connectrpc.StreamTypeUnary, connecttrace.StreamTypeUnary)
+		assert.EqualValues(t, connectrpc.StreamTypeClient, connecttrace.StreamTypeClient)
+		assert.EqualValues(t, connectrpc.StreamTypeServer, connecttrace.StreamTypeServer)
+		assert.EqualValues(t, connectrpc.StreamTypeBidi, connecttrace.StreamTypeBidi)
 	})
 
 	t.Run("protocol names", func(t *testing.T) {
-		assert.Same(t, connectshared.ProtocolFor("connect"), connectshared.ProtocolFor(connectrpc.ProtocolConnect))
-		assert.Same(t, connectshared.ProtocolFor("grpc"), connectshared.ProtocolFor(connectrpc.ProtocolGRPC))
-		assert.Same(t, connectshared.ProtocolFor("grpcweb"), connectshared.ProtocolFor(connectrpc.ProtocolGRPCWeb))
+		assert.Same(t, connecttrace.ProtocolFor("connect"), connecttrace.ProtocolFor(connectrpc.ProtocolConnect))
+		assert.Same(t, connecttrace.ProtocolFor("grpc"), connecttrace.ProtocolFor(connectrpc.ProtocolGRPC))
+		assert.Same(t, connecttrace.ProtocolFor("grpcweb"), connecttrace.ProtocolFor(connectrpc.ProtocolGRPCWeb))
 	})
 
 	t.Run("inspect error", func(t *testing.T) {
@@ -1573,22 +1573,22 @@ func TestLibrary(t *testing.T) {
 		for _, test := range []struct {
 			name string
 			err  error
-			want connectshared.ErrorInfo
+			want connecttrace.ErrorInfo
 		}{
-			{name: "connect error", err: notFound, want: connectshared.ErrorInfo{Coded: true, Code: connectshared.Code(connectrpc.CodeNotFound)}},
-			{name: "wrapped", err: fmt.Errorf("call: %w", notFound), want: connectshared.ErrorInfo{Coded: true, Code: connectshared.Code(connectrpc.CodeNotFound)}},
-			{name: "explicit code beats a cancellation", err: connectrpc.NewError(connectrpc.CodeInternal, context.Canceled), want: connectshared.ErrorInfo{Coded: true, Code: connectshared.CodeInternal}},
+			{name: "connect error", err: notFound, want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound)}},
+			{name: "wrapped", err: fmt.Errorf("call: %w", notFound), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound)}},
+			{name: "explicit code beats a cancellation", err: connectrpc.NewError(connectrpc.CodeInternal, context.Canceled), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.CodeInternal}},
 			// Errors that a client reads from the wire are not remote: connect's servers send the code
 			// of any error that a handler returns.
-			{name: "wire error", err: connectrpc.NewWireError(connectrpc.CodeNotFound, errors.New("upstream")), want: connectshared.ErrorInfo{Coded: true, Code: connectshared.Code(connectrpc.CodeNotFound)}},
-			{name: "not modified", err: connectrpc.NewNotModifiedError(nil), want: connectshared.ErrorInfo{Coded: true, Code: connectshared.CodeUnknown}},
-			{name: "typed nil connect error", err: (*connectrpc.Error)(nil), want: connectshared.ErrorInfo{Coded: true, Nil: true}},
-			{name: "nil connect error in the chain", err: nilConnectErrorWrapper{}, want: connectshared.ErrorInfo{Coded: true, Nil: true}},
+			{name: "wire error", err: connectrpc.NewWireError(connectrpc.CodeNotFound, errors.New("upstream")), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound)}},
+			{name: "not modified", err: connectrpc.NewNotModifiedError(nil), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.CodeUnknown}},
+			{name: "typed nil connect error", err: (*connectrpc.Error)(nil), want: connecttrace.ErrorInfo{Coded: true, Nil: true}},
+			{name: "nil connect error in the chain", err: nilConnectErrorWrapper{}, want: connecttrace.ErrorInfo{Coded: true, Nil: true}},
 			{name: "not a connect error", err: errors.New("boom")},
 			{name: "cancellation", err: context.Canceled},
 		} {
 			t.Run(test.name, func(t *testing.T) {
-				var got connectshared.ErrorInfo
+				var got connecttrace.ErrorInfo
 				require.NotPanics(t, func() { got = library.InspectError(test.err) })
 				assert.Equal(t, test.want, got)
 			})
@@ -1629,7 +1629,7 @@ func TestLibrary(t *testing.T) {
 					// FinishSpan replaces an error that is unsafe to inspect before the library sees
 					// it, so the library also gets the error as is. With no detail to tag, the zero
 					// ErrorDetailTags is not used.
-					require.NotPanics(t, func() { library.ErrorDetails(test.err, connectshared.ErrorDetailTags{}) })
+					require.NotPanics(t, func() { library.ErrorDetails(test.err, connecttrace.ErrorDetailTags{}) })
 				}
 				want := make(map[string]any, len(test.want))
 				for index, detail := range test.want {

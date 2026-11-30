@@ -69,7 +69,7 @@ import (
 	"connectrpc.com/connect/v2/connecthttp"
 	"connectrpc.com/connect/v2/connectproto"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
@@ -107,37 +107,37 @@ func newInterceptorConfig(opts ...Option) *config {
 }
 
 // sharedSpec returns the part of spec that spans are tagged with.
-func sharedSpec(spec connectrpc.Spec) connectshared.Spec {
-	return connectshared.Spec{Procedure: spec.Procedure, StreamType: connectshared.StreamType(spec.StreamType)}
+func sharedSpec(spec connectrpc.Spec) connecttrace.Spec {
+	return connecttrace.Spec{Procedure: spec.Procedure, StreamType: connecttrace.StreamType(spec.StreamType)}
 }
 
-var messageFinishMode = connectshared.FinishMode{AllowEOF: true}
+var messageFinishMode = connecttrace.FinishMode{AllowEOF: true}
 
 // transportProtocol returns the protocol of the call that info describes. A transport fills in the
 // Spec of a call that it carries, and its Protocol unless it has no wire protocol, like
 // connectinprocess. Any other call, such as one whose stream an interceptor returned itself, has an
 // unknown protocol.
-func transportProtocol(info *connectrpc.CallInfo) *connectshared.Protocol {
+func transportProtocol(info *connectrpc.CallInfo) *connecttrace.Protocol {
 	if info.Protocol == "" && info.Spec.Procedure != "" {
-		return connectshared.InProcessProtocol()
+		return connecttrace.InProcessProtocol()
 	}
-	return connectshared.ProtocolFor(info.Protocol)
+	return connecttrace.ProtocolFor(info.Protocol)
 }
 
 // library describes connect's errors. Code and IsRemote report a nil *connectrpc.Error as
 // CodeUnknown and not remote.
-var library = connectshared.Library{
-	InspectError: func(err error) connectshared.ErrorInfo {
+var library = connecttrace.Library{
+	InspectError: func(err error) connecttrace.ErrorInfo {
 		connectErr, ok := errors.AsType[*connectrpc.Error](err)
 		if !ok {
-			return connectshared.ErrorInfo{}
+			return connecttrace.ErrorInfo{}
 		}
-		return connectshared.ErrorInfo{Coded: true, Nil: connectErr == nil, Code: connectshared.Code(connectErr.Code()), Remote: connectErr.IsRemote()}
+		return connecttrace.ErrorInfo{Coded: true, Nil: connectErr == nil, Code: connecttrace.Code(connectErr.Code()), Remote: connectErr.IsRemote()}
 	},
 	IsNotModified: connecthttp.IsNotModifiedError,
-	ErrorDetails: func(err error, tags connectshared.ErrorDetailTags) {
+	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
 		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
-			connectshared.TagErrorDetails(tags, connectErr.Details(), connectproto.UnmarshalErrorDetail)
+			connecttrace.TagErrorDetails(tags, connectErr.Details(), connectproto.UnmarshalErrorDetail)
 		}
 	},
 }

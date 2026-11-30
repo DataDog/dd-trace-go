@@ -8,7 +8,7 @@ package connect
 import (
 	connectrpc "connectrpc.com/connect/v2"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
@@ -26,11 +26,11 @@ func (fn OptionFn) apply(cfg *config) {
 }
 
 type config struct {
-	core *connectshared.Config
+	core *connecttrace.Config
 }
 
 func newConfig(opts ...Option) *config {
-	cfg := &config{core: connectshared.NewConfig(instr, instrumentation.PackageConnectRPCV2, &library)}
+	cfg := &config{core: connecttrace.NewConfig(instr, instrumentation.PackageConnectRPCV2, &library)}
 	for _, opt := range opts {
 		opt.apply(cfg)
 	}
@@ -77,7 +77,7 @@ func NoDebugStack() OptionFn {
 // transports send for it, CodeInternal.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
-		connectshared.SetNonErrorCodes(cfg.core, codes)
+		connecttrace.SetNonErrorCodes(cfg.core, codes)
 	}
 }
 
@@ -94,7 +94,7 @@ func WithErrorCheck(fn func(procedure string, err error) (isError bool)) OptionF
 // WithUntracedMethods specifies procedures, such as "/acme.ping.v1.PingService/Ping", for which
 // no spans are created.
 func WithUntracedMethods(methods ...string) OptionFn {
-	untraced := connectshared.MethodSet(methods...)
+	untraced := connecttrace.MethodSet(methods...)
 	return func(cfg *config) {
 		cfg.core.SetUntracedMethods(untraced)
 	}

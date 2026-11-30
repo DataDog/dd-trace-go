@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026 Datadog, Inc.
 
-package connectshared
+package connecttrace
 
 // Guard runs the traced code of a function that defers FinishOnReturn or FinishOnOpenPanic, and
 // tells them whether that code panicked: recover reports nil both for runtime.Goexit and, with

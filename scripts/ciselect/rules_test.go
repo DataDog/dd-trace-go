@@ -68,7 +68,7 @@ var classifyCases = []classifyCase{
 		// contribs import it, so it is not core. It keeps every gate of
 		// `contrib`; only the contrib matrix narrows (TestSelectContribModules).
 		name:    "the connect contribs' shared package keeps the contrib gates",
-		files:   []string{"contrib/connectrpc.com/connectshared/config.go"},
+		files:   []string{"contrib/connectrpc.com/connecttrace/config.go"},
 		want:    []string{"pull-request-tests", "orchestrion", "benchmark-apps", "system-tests", "static-lint"},
 		notWant: []string{"parametric-tests", "otelc"},
 	},

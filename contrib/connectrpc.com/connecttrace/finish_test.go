@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026 Datadog, Inc.
 
-package connectshared
+package connecttrace
 
 import (
 	"context"
@@ -248,7 +248,7 @@ func TestFinishSpan(t *testing.T) {
 		// Errors whose Error method panics are recorded as a substitute, and classified as they are.
 		{
 			name: "error whose Error method panics", err: formatPanics, mode: call, wantCode: "unknown",
-			wantError: "connect: error value (*connectshared.formatPanicError) panics when formatted",
+			wantError: "connect: error value (*connecttrace.formatPanicError) panics when formatted",
 		},
 		{
 			name: "coded error whose Error method panics", err: &formatPanicError{value: "Error called", cause: boom}, mode: serverCall,
@@ -800,7 +800,7 @@ func TestFinishOnReturn(t *testing.T) {
 		mt := startMockTracer(t)
 		_, o := traceOp(t, newTestConfig(), &SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol}, false, panicSite)
 		assert.Equal(t, callOutcome{panicked: true, value: "panic site"}, o)
-		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorHandlingStack), "connectshared.panicSite")
+		assert.Contains(t, requireFinished(t, mt).Tag(ext.ErrorHandlingStack), "connecttrace.panicSite")
 	})
 
 	// recover reports nil both for runtime.Goexit and, with GODEBUG=panicnil=1, for panic(nil). A

@@ -11,7 +11,7 @@ import (
 
 	connectrpc "connectrpc.com/connect"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
@@ -107,31 +107,31 @@ func (i *interceptor) WrapStreamingHandler(next connectrpc.StreamingHandlerFunc)
 }
 
 // sharedSpec returns the part of spec that spans are tagged with.
-func sharedSpec(spec connectrpc.Spec) connectshared.Spec {
-	return connectshared.Spec{Procedure: spec.Procedure, StreamType: connectshared.StreamType(spec.StreamType)}
+func sharedSpec(spec connectrpc.Spec) connecttrace.Spec {
+	return connecttrace.Spec{Procedure: spec.Procedure, StreamType: connecttrace.StreamType(spec.StreamType)}
 }
 
-var messageFinishMode = connectshared.FinishMode{AllowEOF: true}
+var messageFinishMode = connecttrace.FinishMode{AllowEOF: true}
 
 // library describes connect's errors. Every method of a nil *connectrpc.Error dereferences its
 // receiver, Code included. connect's servers send the code of the *connectrpc.Error that a handler
 // returns, whichever call it comes from, so no error is remote.
-var library = connectshared.Library{
-	InspectError: func(err error) connectshared.ErrorInfo {
+var library = connecttrace.Library{
+	InspectError: func(err error) connecttrace.ErrorInfo {
 		connectErr, ok := errors.AsType[*connectrpc.Error](err)
 		switch {
 		case !ok:
-			return connectshared.ErrorInfo{}
+			return connecttrace.ErrorInfo{}
 		case connectErr == nil:
-			return connectshared.ErrorInfo{Coded: true, Nil: true}
+			return connecttrace.ErrorInfo{Coded: true, Nil: true}
 		default:
-			return connectshared.ErrorInfo{Coded: true, Code: connectshared.Code(connectErr.Code())}
+			return connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectErr.Code())}
 		}
 	},
 	IsNotModified: connectrpc.IsNotModifiedError,
-	ErrorDetails: func(err error, tags connectshared.ErrorDetailTags) {
+	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
 		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
-			connectshared.TagErrorDetails(tags, connectErr.Details(), (*connectrpc.ErrorDetail).Value)
+			connecttrace.TagErrorDetails(tags, connectErr.Details(), (*connectrpc.ErrorDetail).Value)
 		}
 	},
 }

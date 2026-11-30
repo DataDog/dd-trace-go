@@ -14,27 +14,27 @@ import (
 
 	connectrpc "connectrpc.com/connect"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
 func (cfg *config) traceUnaryClient(ctx context.Context, spec connectrpc.Spec, request connectrpc.AnyRequest, next connectrpc.UnaryFunc) (response connectrpc.AnyResponse, err error) {
 	peer := request.Peer()
-	protocol := connectshared.ProtocolFor(peer.Protocol)
+	protocol := connecttrace.ProtocolFor(peer.Protocol)
 	span, ctx := cfg.core.StartCallSpan(ctx, instrumentation.ComponentClient, sharedSpec(spec), protocol, request)
-	finish := connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
-	var guard connectshared.Guard
+	finish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
+	var guard connecttrace.Guard
 	defer cfg.core.FinishOnReturn(&guard, &span, &err, &finish, nil)
 	guard.Run(func() {
-		connectshared.NewPeerTags(peer.Addr).Set(span)
+		connecttrace.NewPeerTags(peer.Addr).Set(span)
 		header := request.Header()
 		cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(header))
 		cfg.core.SetMetadataTags(span, maps.All(header))
 		cfg.core.SetRequestTags(span, request.Any(), protocol)
 		response, err = next(ctx, request)
 		// The client's HTTP method is only known once the request has been sent.
-		finish.Mode = connectshared.UnaryFinishMode(protocol, request.HTTPMethod(), false)
+		finish.Mode = connecttrace.UnaryFinishMode(protocol, request.HTTPMethod(), false)
 	})
 	return response, err
 }
@@ -47,18 +47,18 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 		ctx = cfg.core.MarkHandled(ctx, instrumentation.ComponentClient, spec.Procedure, nil)
 	}
 	var peer connectrpc.Peer
-	var guard connectshared.Guard
-	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connectshared.Protocol {
+	var guard connecttrace.Guard
+	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connecttrace.Protocol {
 		// Unknown if opening the connection panicked before it reported its protocol.
-		return connectshared.ProtocolFor(peer.Protocol)
+		return connecttrace.ProtocolFor(peer.Protocol)
 	}, spec.Procedure)
 	guard.Run(func() {
 		conn = next(ctx, spec)
 		// The protocol is only known once the connection exists.
 		peer = conn.Peer()
-		protocol, peerTags := connectshared.ProtocolFor(peer.Protocol), connectshared.NewPeerTags(peer.Addr)
+		protocol, peerTags := connecttrace.ProtocolFor(peer.Protocol), connecttrace.NewPeerTags(peer.Addr)
 		if span != nil {
-			connectshared.SetProtocolTags(span, protocol, spec.Procedure)
+			connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
 			peerTags.Set(span)
 		}
 		cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(conn.RequestHeader()))
@@ -77,32 +77,32 @@ type streamingClientConn struct {
 	cfg *config
 	// spec is cached so that no conn method is called while recovering from a panic.
 	spec          connectrpc.Spec
-	protocol      *connectshared.Protocol
-	messages      connectshared.ClientMessages
-	messageFinish connectshared.SpanFinish
+	protocol      *connecttrace.Protocol
+	messages      connecttrace.ClientMessages
+	messageFinish connecttrace.SpanFinish
 	receives      atomic.Int32
-	call          connectshared.ClientCall
+	call          connecttrace.ClientCall
 }
 
-func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.StreamingClientConn, span *tracer.Span, spec connectrpc.Spec, protocol *connectshared.Protocol, peer connectshared.PeerTags) *streamingClientConn {
+func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.StreamingClientConn, span *tracer.Span, spec connectrpc.Spec, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *streamingClientConn {
 	stream := &streamingClientConn{
 		StreamingClientConn: conn,
 		cfg:                 cfg,
 		spec:                spec,
 		protocol:            protocol,
-		messageFinish:       connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
+		messageFinish:       connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
 	}
 	if cfg.core.StreamMessages() {
 		stream.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
-	stream.call.Init(ctx, cfg.core, span, connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
+	stream.call.Init(ctx, cfg.core, span, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
 	return stream
 }
 
 func (c *streamingClientConn) Send(message any) (err error) {
 	traced := c.call.Begin()
 	var span *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, c.endSend)
 	guard.Run(func() {
 		// Send(nil) only flushes the request headers.
@@ -119,7 +119,7 @@ func (c *streamingClientConn) Send(message any) (err error) {
 func (c *streamingClientConn) Receive(message any) (err error) {
 	traced := c.call.Begin()
 	var span *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, c.endReceive)
 	guard.Run(func() {
 		if traced && c.cfg.core.StreamMessages() {
@@ -135,7 +135,7 @@ func (c *streamingClientConn) Receive(message any) (err error) {
 func (c *streamingClientConn) CloseRequest() (err error) {
 	traced := c.call.Begin()
 	var noSpan *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer c.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &c.messageFinish, c.endOnError)
 	guard.Run(func() {
 		c.tagMetadata(nil, traced)
@@ -147,7 +147,7 @@ func (c *streamingClientConn) CloseRequest() (err error) {
 func (c *streamingClientConn) CloseResponse() (err error) {
 	c.call.Begin()
 	var noSpan *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer c.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &c.messageFinish, c.endAlways)
 	guard.Run(func() { err = c.StreamingClientConn.CloseResponse() })
 	return err
@@ -211,7 +211,7 @@ func (c *streamingClientConn) endAlways(err error, isPanic bool) {
 	c.call.End(err, isPanic, true, false)
 }
 
-// tagMetadata tags the request metadata once per stream (see connectshared.ClientCall.ClaimMetadata).
+// tagMetadata tags the request metadata once per stream (see connecttrace.ClientCall.ClaimMetadata).
 // Once connect has sent it, net/http may modify it while sending.
 func (c *streamingClientConn) tagMetadata(messageSpan *tracer.Span, traced bool) {
 	claimed, span, keep := c.call.ClaimMetadata(messageSpan, traced)

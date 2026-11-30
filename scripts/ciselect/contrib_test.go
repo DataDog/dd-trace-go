@@ -74,7 +74,7 @@ func TestSelectContribModules(t *testing.T) {
 		},
 		{
 			name:    "a root-module package under contrib/ selects its measured dependents",
-			files:   []string{"contrib/connectrpc.com/connectshared/config.go"},
+			files:   []string{"contrib/connectrpc.com/connecttrace/config.go"},
 			want:    []string{"contrib/connectrpc.com/connect", "contrib/connectrpc.com/connect.v2"},
 			notWant: []string{"contrib/gin-gonic/gin", "contrib/net/http"},
 		},

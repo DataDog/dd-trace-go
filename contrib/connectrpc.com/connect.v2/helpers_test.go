@@ -26,7 +26,7 @@ import (
 	"connectrpc.com/connect/v2/connectinprocess"
 	"connectrpc.com/connect/v2/connectproto"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -100,8 +100,8 @@ func methodKind(streamType connectrpc.StreamType) string {
 }
 
 var (
-	connectProtocol = connectshared.ProtocolFor(connectrpc.ProtocolNameConnect)
-	grpcProtocol    = connectshared.ProtocolFor(connectrpc.ProtocolNameGRPC)
+	connectProtocol = connecttrace.ProtocolFor(connectrpc.ProtocolNameConnect)
+	grpcProtocol    = connecttrace.ProtocolFor(connectrpc.ProtocolNameGRPC)
 )
 
 // Request values that make the test service fail, see testHandlerError. Any other value succeeds.
@@ -570,7 +570,7 @@ func traceFakeClient(ctx context.Context, spec connectrpc.Spec, stream connectrp
 // the stream's bookkeeping directly. The stream uses the Connect protocol and the peer
 // fakePeerAddr.
 func newTestClientStream(cfg *config, spec connectrpc.Spec, stream connectrpc.ClientStream, span *tracer.Span) *clientStream {
-	return newClientStream(context.Background(), cfg, stream, span, spec, new(connectrpc.Header), connectProtocol, connectshared.NewPeerTags(fakePeerAddr))
+	return newClientStream(context.Background(), cfg, stream, span, spec, new(connectrpc.Header), connectProtocol, connecttrace.NewPeerTags(fakePeerAddr))
 }
 
 // sendHello sends a message on stream, ignoring the error.
@@ -639,11 +639,11 @@ func startAllSpanKinds(ctx context.Context, cfg *config) {
 	for _, component := range []instrumentation.Component{instrumentation.ComponentClient, instrumentation.ComponentServer} {
 		call, callCtx := cfg.core.StartCallSpan(ctx, component, sharedSpec(bidiSpec), grpcProtocol, nil)
 		if component == instrumentation.ComponentClient {
-			var messages connectshared.ClientMessages
-			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, connectshared.PeerTags{})
+			var messages connecttrace.ClientMessages
+			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, connecttrace.PeerTags{})
 			messages.Start().Finish()
 		} else {
-			var messages connectshared.ServerMessages
+			var messages connecttrace.ServerMessages
 			messages.Init(callCtx, cfg.core, sharedSpec(bidiSpec), grpcProtocol, tracer.TextMapCarrier{})
 			span, _ := messages.Start()
 			span.Finish()

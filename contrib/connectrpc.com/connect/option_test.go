@@ -18,7 +18,7 @@ import (
 
 	connectrpc "connectrpc.com/connect"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -32,7 +32,7 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
-// TestOptions checks that each option configures the setting it documents; connectshared tests the
+// TestOptions checks that each option configures the setting it documents; connecttrace tests the
 // settings themselves.
 func TestOptions(t *testing.T) {
 	for _, test := range []struct {
@@ -167,7 +167,7 @@ func finishedWith(t *testing.T, cfg *config, err error) *mocktracer.Span {
 	t.Helper()
 	mt := mocktracer.Start()
 	t.Cleanup(mt.Stop)
-	cfg.core.FinishSpan(tracer.StartSpan("finish"), err, connectshared.SpanFinish{Procedure: unaryProcedure, Protocol: connectProtocol})
+	cfg.core.FinishSpan(tracer.StartSpan("finish"), err, connecttrace.SpanFinish{Procedure: unaryProcedure, Protocol: connectProtocol})
 	spans := mt.FinishedSpans()
 	require.Len(t, spans, 1)
 	return spans[0]

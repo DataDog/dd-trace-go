@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026 Datadog, Inc.
 
-package connectshared
+package connecttrace
 
 import (
 	"runtime"
@@ -27,7 +27,7 @@ func TestGuard(t *testing.T) {
 		{name: "return", op: func() {}},
 		{
 			name: "panic", op: func() { _ = panicSite() }, want: callOutcome{panicked: true, value: "panic site"},
-			wantGuard: Guard{panicked: true, value: "panic site"}, wantStack: "connectshared.panicSite",
+			wantGuard: Guard{panicked: true, value: "panic site"}, wantStack: "connecttrace.panicSite",
 		},
 		{name: "panic(nil)", panicNil: true, op: func() { panicWith(nil) }, want: callOutcome{panicked: true}, wantGuard: Guard{panicked: true}},
 		{name: "runtime.Goexit", op: runtime.Goexit, want: callOutcome{goexit: true}},

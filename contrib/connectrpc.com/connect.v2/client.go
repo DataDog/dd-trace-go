@@ -12,7 +12,7 @@ import (
 
 	connectrpc "connectrpc.com/connect/v2"
 
-	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connectshared"
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
@@ -55,9 +55,9 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	// The interceptors and transport that next wraps may send or copy the request header: they
 	// mustn't see the trace headers of an earlier call.
 	clearInjected(info.RequestHeader())
-	var protocol *connectshared.Protocol
-	var guard connectshared.Guard
-	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connectshared.Protocol {
+	var protocol *connecttrace.Protocol
+	var guard connecttrace.Guard
+	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connecttrace.Protocol {
 		if protocol == nil {
 			protocol = openedProtocol(span, spec, info)
 		}
@@ -71,7 +71,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 			stream = nil
 			return
 		}
-		peer := connectshared.NewPeerTags(info.PeerAddr)
+		peer := connecttrace.NewPeerTags(info.PeerAddr)
 		peer.Set(span)
 		header := info.RequestHeader()
 		// The transport sends the request headers at the first SendHeaders, Send or CloseSend.
@@ -85,7 +85,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	if err != nil {
 		// After guard.Run: a panic of the tracer while it records err leaves the span locked, so it
 		// must not reach FinishOnOpenPanic, which would finish the span again.
-		cfg.core.FinishSpan(span, err, connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
+		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
 	}
 	return stream, err
 }
@@ -95,9 +95,9 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 // stream: a later call that reuses the CallInfo resets it. A call that failed to open has a
 // protocol only if a transport carried it: an interceptor within this one may fail it before the
 // transport runs, or after it opened the stream.
-func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo) *connectshared.Protocol {
+func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo) *connecttrace.Protocol {
 	protocol := transportProtocol(info)
-	connectshared.SetProtocolTags(span, protocol, spec.Procedure)
+	connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
 	return protocol
 }
 
@@ -113,26 +113,26 @@ type clientStream struct {
 	// header is the CallInfo's request header. No other CallInfo field is read once the stream is
 	// open: a later call that reuses the CallInfo resets them.
 	header   *connectrpc.Header
-	protocol *connectshared.Protocol
+	protocol *connecttrace.Protocol
 	// traceMessages is false for unary RPCs, which have no message spans.
 	traceMessages bool
 	// singleRequest and singleResponse are set when the caller sends, or receives, a single
 	// message, as connect.Client does for unary and server-streaming, or unary and
 	// client-streaming RPCs.
 	singleRequest, singleResponse bool
-	messages                      connectshared.ClientMessages
-	messageFinish                 connectshared.SpanFinish
+	messages                      connecttrace.ClientMessages
+	messageFinish                 connecttrace.SpanFinish
 	// singleFinish classifies the message spans of a single-request stream's Send and of a
 	// single-response stream's first Receive: they carry the call's only request or response, so
 	// an io.EOF is an error.
-	singleFinish connectshared.SpanFinish
+	singleFinish connecttrace.SpanFinish
 	// receiveStarted is set by the first Receive of a single-response stream.
 	receiveStarted atomic.Bool
 	closing        atomic.Bool
-	call           connectshared.ClientCall
+	call           connecttrace.ClientCall
 }
 
-func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientStream, span *tracer.Span, spec connectrpc.Spec, header *connectrpc.Header, protocol *connectshared.Protocol, peer connectshared.PeerTags) *clientStream {
+func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientStream, span *tracer.Span, spec connectrpc.Spec, header *connectrpc.Header, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *clientStream {
 	unary := spec.StreamType == connectrpc.StreamTypeUnary
 	s := &clientStream{
 		stream:         stream,
@@ -144,17 +144,17 @@ func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientS
 		traceMessages:  !unary && cfg.core.StreamMessages(),
 		singleRequest:  unary || spec.StreamType == connectrpc.StreamTypeServer,
 		singleResponse: unary || spec.StreamType == connectrpc.StreamTypeClient,
-		messageFinish:  connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
-		singleFinish:   connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol},
+		messageFinish:  connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
+		singleFinish:   connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol},
 	}
 	if s.traceMessages {
 		s.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
-	callFinish := connectshared.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
+	callFinish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
 	if unary {
 		// connecthttp reports a not-modified error only for a Connect GET answered with a 304, so
 		// the request's HTTP method is GET whenever one is reported.
-		callFinish.Mode = connectshared.UnaryFinishMode(protocol, http.MethodGet, false)
+		callFinish.Mode = connecttrace.UnaryFinishMode(protocol, http.MethodGet, false)
 	}
 	s.call.Init(ctx, cfg.core, span, callFinish)
 	return s
@@ -163,7 +163,7 @@ func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientS
 func (s *clientStream) SendHeaders() (err error) {
 	traced := s.call.Begin()
 	var noSpan *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endWrite)
 	guard.Run(func() {
 		s.tagMetadata(nil, traced)
@@ -179,7 +179,7 @@ func (s *clientStream) Send(message any) (err error) {
 	if s.singleRequest {
 		finish = &s.singleFinish
 	}
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, finish, s.endWrite)
 	guard.Run(func() {
 		switch {
@@ -200,7 +200,7 @@ func (s *clientStream) Send(message any) (err error) {
 func (s *clientStream) CloseSend() (err error) {
 	traced := s.call.Begin()
 	var noSpan *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endCloseSend)
 	guard.Run(func() {
 		s.tagMetadata(nil, traced)
@@ -218,7 +218,7 @@ func (s *clientStream) Receive(message any) (err error) {
 	if s.singleResponse && !s.receiveStarted.Swap(true) {
 		finish, end = &s.singleFinish, s.endResponse
 	}
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &span, &outcome, finish, end)
 	guard.Run(func() {
 		if traced && s.traceMessages {
@@ -245,7 +245,7 @@ func (s *clientStream) Receive(message any) (err error) {
 func (s *clientStream) Close() (err error) {
 	s.call.Begin()
 	var noSpan *tracer.Span
-	var guard connectshared.Guard
+	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endAlways)
 	guard.Run(func() {
 		s.closing.Store(true)
@@ -285,7 +285,7 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 	s.call.End(err, isPanic, true, false)
 }
 
-// tagMetadata tags the request metadata once per stream (see connectshared.ClientCall.ClaimMetadata).
+// tagMetadata tags the request metadata once per stream (see connecttrace.ClientCall.ClaimMetadata).
 // The write-side operations are SendHeaders, Send and CloseSend.
 func (s *clientStream) tagMetadata(messageSpan *tracer.Span, traced bool) {
 	switch _, span, keep := s.call.ClaimMetadata(messageSpan, traced); {

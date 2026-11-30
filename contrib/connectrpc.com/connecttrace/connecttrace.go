@@ -3,7 +3,7 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2026 Datadog, Inc.
 
-// Package connectshared holds the tracing core shared by the two dd-trace-go integrations for
+// Package connecttrace holds the tracing core shared by the two dd-trace-go integrations for
 // connectrpc.com/connect: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2, which
 // traces connect v1, and github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2,
 // which traces connect v2.
@@ -11,7 +11,7 @@
 // It exists only for those integrations and is not meant to be used directly: use one of them
 // instead. It imports neither major version of connectrpc.com/connect. Its API only grows,
 // because older versions of those integrations are built against newer versions of this package.
-package connectshared
+package connecttrace
 
 import "strconv"
 
