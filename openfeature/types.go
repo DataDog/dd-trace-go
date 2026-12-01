@@ -264,6 +264,8 @@ type condition struct {
 	Value any `json:"value"`
 	// semverComparand is the validated, parsed SemVer condition value.
 	semverComparand *parsedSemver
+	// membership indexes a ONE_OF or NOT_ONE_OF list; nil means isOneOf scans it.
+	membership *membershipIndex
 }
 
 // split defines how traffic should be distributed for a specific variant.

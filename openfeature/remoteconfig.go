@@ -244,6 +244,10 @@ func validateFlag(flagKey string, flag *flag) error {
 								flagKey, i, condition.Operator)
 						}
 					}
+					// Validation runs again on a parsed configuration; build the index once.
+					if condition.membership == nil {
+						condition.membership = newMembershipIndex(condition.Value)
+					}
 				case operatorIsNull:
 					if _, ok := condition.Value.(bool); !ok {
 						return fmt.Errorf("flag %q allocation %d rule has condition with operator %q that requires boolean value",
