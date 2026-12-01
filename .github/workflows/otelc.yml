@@ -263,7 +263,7 @@ jobs:
           esac
 
           PACKAGE_NAMES=""
-          CIVISIBILITY=""
+          OUTSIDE_GOTESTSUM=""
           for pkg in ${SUITES}; do
             # Some suites only build on Linux in CI (//go:build linux || !githubci),
             # and otelc fails on a package with no Go files left to build.
@@ -271,15 +271,17 @@ jobs:
               echo "Skipping ${pkg}: no Go files for this platform"
               continue
             fi
-            # civisibility fails tests on purpose. It runs outside gotestsum,
+            # These suites fail tests on purpose. They run outside gotestsum,
             # so those failures stay out of the report uploaded to CI App.
-            if [[ "${pkg}" == "civisibility" ]]; then
-              CIVISIBILITY="${PREFIX}/${pkg}"
-              continue
-            fi
+            case "${pkg}" in
+              civisibility | civisibility_failnow | civisibility_failnow_retry)
+                OUTSIDE_GOTESTSUM+=" ${PREFIX}/${pkg}"
+                continue
+                ;;
+            esac
             PACKAGE_NAMES+=" ${PREFIX}/${pkg}"
           done
-          if [[ -z "${PACKAGE_NAMES}" && -z "${CIVISIBILITY}" ]]; then
+          if [[ -z "${PACKAGE_NAMES}" && -z "${OUTSIDE_GOTESTSUM}" ]]; then
             echo "No otelc suites to run on this platform"
             exit 0
           fi
@@ -297,16 +299,17 @@ jobs:
           # closure once. An invocation per suite re-ran otelc's build plan
           # and rebuilt that closure every time, which made the lane take hours.
           rc=0
-          # A civisibility-only selection leaves PACKAGE_NAMES empty, and go
+          # A selection of only those suites leaves PACKAGE_NAMES empty, and go
           # test without packages would test the current directory instead.
           if [[ -n "${PACKAGE_NAMES}" ]]; then
             # shellcheck disable=SC2086
             gotestsum --junitfile "${XML_PATH}" --raw-command -- \
               otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
           fi
-          if [[ -n "${CIVISIBILITY}" ]]; then
-            echo "Running otelc tests outside gotestsum for: ${CIVISIBILITY}"
-            otelc go test -shuffle=on "${CIVISIBILITY}" || rc=$?
+          if [[ -n "${OUTSIDE_GOTESTSUM}" ]]; then
+            echo "Running otelc tests outside gotestsum for: ${OUTSIDE_GOTESTSUM}"
+            # shellcheck disable=SC2086
+            otelc go test -shuffle=on ${OUTSIDE_GOTESTSUM} || rc=$?
           fi
           if [[ -n "${BUILDTAG_PACKAGE_NAMES}" ]]; then
             echo "Running otelc tests with the buildtag tag for: ${BUILDTAG_PACKAGE_NAMES}"

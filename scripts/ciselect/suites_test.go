@@ -374,7 +374,7 @@ func TestSuiteSelection(t *testing.T) {
 			// too, in both lanes.
 			name:         "an imported helper suite pulls in its importers",
 			files:        []string{"internal/orchestrion/_integration/civisibilitytest/payloads.go"},
-			otelc:        SuiteVerdict{Suites: []string{"gotesting", "parallel_testing_retries"}},
+			otelc:        SuiteVerdict{Suites: []string{"civisibility_failnow", "civisibility_failnow_retry", "gotesting", "parallel_testing_retries"}},
 			orchContains: []string{"civisibilitytest", "parallel_testing_retries", "civisibility_failnow", "civisibility_failnow_benchmark", "civisibility_failnow_retry", "gotesting"},
 			wantOtelc:    true,
 			wantOrch:     true,

@@ -84,9 +84,11 @@ integration-suites:
     - gls-unfinished
     - otelc-autostart
     - dd-span
-    # civisibility fails tests on purpose, so otelc.yml runs it outside
-    # gotestsum. civisibility_failnow* are not in either lane.
+    # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
+    # civisibility_failnow_benchmark needs -bench and is in neither lane.
     - civisibility
+    - civisibility_failnow
+    - civisibility_failnow_retry
     - gotesting
     - parallel_testing_retries
     - retryprocess
