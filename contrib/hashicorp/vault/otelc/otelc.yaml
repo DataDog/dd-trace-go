@@ -1,0 +1,72 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# NewClient wraps the transport after api.NewClient returns, since Vault fills
+# in a nil client or transport there and needs its own *http.Transport to parse
+# a unix:// address and to run ConfigureTLS and ReadEnvironment. The contrib is
+# excluded because NewClient calls api.NewClient.
+new_client:
+  target:
+    - "**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/**"
+  where:
+    function_call: github.com/hashicorp/vault/api.NewClient
+  do:
+    - wrap_call:
+        replace: __dd_vaulttrace.NewClient({{ .CallArguments }})
+  imports:
+    __dd_vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+
+# These Vault methods panic on a traced client, since they assert the client's
+# transport to *http.Transport. The helpers use the transport under the
+# tracing wrapper. method_call does not match method expressions, so
+# (*api.Client).SetMaxIdleConnections(c, 7) is left unchanged.
+set_max_idle_connections:
+  target:
+    - "**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/**"
+  where:
+    method_call: github.com/hashicorp/vault/api.*Client.SetMaxIdleConnections
+  do:
+    - wrap_call:
+        replace: __dd_vaulttrace.SetMaxIdleConnections({{ .CallReceiver }}, {{ .CallArguments }})
+  imports:
+    __dd_vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+
+max_idle_connections:
+  target:
+    - "**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/**"
+  where:
+    method_call: github.com/hashicorp/vault/api.*Client.MaxIdleConnections
+  do:
+    - wrap_call:
+        replace: __dd_vaulttrace.MaxIdleConnections({{ .CallReceiver }})
+  imports:
+    __dd_vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+
+set_disable_keep_alives:
+  target:
+    - "**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/**"
+  where:
+    method_call: github.com/hashicorp/vault/api.*Client.SetDisableKeepAlives
+  do:
+    - wrap_call:
+        replace: __dd_vaulttrace.SetDisableKeepAlives({{ .CallReceiver }}, {{ .CallArguments }})
+  imports:
+    __dd_vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
+
+disable_keep_alives:
+  target:
+    - "**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/**"
+  where:
+    method_call: github.com/hashicorp/vault/api.*Client.DisableKeepAlives
+  do:
+    - wrap_call:
+        replace: __dd_vaulttrace.DisableKeepAlives({{ .CallReceiver }})
+  imports:
+    __dd_vaulttrace: github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/v2
