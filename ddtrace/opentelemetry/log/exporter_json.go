@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry/internal/otlpjson"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry/internal/otlptls"
 	"github.com/DataDog/dd-trace-go/v2/internal/config"
 
 	sdklog "go.opentelemetry.io/otel/sdk/log"
@@ -32,12 +33,14 @@ var _ sdklog.Exporter = (*jsonExporter)(nil)
 // newJSONExporter creates an OTLP/JSON logs exporter from the logs configuration.
 func newJSONExporter() (*jsonExporter, error) {
 	cfg := config.Get()
+	signalTLS, genericTLS := cfg.OTLPLogsTLSFiles()
 	sender, err := otlpjson.NewSender(otlpjson.SenderConfig{
 		URL:           jsonExporterURL(cfg),
 		Headers:       cfg.OTLPLogsHeaders(),
 		Timeout:       cfg.OTLPLogsTimeout(),
 		Gzip:          cfg.OTLPLogsCompression() == "gzip",
 		Signal:        "logs",
+		TLS:           otlptls.LoadTLSConfig("LOGS", signalTLS, genericTLS),
 		RejectedField: "rejectedLogRecords",
 	})
 	if err != nil {
