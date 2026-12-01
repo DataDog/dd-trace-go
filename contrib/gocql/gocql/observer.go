@@ -17,9 +17,18 @@ import (
 
 // CreateTracedSession returns a new session augmented with tracing.
 func CreateTracedSession(cluster *gocql.ClusterConfig, opts ...WrapOption) (*gocql.Session, error) {
-	obs := NewObserver(cluster, opts...)
-	cfg := obs.cfg
+	setObservers(cluster, NewObserver(cluster, opts...))
+	// In an otelc build, a hook on gocql's CreateSession sets the observers
+	// this function left nil. Calling NewSession, which CreateSession only
+	// forwards to, keeps them unset.
+	return gocql.NewSession(*cluster)
+}
 
+// setObservers sets obs on the observers of cluster that its options leave
+// traced. An observer that the otelc or Orchestrion rules set is removed for
+// an operation the options turn off.
+func setObservers(cluster *gocql.ClusterConfig, obs *Observer) {
+	cfg := obs.cfg
 	if cfg.traceQuery {
 		cluster.QueryObserver = obs
 	} else if automatic(cluster.QueryObserver) {
@@ -35,10 +44,6 @@ func CreateTracedSession(cluster *gocql.ClusterConfig, opts ...WrapOption) (*goc
 	} else if automatic(cluster.ConnectObserver) {
 		cluster.ConnectObserver = nil
 	}
-	// In an otelc build, a hook on gocql's CreateSession sets the observers
-	// this function left nil. Calling NewSession, which CreateSession only
-	// forwards to, keeps them unset.
-	return gocql.NewSession(*cluster)
 }
 
 // NewObserver creates a new Observer to trace gocql.
@@ -56,9 +61,10 @@ func NewObserver(cluster *gocql.ClusterConfig, opts ...WrapOption) *Observer {
 }
 
 // automaticObserver is implemented by the observers that the otelc rules set,
-// in contrib/gocql/gocql/otelc. CreateTracedSession removes such an observer
-// for an operation its options leave untraced. The otelc module cannot see
-// this interface, so the integration tests check that both sides agree.
+// in contrib/gocql/gocql/otelc, and by AutomaticObserver. CreateTracedSession
+// removes such an observer for an operation its options leave untraced. The
+// otelc module cannot see this interface, so the integration tests check that
+// both sides agree.
 type automaticObserver interface {
 	DDOtelcAutomatic()
 }
@@ -67,6 +73,25 @@ func automatic(o any) bool {
 	_, ok := o.(automaticObserver)
 	return ok
 }
+
+// AutomaticObserver is an Observer that the Orchestrion rules set on a cluster,
+// as opposed to one the application set. CreateTracedSession removes it for an
+// operation its options leave untraced, such as WithTraceQuery(false).
+//
+// It is meant for the code Orchestrion generates. Applications should use
+// NewObserver.
+type AutomaticObserver struct {
+	*Observer
+}
+
+// NewAutomaticObserver creates an AutomaticObserver for cluster.
+func NewAutomaticObserver(cluster *gocql.ClusterConfig, opts ...WrapOption) *AutomaticObserver {
+	return &AutomaticObserver{NewObserver(cluster, opts...)}
+}
+
+// DDOtelcAutomatic marks o as set by the instrumentation rules. The name is
+// shared with the otelc module, which sets the same marker on its observers.
+func (*AutomaticObserver) DDOtelcAutomatic() {}
 
 var (
 	_ gocql.QueryObserver   = (*Observer)(nil)

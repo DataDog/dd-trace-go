@@ -466,3 +466,50 @@ func TestAutomatic(t *testing.T) {
 		})
 	}
 }
+
+func TestSetObservers(t *testing.T) {
+	newCluster := func() *gocql.ClusterConfig {
+		cluster := gocql.NewCluster("10.0.0.1")
+		auto := NewAutomaticObserver(cluster)
+		cluster.QueryObserver = auto
+		cluster.BatchObserver = auto
+		cluster.ConnectObserver = auto
+		return cluster
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		cluster := newCluster()
+		obs := NewObserver(cluster)
+		setObservers(cluster, obs)
+		assert.Same(t, obs, cluster.QueryObserver)
+		assert.Same(t, obs, cluster.BatchObserver)
+		assert.Same(t, obs, cluster.ConnectObserver)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		cluster := newCluster()
+		setObservers(cluster, NewObserver(cluster,
+			WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false)))
+		assert.Nil(t, cluster.QueryObserver)
+		assert.Nil(t, cluster.BatchObserver)
+		assert.Nil(t, cluster.ConnectObserver)
+	})
+
+	t.Run("application observers are kept", func(t *testing.T) {
+		cluster := gocql.NewCluster("10.0.0.1")
+		mine := NewObserver(cluster)
+		cluster.QueryObserver = mine
+		cluster.BatchObserver = mine
+		cluster.ConnectObserver = mine
+		setObservers(cluster, NewObserver(cluster,
+			WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false)))
+		assert.Same(t, mine, cluster.QueryObserver)
+		assert.Same(t, mine, cluster.BatchObserver)
+		assert.Same(t, mine, cluster.ConnectObserver)
+	})
+}
+
+func TestAutomaticObserver(t *testing.T) {
+	cluster := gocql.NewCluster("10.0.0.1")
+	assert.True(t, automatic(NewAutomaticObserver(cluster)))
+}
