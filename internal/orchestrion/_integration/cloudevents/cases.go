@@ -16,6 +16,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // sendCase sends one event under a root span with the client newClient
@@ -79,4 +80,16 @@ type TestCaseDependency struct{ sendCase }
 
 func (tc *TestCaseDependency) Setup(context.Context, *testing.T) {
 	tc.newClient = cloudeventsdep.NewClient
+}
+
+// TestCasePackageVar checks a client built in a package-level var of a
+// dependency module that does not import the contrib. The rules must make the
+// contrib initialize before that var.
+type TestCasePackageVar struct{ sendCase }
+
+func (tc *TestCasePackageVar) Setup(_ context.Context, t *testing.T) {
+	if !otelc.Enabled() {
+		t.Skip("orchestrion does not trace a client built in a package-level var")
+	}
+	tc.newClient = func() (client.Client, error) { return cloudeventsdep.Client, cloudeventsdep.ClientErr }
 }

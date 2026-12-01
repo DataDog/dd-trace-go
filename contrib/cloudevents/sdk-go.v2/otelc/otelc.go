@@ -17,6 +17,9 @@ import (
 // CloudEvents constructor returned with err. It applies the same option that
 // cloudeventstrace.NewClient adds after the caller's options, so it replaces
 // the recording callbacks of an ObservabilityService the caller set.
+//
+// The otelc rules call it. Applications should use the contrib's NewClient
+// instead.
 func WrapClient(c client.Client, err error) (client.Client, error) {
 	if err != nil || c == nil {
 		return c, err

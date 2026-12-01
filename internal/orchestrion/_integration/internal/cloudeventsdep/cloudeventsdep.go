@@ -24,3 +24,7 @@ func (sender) Send(context.Context, binding.Message, ...binding.Transformer) err
 func NewClient() (client.Client, error) {
 	return client.New(sender{})
 }
+
+// Client and ClientErr are built in a package-level var, while this package
+// initializes.
+var Client, ClientErr = client.New(sender{})
