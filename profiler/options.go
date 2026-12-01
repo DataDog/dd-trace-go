@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -94,12 +95,17 @@ type config struct {
 	targetURL            string
 	apiURL               string // apiURL is the Datadog intake API URL
 	agentURL             string // agentURL is the Datadog agent profiling URL
+	rawAgentURL          *url.URL
+	otlp                 bool
+	otlpHTTPClient       *http.Client
+	serviceConfigured    bool
 	service, env         string
 	version              string
 	hostname             string
 	statsd               StatsdClient
 	httpClient           *http.Client
 	tags                 immutable.StringSlice
+	otlpTags             []string // user and git tags only; OTLP supplies its own runtime metadata
 	customProfilerLabels []string
 	types                map[ProfileType]struct{}
 	period               time.Duration
@@ -135,6 +141,11 @@ func logStartup(c *config) {
 		"custom_profiler_label_keys": c.customProfilerLabels,
 		"enabled":                    c.enabled,
 	}
+	if c.otlp {
+		// The endpoint can include credentials in its path or query.
+		delete(info, "target_url")
+		info["export_format"] = "otlp"
+	}
 	for _, tc := range telemetryConfiguration(c) {
 		info[tc.Name] = tc.Value
 	}
@@ -165,6 +176,8 @@ func defaultConfig() (*config, error) {
 		service:              filepath.Base(os.Args[0]),
 		statsd:               &statsd.NoOpClient{},
 		httpClient:           defaultClient,
+		otlpHTTPClient:       defaultClient,
+		otlp:                 internalconfig.OTLPProfilesEnabled(),
 		period:               DefaultPeriod,
 		cpuDuration:          DefaultDuration,
 		blockRate:            DefaultBlockRate,
@@ -189,6 +202,7 @@ func defaultConfig() (*config, error) {
 	if url.Scheme == "unix" {
 		WithUDS(url.Path)(&c)
 	} else {
+		c.rawAgentURL = url
 		c.agentURL = url.String() + "/profiling/v1/input"
 	}
 	// If DD_PROFILING_ENABLED is set to "auto", the profiler's activation will be determined by
@@ -237,14 +251,14 @@ func defaultConfig() (*config, error) {
 		}
 	}
 
-	WithTags(
+	c.tags = c.tags.Append(
 		"profiler_version:"+version.Tag,
 		"runtime_version:"+strings.TrimPrefix(runtime.Version(), "go"),
 		"runtime_compiler:"+runtime.Compiler,
 		"runtime_arch:"+runtime.GOARCH,
 		"runtime_os:"+runtime.GOOS,
 		"runtime-id:"+globalconfig.RuntimeID(),
-	)(&c)
+	)
 	// not for public use
 	if v := env.Get("DD_PROFILING_URL"); v != "" {
 		WithURL(v)(&c)
@@ -263,6 +277,7 @@ type Option func(*config)
 func WithAgentAddr(hostport string) Option {
 	return func(cfg *config) {
 		cfg.agentURL = "http://" + hostport + "/profiling/v1/input"
+		cfg.rawAgentURL, _ = url.Parse(cfg.agentURL)
 	}
 }
 
@@ -353,6 +368,7 @@ func WithProfileTypes(types ...ProfileType) Option {
 func WithService(name string) Option {
 	return func(cfg *config) {
 		cfg.service = name
+		cfg.serviceConfigured = true
 	}
 }
 
@@ -375,6 +391,9 @@ func WithVersion(version string) Option {
 func WithTags(tags ...string) Option {
 	return func(cfg *config) {
 		cfg.tags = cfg.tags.Append(tags...)
+		if cfg.otlp {
+			cfg.otlpTags = append(cfg.otlpTags, tags...)
+		}
 	}
 }
 
@@ -415,6 +434,7 @@ func WithSite(site string) Option {
 func WithHTTPClient(client *http.Client) Option {
 	return func(cfg *config) {
 		cfg.httpClient = client
+		cfg.otlpHTTPClient = client
 	}
 }
 
@@ -428,13 +448,14 @@ func WithUDS(socketPath string) Option {
 		u := internal.UnixDataSocketURL(socketPath)
 		u.Path = "/profiling/v1/input"
 		c.agentURL = u.String()
-		WithHTTPClient(&http.Client{
+		c.rawAgentURL = nil
+		c.httpClient = &http.Client{
 			Transport: &http.Transport{
 				DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 					return net.Dial("unix", socketPath)
 				},
 			},
-		})(c)
+		}
 	}
 }
 
