@@ -74,13 +74,14 @@ mod tests {
 
     use super::compile_schema;
 
+    const MANIFEST_PATH: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../internal/env/supported_configurations.json"
+    );
+
     #[test]
     fn resolves_the_rule_rate_and_code_sampler_independently() {
-        let schema = compile_schema(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../internal/env/supported_configurations.json"
-        )))
-        .unwrap();
+        let schema = compile_schema(Path::new(MANIFEST_PATH)).unwrap();
 
         for name in ["sampleRate", "ingestion.sampleRate"] {
             let inputs: ResolveInputs = serde_json::from_value(serde_json::json!({
@@ -105,6 +106,32 @@ mod tests {
             let code = snapshot.get("sampleRate").unwrap();
             assert_eq!(code.origin, Origin::Code, "{name}");
             assert_eq!(code.value, Value::Number(Number::Float(0.5)));
+        }
+    }
+
+    #[test]
+    fn resolves_fractional_trace_rate_limits() {
+        let schema = compile_schema(Path::new(MANIFEST_PATH)).unwrap();
+        let code = serde_json::json!({"kind": "number", "value": 2.75});
+        for (origin, name, value) in [
+            (
+                Origin::EnvVar,
+                "DD_TRACE_RATE_LIMIT",
+                serde_json::json!("2.75"),
+            ),
+            (Origin::Code, "rateLimit", code.clone()),
+            (Origin::Code, "ingestion.rateLimit", code),
+        ] {
+            let inputs: ResolveInputs = serde_json::from_value(serde_json::json!({
+                "layers": [{"origin": origin, "entries": [{"name": name, "value": value}]}]
+            }))
+            .unwrap();
+            let Resolution::Complete(snapshot) = schema.resolve(inputs).unwrap() else {
+                panic!("configuration requires a host transform");
+            };
+            let setting = snapshot.get("DD_TRACE_RATE_LIMIT").unwrap();
+            assert_eq!(setting.origin, origin, "{name}");
+            assert_eq!(setting.value, Value::Number(Number::Float(2.75)), "{name}");
         }
     }
 }

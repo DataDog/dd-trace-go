@@ -22,8 +22,10 @@ Use `generate-core` to validate the manifest and resolve defaults with libdatado
 This requires Cargo on the development machine. An entry with an
 `internalPropertyName` generates a typed initialization method for that field
 on the configuration singleton. Use `configurationNames` to declare the
-programmatic names for the same setting. Tracer startup options write to the
-singleton through its typed setters.
+programmatic names for the same setting. For a string or boolean field
+with direct assignment, `internalSetterName` generates the typed singleton
+setter with the standard product-conflict and telemetry handling. Tracer
+startup options call these setters and apply any Go-specific side effects.
 
 Put settings that only accept code options in `programmaticConfigurations`.
 Declare their code names with `configurationNames`. Use `key` or

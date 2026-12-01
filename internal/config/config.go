@@ -933,16 +933,6 @@ func (c *Config) RuntimeMetricsEnabled() bool {
 	return c.runtimeMetrics
 }
 
-func (c *Config) SetRuntimeMetricsEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_RUNTIME_METRICS_ENABLED", origin, enabled, product...) {
-		return
-	}
-	c.runtimeMetrics = enabled
-	configtelemetry.Report("DD_RUNTIME_METRICS_ENABLED", enabled, origin)
-}
-
 func (c *Config) RuntimeMetricsV2Enabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1054,16 +1044,6 @@ func (c *Config) LogStartup() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.logStartup
-}
-
-func (c *Config) SetLogStartup(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STARTUP_LOGS", origin, enabled, product...) {
-		return
-	}
-	c.logStartup = enabled
-	configtelemetry.Report("DD_TRACE_STARTUP_LOGS", enabled, origin)
 }
 
 func (c *Config) LogToStdout() bool {
@@ -1371,16 +1351,6 @@ func (c *Config) StatsComputationEnabled() bool {
 	return c.statsComputationEnabled
 }
 
-func (c *Config) SetStatsComputationEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STATS_COMPUTATION_ENABLED", origin, enabled, product...) {
-		return
-	}
-	c.statsComputationEnabled = enabled
-	configtelemetry.Report("DD_TRACE_STATS_COMPUTATION_ENABLED", enabled, origin)
-}
-
 func (c *Config) TraceAnalyticsEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1570,16 +1540,6 @@ func (c *Config) Version() string {
 	return c.version
 }
 
-func (c *Config) SetVersion(version string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_VERSION", origin, version, product...) {
-		return
-	}
-	c.version = version
-	configtelemetry.Report("DD_VERSION", version, origin)
-}
-
 func (c *Config) UniversalVersion() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1600,16 +1560,6 @@ func (c *Config) Env() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.env
-}
-
-func (c *Config) SetEnv(env string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_ENV", origin, env, product...) {
-		return
-	}
-	c.env = env
-	configtelemetry.Report("DD_ENV", env, origin)
 }
 
 func (c *Config) Site() string {
@@ -1884,16 +1834,6 @@ func (c *Config) ServiceName() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.serviceName
-}
-
-func (c *Config) SetServiceName(name string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_SERVICE", origin, name, product...) {
-		return
-	}
-	c.serviceName = name
-	configtelemetry.Report("DD_SERVICE", name, origin)
 }
 
 func (c *Config) CIVisibilityEnabled() bool {
@@ -2670,33 +2610,11 @@ func (c *Config) LLMObsMLApp() string {
 	return c.llmObsMLApp
 }
 
-// SetLLMObsMLApp sets DD_LLMOBS_ML_APP.
-func (c *Config) SetLLMObsMLApp(mlApp string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_LLMOBS_ML_APP", origin, mlApp, product...) {
-		return
-	}
-	c.llmObsMLApp = mlApp
-	configtelemetry.Report("DD_LLMOBS_ML_APP", mlApp, origin)
-}
-
 // LLMObsProjectName returns DD_LLMOBS_PROJECT_NAME.
 func (c *Config) LLMObsProjectName() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.llmObsProjectName
-}
-
-// SetLLMObsProjectName sets DD_LLMOBS_PROJECT_NAME.
-func (c *Config) SetLLMObsProjectName(name string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_LLMOBS_PROJECT_NAME", origin, name, product...) {
-		return
-	}
-	c.llmObsProjectName = name
-	configtelemetry.Report("DD_LLMOBS_PROJECT_NAME", name, origin)
 }
 
 // LLMObsAgentlessEnabled returns DD_LLMOBS_AGENTLESS_ENABLED. It returns nil

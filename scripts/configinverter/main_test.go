@@ -168,3 +168,85 @@ func TestSamplingRuleBindings(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigSetters(t *testing.T) {
+	var cfg supportedConfiguration
+	if err := json.Unmarshal([]byte(`{"supportedConfigurations":{
+		"DD_ENV":[{"type":"string","configurationNames":["env"],"internalPropertyName":"env","internalSetterName":"SetEnv"}],
+		"DD_TRACE_STARTUP_LOGS":[{"type":"boolean","configurationNames":["startupLogs"],"internalPropertyName":"logStartup","internalSetterName":"SetLogStartup"}]
+	}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	settings := map[string]compiledSetting{
+		"DD_ENV":                {Name: "DD_ENV", Property: "env"},
+		"DD_TRACE_STARTUP_LOGS": {Name: "DD_TRACE_STARTUP_LOGS", Property: "logStartup"},
+	}
+	generated, err := configInitializers(&cfg, settings, []string{"DD_ENV", "DD_TRACE_STARTUP_LOGS"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source bytes.Buffer
+	if err := generated.Render(&source); err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		"func (c *Config) SetEnv(value string, origin telemetry.Origin, product ...Product)",
+		"func (c *Config) SetLogStartup(value bool, origin telemetry.Origin, product ...Product)",
+		`c.checkProductConflict("DD_ENV", origin, value, product...)`,
+		"c.env = value",
+		`configtelemetry.Report("DD_TRACE_STARTUP_LOGS", value, origin)`,
+	} {
+		if !strings.Contains(source.String(), statement) {
+			t.Errorf("missing %q from generated source", statement)
+		}
+	}
+}
+
+func TestInvalidConfigSetterDeclarations(t *testing.T) {
+	valid := configurationImplementation{
+		Type: "string", InternalPropertyName: "env",
+		InternalSetterName: "SetEnv", ConfigurationNames: []string{"env"},
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(*configurationImplementation)
+		want   string
+	}{
+		{"invalid identifier", func(i *configurationImplementation) { i.InternalSetterName = "Set.Env" }, "invalid setter name"},
+		{"missing field", func(i *configurationImplementation) { i.InternalPropertyName = "" }, "requires a Config field"},
+		{"missing code name", func(i *configurationImplementation) { i.ConfigurationNames = nil }, "requires a Config field"},
+		{"allowed regexp", func(i *configurationImplementation) { i.Allowed = ".+" }, "without an allowed pattern"},
+		{"transform", func(i *configurationImplementation) { i.Transform = "toLowerCase" }, "untransformed field"},
+		{"unsupported type", func(i *configurationImplementation) { i.Type = "decimal" }, "unsupported setter type"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			implementation := valid
+			test.mutate(&implementation)
+			cfg := &supportedConfiguration{SupportedConfigurations: map[string][]configurationImplementation{
+				"DD_ENV": {implementation},
+			}}
+			settings := map[string]compiledSetting{"DD_ENV": {Name: "DD_ENV", Property: "env"}}
+			_, err := configInitializers(cfg, settings, []string{"DD_ENV"})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected error containing %q, got %v", test.want, err)
+			}
+		})
+	}
+	t.Run("duplicate setter", func(t *testing.T) {
+		duplicate := valid
+		duplicate.InternalPropertyName = "version"
+		duplicate.ConfigurationNames = []string{"version"}
+		cfg := &supportedConfiguration{SupportedConfigurations: map[string][]configurationImplementation{
+			"DD_ENV":     {valid},
+			"DD_VERSION": {duplicate},
+		}}
+		settings := map[string]compiledSetting{
+			"DD_ENV":     {Name: "DD_ENV", Property: "env"},
+			"DD_VERSION": {Name: "DD_VERSION", Property: "version"},
+		}
+		_, err := configInitializers(cfg, settings, []string{"DD_ENV", "DD_VERSION"})
+		if err == nil || !strings.Contains(err.Error(), `Config binding SetEnv is bound to both "DD_ENV" and "DD_VERSION"`) {
+			t.Fatalf("expected a duplicate setter error, got %v", err)
+		}
+	})
+}

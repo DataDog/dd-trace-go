@@ -555,6 +555,7 @@
           "env"
         ],
         "internalPropertyName": "env",
+        "internalSetterName": "SetEnv",
         "default": ""
       }
     ],
@@ -859,6 +860,7 @@
           "llmobs.mlApp"
         ],
         "internalPropertyName": "llmObsMLApp",
+        "internalSetterName": "SetLLMObsMLApp",
         "default": null
       }
     ],
@@ -870,6 +872,7 @@
           "llmobs.projectName"
         ],
         "internalPropertyName": "llmObsProjectName",
+        "internalSetterName": "SetLLMObsProjectName",
         "default": null
       }
     ],
@@ -1099,6 +1102,7 @@
           "runtimeMetrics"
         ],
         "internalPropertyName": "runtimeMetrics",
+        "internalSetterName": "SetRuntimeMetricsEnabled",
         "default": "false"
       }
     ],
@@ -1118,6 +1122,7 @@
           "service"
         ],
         "internalPropertyName": "serviceName",
+        "internalSetterName": "SetServiceName",
         "default": null
       }
     ],
@@ -1991,13 +1996,12 @@
     "DD_TRACE_RATE_LIMIT": [
       {
         "implementation": "A",
-        "type": "int",
+        "type": "decimal",
         "configurationNames": [
           "rateLimit",
           "ingestion.rateLimit"
         ],
         "internalInputName": "traceRateLimit",
-        "internalInputType": "decimal",
         "default": "100"
       }
     ],
@@ -2174,6 +2178,7 @@
           "startupLogs"
         ],
         "internalPropertyName": "logStartup",
+        "internalSetterName": "SetLogStartup",
         "default": "true"
       }
     ],
@@ -2206,6 +2211,7 @@
           "stats"
         ],
         "internalPropertyName": "statsComputationEnabled",
+        "internalSetterName": "SetStatsComputationEnabled",
         "default": "true"
       }
     ],
@@ -2309,6 +2315,7 @@
           "version"
         ],
         "internalPropertyName": "version",
+        "internalSetterName": "SetVersion",
         "default": ""
       }
     ],

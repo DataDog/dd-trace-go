@@ -75,27 +75,8 @@ func main() {
 	slog.Info("success executing command", "command", command)
 }
 
-type supportedConfiguration struct {
-	Version                    string                                   `json:"version"`
-	SupportedConfigurations    map[string][]configurationImplementation `json:"supportedConfigurations"`
-	ProgrammaticConfigurations map[string][]configurationImplementation `json:"programmaticConfigurations,omitempty"`
-}
-
-type configurationImplementation struct {
-	Implementation       string   `json:"implementation"`
-	Type                 string   `json:"type"`
-	ConfigurationNames   []string `json:"configurationNames,omitempty"`
-	InternalPropertyName string   `json:"internalPropertyName,omitempty"`
-	InternalInputName    string   `json:"internalInputName,omitempty"`
-	InternalInputType    string   `json:"internalInputType,omitempty"`
-	Default              *string  `json:"default"`
-	Allowed              string   `json:"allowed,omitempty"`
-	Aliases              []string `json:"aliases,omitempty"`
-	// Sensitive marks a configuration whose value must not be reported in
-	// configuration telemetry. When set on any implementation of a key, that key
-	// is emitted in the generated SensitiveConfigurations set.
-	Sensitive bool `json:"sensitive,omitempty"`
-}
+type supportedConfiguration = env.SupportedConfiguration
+type configurationImplementation = env.ConfigurationImplementation
 
 // generate generates the supported configurations map from the supported configurations
 // JSON file.
@@ -244,8 +225,9 @@ func compileConfigSchema(input string) (map[string]compiledSetting, error) {
 }
 
 const (
-	providerPath  = "github.com/DataDog/dd-trace-go/v2/internal/config/provider"
-	telemetryPath = "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	configTelemetryPath = "github.com/DataDog/dd-trace-go/v2/internal/config/configtelemetry"
+	providerPath        = "github.com/DataDog/dd-trace-go/v2/internal/config/provider"
+	telemetryPath       = "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
 
 func configInitializers(cfg *supportedConfiguration, settings map[string]compiledSetting, keys []string) (*jen.File, error) {
@@ -263,6 +245,11 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 			implementations = cfg.SupportedConfigurations[key]
 		}
 		for _, implementation := range implementations {
+			if implementation.InternalSetterName != "" {
+				if err := addConfigSetter(f, names, setting.Name, implementation); err != nil {
+					return nil, fmt.Errorf("generate Config setter for %q: %w", key, err)
+				}
+			}
 			field, input := implementation.InternalPropertyName, implementation.InternalInputName
 			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
 			if programmatic && !declaration {
@@ -349,6 +336,47 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 		}
 	}
 	return f, nil
+}
+
+func addConfigSetter(f *jen.File, names map[string]string, key string, implementation configurationImplementation) error {
+	name := implementation.InternalSetterName
+	if len(name) <= len("Set") || !strings.HasPrefix(name, "Set") || !token.IsIdentifier(name) {
+		return fmt.Errorf("invalid setter name %q", name)
+	}
+	if implementation.InternalPropertyName == "" || len(implementation.ConfigurationNames) == 0 {
+		return errors.New("setter requires a Config field and a programmatic name")
+	}
+	if implementation.Allowed != "" || implementation.Transform != "" {
+		return errors.New("setter requires an untransformed field without an allowed pattern")
+	}
+	var valueType string
+	switch implementation.Type {
+	case "string":
+		valueType = "string"
+	case "boolean":
+		valueType = "bool"
+	default:
+		return fmt.Errorf("unsupported setter type %q", implementation.Type)
+	}
+	if err := reserveConfigBinding(names, name, key); err != nil {
+		return err
+	}
+	f.Comment(name + " sets " + key + ".")
+	f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).Params(
+		jen.Id("value").Id(valueType),
+		jen.Id("origin").Qual(telemetryPath, "Origin"),
+		jen.Id("product").Op("...").Id("Product"),
+	).Block(
+		jen.Id("c").Dot("mu").Dot("Lock").Call(),
+		jen.Defer().Id("c").Dot("mu").Dot("Unlock").Call(),
+		jen.If(jen.Id("c").Dot("checkProductConflict").Call(
+			jen.Lit(key), jen.Id("origin"), jen.Id("value"), jen.Id("product").Op("..."),
+		)).Block(jen.Return()),
+		jen.Id("c").Dot(implementation.InternalPropertyName).Op("=").Id("value"),
+		jen.Qual(configTelemetryPath, "Report").Call(jen.Lit(key), jen.Id("value"), jen.Id("origin")),
+	)
+	f.Line()
+	return nil
 }
 
 func reserveConfigBinding(names map[string]string, name, key string) error {

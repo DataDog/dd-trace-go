@@ -5,6 +5,7 @@
 package config
 
 import (
+	configtelemetry "github.com/DataDog/dd-trace-go/v2/internal/config/configtelemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/config/provider"
 	telemetry "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"math"
@@ -57,6 +58,17 @@ func readDynamicInstrumentationEnabled(p *provider.Provider) (bool, telemetry.Or
 	return p.GetBoolWithOrigin("DD_DYNAMIC_INSTRUMENTATION_ENABLED", false)
 }
 
+// SetEnv sets DD_ENV.
+func (c *Config) SetEnv(value string, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_ENV", origin, value, product...) {
+		return
+	}
+	c.env = value
+	configtelemetry.Report("DD_ENV", value, origin)
+}
+
 func (c *Config) loadEnv(p *provider.Provider) {
 	c.env = p.GetString("DD_ENV", "")
 }
@@ -84,8 +96,30 @@ func (c *Config) loadLlmObsEnabled(p *provider.Provider) (origin telemetry.Origi
 	return origin
 }
 
+// SetLLMObsMLApp sets DD_LLMOBS_ML_APP.
+func (c *Config) SetLLMObsMLApp(value string, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_LLMOBS_ML_APP", origin, value, product...) {
+		return
+	}
+	c.llmObsMLApp = value
+	configtelemetry.Report("DD_LLMOBS_ML_APP", value, origin)
+}
+
 func (c *Config) loadLlmObsMLApp(p *provider.Provider) {
 	c.llmObsMLApp = p.GetString("DD_LLMOBS_ML_APP", "")
+}
+
+// SetLLMObsProjectName sets DD_LLMOBS_PROJECT_NAME.
+func (c *Config) SetLLMObsProjectName(value string, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_LLMOBS_PROJECT_NAME", origin, value, product...) {
+		return
+	}
+	c.llmObsProjectName = value
+	configtelemetry.Report("DD_LLMOBS_PROJECT_NAME", value, origin)
 }
 
 func (c *Config) loadLlmObsProjectName(p *provider.Provider) {
@@ -117,6 +151,17 @@ func (c *Config) loadProfilerEndpoints(p *provider.Provider) (origin telemetry.O
 	return origin
 }
 
+// SetRuntimeMetricsEnabled sets DD_RUNTIME_METRICS_ENABLED.
+func (c *Config) SetRuntimeMetricsEnabled(value bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_RUNTIME_METRICS_ENABLED", origin, value, product...) {
+		return
+	}
+	c.runtimeMetrics = value
+	configtelemetry.Report("DD_RUNTIME_METRICS_ENABLED", value, origin)
+}
+
 func (c *Config) loadRuntimeMetrics(p *provider.Provider) (origin telemetry.Origin) {
 	c.runtimeMetrics, origin = p.GetBoolWithOrigin("DD_RUNTIME_METRICS_ENABLED", false)
 	return origin
@@ -125,6 +170,17 @@ func (c *Config) loadRuntimeMetrics(p *provider.Provider) (origin telemetry.Orig
 func (c *Config) loadRuntimeMetricsV2(p *provider.Provider) (origin telemetry.Origin) {
 	c.runtimeMetricsV2, origin = p.GetBoolWithOrigin("DD_RUNTIME_METRICS_V2_ENABLED", true)
 	return origin
+}
+
+// SetServiceName sets DD_SERVICE.
+func (c *Config) SetServiceName(value string, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_SERVICE", origin, value, product...) {
+		return
+	}
+	c.serviceName = value
+	configtelemetry.Report("DD_SERVICE", value, origin)
 }
 
 func (c *Config) loadServiceName(p *provider.Provider) {
@@ -321,9 +377,31 @@ func (c *Config) loadInjectSQS(p *provider.Provider) (origin telemetry.Origin) {
 	return origin
 }
 
+// SetLogStartup sets DD_TRACE_STARTUP_LOGS.
+func (c *Config) SetLogStartup(value bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_TRACE_STARTUP_LOGS", origin, value, product...) {
+		return
+	}
+	c.logStartup = value
+	configtelemetry.Report("DD_TRACE_STARTUP_LOGS", value, origin)
+}
+
 func (c *Config) loadLogStartup(p *provider.Provider) (origin telemetry.Origin) {
 	c.logStartup, origin = p.GetBoolWithOrigin("DD_TRACE_STARTUP_LOGS", true)
 	return origin
+}
+
+// SetStatsComputationEnabled sets DD_TRACE_STATS_COMPUTATION_ENABLED.
+func (c *Config) SetStatsComputationEnabled(value bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_TRACE_STATS_COMPUTATION_ENABLED", origin, value, product...) {
+		return
+	}
+	c.statsComputationEnabled = value
+	configtelemetry.Report("DD_TRACE_STATS_COMPUTATION_ENABLED", value, origin)
 }
 
 func (c *Config) loadStatsComputationEnabled(p *provider.Provider) (origin telemetry.Origin) {
@@ -334,6 +412,17 @@ func (c *Config) loadStatsComputationEnabled(p *provider.Provider) (origin telem
 func (c *Config) loadUniversalVersion(p *provider.Provider) (origin telemetry.Origin) {
 	c.universalVersion, origin = p.GetBoolWithOrigin("DD_TRACE_UNIVERSAL_VERSION_ENABLED", false)
 	return origin
+}
+
+// SetVersion sets DD_VERSION.
+func (c *Config) SetVersion(value string, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_VERSION", origin, value, product...) {
+		return
+	}
+	c.version = value
+	configtelemetry.Report("DD_VERSION", value, origin)
 }
 
 func (c *Config) loadVersion(p *provider.Provider) {
