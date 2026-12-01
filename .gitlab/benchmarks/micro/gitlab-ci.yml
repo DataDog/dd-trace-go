@@ -18,38 +18,8 @@ variables:
   # See https://datadoghq.atlassian.net/wiki/spaces/APMINT/pages/7223313012/Flaky+Benchmarks+Monitoring for more details.
   FLAKY_BENCHMARKS_REGEX: "^$"
 
-# Paths that can move a number in the BENCHMARKS lists below.
-#
-# Derived, not guessed: scripts/ciselect/gitlab_test.go locates every function
-# named in a BENCHMARKS variable and fails if its package is not covered here.
-# That is why the list reaches into contrib/ -- BenchmarkGraphQL,
-# BenchmarkHttpServeTrace and BenchmarkStartSpan live in contrib modules, so
-# "a contrib change cannot affect benchmarks" would be wrong.
-#
-# internal/** and ddtrace/** stay broad on purpose. These measure runtime cost,
-# so anything on a hot path counts, and the tracer benchmarks reach most of
-# internal/ transitively.
-.benchmark-changes: &benchmark-changes
-  paths:
-    - .gitlab-ci.yml
-    - .gitlab/benchmarks/**/*
-    - go.mod
-    - go.sum
-    - go.work
-    - go.work.sum
-    - ddtrace/**/*
-    - internal/**/*
-    - instrumentation/**/*
-    - appsec/**/*
-    - llmobs/**/*
-    - openfeature/**/*
-    - contrib/net/http/**/*
-    - contrib/graphql-go/graphql/**/*
-    - contrib/gofiber/fiber.v2/**/*
-    - contrib/go-redis/redis/**/*
-    - contrib/redis/rueidis/**/*
-    - contrib/valkey-io/valkey-go/**/*
-  compare_to: 'refs/heads/main'
+  # "true" selects every registered benchmark.
+  BENCHMARK_FULL_RUN: "false"
 
 .benchmark-rules: &benchmark-rules
   - if: '$CI_COMMIT_TAG =~ /^.*\/v\d+\.\d+\.\d+(?:-.*\.\d+)?$/'
@@ -58,16 +28,50 @@ variables:
     when: never
   - if: '$CI_COMMIT_BRANCH =~ /^mq-working-branch-.*$/'
     when: never
-  - if: '$CI_COMMIT_BRANCH == "main"'
+  - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/'
     when: always
     interruptible: false
-  # Development branches only: skip when nothing that could move a benchmark
-  # changed. main and release branches above still run unconditionally, so the
-  # baseline series stays continuous.
-  - changes: *benchmark-changes
-    when: always
+  # microbenchmarks-selection decides which benchmarks run.
+  - when: always
     interruptible: true
-  - when: never
+
+# Writes benchmark-selection/<job>.items for each microbenchmarks-N job.
+microbenchmarks-selection:
+  stage: microbenchmarks
+  image: $MICROBENCHMARKS_CI_IMAGE
+  rules: *benchmark-rules
+  tags: ["arch:amd64"]
+  needs: []
+  # On failure, the jobs run their full BENCHMARKS lists.
+  allow_failure: true
+  variables:
+    GOTOOLCHAIN: auto
+    # The merge base can be older than a shallow clone.
+    GIT_DEPTH: "0"
+  script:
+    # bp-runner compares with main, so the selection does too.
+    - git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+    - |
+      full=""
+      case "$CI_COMMIT_BRANCH" in
+        main | release-v[0-9]*) full="$CI_COMMIT_BRANCH branch" ;;
+      esac
+      if [ "$BENCHMARK_FULL_RUN" = "true" ]; then full="BENCHMARK_FULL_RUN"; fi
+      if [ -n "$BP_EXTERNAL_S3_URL" ]; then full="external result destination"; fi
+    - . ./.github/workflows/apps/go-retry.sh
+    - retry_on_corruption go build -o ciselect ./scripts/ciselect
+    # Build constraints of the arm64 benchmark runner.
+    - >-
+      retry_on_corruption env GOOS=linux GOARCH=arm64 CGO_ENABLED=1
+      ./ciselect -benchmarks
+      -base-ref origin/main
+      -bench-full "$full"
+      -bench-out benchmark-selection
+  artifacts:
+    when: always
+    paths:
+      - benchmark-selection/
+    expire_in: "30 days"
 
 .microbenchmarks:
   stage: microbenchmarks
@@ -75,7 +79,9 @@ variables:
   rules: *benchmark-rules
   timeout: 45m
   tags: ["runner:apm-k8s-m8g-metal"]
-  needs: []
+  needs:
+    - job: microbenchmarks-selection
+      artifacts: true
   variables:
     GOTOOLCHAIN: auto
 
@@ -85,6 +91,7 @@ variables:
     - export GO_VERSION=$(go version | sed 's/go version //')
     # If BP_EXTERNAL_S3_URL is empty, the default S3 destination below is used.
     - export S3_URL="${BP_EXTERNAL_S3_URL:-s3://relenv-benchmarking-data/${CI_PROJECT_NAME}/${CI_COMMIT_REF_NAME}/${CI_PIPELINE_ID}/${CI_JOB_ID}/}"
+    - . .gitlab/benchmarks/micro/apply-selection.sh
     - bp-runner .gitlab/benchmarks/micro/bp-runner.yml --debug
   retry:
     max: 2
@@ -99,6 +106,7 @@ variables:
     when: always
     paths:
       - artifacts/
+      - benchmark-run/
     expire_in: "30 days"
 
 
@@ -118,7 +126,7 @@ microbenchmarks-1:
 microbenchmarks-2:
   extends: .microbenchmarks
   variables:
-    BENCHMARKS: "BenchmarkStartRequestSpan|BenchmarkStartRequestSpanQueryObfuscation|BenchmarkHttpServeTrace|BenchmarkHttpServeTraceQueryObfuscation|BenchmarkTracerAddSpans|BenchmarkStartSpan|BenchmarkContextWithSpan|BenchmarkSingleSpanRetention|BenchmarkOTelApiWithCustomTags|BenchmarkInjectW3C|BenchmarkExtractW3C|BenchmarkPartialFlushing|BenchmarkSampleWAFSubContext|BenchmarkNodeHash|BenchmarkSetCheckpoint"
+    BENCHMARKS: "BenchmarkStartRequestSpan|BenchmarkStartRequestSpanQueryObfuscation|BenchmarkHttpServeTrace|BenchmarkHttpServeTraceQueryObfuscation|BenchmarkTracerAddSpans|ddtrace/tracer.BenchmarkStartSpan|BenchmarkContextWithSpan|BenchmarkSingleSpanRetention|BenchmarkOTelApiWithCustomTags|BenchmarkInjectW3C|BenchmarkExtractW3C|BenchmarkPartialFlushing|BenchmarkSampleWAFSubContext|BenchmarkNodeHash|BenchmarkSetCheckpoint"
     CPUS_PER_BENCHMARK: 1
     REPETITIONS: 10
     GROUP_ID: "group-2"
@@ -133,12 +141,23 @@ microbenchmarks-3:
 
 pr-performance-gates:
   stage: microbenchmarks
-  needs: [microbenchmarks-1, microbenchmarks-2, microbenchmarks-3]
+  needs: [microbenchmarks-selection, microbenchmarks-1, microbenchmarks-2, microbenchmarks-3]
   rules: *benchmark-rules
   tags:
     - "arch:amd64"
   image: $MICROBENCHMARKS_CI_IMAGE
+  variables:
+    GOTOOLCHAIN: auto
   script:
+    - . ./.github/workflows/apps/go-retry.sh
+    - retry_on_corruption go build -o ciselect ./scripts/ciselect
+    # Every manifest item needs a candidate result.
+    - ./ciselect -bench-check-results artifacts -bench-manifests benchmark-run -bench-pipeline "$CI_PIPELINE_ID" | tee result-check.txt
+    - |
+      if grep -q '^expected=0 ' result-check.txt; then
+        echo "No benchmarks selected. Skipping the performance gate."
+        exit 0
+      fi
     - bp-runner .gitlab/benchmarks/pr-gate.thresholds.yml --debug
   artifacts:
     name: "artifacts"

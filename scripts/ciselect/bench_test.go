@@ -6,13 +6,17 @@
 package main
 
 import (
+	"bytes"
 	"go/parser"
 	"go/token"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const modRoot = "github.com/DataDog/dd-trace-go/v2"
@@ -485,12 +489,6 @@ func TestParseNameStatus(t *testing.T) {
 	}
 }
 
-// knownAmbiguousBenchmarks are registered names that more than one package
-// declares.
-var knownAmbiguousBenchmarks = map[string]bool{
-	"BenchmarkStartSpan": true,
-}
-
 // TestBenchmarkRegistrationsResolve loads the graph of the real workspace.
 func TestBenchmarkRegistrationsResolve(t *testing.T) {
 	_, _, root := testTable(t)
@@ -506,10 +504,10 @@ func TestBenchmarkRegistrationsResolve(t *testing.T) {
 		switch {
 		case r.Error == "unresolved" && !knownMissingBenchmarks[r.Function]:
 			t.Errorf("%s registers %q, but no active test file declares it", r.Group, r.Entry)
-		case r.Error == "ambiguous" && !knownAmbiguousBenchmarks[r.Entry]:
+		case r.Error == "ambiguous":
 			t.Errorf("%s registers %q, which %d packages declare. Qualify it with the package directory.",
 				r.Group, r.Entry, len(r.Locations))
-		case r.Error == "" && (knownMissingBenchmarks[r.Function] || knownAmbiguousBenchmarks[r.Entry]):
+		case r.Error == "" && knownMissingBenchmarks[r.Function]:
 			t.Errorf("%q now resolves to one benchmark. Remove its exception.", r.Entry)
 		}
 	}
@@ -542,5 +540,209 @@ func TestDocGoFilesHaveNoCode(t *testing.T) {
 		if len(file.Decls) > 0 {
 			t.Errorf("%s declares code. Move the code to another file.", f)
 		}
+	}
+}
+
+const benchSelectionJob = "microbenchmarks-selection"
+
+func microPipeline(t *testing.T) (root string, jobs map[string]any) {
+	t.Helper()
+	_, _, root = testTable(t)
+	if err := yaml.Unmarshal([]byte(readText(t, root, microBenchPath)), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	return root, jobs
+}
+
+func TestBenchmarkGroupsUseTheSelection(t *testing.T) {
+	_, jobs := microPipeline(t)
+
+	tmpl, _ := jobs[".microbenchmarks"].(map[string]any)
+	if !slices.Contains(gitlabNeeds(tmpl["needs"]), benchSelectionJob) {
+		t.Errorf(".microbenchmarks must need %s", benchSelectionJob)
+	}
+	script := strings.Join(needsList(tmpl["script"]), "\n")
+	apply := strings.Index(script, "apply-selection.sh")
+	runner := strings.Index(script, "bp-runner")
+	if apply < 0 || runner < 0 || apply > runner {
+		t.Error(".microbenchmarks must source apply-selection.sh before it runs bp-runner")
+	}
+	if _, ok := jobs[benchSelectionJob].(map[string]any); !ok {
+		t.Fatalf("missing %s job", benchSelectionJob)
+	}
+
+	groupIDs := map[string]string{}
+	for name, value := range jobs {
+		job, _ := value.(map[string]any)
+		vars, _ := job["variables"].(map[string]any)
+		if _, ok := vars["BENCHMARKS"]; !ok {
+			continue
+		}
+		if job["extends"] != ".microbenchmarks" {
+			t.Errorf("%s must extend .microbenchmarks", name)
+		}
+		id, _ := vars["GROUP_ID"].(string)
+		if other, ok := groupIDs[id]; ok || id == "" {
+			t.Errorf("%s has GROUP_ID %q, which is empty or also used by %s", name, id, other)
+		}
+		groupIDs[id] = name
+	}
+}
+
+func TestRegisteredFunctionNamesAreUnique(t *testing.T) {
+	root, _ := microPipeline(t)
+	regs, err := parseRegistrations([]byte(readText(t, root, microBenchPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]string{}
+	for _, r := range regs {
+		if other, ok := seen[r.Function]; ok {
+			t.Errorf("%s and %s register the function %s", other, r.Entry, r.Function)
+		}
+		seen[r.Function] = r.Entry
+	}
+}
+
+func TestBenchResultNameMatchesRunner(t *testing.T) {
+	root, _ := microPipeline(t)
+	runner := readText(t, root, ".gitlab/benchmarks/micro/bp-runner.yml")
+	for _, want := range []string{
+		`RESULT_ID="${PARALLEL_ITEM//\//_}"`,
+		`$BASELINE_OR_CANDIDATE-$GROUP_ID-$RESULT_ID-go-bench.txt`,
+	} {
+		if !strings.Contains(runner, want) {
+			t.Errorf("bp-runner.yml does not contain %s. Update benchResultName to match.", want)
+		}
+	}
+	if got := benchResultName("group-2", "ddtrace/tracer.BenchmarkStartSpan"); got != "candidate-group-2-ddtrace_tracer.BenchmarkStartSpan-go-bench.txt" {
+		t.Errorf("benchResultName = %q", got)
+	}
+}
+
+func TestWriteSelectionFiles(t *testing.T) {
+	g := fakeBenchGraph()
+	sel := selectBenchmarks(g, nil, changesOf("openfeature/provider.go"))
+	dir := t.TempDir()
+	if err := writeSelectionFiles(dir, sel, g); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]string{
+		"microbenchmarks-1.items": "ddtrace/tracer.BenchmarkStartSpan|openfeature.BenchmarkEvaluation",
+		"microbenchmarks-2.items": "",
+	} {
+		got, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", file, got, want)
+		}
+	}
+	for _, file := range []string{"selection.json", "summary.txt"} {
+		if _, err := os.Stat(filepath.Join(dir, file)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestCheckBenchResults(t *testing.T) {
+	// fakeRoot holds a microBenchPath with two group jobs.
+	fakeRoot := t.TempDir()
+	cfg := filepath.Join(fakeRoot, microBenchPath)
+	if err := os.MkdirAll(filepath.Dir(cfg), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg, []byte(`
+microbenchmarks-1:
+  variables: {BENCHMARKS: "BenchmarkA", GROUP_ID: group-1}
+microbenchmarks-2:
+  variables: {BENCHMARKS: "pkg/b.BenchmarkB", GROUP_ID: group-2}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(t *testing.T, dir, name, body string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		manifests map[string]string
+		results   []string
+		wantErr   bool
+		wantLast  string
+	}{
+		{
+			name: "every result present",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=7\ngroup=group-1\nBenchmarkA\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\npkg/b.BenchmarkB\n",
+			},
+			results:  []string{"candidate-group-1-BenchmarkA-go-bench.txt", "nested/candidate-group-2-pkg_b.BenchmarkB-go-bench.txt"},
+			wantLast: "expected=2 missing=0",
+		},
+		{
+			name: "nothing selected",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=7\ngroup=group-1\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\n",
+			},
+			wantLast: "expected=0 missing=0",
+		},
+		{
+			name: "missing result",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=7\ngroup=group-1\nBenchmarkA\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\npkg/b.BenchmarkB\n",
+			},
+			results:  []string{"candidate-group-1-BenchmarkA-go-bench.txt"},
+			wantErr:  true,
+			wantLast: "expected=2 missing=1",
+		},
+		{
+			name: "manifest from an older pipeline",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=6\ngroup=group-1\nBenchmarkA\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\n",
+			},
+			results:  []string{"candidate-group-1-BenchmarkA-go-bench.txt"},
+			wantErr:  true,
+			wantLast: "expected=0 missing=1",
+		},
+		{
+			name:      "missing manifest",
+			manifests: map[string]string{"microbenchmarks-1": "pipeline=7\ngroup=group-1\n"},
+			wantErr:   true,
+			wantLast:  "expected=0 missing=1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			results, manifests := filepath.Join(dir, "artifacts"), filepath.Join(dir, "benchmark-run")
+			if err := os.MkdirAll(results, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for job, body := range tc.manifests {
+				write(t, manifests, job+".txt", body)
+			}
+			for _, r := range tc.results {
+				write(t, filepath.Join(results, filepath.Dir(r)), filepath.Base(r), "")
+			}
+			var out bytes.Buffer
+			err := checkBenchResults(fakeRoot, results, manifests, "7", &out)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v, want error %t\n%s", err, tc.wantErr, out.String())
+			}
+			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+			if got := lines[len(lines)-1]; got != tc.wantLast {
+				t.Errorf("last line = %q, want %q\n%s", got, tc.wantLast, out.String())
+			}
+		})
 	}
 }

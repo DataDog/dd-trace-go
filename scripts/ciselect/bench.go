@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -529,11 +531,8 @@ func selectBenchmarks(head, base *benchGraph, changes []fileChange) *benchSelect
 
 	switch {
 	case len(full) > 0:
-		sel.Mode, sel.Reasons = benchModeFull, full
-		for _, b := range candidates {
-			b.Reasons = []string{"safety fallback"}
-			sel.Selected = append(sel.Selected, b)
-		}
+		selectFullSuite(sel, head, full[0])
+		sel.Reasons = full
 	case noBenchInput:
 		sel.Mode = benchModeNone
 		sel.Reasons = []string{"no changed path is a benchmark input"}
@@ -694,10 +693,21 @@ func diffRegistrations(head, base *benchGraph) (added, removed []benchmarkID, mo
 	return added, removed, moved
 }
 
-// runBenchmarks writes the benchmark selection report. With a target, it
-// diffs HEAD against the merge base and also loads the merge-base graph.
-// Without a target, it reads changed paths from changes.
-func runBenchmarks(root, target string, changes io.Reader, validate, asJSON bool, stdout io.Writer) error {
+// benchOptions configures runBenchmarks.
+type benchOptions struct {
+	// Target is the ref to diff against. Empty means read paths from Changes.
+	Target  string
+	Changes io.Reader
+	// FullReason, when set, selects every registered benchmark.
+	FullReason string
+	// OutDir, when set, receives the files that writeSelectionFiles writes.
+	OutDir   string
+	Validate bool
+	JSON     bool
+}
+
+// runBenchmarks writes the benchmark selection report.
+func runBenchmarks(root string, opts benchOptions, stdout io.Writer) error {
 	head, err := loadBenchGraph(root)
 	if err != nil {
 		return err
@@ -709,10 +719,10 @@ func runBenchmarks(root, target string, changes io.Reader, validate, asJSON bool
 		mergeBase, hsha string
 		diffErr         error
 	)
-	if target != "" {
-		fileList, base, mergeBase, hsha, diffErr = diffAgainst(root, target)
+	if opts.Target != "" {
+		fileList, base, mergeBase, hsha, diffErr = diffAgainst(root, opts.Target)
 	} else {
-		paths, err := readPaths(changes)
+		paths, err := readPaths(opts.Changes)
 		if err != nil {
 			return err
 		}
@@ -722,14 +732,13 @@ func runBenchmarks(root, target string, changes io.Reader, validate, asJSON bool
 	}
 
 	sel := selectBenchmarks(head, base, fileList)
-	if diffErr != nil {
-		sel.Mode, sel.Reasons, sel.Selected = benchModeFull, []string{diffErr.Error()}, nil
-		for _, b := range registeredBenchmarks(head) {
-			b.Reasons = []string{"safety fallback"}
-			sel.Selected = append(sel.Selected, b)
-		}
+	switch {
+	case opts.FullReason != "":
+		selectFullSuite(sel, head, "full run requested: "+opts.FullReason)
+	case diffErr != nil:
+		selectFullSuite(sel, head, diffErr.Error())
 	}
-	sel.Target, sel.MergeBase, sel.Head = target, mergeBase, hsha
+	sel.Target, sel.MergeBase, sel.Head = opts.Target, mergeBase, hsha
 
 	env, err := goOutput(root, "env", "GOOS", "GOARCH", "GOVERSION")
 	if err != nil {
@@ -739,17 +748,31 @@ func runBenchmarks(root, target string, changes io.Reader, validate, asJSON bool
 		sel.GOOS, sel.GOARCH, sel.GoVersion = f[0], f[1], f[2]
 	}
 
-	if validate {
+	if opts.Validate {
 		sel.Validation = validateBenchmarks(root, head)
 	}
+	if opts.OutDir != "" {
+		if err := writeSelectionFiles(opts.OutDir, sel, head); err != nil {
+			return err
+		}
+	}
 
-	if asJSON {
+	if opts.JSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(sel)
 	}
 	writeBenchExplain(stdout, sel)
 	return nil
+}
+
+// selectFullSuite switches sel to the full suite.
+func selectFullSuite(sel *benchSelection, g *benchGraph, reason string) {
+	sel.Mode, sel.Reasons, sel.Selected = benchModeFull, []string{reason}, nil
+	for _, b := range registeredBenchmarks(g) {
+		b.Reasons = []string{"safety fallback"}
+		sel.Selected = append(sel.Selected, b)
+	}
 }
 
 // diffAgainst returns the changes since the merge base with target, and the
@@ -813,7 +836,7 @@ func validateBenchmarks(root string, g *benchGraph) []string {
 }
 
 func writeBenchExplain(w io.Writer, sel *benchSelection) {
-	fmt.Fprintf(w, "Benchmark selection (report only): %s\n", sel.Mode)
+	fmt.Fprintf(w, "Benchmark selection: %s\n", sel.Mode)
 	for _, r := range sel.Reasons {
 		fmt.Fprintf(w, "  - %s\n", r)
 	}
@@ -854,4 +877,139 @@ func writeBenchExplain(w io.Writer, sel *benchSelection) {
 	for _, v := range sel.Validation {
 		fmt.Fprintf(w, "  validation: %s\n", v)
 	}
+}
+
+// benchItemsExt is the extension of the per-group item files.
+const benchItemsExt = ".items"
+
+// writeSelectionFiles writes selection.json, summary.txt, and one
+// "<job>.items" file per group. It is empty when the group has no
+// selected benchmark.
+func writeSelectionFiles(dir string, sel *benchSelection, g *benchGraph) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(sel, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "selection.json"), data, 0o644); err != nil {
+		return err
+	}
+	summary, err := os.Create(filepath.Join(dir, "summary.txt"))
+	if err != nil {
+		return err
+	}
+	writeBenchExplain(summary, sel)
+	if err := summary.Close(); err != nil {
+		return err
+	}
+
+	items := map[string][]string{}
+	for _, r := range g.Registrations {
+		items[r.Group] = nil
+	}
+	for _, s := range sel.Selected {
+		items[s.Group] = append(items[s.Group], s.String())
+	}
+	for group, list := range items {
+		name := filepath.Join(dir, group+benchItemsExt)
+		if err := os.WriteFile(name, []byte(strings.Join(list, "|")), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// benchResultName returns the candidate result file that the runner writes
+// for item in group.
+func benchResultName(groupID, item string) string {
+	return "candidate-" + groupID + "-" + strings.ReplaceAll(item, "/", "_") + "-go-bench.txt"
+}
+
+// benchManifest is one "<job>.txt" manifest that a group job writes
+type benchManifest struct {
+	Pipeline string
+	Group    string
+	Items    []string
+}
+
+func readBenchManifest(name string) (benchManifest, error) {
+	f, err := os.Open(name)
+	if err != nil {
+		return benchManifest{}, err
+	}
+	defer f.Close()
+	var m benchManifest
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		switch {
+		case line == "":
+		case strings.HasPrefix(line, "pipeline="):
+			m.Pipeline = strings.TrimPrefix(line, "pipeline=")
+		case strings.HasPrefix(line, "group="):
+			m.Group = strings.TrimPrefix(line, "group=")
+		default:
+			m.Items = append(m.Items, line)
+		}
+	}
+	return m, sc.Err()
+}
+
+// checkBenchResults checks that manifests holds a manifest from pipeline for
+// every group job in microBenchPath, and that results holds a candidate
+// result for every manifest item.
+func checkBenchResults(root, results, manifests, pipeline string, w io.Writer) error {
+	src, err := os.ReadFile(filepath.Join(root, microBenchPath))
+	if err != nil {
+		return err
+	}
+	regs, err := parseRegistrations(src)
+	if err != nil {
+		return err
+	}
+	groups := map[string]bool{}
+	for _, r := range regs {
+		groups[r.Group] = true
+	}
+
+	found := map[string]bool{}
+	err = filepath.WalkDir(results, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			found[d.Name()] = true
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+
+	expected, missing := 0, 0
+	for _, job := range slices.Sorted(maps.Keys(groups)) {
+		m, err := readBenchManifest(filepath.Join(manifests, job+".txt"))
+		switch {
+		case err != nil:
+			fmt.Fprintf(w, "%s: no manifest: %v\n", job, err)
+			missing++
+			continue
+		case pipeline != "" && m.Pipeline != pipeline:
+			fmt.Fprintf(w, "%s: manifest is from pipeline %q, want %q\n", job, m.Pipeline, pipeline)
+			missing++
+			continue
+		}
+		fmt.Fprintf(w, "%s: %d benchmarks\n", job, len(m.Items))
+		for _, item := range m.Items {
+			expected++
+			if name := benchResultName(m.Group, item); !found[name] {
+				fmt.Fprintf(w, "  missing result %s\n", name)
+				missing++
+			}
+		}
+	}
+	fmt.Fprintf(w, "expected=%d missing=%d\n", expected, missing)
+	if missing > 0 {
+		return fmt.Errorf("%d benchmark results or manifests are missing", missing)
+	}
+	return nil
 }
