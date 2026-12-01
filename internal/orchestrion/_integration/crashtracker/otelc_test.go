@@ -168,6 +168,7 @@ func TestOtelcCrashtrackerSupervisorDoesNotStartTracer(t *testing.T) {
 
 	// The profiler starts only when profiler rules are in the build, so this
 	// accepts zero processes and rejects the supervisor.
+	// TODO: expect exactly one process once profiler/otelc.yaml is on main.
 	profilerPIDs := profilerStartedPattern.FindAllStringSubmatch(string(out), -1)
 	if len(profilerPIDs) > 1 {
 		t.Errorf("the profiler started in %d processes, want at most 1 (the application)\n%s", len(profilerPIDs), out)
