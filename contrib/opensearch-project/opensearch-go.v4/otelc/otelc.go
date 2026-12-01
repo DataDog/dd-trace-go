@@ -15,6 +15,9 @@ import (
 // TraceCopy returns a copy of c that traces its requests, or nil when c is
 // nil. It does not change c, because node discovery started by the client's
 // constructor can read c.Transport in another goroutine.
+//
+// The otelc rules call it. Applications should use the contrib's NewClient or
+// TraceClient instead.
 func TraceCopy(c *opensearch.Client) *opensearch.Client {
 	if c == nil {
 		return nil
