@@ -336,7 +336,7 @@ require (
 )
 
 require (
-	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/otelc/v2 v2.0.0-00010101000000-000000000000 // indirect
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/v2 v2.14.0-dev // indirect
