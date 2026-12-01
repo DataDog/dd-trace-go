@@ -31,9 +31,11 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	appsecConfig "github.com/DataDog/dd-trace-go/v2/internal/appsec/config"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/crashtrackerstate"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
+	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	llmobsconfig "github.com/DataDog/dd-trace-go/v2/internal/llmobs/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -133,6 +135,8 @@ type tracer struct {
 
 	// stopOnce ensures the tracer is stopped exactly once.
 	stopOnce sync.Once
+	// telemetryStopOnce ensures telemetry shutdown runs once across concurrent Stop calls.
+	telemetryStopOnce sync.Once
 
 	// wg waits for all goroutines to exit when stopping.
 	wg sync.WaitGroup
@@ -249,6 +253,15 @@ func reportInitTime(start time.Time) {
 // any running tracer, meaning that calling it several times will result in a restart
 // of the tracer by replacing the current instance with a new one.
 func Start(opts ...StartOption) error {
+	if crashtrackerstate.SupervisorPending() {
+		log.Debug("tracer.Start deferred: this process becomes the crashtracker supervisor.")
+		crashtrackerstate.Defer(func() {
+			if err := Start(opts...); err != nil {
+				log.Error("Deferred tracer start failed: %s", err.Error())
+			}
+		})
+		return nil
+	}
 	return start(false, opts...)
 }
 
@@ -313,7 +326,7 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 			// configuration conflict rather than a tracer failure.
 			l.Warn("Failed to enable runtime metrics v2: another runtime metrics emitter is already running in this process; the tracer will not emit runtime metrics v2 (set DD_RUNTIME_METRICS_V2_ENABLED=false to silence)", "err", err.Error())
 		} else {
-			l.Error("Failed to enable runtime metrics v2", "err", err.Error())
+			l.Error("Failed to enable runtime metrics v2", "err", err.Error()) //errtrack:ignore duplicate runtime-metrics emitter is application process state
 		}
 	}
 
@@ -424,10 +437,10 @@ func (t *tracer) startAppSec() {
 	appsec.Start(appsecopts...)
 }
 
-// metaStructAvailable reports whether spans can carry meta_struct to the backend. OTLP has no
-// meta_struct field: the OTLP exporter writes a meta_struct value as a JSON string attribute under
-// its own key, which Datadog does not read. Without meta_struct, App and API Protection writes the
-// _dd.appsec.json span tag, which OTLP ingestion keeps.
+// metaStructAvailable reports whether callers with a JSON fallback
+// (App and API Protection, Span.SetMetaStruct) can emit meta_struct tags.
+// In OTLP mode this returns false: agent discovery does not tell us whether
+// the OTLP receiver can restore structured report bytes.
 func (t *tracer) metaStructAvailable() bool {
 	return t.config.agent.load().metaStructAvailable && !t.otlpExportMode
 }
@@ -953,10 +966,22 @@ func (c *chunk) releasableSpans() []*Span {
 	return c.spans
 }
 
+// clear drops references to spans held by this chunk and its slice backing
+// arrays, including trace.initialSpans when this chunk is trace.finalChunk.
+func (c *chunk) clear() {
+	clear(c.spans)
+	clear(c.spansToRelease)
+	c.spans = nil
+	c.spansToRelease = nil
+}
+
 func (t *tracer) processOutChunk(trace *chunk) {
+	origSpans := trace.spans
 	spansToRelease := trace.releasableSpans()
 	if trace.filterRejected {
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+		clear(origSpans)
+		trace.clear()
 		return
 	}
 	t.sampleChunk(trace)
@@ -964,6 +989,8 @@ func (t *tracer) processOutChunk(trace *chunk) {
 		t.traceWriter.add(trace.spans)
 	}
 	releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+	clear(origSpans)
+	trace.clear()
 }
 
 // sampleChunk applies single-span sampling to the provided trace.
@@ -1000,6 +1027,7 @@ func (t *tracer) pushChunk(trace *chunk) {
 	tracerstats.Signal(tracerstats.SpansFinished, uint32(len(trace.spans)))
 	select {
 	case <-t.stop:
+		trace.clear()
 		return
 	default:
 	}
@@ -1018,6 +1046,7 @@ func (t *tracer) pushChunk(trace *chunk) {
 		// finish() while s.mu is held. clear() acquires s.mu to serialize
 		// after finish(), so calling it here deadlocks the same goroutine.
 		// Dropped spans are GC'd instead.
+		trace.clear()
 	}
 	select {
 	case <-t.logDroppedTraces.C:
@@ -1089,7 +1118,8 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	if id == 0 {
 		id = generateSpanID(startTime)
 	}
-	span := acquireSpan(poolEnabled)
+	needsNewTrace := context == nil || context.baggageOnly || context.trace == nil // +checklocksignore - Read-only after init.
+	span, preCtx, preTrace := acquireSpanWithContext(poolEnabled, needsNewTrace)
 	span.name = operationName
 	span.service = parentService // inherit from parent if available
 	span.serviceSource = parentServiceSource
@@ -1099,7 +1129,14 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.start = startTime
 	span.integration = "manual"
 	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
-	span.meta.ReserveIfLargeEnough(len(opts.Tags))
+	metaHint := len(opts.Tags)
+	if needsNewTrace && metaHint > 0 {
+		// Root spans also receive trace-level tags on finish (_dd.p.dm, _dd.p.tid,
+		// _dd.sdk.otlp_export, git metadata), so include them in the map sizing hint
+		// to avoid allocating a small map and immediately rehashing it.
+		metaHint += 4
+	}
+	span.meta.ReserveIfLargeEnough(metaHint)
 
 	span.spanLinks = append(span.spanLinks, opts.SpanLinks...)
 
@@ -1122,7 +1159,10 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
 	// context.trace.root = span, making the nil check unreliable afterward.
 	isRootSpan := context == nil || context.trace == nil || context.trace.root == nil
-	span.context = newSpanContext(span, context)
+	span.context = initSpanContext(preCtx, preTrace, span, context)
+	if isRootSpan && context != nil && illmobs.Enabled() {
+		activateInboundLLMObsContext(span.context)
+	}
 	if pprofContext != nil {
 		setLLMObsPropagatingTags(pprofContext, span.context)
 	}
@@ -1377,12 +1417,42 @@ func (t *tracer) Stop() {
 	}
 	appsec.Stop()
 	remoteconfig.Stop()
+	// Flush telemetry before closing the log file so StopApp diagnostics still land.
+	// Interim tracer/profiler ownership handshake for the global telemetry client;
+	// to be superseded by shared client control (see TODO at newTracer, APMAPI-1771).
+	t.telemetryStopOnce.Do(func() {
+		client := t.telemetry
+		t.telemetry = nil
+		if client == nil {
+			return
+		}
+		telemetry.ProductStopped(telemetry.NamespaceTracers)
+		if telemetry.GlobalClient() != client {
+			// StartApp ignored this client because another product already owns
+			// the global one. Close the leftover so its ticker does not leak.
+			client.Close()
+			return
+		}
+		if traceprof.ProfilerEnabled() {
+			// Profiler started after us and still shares this client. Mark the
+			// tracer product stopped and flush, but leave the app running.
+			// TODO: profiler.Stop() never stops telemetry, so when the profiler is
+			// the last product to stop, app-stopped is never sent and the client's
+			// ticker goroutine lives until process exit. Follow-up: profiler.Stop()
+			// should send ProductStopped(NamespaceProfilers) and StopApp() when it
+			// owns the global client.
+			client.Flush()
+			return
+		}
+		telemetry.StopApp()
+	})
+	// StartApp sends the app-started payload from a background goroutine. An
+	// in-flight flush can park its keep-alive connection in the idle pool after
+	// CloseIdleConnections runs, so wait for the flush first.
+	telemetry.WaitForStartAppFlush()
 	// Close log file last to account for any logs from the above calls
 	if t.logFile != nil {
 		t.logFile.Close()
-	}
-	if t.telemetry != nil {
-		t.telemetry.Close()
 	}
 	t.config.httpClient.CloseIdleConnections()
 }
@@ -1532,9 +1602,12 @@ func (t *tracer) submitChunk(c *chunk) {
 	if c.filterRejected {
 		t.emitFilterDrop(len(c.spans))
 	} else {
-		stats := make([]*tracerStatSpan, 0, len(c.spans))
-		for _, span := range c.spans {
+		var stats []*tracerStatSpan
+		for i, span := range c.spans {
 			if span != nil && span.statSpan != nil {
+				if stats == nil {
+					stats = make([]*tracerStatSpan, 0, len(c.spans)-i)
+				}
 				stats = append(stats, span.statSpan)
 			}
 		}
