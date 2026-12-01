@@ -30,16 +30,20 @@ type jsonExporter struct {
 var _ sdklog.Exporter = (*jsonExporter)(nil)
 
 // newJSONExporter creates an OTLP/JSON logs exporter from the logs configuration.
-func newJSONExporter() *jsonExporter {
+func newJSONExporter() (*jsonExporter, error) {
 	cfg := config.Get()
-	return &jsonExporter{sender: otlpjson.NewSender(otlpjson.SenderConfig{
+	sender, err := otlpjson.NewSender(otlpjson.SenderConfig{
 		URL:           jsonExporterURL(cfg),
 		Headers:       cfg.OTLPLogsHeaders(),
 		Timeout:       cfg.OTLPLogsTimeout(),
 		Gzip:          cfg.OTLPLogsCompression() == "gzip",
 		Signal:        "logs",
 		RejectedField: "rejectedLogRecords",
-	})}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &jsonExporter{sender: sender}, nil
 }
 
 // jsonExporterURL resolves the endpoint like the HTTP protobuf exporter does:

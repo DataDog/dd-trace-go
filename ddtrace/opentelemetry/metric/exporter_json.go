@@ -34,23 +34,27 @@ var _ metric.Exporter = (*jsonExporter)(nil)
 
 // newJSONExporter creates an OTLP/JSON metrics exporter. temporality is the
 // caller's selector, or the Datadog delta default when nil.
-func newJSONExporter(temporality metric.TemporalitySelector) *jsonExporter {
+func newJSONExporter(temporality metric.TemporalitySelector) (*jsonExporter, error) {
 	cfg := internalconfig.Get()
 	if temporality == nil {
 		temporality = deltaTemporalitySelector()
 	}
+	sender, err := otlpjson.NewSender(otlpjson.SenderConfig{
+		URL:           cfg.RuntimeMetricsHTTPURL(),
+		Headers:       cfg.RuntimeMetricsHeaders(),
+		Timeout:       exporterTimeout,
+		Gzip:          cfg.RuntimeMetricsCompression() == "gzip",
+		Signal:        "metrics",
+		RejectedField: "rejectedDataPoints",
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &jsonExporter{
 		temporality: temporality,
 		aggregation: histogramAggregationSelector(cfg.RuntimeMetricsHistogramAggregation()),
-		sender: otlpjson.NewSender(otlpjson.SenderConfig{
-			URL:           cfg.RuntimeMetricsHTTPURL(),
-			Headers:       cfg.RuntimeMetricsHeaders(),
-			Timeout:       exporterTimeout,
-			Gzip:          cfg.RuntimeMetricsCompression() == "gzip",
-			Signal:        "metrics",
-			RejectedField: "rejectedDataPoints",
-		}),
-	}
+		sender:      sender,
+	}, nil
 }
 
 // Temporality implements metric.Exporter.
