@@ -46,6 +46,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/gorilla/mux/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gorm.io/gorm.v1/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/graphql-go/graphql/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/hashicorp/vault/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/jackc/pgx.v5/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/julienschmidt/httprouter/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/k8s.io/client-go/otelc/v2"
@@ -61,5 +62,6 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/sirupsen/logrus/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/twitchtv/twirp/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/twmb/franz-go/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/valkey-io/valkey-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/valyala/fasthttp/otelc/v2"
 )

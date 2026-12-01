@@ -73,6 +73,7 @@ use (
 	./contrib/haproxy/stream-processing-offload
 	./contrib/hashicorp/consul
 	./contrib/hashicorp/vault
+	./contrib/hashicorp/vault/otelc
 	./contrib/jackc/pgx.v5
 	./contrib/jackc/pgx.v5/otelc
 	./contrib/jmoiron/sqlx
@@ -114,6 +115,7 @@ use (
 	./contrib/uptrace/bun
 	./contrib/urfave/negroni
 	./contrib/valkey-io/valkey-go
+	./contrib/valkey-io/valkey-go/otelc
 	./contrib/valyala/fasthttp
 	./contrib/valyala/fasthttp/otelc
 	./instrumentation/internal/namingschematest
