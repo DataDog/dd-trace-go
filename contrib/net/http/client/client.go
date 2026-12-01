@@ -19,6 +19,7 @@ import (
 
 // Get is a [context.Context] aware version of [http.Get].
 func Get(ctx context.Context, url string) (resp *http.Response, err error) {
+	url = strings.TrimSpace(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
