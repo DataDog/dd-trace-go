@@ -229,6 +229,10 @@ type Config struct {
 	// otlpLogsCompression is "none" or "gzip". Only the http/json exporter reads it;
 	// the upstream protobuf exporters read the environment themselves.
 	otlpLogsCompression string
+	// otlpLogsTLS and otlpLogsGenericTLS hold the logs-specific and the shared OTLP TLS
+	// file paths. Only the http/json exporter reads them; the upstream protobuf exporters
+	// read the environment themselves.
+	otlpLogsTLS, otlpLogsGenericTLS OTLPTLSFiles
 	// Resolved HTTP URL; empty when the exporter should use its agent fallback.
 	otlpLogsHTTPURL string
 	// traceProtocol is the Datadog trace protocol version the user requested
@@ -286,17 +290,20 @@ type Config struct {
 	otlpMetricsProtocol string
 
 	// OTel runtime metrics exporter and reader settings, resolved from the environment only.
-	runtimeMetricsProtocol             string
-	runtimeMetricsCompression          string
-	runtimeMetricsHTTPEndpoint         string
-	runtimeMetricsHTTPPath             string
-	runtimeMetricsGRPCEndpoint         string
-	runtimeMetricsInsecure             bool
-	runtimeMetricsHeaders              map[string]string
-	runtimeMetricsExportInterval       time.Duration
-	runtimeMetricsExportTimeout        time.Duration
-	runtimeMetricsTemporality          string
-	runtimeMetricsHistogramAggregation string
+	runtimeMetricsProtocol    string
+	runtimeMetricsCompression string
+	// runtimeMetricsTLS and runtimeMetricsGenericTLS are the metrics-specific and the shared
+	// OTLP TLS file paths. Only the http/json exporter reads them.
+	runtimeMetricsTLS, runtimeMetricsGenericTLS OTLPTLSFiles
+	runtimeMetricsHTTPEndpoint                  string
+	runtimeMetricsHTTPPath                      string
+	runtimeMetricsGRPCEndpoint                  string
+	runtimeMetricsInsecure                      bool
+	runtimeMetricsHeaders                       map[string]string
+	runtimeMetricsExportInterval                time.Duration
+	runtimeMetricsExportTimeout                 time.Duration
+	runtimeMetricsTemporality                   string
+	runtimeMetricsHistogramAggregation          string
 
 	// traceID128BitEnabled controls if trace IDs are generated as 128-bits or 64-bits.
 	traceID128BitEnabled bool
@@ -575,6 +582,10 @@ func loadConfig() *Config {
 	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
 	otlpGenericCompressions := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_COMPRESSION")
 	cfg.runtimeMetricsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.runtimeMetricsOtel))
+	otlpGenericCertificates := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CERTIFICATE")
+	otlpGenericClientCertificates := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE")
+	otlpGenericClientKeys := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CLIENT_KEY")
+	cfg.runtimeMetricsTLS, cfg.runtimeMetricsGenericTLS = resolveOTLPTLSFiles(p, "METRICS", otlpGenericCertificates, otlpGenericClientCertificates, otlpGenericClientKeys)
 	cfg.runtimeMetricsHTTPEndpoint, cfg.runtimeMetricsHTTPPath, cfg.runtimeMetricsGRPCEndpoint, cfg.runtimeMetricsInsecure = resolveRuntimeMetricsEndpoint(
 		envP.GetString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
 		envP.GetString("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", ""),
@@ -596,6 +607,7 @@ func loadConfig() *Config {
 	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_LOGS_HEADERS", nil, parseOTLPHeaders))
 	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
 	cfg.otlpLogsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.logsOTelEnabled))
+	cfg.otlpLogsTLS, cfg.otlpLogsGenericTLS = resolveOTLPTLSFiles(p, "LOGS", otlpGenericCertificates, otlpGenericClientCertificates, otlpGenericClientKeys)
 	logsTimeout := p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds(), func(v int64) bool { return v >= 0 })
 	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
 	cfg.traceID128BitEnabled = p.GetBool("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", true)
@@ -2222,6 +2234,31 @@ func (c *Config) RuntimeMetricsCompression() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.runtimeMetricsCompression
+}
+
+// OTLPTLSFiles holds the paths of the OTLP TLS files of one configuration level
+// (signal-specific or shared). A path is empty when its key is unset.
+type OTLPTLSFiles struct {
+	// Certificate is the CA file used to verify the server.
+	Certificate string
+	// ClientCertificate and ClientKey are the client certificate and key files for mTLS.
+	ClientCertificate, ClientKey string
+}
+
+// OTLPLogsTLSFiles returns the OTLP TLS file paths set for logs only, and the ones
+// shared by every OTLP signal.
+func (c *Config) OTLPLogsTLSFiles() (signal, generic OTLPTLSFiles) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.otlpLogsTLS, c.otlpLogsGenericTLS
+}
+
+// RuntimeMetricsTLSFiles returns the OTLP TLS file paths set for metrics only, and the ones
+// shared by every OTLP signal.
+func (c *Config) RuntimeMetricsTLSFiles() (signal, generic OTLPTLSFiles) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.runtimeMetricsTLS, c.runtimeMetricsGenericTLS
 }
 
 // RuntimeMetricsProtocol returns "http/protobuf" (default), "http", "http/json" or "grpc".

@@ -558,6 +558,17 @@ func resolveOTLPSetting(p *provider.Provider, key, genericKey string, genericVal
 	return specific, generic
 }
 
+// resolveOTLPTLSFiles reads the OTLP TLS file paths of one signal ("LOGS" or "METRICS"),
+// next to the shared ones. An empty value means unset, so it is not warned about.
+func resolveOTLPTLSFiles(p *provider.Provider, signal string, genericCertificates, genericClientCertificates, genericClientKeys []string) (specific, generic OTLPTLSFiles) {
+	notEmpty := func(v string) bool { return v != "" }
+	const prefix = "OTEL_EXPORTER_OTLP_"
+	specific.Certificate, generic.Certificate = resolveOTLPSetting(p, prefix+signal+"_CERTIFICATE", prefix+"CERTIFICATE", genericCertificates, notEmpty, false)
+	specific.ClientCertificate, generic.ClientCertificate = resolveOTLPSetting(p, prefix+signal+"_CLIENT_CERTIFICATE", prefix+"CLIENT_CERTIFICATE", genericClientCertificates, notEmpty, false)
+	specific.ClientKey, generic.ClientKey = resolveOTLPSetting(p, prefix+signal+"_CLIENT_KEY", prefix+"CLIENT_KEY", genericClientKeys, notEmpty, false)
+	return specific, generic
+}
+
 // otlpValidator wraps valid to warn about unusable values of key. Set warn only when
 // the exporter is enabled: other OpenTelemetry components may accept values this
 // exporter rejects (e.g. grpc for span metrics).

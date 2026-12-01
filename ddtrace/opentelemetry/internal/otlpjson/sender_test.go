@@ -8,6 +8,8 @@ package otlpjson
 import (
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,7 +29,10 @@ func newTestSender(url string, mutate ...func(*SenderConfig)) *Sender {
 	for _, m := range mutate {
 		m(&cfg)
 	}
-	s := NewSender(cfg)
+	s, err := NewSender(cfg)
+	if err != nil {
+		panic(err)
+	}
 	// Keep retries fast: tests only care about how many happen.
 	s.initialInterval = time.Millisecond
 	s.maxInterval = 5 * time.Millisecond
@@ -286,4 +291,35 @@ func TestEncoderFloats(t *testing.T) {
 	}
 	e.endArray()
 	assert.Equal(t, `[1.5,0,1e+21]`, string(e.buf))
+}
+
+func TestSenderWithoutTLSKeepsDefaultTransport(t *testing.T) {
+	s, err := NewSender(SenderConfig{URL: "https://localhost:4318/v1/logs"})
+	require.NoError(t, err)
+
+	assert.Nil(t, s.client.Transport.(*http.Transport).TLSClientConfig)
+}
+
+func TestSenderRejectsHTTPURLWithTLS(t *testing.T) {
+	_, err := NewSender(SenderConfig{
+		URL:    "http://user:secret@collector.example.com:4318/v1/logs",
+		Signal: "logs",
+		TLS:    &tls.Config{MinVersion: tls.VersionTLS12},
+	})
+
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "collector.example.com")
+	assert.NotContains(t, err.Error(), "secret")
+	assert.Contains(t, err.Error(), "logs")
+}
+
+func TestSenderUsesTLSConfig(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer srv.Close()
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	s := newTestSender(srv.URL, func(c *SenderConfig) { c.TLS = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12} })
+
+	require.NoError(t, s.Send(t.Context(), []byte(`{}`)))
 }
