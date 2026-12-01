@@ -478,16 +478,16 @@ func (s *Span) SetTag(key string, value any) {
 }
 
 // SetMetaStruct adds a tag with the given key and value to the `meta_struct`
-// field of the span if the agent supports it and returns true. If the
-// `meta_struct` feature is not supported by the agent or the receiver is nil,
-// nothing is stored in the span and false is returned.
+// field of the span if meta_struct export is available and returns true. If
+// meta_struct is unavailable (unsupported by the agent or in OTLP export mode)
+// or the receiver is nil, nothing is stored in the span and false is returned.
 func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	if s == nil {
 		return false
 	}
 
 	tracer, hasTracer := concreteTracerForSpan(getGlobalTracer(), s).(*tracer)
-	if !hasTracer || !tracer.config.agent.load().metaStructAvailable {
+	if !hasTracer || !tracer.metaStructAvailable() {
 		return false
 	}
 
@@ -504,14 +504,21 @@ func (s *Span) setTags(tags map[string]any) {
 	if len(tags) == 0 {
 		return
 	}
+	// An explicit ext.ServiceName wins over a ServiceOverride under
+	// ext.KeyServiceSource, so the result does not depend on map order (#5807).
+	_, hasService := tags[ext.ServiceName]
 	s.mu.Lock()
 	for k, v := range tags {
 		if k == ext.ServiceName {
 			continue
 		}
+		if hasService && k == ext.KeyServiceSource {
+			if _, ok := v.(sharedinternal.ServiceOverride); ok {
+				continue
+			}
+		}
 		s.setTagLocked(k, v)
 	}
-	// An explicit service name takes precedence over an integration's service override.
 	if service, ok := tags[ext.ServiceName]; ok {
 		s.setTagLocked(ext.ServiceName, service)
 	}

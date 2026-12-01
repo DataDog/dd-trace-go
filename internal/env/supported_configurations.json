@@ -1241,6 +1241,13 @@
         "default": "false"
       }
     ],
+    "DD_TEST_OPTIMIZATION_RUNTIME_TAGS": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "DD_TEST_SESSION_NAME": [
       {
         "implementation": "A",
@@ -1400,13 +1407,6 @@
         "implementation": "A",
         "type": "boolean",
         "default": "false"
-      }
-    ],
-    "DD_TRACE_DEBUG_SEELOG_WORKAROUND": [
-      {
-        "implementation": "A",
-        "type": "boolean",
-        "default": "true"
       }
     ],
     "DD_TRACE_DEBUG_STACK": [
@@ -2158,6 +2158,13 @@
         "default": "1000"
       }
     ],
+    "OTEL_EXPORTER_OTLP_COMPRESSION": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "OTEL_EXPORTER_OTLP_ENDPOINT": [
       {
         "implementation": "B",
@@ -2178,6 +2185,13 @@
         "implementation": "A",
         "type": "boolean",
         "default": "false"
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": [
@@ -2207,6 +2221,20 @@
         "implementation": "A",
         "type": "int",
         "default": "10000"
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": "explicit_bucket_histogram"
       }
     ],
     "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT": [
