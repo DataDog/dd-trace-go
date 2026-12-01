@@ -261,6 +261,43 @@ func TestOtelEnvConfigSource(t *testing.T) {
 		assert.Contains(t, v, "custom.key:value")
 	})
 
+	t.Run("discards OTEL_RESOURCE_ATTRIBUTES with a member missing '='", func(t *testing.T) {
+		rl := new(log.RecordLogger)
+		defer log.UseLogger(rl)()
+		telemetryClient := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(telemetryClient)()
+
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=discarded,invalid")
+		source := &otelEnvConfigSource{}
+		v := source.get("DD_TAGS")
+
+		assert.Equal(t, "", v)
+		logs := rl.Logs()
+		if assert.Len(t, logs, 1) {
+			assert.Contains(t, logs[0], "OTEL_RESOURCE_ATTRIBUTES")
+			assert.Contains(t, logs[0], `"invalid"`)
+		}
+		assert.NotZero(t, telemetryClient.Count(telemetry.NamespaceTracers, "otel.env.invalid", []string{"config_datadog:dd_tags", "config_opentelemetry:otel_resource_attributes"}).Get())
+	})
+
+	t.Run("discards OTEL_RESOURCE_ATTRIBUTES with an empty key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "=value,resource.test=x")
+		source := &otelEnvConfigSource{}
+		assert.Equal(t, "", source.get("DD_TAGS"))
+	})
+
+	t.Run("discards reserved attributes too", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=svc,invalid")
+		source := &otelEnvConfigSource{}
+		assert.Equal(t, "", source.get("DD_TAGS"))
+	})
+
+	t.Run("keeps empty values and skips empty members", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=,b=c,")
+		source := &otelEnvConfigSource{}
+		assert.Equal(t, "a:,b:c", source.get("DD_TAGS"))
+	})
+
 	t.Run("maps deployment environment aliases", func(t *testing.T) {
 		for attributes, want := range map[string]string{
 			"deployment.environment=legacy":                                      "env:legacy",
