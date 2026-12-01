@@ -36,8 +36,8 @@ const (
 	// Give up after 5 minutes to prevent indefinite hangs.
 	defaultMaxElapsedTime = 5 * time.Minute
 
-	// maxResponseBytes bounds how much of a response body is read.
-	maxResponseBytes = 1 << 20
+	// maxResponseBytes is the largest response body accepted, the same limit as the upstream HTTP exporters.
+	maxResponseBytes = 4 << 20
 )
 
 // SenderConfig configures a Sender.
@@ -181,7 +181,12 @@ func (s *Sender) attempt(ctx context.Context, payload []byte) (retryAfter time.D
 		return 0, err
 	}
 	defer resp.Body.Close()
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	// Read one byte past the limit to tell a body of exactly maxResponseBytes from a larger one.
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if len(respBody) > maxResponseBytes {
+		// Fails whatever the status, and is not retried: a retry would get the same response.
+		return 0, fmt.Errorf("OTLP %s response body too large: exceeded %d bytes", s.cfg.Signal, maxResponseBytes)
+	}
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:

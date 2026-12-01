@@ -117,6 +117,30 @@ func TestSenderReturnsErrorWhenSuccessBodyCannotBeRead(t *testing.T) {
 	assert.EqualValues(t, 1, calls.Load())
 }
 
+func TestSenderFailsWithoutRetryWhenResponseExceedsSizeLimit(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxResponseBytes+1)))
+	}))
+	defer srv.Close()
+
+	err := newTestSender(srv.URL).Send(context.Background(), []byte(`{}`))
+
+	require.Error(t, err)
+	assert.EqualError(t, err, "OTLP logs response body too large: exceeded 4194304 bytes")
+	assert.EqualValues(t, 1, calls.Load(), "an oversized response must not be retried")
+}
+
+func TestSenderAcceptsResponseAtSizeLimit(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat(" ", maxResponseBytes)))
+	}))
+	defer srv.Close()
+
+	require.NoError(t, newTestSender(srv.URL).Send(context.Background(), []byte(`{}`)))
+}
+
 func TestSenderRetriesRetryableStatusesWhenBodyCannotBeRead(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
