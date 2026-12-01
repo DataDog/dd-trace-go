@@ -891,6 +891,36 @@ func (c *config) canDropP0s() bool {
 	return c.canComputeStats()
 }
 
+func (c *config) canComputeStatsWithSnapshot(a agentFeatures, snap *internalconfig.SpanFinishSnapshot) bool {
+	if !a.Stats || !a.DropP0s {
+		return false
+	}
+	return snap.HasDiscoveryFeature || snap.StatsComputationEnabled || c.forcesStatsForV1AgentWithSnapshot(a, snap)
+}
+
+func (c *config) forcesStatsForV1AgentWithSnapshot(a agentFeatures, snap *internalconfig.SpanFinishSnapshot) bool {
+	if !a.v1StatsLangUnfixed {
+		return false
+	}
+	if snap.TraceProtocol != traceProtocolV1 || traceProtocolState(c.protocolState.Load()) != protoV1 {
+		return false
+	}
+	if c.tracingAsTransport || snap.OTLPSpanMetricsEnabled {
+		return false
+	}
+	if snap.OTLPExportMode {
+		return false
+	}
+	if snap.CIVisibilityEnabled {
+		return false
+	}
+	return !snap.IsLambdaFunction
+}
+
+func (c *config) canDropP0sWithSnapshot(a agentFeatures, snap *internalconfig.SpanFinishSnapshot) bool {
+	return c.canComputeStatsWithSnapshot(a, snap)
+}
+
 // effectiveTraceProtocol returns the wire protocol in use right now: the
 // requested protocol, downgraded to v0.4 unless the tracer has conclusive
 // evidence the Agent accepts /v1.0/traces (see traceProtocolState). It is a

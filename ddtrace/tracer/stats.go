@@ -20,6 +20,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
@@ -43,6 +44,7 @@ type statsConcentrator interface {
 	Stop()
 	flushAndSend(now time.Time, includeCurrent bool)
 	newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscator) (*tracerStatSpan, bool)
+	newTracerStatSpanWithSnapshot(s *Span, obfuscator *obfuscate.Obfuscator, agentInfo agentFeatures, additionalTags []string) (*tracerStatSpan, bool)
 	trySendSpan(s *tracerStatSpan)
 	trySendSpans(spans []*tracerStatSpan)
 }
@@ -77,6 +79,12 @@ type concentrator struct {
 	// sender determines where flushed stats go (the Datadog Agent or an OTLP
 	// metrics endpoint) and the destination-specific policy that comes with it.
 	sender statsSender
+
+	// lastObfState caches the last (obfEnabled, bigResource) state applied to
+	// spanConcentrator so steady-state calls avoid repeated atomic stores:
+	// 0=unset, 1=(false,false), 2=(true,false), 3=(true,true).
+	lastObfState atomic.Uint32
+	obfMu        locking.Mutex
 }
 
 type statsSerializationError struct {
@@ -111,6 +119,7 @@ func reportStatsSendError(err error) {
 type statsSender interface {
 	send(csp *pb.ClientStatsPayload, retries int, interval time.Duration) error
 	shouldObfuscate() bool
+	shouldObfuscateWithAgent(a agentFeatures) bool
 	// peerTags returns the peer tags to use for a stat span, given the
 	// agent-advertised peer tags.
 	peerTags(agentPeerTags []string) []string
@@ -128,9 +137,12 @@ type ddStatsSender struct {
 }
 
 func (s *ddStatsSender) shouldObfuscate() bool {
+	return s.shouldObfuscateWithAgent(s.cfg.agent.load())
+}
+
+func (s *ddStatsSender) shouldObfuscateWithAgent(a agentFeatures) bool {
 	// Obfuscate if agent reports an obfuscation version AND our version is at least as new.
-	agentObfVersion := s.cfg.agent.load().obfuscationVersion
-	return agentObfVersion > 0 && agentObfVersion <= tracerObfuscationVersion
+	return a.obfuscationVersion > 0 && a.obfuscationVersion <= tracerObfuscationVersion
 }
 
 func (s *ddStatsSender) peerTags(agentPeerTags []string) []string {
@@ -161,6 +173,10 @@ type otlpStatsSender struct {
 func (s *otlpStatsSender) shouldObfuscate() bool {
 	// There is no Datadog Agent downstream of an OTLP concentrator to apply
 	// obfuscation, so the tracer must always obfuscate locally.
+	return true
+}
+
+func (s *otlpStatsSender) shouldObfuscateWithAgent(_ agentFeatures) bool {
 	return true
 }
 
@@ -304,13 +320,29 @@ func (c *concentrator) runIngester() {
 
 // +checklocksignore — Post-finish: reads finished span fields during stats computation.
 func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscator) (*tracerStatSpan, bool) {
-	agentInfo := c.cfg.agent.load()
+	return c.newTracerStatSpanWithSnapshot(s, obfuscator, c.cfg.agent.load(), c.cfg.internalConfig.StatsAdditionalTags())
+}
+
+// +checklocksignore — Post-finish: reads finished span fields during stats computation.
+func (c *concentrator) newTracerStatSpanWithSnapshot(s *Span, obfuscator *obfuscate.Obfuscator, agentInfo agentFeatures, additionalTags []string) (*tracerStatSpan, bool) {
 	resource := s.resource
-	if c.sender.shouldObfuscate() {
+	obfEnabled := c.sender.shouldObfuscateWithAgent(agentInfo)
+	bigResource := obfEnabled && agentInfo.HasFlag("big_resource")
+	var desired uint32 = 1
+	if obfEnabled {
 		resource = obfuscatedResource(obfuscator, s.spanType, s.resource)
-		c.spanConcentrator.SetObfuscationEnabled(true, agentInfo.HasFlag("big_resource"))
-	} else {
-		c.spanConcentrator.SetObfuscationEnabled(false, false)
+		desired = 2
+		if bigResource {
+			desired = 3
+		}
+	}
+	if c.lastObfState.Load() != desired {
+		c.obfMu.Lock()
+		if c.lastObfState.Load() != desired {
+			c.spanConcentrator.SetObfuscationEnabled(obfEnabled, bigResource)
+			c.lastObfState.Store(desired)
+		}
+		c.obfMu.Unlock()
 	}
 	httpMethod := ""
 	if c.otelSemantics {
@@ -343,7 +375,7 @@ func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscat
 		Meta:                    spanMeta,
 		Metrics:                 s.metrics,
 		PeerTags:                peerTags,
-		AdditionalMetricTagKeys: c.cfg.internalConfig.StatsAdditionalTags(),
+		AdditionalMetricTagKeys: additionalTags,
 		HTTPMethod:              httpMethod,
 		HTTPEndpoint:            httpEndpoint,
 	})
@@ -518,6 +550,9 @@ func (c *noopConcentrator) Start()                           {}
 func (c *noopConcentrator) Stop()                            {}
 func (c *noopConcentrator) flushAndSend(_ time.Time, _ bool) {}
 func (c *noopConcentrator) newTracerStatSpan(_ *Span, _ *obfuscate.Obfuscator) (*tracerStatSpan, bool) {
+	return nil, false
+}
+func (c *noopConcentrator) newTracerStatSpanWithSnapshot(_ *Span, _ *obfuscate.Obfuscator, _ agentFeatures, _ []string) (*tracerStatSpan, bool) {
 	return nil, false
 }
 func (c *noopConcentrator) trySendSpan(_ *tracerStatSpan)    {}
