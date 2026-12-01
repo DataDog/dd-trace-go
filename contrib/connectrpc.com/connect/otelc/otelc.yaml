@@ -11,6 +11,9 @@
 # append_args with variadic_type would append into the spare capacity of a
 # caller's spread `opts...` slice, which other slices of the caller may share,
 # so the client option is wrapped instead.
+# TODO: switch to append_args with variadic_type once
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
+# is fixed.
 with_client_options:
   target:
     - "**"
@@ -32,6 +35,10 @@ with_client_options:
 # the first branch compares the arguments with their spread form. A spread call
 # of these constructors always has three arguments. The rebuilt call drops
 # explicit type arguments, and Go infers them from the handler function.
+# TODO: switch to append_args with variadic_type once
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
+# is fixed. That keeps the original call, so the spread check, the dropped type
+# arguments and the per-rule aliases below all go away.
 #
 # The rebuilt call can remove the last use of the file's connect import. otelc
 # renames that import to the alias of the rule that removes its last use, but
