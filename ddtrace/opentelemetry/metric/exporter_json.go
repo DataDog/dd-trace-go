@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry/internal/otlpjson"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry/internal/otlptls"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
@@ -39,12 +40,14 @@ func newJSONExporter(temporality metric.TemporalitySelector) (*jsonExporter, err
 	if temporality == nil {
 		temporality = deltaTemporalitySelector()
 	}
+	signalTLS, genericTLS := cfg.RuntimeMetricsTLSFiles()
 	sender, err := otlpjson.NewSender(otlpjson.SenderConfig{
 		URL:           cfg.RuntimeMetricsHTTPURL(),
 		Headers:       cfg.RuntimeMetricsHeaders(),
 		Timeout:       exporterTimeout,
 		Gzip:          cfg.RuntimeMetricsCompression() == "gzip",
 		Signal:        "metrics",
+		TLS:           otlptls.LoadTLSConfig("METRICS", signalTLS, genericTLS),
 		RejectedField: "rejectedDataPoints",
 	})
 	if err != nil {
