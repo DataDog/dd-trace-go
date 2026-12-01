@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -75,8 +76,9 @@ func main() {
 }
 
 type supportedConfiguration struct {
-	Version                 string                                   `json:"version"`
-	SupportedConfigurations map[string][]configurationImplementation `json:"supportedConfigurations"`
+	Version                    string                                   `json:"version"`
+	SupportedConfigurations    map[string][]configurationImplementation `json:"supportedConfigurations"`
+	ProgrammaticConfigurations map[string][]configurationImplementation `json:"programmaticConfigurations,omitempty"`
 }
 
 type configurationImplementation struct {
@@ -102,7 +104,6 @@ func generate(input, output string, compileSchema bool, configOutput string) err
 	if err != nil {
 		return fmt.Errorf("error getting supported configuration keys: %w", err)
 	}
-
 	var (
 		keys         []string
 		initializers *jen.File
@@ -123,6 +124,10 @@ func generate(input, output string, compileSchema bool, configOutput string) err
 				return err
 			}
 		}
+		keys = slices.DeleteFunc(keys, func(key string) bool {
+			_, exists := cfg.SupportedConfigurations[key]
+			return !exists
+		})
 	} else {
 		keys = sortSupportedConfigurationsKeys(cfg)
 	}
@@ -253,9 +258,16 @@ func configInitializers(cfg *supportedConfiguration, settings map[string]compile
 	names := make(map[string]string)
 	for _, key := range keys {
 		setting := settings[key]
-		for _, implementation := range cfg.SupportedConfigurations[key] {
+		implementations, programmatic := cfg.ProgrammaticConfigurations[key]
+		if !programmatic {
+			implementations = cfg.SupportedConfigurations[key]
+		}
+		for _, implementation := range implementations {
 			field, input := implementation.InternalPropertyName, implementation.InternalInputName
 			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
+			if programmatic && !declaration {
+				return nil, fmt.Errorf("programmatic setting %q requires a key or key-and-default binding", key)
+			}
 			if declaration && input == "" && len(implementation.ConfigurationNames) > 0 {
 				input = implementation.ConfigurationNames[0]
 			}
@@ -362,6 +374,10 @@ func configDefaultLiteral(kind string, value json.RawMessage) (*jen.Statement, e
 		return jen.Lit(fallback), err
 	case "int":
 		var fallback int64
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "decimal":
+		var fallback float64
 		err := json.Unmarshal(value, &fallback)
 		return jen.Lit(fallback), err
 	case "array":
@@ -529,7 +545,6 @@ func check(input string) error {
 	if err != nil {
 		return fmt.Errorf("error getting supported configuration keys: %w", err)
 	}
-
 	var failures []string
 	patterns, err := allowedPatterns(cfg)
 	if err != nil {
@@ -758,11 +773,13 @@ func allowedPatterns(cfg *supportedConfiguration) (map[string]string, error) {
 // at least one implementation marked "sensitive": true.
 func sensitiveConfigurationKeys(cfg *supportedConfiguration) []string {
 	keys := []string{}
-	for k, impls := range cfg.SupportedConfigurations {
-		for _, impl := range impls {
-			if impl.Sensitive {
-				keys = append(keys, k)
-				break
+	for _, catalog := range []map[string][]configurationImplementation{cfg.SupportedConfigurations, cfg.ProgrammaticConfigurations} {
+		for key, implementations := range catalog {
+			for _, implementation := range implementations {
+				if implementation.Sensitive {
+					keys = append(keys, key)
+					break
+				}
 			}
 		}
 	}

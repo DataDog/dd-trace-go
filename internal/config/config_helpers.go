@@ -106,6 +106,17 @@ const (
 	OTLPMetricsFlushInterval = 10 * time.Second
 )
 
+// ClampSamplerRate bounds a rate supplied to the tracer's code sampler.
+func ClampSamplerRate(rate float64) float64 {
+	if rate > 1.0 {
+		return 1.0
+	}
+	if rate < 0.0 {
+		return 0.0
+	}
+	return rate
+}
+
 func validateSampleRate(rate float64) bool {
 	if rate < 0.0 || rate > 1.0 {
 		log.Warn("ignoring DD_TRACE_SAMPLE_RATE: out of range %f", rate) //errtrack:ignore invalid user configuration

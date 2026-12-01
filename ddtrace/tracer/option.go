@@ -221,13 +221,12 @@ func newConfig(opts ...StartOption) (*config, error) {
 	internalconfig.RecordProductStart(internalconfig.ProductTracer)
 	c.internalConfig = internalconfig.CreateNew()
 
-	c.sampler = NewAllSampler()
-
 	if c.internalConfig.TraceAnalyticsEnabled() {
 		globalconfig.SetAnalyticsRate(1.0)
 	}
 	if c.internalConfig.ReportHostname() {
 		if err := c.internalConfig.HostnameLookupError(); err != nil {
+			c.sampler = NewAllSampler()
 			return c, fmt.Errorf("unable to look up hostname: %s", err.Error())
 		}
 	}
@@ -236,6 +235,15 @@ func newConfig(opts ...StartOption) (*config, error) {
 			continue
 		}
 		fn(c)
+	}
+	switch sampler := c.sampler.(type) {
+	case nil:
+		rate, _ := c.internalConfig.CodeSamplerRate()
+		c.sampler = &rateSampler{rate: rate}
+	case *rateSampler:
+		c.internalConfig.SetCodeSamplerRate(sampler.Rate(), telemetry.OriginCode, internalconfig.ProductTracer)
+		rate, _ := c.internalConfig.CodeSamplerRate()
+		sampler.SetRate(rate)
 	}
 	namingschema.LoadFromConfig(c.internalConfig)
 	rawAgentURL := c.internalConfig.RawAgentURL()
@@ -1134,11 +1142,12 @@ func WithSampler(s Sampler) StartOption {
 	}
 }
 
-// WithSamplerRate sets the given sampler rate to be used with the tracer.
+// WithSamplerRate sets the tracer sampler rate before applying trace sampling rules.
 // The rate must be between 0 and 1. By default an all-permissive sampler rate (1) is used.
 func WithSamplerRate(rate float64) StartOption {
 	return func(c *config) {
-		c.sampler = NewRateSampler(rate)
+		// The singleton resolves the last rate selected by the start options.
+		c.sampler = &rateSampler{rate: rate}
 	}
 }
 

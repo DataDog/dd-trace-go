@@ -1726,6 +1726,56 @@ func TestVersionConfig(t *testing.T) {
 	})
 }
 
+func TestCodeSamplerRateConfig(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLE_RATE", "0.75")
+
+	custom := NewRateSampler(0.25)
+	negativeZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		name   string
+		opts   []StartOption
+		rate   float64
+		code   bool
+		custom bool
+	}{
+		{name: "implicit rate", rate: 1},
+		{name: "explicit default", opts: []StartOption{WithSamplerRate(1)}, rate: 1, code: true},
+		{name: "explicit zero", opts: []StartOption{WithSamplerRate(0)}, rate: 0, code: true},
+		{name: "clamp low", opts: []StartOption{WithSamplerRate(math.Inf(-1))}, rate: 0, code: true},
+		{name: "clamp high", opts: []StartOption{WithSamplerRate(math.Inf(1))}, rate: 1, code: true},
+		{name: "signed zero", opts: []StartOption{WithSamplerRate(negativeZero)}, rate: negativeZero, code: true},
+		{name: "NaN", opts: []StartOption{WithSamplerRate(math.NaN())}, rate: math.NaN(), code: true},
+		{name: "last rate wins", opts: []StartOption{WithSamplerRate(0.1), WithSamplerRate(0.5)}, rate: 0.5, code: true},
+		{name: "custom sampler wins", opts: []StartOption{WithSamplerRate(0.5), WithSampler(custom)}, custom: true},
+		{name: "code sampler wins", opts: []StartOption{WithSampler(custom), WithSamplerRate(0.5)}, rate: 0.5, code: true},
+		{name: "new config uses the default", rate: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := newConfig(tc.opts...)
+			require.NoError(t, err)
+			wrapped, isCustom := cfg.sampler.(*customSampler)
+			require.Equal(t, tc.custom, isCustom)
+			if isCustom {
+				assert.Same(t, custom, wrapped.s)
+			} else {
+				assert.Equal(t, math.Float64bits(tc.rate), math.Float64bits(cfg.sampler.Rate()))
+			}
+
+			codeRate, origin := cfg.internalConfig.CodeSamplerRate()
+			if tc.code {
+				assert.Equal(t, telemetry.OriginCode, origin)
+				assert.Equal(t, math.Float64bits(tc.rate), math.Float64bits(codeRate))
+			} else {
+				assert.Equal(t, telemetry.OriginDefault, origin)
+				assert.Equal(t, 1.0, codeRate)
+			}
+			ruleRate, ruleOrigin := cfg.internalConfig.GlobalSampleRateConfig().Baseline()
+			assert.Equal(t, 0.75, ruleRate)
+			assert.Equal(t, telemetry.OriginEnvVar, ruleOrigin)
+		})
+	}
+}
+
 func TestAppSecCodeConfig(t *testing.T) {
 	t.Setenv("DD_APPSEC_ENABLED", "false")
 	client := new(telemetrytest.RecordClient)

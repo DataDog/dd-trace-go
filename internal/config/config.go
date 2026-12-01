@@ -185,8 +185,11 @@ type Config struct {
 	// explicitly set to false (as opposed to starting as false by default), then
 	// it is frozen -- it cannot be overwritten by Remote Config.
 	dynamicInstrumentationEnabled *DynamicConfig[bool]
-	// globalSampleRate holds the sample rate for the tracer.
+	// globalSampleRate is applied by the rule sampler and can be updated remotely.
 	globalSampleRate *DynamicConfig[float64]
+	// codeSamplerRate is selected by WithSamplerRate for the sampler that runs before the rules.
+	codeSamplerRate       float64
+	codeSamplerRateOrigin telemetry.Origin
 	// globalTags holds a set of tags applied to all spans.
 	globalTags *DynamicConfig[map[string]any]
 	// headerAsTags holds the header as tags configuration.
@@ -417,8 +420,10 @@ func (c *Config) checkProductConflict(field string, origin telemetry.Origin, val
 // This function is NOT thread-safe and should only be called once through Get's sync.Once.
 func loadConfig() *Config {
 	cfg := &Config{
-		overrides:        make(map[string]programmaticOverride),
-		appSecEnablement: AppSecEnablement{Enabled: defaultAppSecEnabled, Origin: telemetry.OriginDefault},
+		overrides:             make(map[string]programmaticOverride),
+		appSecEnablement:      AppSecEnablement{Enabled: defaultAppSecEnabled, Origin: telemetry.OriginDefault},
+		codeSamplerRate:       defaultCodeSamplerRate,
+		codeSamplerRateOrigin: telemetry.OriginDefault,
 	}
 	p := provider.New()
 
@@ -1089,6 +1094,30 @@ func (c *Config) SetIsLambdaFunction(enabled bool, origin telemetry.Origin, prod
 		return
 	}
 	c.isLambdaFunction = enabled
+}
+
+// CodeSamplerRate returns the rate for the sampler that runs before trace sampling rules.
+func (c *Config) CodeSamplerRate() (float64, telemetry.Origin) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.codeSamplerRate, c.codeSamplerRateOrigin
+}
+
+// SetCodeSamplerRate stores the final programmatic rate selected by the tracer.
+func (c *Config) SetCodeSamplerRate(rate float64, origin telemetry.Origin, product ...Product) {
+	rate = ClampSamplerRate(rate)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(codeSamplerRateKey, origin, rate, product...) {
+		return
+	}
+	c.codeSamplerRate = rate
+	c.codeSamplerRateOrigin = origin
+	if math.IsNaN(rate) {
+		configtelemetry.Report(codeSamplerRateKey, "NaN", origin)
+		return
+	}
+	configtelemetry.Report(codeSamplerRateKey, rate, origin)
 }
 
 func (c *Config) GlobalSampleRate() float64 {

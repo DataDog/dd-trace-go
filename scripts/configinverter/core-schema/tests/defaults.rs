@@ -69,6 +69,7 @@ fn emits_typed_startup_settings_from_the_tracer_manifest() {
     assert_eq!(setting("DD_SERVICE")["property"], "serviceName");
     assert!(setting("DD_SERVICE")["resolved"].is_null());
     assert!(setting("DD_TRACE_SAMPLE_RATE")["resolved"].is_null());
+    assert_eq!(setting("sampleRate")["resolved"]["value"]["value"], 1.0);
 }
 
 #[test]
@@ -145,4 +146,13 @@ fn resolves_tracer_programmatic_names_to_the_same_settings_as_environment() {
         assert_eq!(resolved.origin, Origin::Code, "{key}");
         assert_eq!(resolved.value, value, "{key}");
     }
+}
+
+#[test]
+fn keeps_code_sampler_out_of_the_environment_catalog() {
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(TRACER_MANIFEST).unwrap()).unwrap();
+    let environment = manifest["supportedConfigurations"].as_object().unwrap();
+    assert!(!environment.contains_key("sampleRate"));
+    assert!(environment.contains_key("DD_TRACE_SAMPLE_RATE"));
 }

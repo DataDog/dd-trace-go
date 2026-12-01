@@ -35,8 +35,9 @@ type configurationImplementation struct {
 
 // SupportedConfiguration represents the content of the supported_configurations.json file.
 type supportedConfiguration struct {
-	Version                 string                                   `json:"version"`
-	SupportedConfigurations map[string][]configurationImplementation `json:"supportedConfigurations"`
+	Version                    string                                   `json:"version"`
+	SupportedConfigurations    map[string][]configurationImplementation `json:"supportedConfigurations"`
+	ProgrammaticConfigurations map[string][]configurationImplementation `json:"programmaticConfigurations,omitempty"`
 }
 
 var (

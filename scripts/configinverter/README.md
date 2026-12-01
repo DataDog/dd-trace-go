@@ -2,7 +2,7 @@
 
 This tool transforms the content of a `supported_configurations.json` file into Go code.
 
-The `supported_configurations.json` file contains the list of known environment variables used in `dd-trace-go`, alongside their versions, aliases and telemetry keys.
+The `supported_configurations.json` file contains settings used in `dd-trace-go`, alongside their versions, aliases and telemetry keys.
 If a variable is not present in the file and the generated code it won't never be read and will always return `""`.
 
 ## 🛠️ Usage
@@ -24,6 +24,10 @@ This requires Cargo on the development machine. An entry with an
 on the configuration singleton. Use `configurationNames` to declare the
 programmatic names for the same setting. Tracer startup options write to the
 singleton through its typed setters.
+
+Put settings that only accept code options in `programmaticConfigurations`.
+Declare their code names with `configurationNames`. Use `key` or
+`key-and-default` to generate constants for the singleton.
 
 Use `internalInputName` when the singleton needs the origin, a validator, or
 an input to a calculation. Array and map readers return the selected source

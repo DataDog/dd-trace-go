@@ -415,3 +415,6 @@ const otelTracesExporterKey = "OTEL_TRACES_EXPORTER"
 func readSpanMetricsEnabled(p *provider.Provider) (bool, telemetry.Origin) {
 	return p.GetBoolWithOrigin("OTEL_TRACES_SPAN_METRICS_ENABLED", false)
 }
+
+const codeSamplerRateKey = "sampleRate"
+const defaultCodeSamplerRate = 1.0

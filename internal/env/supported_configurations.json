@@ -2632,5 +2632,20 @@
         "default": null
       }
     ]
+  },
+  "programmaticConfigurations": {
+    "sampleRate": [
+      {
+        "implementation": "C",
+        "type": "decimal",
+        "configurationNames": [
+          "sampleRate",
+          "ingestion.sampleRate"
+        ],
+        "internalInputName": "codeSamplerRate",
+        "internalInputType": "key-and-default",
+        "default": "1"
+      }
+    ]
   }
 }
