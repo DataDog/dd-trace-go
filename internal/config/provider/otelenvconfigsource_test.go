@@ -298,6 +298,18 @@ func TestOtelEnvConfigSource(t *testing.T) {
 		assert.Equal(t, "a:,b:c", source.get("DD_TAGS"))
 	})
 
+	t.Run("keeps space-separated members", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=b c=d")
+		source := &otelEnvConfigSource{}
+		assert.Equal(t, "a:b,c:d", source.get("DD_TAGS"))
+	})
+
+	t.Run("discards a space inside a value when there is no comma", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app")
+		source := &otelEnvConfigSource{}
+		assert.Equal(t, "", source.get("DD_TAGS"))
+	})
+
 	t.Run("maps deployment environment aliases", func(t *testing.T) {
 		for attributes, want := range map[string]string{
 			"deployment.environment=legacy":                                      "env:legacy",
