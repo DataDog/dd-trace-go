@@ -25,8 +25,10 @@ than rendered docs where possible.
   [tool/internal/rule](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/tree/main/tool/internal/rule)
 - Hook API (`HookContext`):
   [pkg/hook/context.go](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/blob/main/pkg/hook/context.go)
-- Hook authoring, the tool file, and hook limitations:
-  [docs/instrument-guide.md](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/blob/main/docs/instrument-guide.md)
+- How hooks are linked and called, and the full `HookContext` API:
+  [docs/implementation.md](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/blob/main/docs/implementation.md)
+- Hook authoring, the tool file, and hook limitations, in the upstream instrumentation repo:
+  [docs/instrument-guide.md](https://github.com/open-telemetry/opentelemetry-go-compile-contrib/blob/main/docs/instrument-guide.md)
 - Building and running otelc:
   [docs/getting-started.md](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/blob/main/docs/getting-started.md)
 - Diagnosing a build that instrumented nothing, and the `.otelc-build` layout:
@@ -34,39 +36,37 @@ than rendered docs where possible.
 - Runtime configuration, including the per-instrumentation enable/disable env vars:
   [docs/configuration.md](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/blob/main/docs/configuration.md)
 - Worked examples:
-  [instrumentation/](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/tree/main/instrumentation)
+  [instrumentation/](https://github.com/open-telemetry/opentelemetry-go-compile-contrib/tree/main/instrumentation)
+  in the upstream instrumentation repo
 
-These links point at `main`. CI builds with the version pinned as `OTELC_VERSION` in
-`.github/workflows/otelc.yml`, so check anything that reads as new against that commit. The pin is a
-`main` commit rather than a release, so it can trail upstream `main`, and a fix can be merged and
-documented before it reaches us.
+`OTELC_VERSION` in `.github/workflows/otelc.yml` pins a commit on upstream `main`, never a release.
+Check otelc behaviour against latest upstream `main` and ignore tags. When a port needs something
+newer than the pin, bump `OTELC_VERSION` to the latest `main` commit (see "The otelc pin" in
+`SKILL.md`), and `OTELC_REF` in `.github/workflows/build-metrics.yml` to the same version.
 
-`docs/` is not shipped in the module zip, so the links above are the only copy. The rule and hook
-behaviour itself is readable offline under
-`$(go env GOMODCACHE)/go.opentelemetry.io/otelc@<OTELC_VERSION>/tool/internal/`, which is the
-fastest way to settle what the pinned version actually does.
+`docs/` is not in the module zip, so the links above are the only copy. To settle what the tool
+does, read `tool/internal/` in a clone of upstream at latest `main`. The module cache copy under
+`go.opentelemetry.io/otelc@<OTELC_VERSION>/` shows the pin, which can be older.
 
 ## In this repo
 
-The otelc foundation, merged to `main` in #5117. Closer to what you are doing than the upstream
-examples, because these rules target our own code and the hooks call dd-trace-go.
+Closer to what you are doing than the upstream examples, because these rules target our own code
+and the hooks call dd-trace-go.
 
-- `ddtrace/tracer/otelc.yaml` — every core rule in one file: build-mode flag (`assign_value`), the
-  GLS storage woven into `runtime` (`add_struct_fields` + `add_file` + `inject_code`, including
-  `//go:linkname`), the span GLS lifecycle, and the tracer lifecycle with why it cannot use
-  `add_file`. Also the worked example of resolving every injected identifier through `.FuncArgument`
-  and `.Receiver` rather than naming it. Worth reading before writing your own rules; a rule carries
+- `ddtrace/tracer/otelc.yaml`: every core rule in one file. The build-mode flag (`assign_value`),
+  the GLS storage woven into `runtime` (`add_struct_fields` + `add_file` + `inject_code`), the span
+  GLS lifecycle, and the tracer lifecycle with why it cannot use `add_file`. Also the worked example
+  of resolving every injected identifier through `.FuncArgument` and `.Receiver`. A rule carries
   its own `target:`, so one file can rewrite several packages.
-- `instrumentation/appsec/dyngo/gls.otelc.yaml` — the same rules against a package whose targets are
-  all plain functions, so every identifier resolves through `.FuncArgument`.
+- `instrumentation/appsec/dyngo/gls.otelc.yaml`: the same rules against plain functions, so every
+  identifier resolves through `.FuncArgument`.
+- `contrib/*/otelc/`: integrations already ported. `contrib/net/http/otelc` combines hooks,
+  `inject_code`, `wrap_call`, `add_struct_fields` and `set_fields`.
 - `otelc/all/otel.instrumentation.go` and
-  `internal/orchestrion/_integration/otel.instrumentation.go` — rule discovery. An application
-  names `otelc/all` in the tool file at its own module root; otelc reads the tool file at that
-  module's root and recurses into its imports, which is how rules reach packages an application
-  cannot import itself.
-- `internal/apps/otelc-external-app` and `scripts/build_otelc_external_app.sh` — the guard that a
-  package your rules are read from is importable by a real user. Rules must not live under
-  `internal/`, because otelc blank-imports that package into the application's own main package. A
-  rule's `target:` may still be internal.
-- `.github/workflows/otelc.yml` — how the suites run in CI, which modules get tidied, and the
-  pinned otelc version.
+  `internal/orchestrion/_integration/otel.instrumentation.go`: rule discovery. An application names
+  `otelc/all` in the tool file at its module root, and otelc recurses into its imports, which is how
+  rules reach packages the application does not import itself.
+- `internal/apps/otelc-external-app` and `scripts/build_otelc_external_app.sh`: the guard that the
+  packages your rules are read from are importable by a real user.
+- `.github/workflows/otelc.yml`: how the suites run in CI and `OTELC_VERSION` (`scripts/ciselect`
+  discovers otelc modules and suites dynamically).

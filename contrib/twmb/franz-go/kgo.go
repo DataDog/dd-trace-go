@@ -7,7 +7,10 @@ package kgo
 
 import (
 	"context"
+	"regexp"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	kgo "github.com/twmb/franz-go/pkg/kgo"
 
@@ -37,8 +40,11 @@ func init() {
 }
 
 type tracingHook struct {
-	cfg           config
-	client        *kgo.Client
+	cfg config
+	// group is set in OnNewClient and read by the record hooks, which may run
+	// concurrently on another client when the hook is attached to several.
+	group         atomic.Pointer[groupInfo]
+	clientBound   atomic.Bool
 	activeSpans   []*tracer.Span
 	activeSpansMu sync.Mutex
 	// consumerSpanCfg and producerSpanCfg hold the tags that are constant
@@ -50,6 +56,13 @@ type tracingHook struct {
 	// every record.
 	consumerSpanCfg *tracer.StartSpanConfig
 	producerSpanCfg *tracer.StartSpanConfig
+	// bootstrapServers is set in OnNewClient from the client's seed brokers
+	// and read by the record hooks, like group.
+	bootstrapServers atomic.Pointer[string]
+	// client is set in OnNewClient. The cluster ID is looked up with it on
+	// the first produced or consumed record.
+	client    atomic.Pointer[kgo.Client]
+	clusterID clusterIDLookup
 }
 
 func newTracingHook(opts ...Option) *tracingHook {
@@ -65,8 +78,10 @@ func newTracingHook(opts ...Option) *tracingHook {
 	}
 }
 
-// WithTracing creates return a kgo.Hook enabling
-// tracing on the client
+// WithTracing returns a kgo.Opt that enables tracing on the client.
+//
+// The returned Opt holds per-client state. Pass it to a single
+// kgo.NewClient call, and call WithTracing again for each client.
 func WithTracing(opts ...Option) kgo.Opt {
 	return kgo.WithHooks(newTracingHook(opts...))
 }
@@ -84,12 +99,85 @@ func (h *tracingHook) finishAndClearActiveSpans() {
 }
 
 // OnNewClient is a kgo hook called when the client is initialized
-// before any client goroutines are started.
+// before any client goroutines are started. It resolves the group name
+// used for DSM and the bootstrap servers tagged on spans, and keeps the
+// client to look up the cluster ID on the first produced or consumed record.
 //
-// We need a reference to the client in the TracingHook
-// in order to retrieve metadata later on for DSM
+// The hook holds per-client state. Attach the Opt returned by WithTracing
+// to one client only. A hook attached to two clients logs a warning and
+// reports the group and the bootstrap servers of the client created last,
+// and also looks the cluster ID up through the client created last when the
+// first record is produced or consumed, for both clients.
 func (h *tracingHook) OnNewClient(c *kgo.Client) {
-	h.client = c
+	if !h.clientBound.CompareAndSwap(false, true) {
+		instr.Logger().Warn("contrib/twmb/franz-go: the result of a single WithTracing call was passed to more than one kgo.NewClient call; call WithTracing separately for each client, otherwise spans and Data Streams Monitoring report the consumer group, bootstrap servers and cluster ID of another client")
+	}
+	h.client.Store(c)
+	var g *groupInfo
+	if name, isShareGroup := groupName(c); name != "" {
+		g = &groupInfo{name: name, isShareGroup: isShareGroup}
+	}
+	h.group.Store(g)
+	var bs *string
+	if s := bootstrapServers(c); s != "" {
+		bs = &s
+	}
+	h.bootstrapServers.Store(bs)
+}
+
+// defaultSeedBroker is the seed broker franz-go uses when the client is
+// created without kgo.SeedBrokers.
+const defaultSeedBroker = "127.0.0.1"
+
+// bootstrapServers returns the client's seed brokers as configured, joined
+// with ",". It does not include brokers discovered from the cluster metadata.
+// It returns "" for the franz-go default, which names no cluster, also when
+// the client sets it explicitly with kgo.SeedBrokers("127.0.0.1").
+func bootstrapServers(c optValuer) string {
+	seeds, _ := c.OptValue(kgo.SeedBrokers).([]string)
+	if len(seeds) == 1 && seeds[0] == defaultSeedBroker {
+		return ""
+	}
+	return strings.Join(seeds, ",")
+}
+
+// groupInfo is the consumer or share group a client was configured with.
+type groupInfo struct {
+	name         string
+	isShareGroup bool
+}
+
+type optValuer interface {
+	OptValue(opt any) any
+}
+
+var warnShareGroupUnsupported sync.Once
+
+// groupName returns the consumer group or share group name the client was
+// configured with, and whether it is a share group. It returns "" for direct
+// (non-group) consumers and producers.
+//
+// Client.GroupMetadata is deliberately not used: it returns the
+// broker-assigned member ID, not the group name.
+func groupName(c optValuer) (name string, isShareGroup bool) {
+	if g, _ := c.OptValue(kgo.ConsumerGroup).(string); g != "" {
+		return g, false
+	}
+	// franz-go before v1.21.4 has no ShareGroup case in OptValue and returns nil.
+	g, ok := c.OptValue(kgo.ShareGroup).(string)
+	if !ok {
+		// Share groups always subscribe with ConsumeTopics, so only warn for
+		// clients that could be one. This excludes producers and
+		// partition-assigned consumers, but cannot exclude direct consumers
+		// that use ConsumeTopics.
+		if topics, _ := c.OptValue(kgo.ConsumeTopics).(map[string]*regexp.Regexp); len(topics) > 0 {
+			warnShareGroupUnsupported.Do(func() {
+				instr.Logger().Warn("contrib/twmb/franz-go: this franz-go version does not report ShareGroup through OptValue; share group DSM tagging is disabled")
+			})
+		}
+		return "", false
+	}
+	return g, g != ""
 }
 
 // OnPollStart is a kgo hook called at the start of every PollFetches or
@@ -100,15 +188,29 @@ func (h *tracingHook) OnPollStart(_ context.Context) {
 }
 
 // OnClientClosed is a kgo hook called when the client is closed.
-// It finishes any remaining active consume spans.
+// It stops the cluster ID lookup and finishes any remaining active consume
+// spans.
 func (h *tracingHook) OnClientClosed(*kgo.Client) {
+	h.clusterID.close()
 	h.finishAndClearActiveSpans()
+}
+
+// startClusterIDLookup starts the cluster ID lookup with the client, if it is
+// known and the lookup was not started yet.
+func (h *tracingHook) startClusterIDLookup() {
+	if h.clusterID.started.Load() {
+		return
+	}
+	if cl := h.client.Load(); cl != nil {
+		h.clusterID.start(cl)
+	}
 }
 
 // OnProduceRecordBuffered is a kgo hook called when a produced record is added
 // to the producer's buffer. It starts the produce span and injects it into the
 // record's headers.
 func (h *tracingHook) OnProduceRecordBuffered(r *kgo.Record) {
+	h.startClusterIDLookup()
 	span := h.startProduceSpan(r.Context, r)
 	r.Context = tracer.ContextWithSpan(r.Context, span)
 	h.setProduceDSMCheckpoint(r)
@@ -139,6 +241,7 @@ func (h *tracingHook) OnFetchRecordUnbuffered(r *kgo.Record, polled bool) {
 		r.Context = context.Background()
 	}
 
+	h.startClusterIDLookup()
 	span := h.startConsumeSpan(r.Context, r)
 	r.Context = tracer.ContextWithSpan(r.Context, span)
 	h.setConsumeDSMCheckpoint(r)
@@ -168,6 +271,12 @@ func (h *tracingHook) startConsumeSpan(ctx context.Context, r *kgo.Record) *trac
 		ext.MessagingKafkaPartition:  r.Partition,
 		"offset":                     r.Offset,
 		ext.MessagingDestinationName: r.Topic,
+	}
+	if bs := h.bootstrapServers.Load(); bs != nil {
+		tags[ext.KafkaBootstrapServers] = *bs
+	}
+	if id := h.clusterID.get(); id != "" {
+		tags[ext.MessagingKafkaClusterID] = id
 	}
 	opts := []tracer.StartSpanOption{
 		tracer.WithTags(tags),
@@ -208,6 +317,12 @@ func (h *tracingHook) startProduceSpan(ctx context.Context, r *kgo.Record) *trac
 		ext.ResourceName:             "Produce Topic " + r.Topic,
 		ext.MessagingDestinationName: r.Topic,
 	}
+	if bs := h.bootstrapServers.Load(); bs != nil {
+		tags[ext.KafkaBootstrapServers] = *bs
+	}
+	if id := h.clusterID.get(); id != "" {
+		tags[ext.MessagingKafkaClusterID] = id
+	}
 	opts := []tracer.StartSpanOption{
 		tracer.WithTags(tags),
 		tracer.WithStartSpanConfig(h.producerSpanCfg),
@@ -232,17 +347,9 @@ func (h *tracingHook) setConsumeDSMCheckpoint(r *kgo.Record) {
 		return
 	}
 	edges := []string{"direction:in", "topic:" + r.Topic, "type:kafka"}
-
-	// The client should never be nil when we reach that point
-	// but still checking to avoid a panic.
-	var groupID string
-	if h.client != nil {
-		// GroupMetadata uses an atomic load internally, so it is safe to call
-		// concurrently without additional locking.
-		groupID, _ = h.client.GroupMetadata()
-		if groupID != "" {
-			edges = append(edges, "group:"+groupID)
-		}
+	g := h.group.Load()
+	if g != nil {
+		edges = append(edges, "group:"+g.name)
 	}
 
 	carrier := newKafkaHeadersCarrier(r)
@@ -254,9 +361,16 @@ func (h *tracingHook) setConsumeDSMCheckpoint(r *kgo.Record) {
 	if !ok {
 		return
 	}
+	// Handlers receive r.Context, so downstream checkpoints can continue the
+	// pathway from it. ctx derives from r.Context and keeps the consume span.
+	r.Context = ctx
 	datastreams.InjectToBase64Carrier(ctx, carrier)
-	if groupID != "" {
-		tracer.TrackKafkaCommitOffset(groupID, r.Topic, r.Partition, r.Offset)
+	// Share groups have no per-partition committed offset: the broker tracks
+	// per-record acknowledgement and may deliver a partition's records to
+	// several members, out of order and with redeliveries. Reporting consumed
+	// offsets as commit offsets would produce a misleading consumer lag.
+	if g != nil && !g.isShareGroup {
+		tracer.TrackKafkaCommitOffset(g.name, r.Topic, r.Partition, r.Offset)
 	}
 }
 

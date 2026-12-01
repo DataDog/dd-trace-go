@@ -118,7 +118,7 @@ func (s *Span) spanEventsAsJSONString() string {
 	}
 	events, err := json.Marshal(s.spanEvents)
 	if err != nil {
-		log.Error("failed to marshal span events: %s", err.Error())
+		log.Error("failed to marshal span events: %s", err.Error()) //errtrack:ignore unsupported user-provided span event value
 		return ""
 	}
 	return string(events)
@@ -440,6 +440,32 @@ func safeStringerValue(v fmt.Stringer, original any) (result string) {
 	return v.String()
 }
 
+// safeErrorMessage returns err.Error(). If Error panics, for example on a
+// typed-nil pointer or a struct with a nil field, it returns a placeholder
+// naming the error type, so the span lock is not left held and the trace is
+// not lost. Unlike safeStringerValue, every panic is recovered on purpose: a
+// re-raised panic would skip finishing the span, and the trace would be lost.
+func safeErrorMessage(err error) (msg string) {
+	defer func() {
+		if recover() != nil {
+			msg = fmt.Sprintf("<error message unavailable: %T.Error panicked>", err)
+		}
+	}()
+	return err.Error()
+}
+
+// safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
+// Format, but re-panics when rendering the panic value itself panics. In that
+// case it returns a placeholder naming the error type.
+func safeErrorDetails(err error) (details string) {
+	defer func() {
+		if recover() != nil {
+			details = fmt.Sprintf("<error details unavailable: %T formatting panicked>", err)
+		}
+	}()
+	return fmt.Sprintf("%+v", err)
+}
+
 // SetTag adds a set of key/value metadata to the span.
 func (s *Span) SetTag(key string, value any) {
 	if s == nil {
@@ -452,16 +478,16 @@ func (s *Span) SetTag(key string, value any) {
 }
 
 // SetMetaStruct adds a tag with the given key and value to the `meta_struct`
-// field of the span if the agent supports it and returns true. If the
-// `meta_struct` feature is not supported by the agent or the receiver is nil,
-// nothing is stored in the span and false is returned.
+// field of the span if meta_struct export is available and returns true. If
+// meta_struct is unavailable (unsupported by the agent or in OTLP export mode)
+// or the receiver is nil, nothing is stored in the span and false is returned.
 func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	if s == nil {
 		return false
 	}
 
 	tracer, hasTracer := concreteTracerForSpan(getGlobalTracer(), s).(*tracer)
-	if !hasTracer || !tracer.config.agent.load().metaStructAvailable {
+	if !hasTracer || !tracer.metaStructAvailable() {
 		return false
 	}
 
@@ -478,9 +504,23 @@ func (s *Span) setTags(tags map[string]any) {
 	if len(tags) == 0 {
 		return
 	}
+	// An explicit ext.ServiceName wins over a ServiceOverride under
+	// ext.KeyServiceSource, so the result does not depend on map order (#5807).
+	_, hasService := tags[ext.ServiceName]
 	s.mu.Lock()
 	for k, v := range tags {
+		if k == ext.ServiceName {
+			continue
+		}
+		if hasService && k == ext.KeyServiceSource {
+			if _, ok := v.(sharedinternal.ServiceOverride); ok {
+				continue
+			}
+		}
 		s.setTagLocked(k, v)
+	}
+	if service, ok := tags[ext.ServiceName]; ok {
+		s.setTagLocked(ext.ServiceName, service)
 	}
 	s.mu.Unlock()
 }
@@ -779,14 +819,14 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// if anyone sets an error value as the tag, be nice here
 		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
-		s.setMetaLocked(ext.ErrorMsg, v.Error())
+		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
 		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
 		if cfg.noDebugStack {
 			return
 		}
 		switch v.(type) {
 		case xerrors.Formatter, fmt.Formatter, *errortrace.TracerError:
-			s.setMetaLocked(ext.ErrorStack, fmt.Sprintf("%+v", v))
+			s.setMetaLocked(ext.ErrorStack, safeErrorDetails(v))
 		}
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)
 		s.setMetaLocked(ext.ErrorHandlingStack, handlingStack)
@@ -1014,6 +1054,18 @@ func (s *Span) serializeSpanEvents() {
 	s.meta.Set("events", string(b))
 }
 
+// spanFinished reports whether s finished. It is used by github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry
+// via go:linkname, because a borrowed OpenTelemetry span must stop recording when the
+// integration that owns it finishes it.
+func spanFinished(s *Span) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.finished
+}
+
 // recordFFEEvaluation records a feature flag evaluation for FFE span enrichment.
 // Used by github.com/DataDog/dd-trace-go/v2/openfeature via go:linkname.
 //
@@ -1175,6 +1227,8 @@ func (s *Span) finish(finishTime int64) {
 	tracer, hasTracer := concreteTracerForTrace(getGlobalTracer(), s.context.trace, s.spanType).(*tracer)
 	if hasTracer {
 		if !tracer.config.internalConfig.TracingEnabled() {
+			// The tracer drops the span, but the span is finished.
+			s.finished = true
 			return
 		}
 		if tracer.config.canDropP0s() {
@@ -1222,7 +1276,7 @@ func obfuscatedResource(o *obfuscate.Obfuscator, typ, resource string) string {
 	case "sql", "cassandra":
 		oq, err := o.ObfuscateSQLString(resource)
 		if err != nil {
-			log.Error("Error obfuscating stats group resource %q: %v", resource, err.Error())
+			log.Error("Error obfuscating stats group resource %q: %v", resource, err.Error()) //errtrack:ignore unparseable user-provided resource
 			return textNonParsable
 		}
 		return oq.Query
@@ -1373,21 +1427,15 @@ func (s *Span) AddEvent(name string, opts ...SpanEventOption) {
 }
 
 func setLLMObsPropagatingTags(ctx context.Context, spanCtx *SpanContext) {
-	llmSpan, ok := illmobs.ActiveLLMSpanFromContext(ctx)
-	if !ok {
-		return
+	// Only record which LLMObs context requests injected from spanCtx carry. The
+	// _dd.p.llmobs_* tags are written at injection (setLLMObsTagsForInjection):
+	// trace-wide tags written here would let a finished or concurrent LLMObs span
+	// leave its parent behind for other requests of the trace.
+	if llmSpan, ok := illmobs.ActiveLLMSpanFromContext(ctx); ok {
+		spanCtx.setLLMObsSpan(llmSpan)
+	} else if p, ok := illmobs.PropagatedLLMSpanFromContext(ctx); ok {
+		spanCtx.setLLMObsPropagated(p, false)
 	}
-	spanCtx.trace.setPropagatingTag(keyPropagatedLLMObsParentID, llmSpan.SpanID())
-	spanCtx.trace.setPropagatingTag(keyPropagatedLLMObsTraceID, llmSpan.TraceID())
-	spanCtx.trace.setPropagatingTag(keyPropagatedLLMObsMLAPP, llmSpan.MLApp())
-	// session_id is optional. Propagating tags are trace-scoped, so unset the key when the active
-	// span has no session; otherwise a predecessor's value lingers and propagates downstream.
-	if sessionID := llmSpan.SessionID(); sessionID != "" {
-		spanCtx.trace.setPropagatingTag(keyPropagatedLLMObsSessionID, sessionID)
-	} else {
-		spanCtx.trace.unsetPropagatingTag(keyPropagatedLLMObsSessionID)
-	}
-	setPropagatingParentAgentTags(spanCtx, llmSpan.PropagatedParentAgentSpanID(), llmSpan.PropagatedParentAgentName())
 }
 
 // setPropagatingParentAgentTags writes the parent-agent attribution tags onto the trace's
@@ -1405,28 +1453,35 @@ func setPropagatingParentAgentTags(spanCtx *SpanContext, parentAgentSpanID, name
 			return
 		}
 		// Only propagate the name when it fits within the x-datadog-tags and W3C tracestate budgets.
-		used, tsUsed := spanCtx.trace.propagatingTagsByteLens()
-		// _dd.p.tid is stamped during Inject, not here — reserve its space on 128-bit traces.
-		if spanCtx.traceID.HasUpper() && spanCtx.trace.propagatingTag(keyTraceID128) == "" {
-			used += 27
-			tsUsed += 23
-		}
-		var nameXTagsLen int
-		if prior := spanCtx.trace.propagatingTag(keyPropagatedLLMObsParentAgentName); prior != "" {
-			nameXTagsLen = used - len(prior) + len(name)
-			tsUsed -= len(keyPropagatedLLMObsParentAgentName) - len("_dd.p.") + len(prior) + 4
-		} else {
-			nameXTagsLen = used + len(keyPropagatedLLMObsParentAgentName) + len(name) + 2
-		}
-		nameTracestateLen := len(keyPropagatedLLMObsParentAgentName) - len("_dd.p.") + len(name) + 4
-		if nameXTagsLen <= internalconfig.Get().MaxTagsHeaderLen() &&
-			tsUsed+nameTracestateLen+tracestateHeaderReserve <= tracestateDDMaxSize {
+		if fitsPropagatingTagBudget(spanCtx, keyPropagatedLLMObsParentAgentName, name) {
 			spanCtx.trace.setPropagatingTag(keyPropagatedLLMObsParentAgentName, name)
 		} else {
 			spanCtx.trace.unsetPropagatingTag(keyPropagatedLLMObsParentAgentName)
 			log.Debug("LLMObs: parent agent name dropped from propagation — x-datadog-tags budget exceeded (name=%q)", name)
 		}
 	}
+}
+
+// fitsPropagatingTagBudget reports whether setting key to value keeps the
+// propagating tags within the x-datadog-tags and W3C tracestate budgets. Over
+// either budget, the encoder drops every propagating tag, not only this one.
+func fitsPropagatingTagBudget(spanCtx *SpanContext, key, value string) bool {
+	used, tsUsed := spanCtx.trace.propagatingTagsByteLens()
+	// _dd.p.tid is stamped during Inject, after this check — reserve its space on 128-bit traces.
+	if spanCtx.traceID.HasUpper() && spanCtx.trace.propagatingTag(keyTraceID128) == "" {
+		used += 27
+		tsUsed += 23
+	}
+	var xTagsLen int
+	if prior := spanCtx.trace.propagatingTag(key); prior != "" {
+		xTagsLen = used - len(prior) + len(value)
+		tsUsed -= len(key) - len("_dd.p.") + len(prior) + 4
+	} else {
+		xTagsLen = used + len(key) + len(value) + 2
+	}
+	tracestateLen := len(key) - len("_dd.p.") + len(value) + 4
+	return xTagsLen <= internalconfig.Get().MaxTagsHeaderLen() &&
+		tsUsed+tracestateLen+tracestateHeaderReserve <= tracestateDDMaxSize
 }
 
 // used in internal/civisibility/integrations/manual_api_common.go using linkname
@@ -1505,6 +1560,10 @@ const (
 	keyPropagatedLLMObsParentAgentSpanID = "_dd.p.llmobs_pagent_span_id"
 	// keyPropagatedLLMObsParentAgentName contains the propagated parent-agent name.
 	keyPropagatedLLMObsParentAgentName = "_dd.p.llmobs_pagent_name"
+	// keyPropagatedLLMObsSampleRate and keyPropagatedLLMObsSamplingDecision carry the
+	// LLMObs sampling values that dd-trace-py decides. This tracer only forwards them.
+	keyPropagatedLLMObsSampleRate       = "_dd.p.llmobs_sr"
+	keyPropagatedLLMObsSamplingDecision = "_dd.p.llmobs_sd"
 
 	// serviceSourceManual is the service source value used when the service name is set manually via SetTag.
 	serviceSourceManual = "m"

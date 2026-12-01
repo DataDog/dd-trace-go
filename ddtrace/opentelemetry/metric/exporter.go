@@ -8,12 +8,10 @@ package metric
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/url"
-	"strings"
+	"sync"
 	"time"
 
-	"github.com/DataDog/dd-trace-go/v2/internal/env"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -23,28 +21,17 @@ import (
 )
 
 const (
-	// Default OTLP HTTP endpoint for Datadog
-	defaultOTLPEndpoint = "http://localhost:4318"
-	defaultOTLPPath     = "/v1/metrics"
-	defaultOTLPPort     = "4318"
 	defaultOTLPProtocol = "http/protobuf"
-
-	// OTLP environment variables
-	envOTLPEndpoint           = "OTEL_EXPORTER_OTLP_ENDPOINT"
-	envOTLPMetricsEndpoint    = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
-	envOTLPProtocol           = "OTEL_EXPORTER_OTLP_PROTOCOL"
-	envOTLPMetricsProtocol    = "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL"
-	envOTLPMetricsTemporality = "OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE"
-
-	// DD environment variables for agent configuration
-	envDDTraceAgentURL  = "DD_TRACE_AGENT_URL"
-	envDDAgentHost      = "DD_AGENT_HOST"
-	envDDTraceAgentPort = "DD_TRACE_AGENT_PORT"
 
 	// Telemetry tag values for protocol and encoding
 	protocolHTTP     = "http"
 	protocolGRPC     = "grpc"
+	protocolHTTPJSON = "http/json"
 	encodingProtobuf = "protobuf"
+	encodingJSON     = "json"
+
+	// exporterTimeout is the export timeout of the OTLP exporters, retries included.
+	exporterTimeout = 30 * time.Second
 )
 
 // telemetryExporter wraps a metric.Exporter to track export attempts and successes.
@@ -70,9 +57,14 @@ func (e *telemetryExporter) Export(ctx context.Context, rm *metricdata.ResourceM
 // 2. OTEL_EXPORTER_OTLP_PROTOCOL
 // 3. Default: http/protobuf
 //
-// Supported protocols:
-// - "http/protobuf" or "http": HTTP with protobuf encoding
-// - "grpc": gRPC
+// Supported protocols, as validated by internal/config:
+// - "http/protobuf" or "http": HTTP with protobuf encoding, using the upstream exporter
+// - "http/json": HTTP with JSON encoding, using our own exporter because the upstream one only produces protobuf
+// - "grpc": gRPC, using the upstream exporter
+//
+// temporality is the selector chosen with WithDeltaTemporality, WithCumulativeTemporality or
+// WithTemporalitySelector, or nil to keep the Datadog delta default. Under "http/json" the
+// WithHTTPExporter options cannot apply, so they are dropped with a warning.
 //
 // Endpoint resolution priority:
 // 1. OTEL_EXPORTER_OTLP_METRICS_ENDPOINT (highest priority)
@@ -80,9 +72,12 @@ func (e *telemetryExporter) Export(ctx context.Context, rm *metricdata.ResourceM
 // 3. DD_TRACE_AGENT_URL hostname with appropriate port
 // 4. DD_AGENT_HOST with appropriate port
 // 5. localhost with default port (default)
-func newDatadogOTLPExporter(ctx context.Context, httpOpts []otlpmetrichttp.Option, grpcOpts []otlpmetricgrpc.Option) (metric.Exporter, error) {
+// warnHTTPOptionsIgnored makes the WithHTTPExporter warning fire once per process.
+var warnHTTPOptionsIgnored sync.Once
+
+func newDatadogOTLPExporter(ctx context.Context, httpOpts []otlpmetrichttp.Option, grpcOpts []otlpmetricgrpc.Option, temporality metric.TemporalitySelector) (metric.Exporter, error) {
 	// Determine protocol
-	protocol := otlpProtocol()
+	protocol := internalconfig.Get().RuntimeMetricsProtocol()
 
 	var exporter metric.Exporter
 	var err error
@@ -90,15 +85,30 @@ func newDatadogOTLPExporter(ctx context.Context, httpOpts []otlpmetrichttp.Optio
 
 	switch protocol {
 	case protocolGRPC:
+		if temporality != nil {
+			// Last option wins over the delta default set by buildGRPCExporterOptions.
+			grpcOpts = append(grpcOpts, otlpmetricgrpc.WithTemporalitySelector(temporality))
+		}
 		exporter, err = newDatadogOTLPGRPCExporter(ctx, grpcOpts...)
 		protocolTag = protocolGRPC
 		encodingTag = encodingProtobuf
-	case defaultOTLPProtocol, protocolHTTP:
-		exporter, err = newDatadogOTLPHTTPExporter(ctx, httpOpts...)
+	case protocolHTTPJSON:
+		if len(httpOpts) > 0 {
+			warnHTTPOptionsIgnored.Do(func() {
+				log.Warn("WithHTTPExporter options are ignored when OTEL_EXPORTER_OTLP_METRICS_PROTOCOL is http/json") //errtrack:ignore unsupported user configuration
+			})
+		}
+		exporter = newJSONExporter(temporality)
 		protocolTag = protocolHTTP
-		encodingTag = encodingProtobuf
+		encodingTag = encodingJSON
 	default:
-		log.Warn("Unknown OTLP protocol %q, defaulting to %s", protocol, defaultOTLPProtocol)
+		log.Warn("Unknown OTLP protocol %q, defaulting to %s", protocol, defaultOTLPProtocol) //errtrack:ignore invalid user configuration
+		fallthrough
+	case defaultOTLPProtocol, protocolHTTP:
+		if temporality != nil {
+			// Last option wins over the delta default set by buildHTTPExporterOptions.
+			httpOpts = append(httpOpts, otlpmetrichttp.WithTemporalitySelector(temporality))
+		}
 		exporter, err = newDatadogOTLPHTTPExporter(ctx, httpOpts...)
 		protocolTag = protocolHTTP
 		encodingTag = encodingProtobuf
@@ -113,21 +123,6 @@ func newDatadogOTLPExporter(ctx context.Context, httpOpts []otlpmetrichttp.Optio
 		Exporter:  exporter,
 		telemetry: NewMetricsExportTelemetry(protocolTag, encodingTag),
 	}, nil
-}
-
-// otlpProtocol returns the OTLP protocol from environment variables.
-// Priority: OTEL_EXPORTER_OTLP_METRICS_PROTOCOL > OTEL_EXPORTER_OTLP_PROTOCOL > "http/protobuf"
-func otlpProtocol() string {
-	// Check metrics-specific protocol first
-	if protocol := env.Get(envOTLPMetricsProtocol); protocol != "" {
-		return strings.ToLower(strings.TrimSpace(protocol))
-	}
-	// Fall back to general OTLP protocol
-	if protocol := env.Get(envOTLPProtocol); protocol != "" {
-		return strings.ToLower(strings.TrimSpace(protocol))
-	}
-	// Default to HTTP with protobuf
-	return defaultOTLPProtocol
 }
 
 // newDatadogOTLPHTTPExporter creates an OTLP HTTP exporter configured with Datadog-specific defaults.
@@ -160,24 +155,17 @@ func newDatadogOTLPGRPCExporter(ctx context.Context, opts ...otlpmetricgrpc.Opti
 
 // buildHTTPExporterOptions constructs the OTLP HTTP exporter options with DD-specific defaults
 func buildHTTPExporterOptions(userOpts ...otlpmetrichttp.Option) []otlpmetrichttp.Option {
-	opts := []otlpmetrichttp.Option{
+	opts := make([]otlpmetrichttp.Option, 0, 5+len(userOpts))
+	opts = append(opts,
 		// Set retry configuration
 		otlpmetrichttp.WithRetry(datadogRetryConfig()),
 		// Set timeout
-		otlpmetrichttp.WithTimeout(30 * time.Second),
+		otlpmetrichttp.WithTimeout(exporterTimeout),
 		// Set delta temporality as default (Datadog preference)
 		otlpmetrichttp.WithTemporalitySelector(deltaTemporalitySelector()),
-	}
+	)
 
-	// Only set endpoint if not already set by OTEL environment variables
-	if !hasOTLPEndpointInEnv() {
-		endpoint, path, insecure := resolveOTLPEndpointHTTP()
-		opts = append(opts, otlpmetrichttp.WithEndpoint(endpoint))
-		opts = append(opts, otlpmetrichttp.WithURLPath(path))
-		if insecure {
-			opts = append(opts, otlpmetrichttp.WithInsecure())
-		}
-	}
+	opts = append(opts, otlpmetrichttp.WithEndpointURL(internalconfig.Get().RuntimeMetricsHTTPURL()), otlpmetrichttp.WithHeaders(internalconfig.Get().RuntimeMetricsHeaders()))
 
 	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
@@ -189,126 +177,23 @@ func buildHTTPExporterOptions(userOpts ...otlpmetrichttp.Option) []otlpmetrichtt
 func buildGRPCExporterOptions(userOpts ...otlpmetricgrpc.Option) []otlpmetricgrpc.Option {
 	opts := []otlpmetricgrpc.Option{
 		// Set timeout
-		otlpmetricgrpc.WithTimeout(30 * time.Second),
+		otlpmetricgrpc.WithTimeout(exporterTimeout),
 		// Set delta temporality as default (Datadog preference)
 		otlpmetricgrpc.WithTemporalitySelector(deltaTemporalitySelector()),
 		// Set retry config
 		otlpmetricgrpc.WithRetry(datadogGRPCRetryConfig()),
 	}
 
-	// Only set endpoint if not already set by OTEL environment variables
-	if !hasOTLPEndpointInEnv() {
-		endpoint, insecure := resolveOTLPEndpointGRPC()
-		opts = append(opts, otlpmetricgrpc.WithEndpoint(endpoint))
-		if insecure {
-			opts = append(opts, otlpmetricgrpc.WithInsecure())
-		}
+	endpoint, insecure := internalconfig.Get().RuntimeMetricsGRPCEndpoint()
+	opts = append(opts, otlpmetricgrpc.WithEndpointURL(internalconfig.Get().RuntimeMetricsGRPCURL()), otlpmetricgrpc.WithEndpoint(endpoint), otlpmetricgrpc.WithHeaders(internalconfig.Get().RuntimeMetricsHeaders()))
+	if insecure {
+		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
 
 	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
 
 	return opts
-}
-
-// hasOTLPEndpointInEnv checks if OTLP endpoint is configured via OTEL environment variables
-func hasOTLPEndpointInEnv() bool {
-	if v := env.Get(envOTLPMetricsEndpoint); v != "" {
-		return true
-	}
-	if v := env.Get(envOTLPEndpoint); v != "" {
-		return true
-	}
-	return false
-}
-
-// resolveOTLPEndpointHTTP determines the OTLP HTTP endpoint from DD agent configuration.
-// Returns (endpoint, path, insecure) where:
-// - endpoint is the host:port (e.g., "localhost:4318")
-// - path is the URL path (e.g., "/v1/metrics")
-// - insecure indicates whether to use http (true) or https (false)
-//
-// Priority order:
-// 1. DD_TRACE_AGENT_URL with port changed to 4318
-// 2. DD_AGENT_HOST:4318
-// 3. localhost:4318 (default)
-func resolveOTLPEndpointHTTP() (endpoint, path string, insecure bool) {
-	path = defaultOTLPPath
-	insecure = true // default to http
-
-	// Check DD_TRACE_AGENT_URL first
-	if agentURL := env.Get(envDDTraceAgentURL); agentURL != "" {
-		u, err := url.Parse(agentURL)
-		if err != nil {
-			log.Warn("Failed to parse DD_TRACE_AGENT_URL for metrics: %s, using default", err.Error())
-		} else {
-			// Extract hostname from the agent URL and use port 4318
-			hostname := u.Hostname()
-			if hostname != "" {
-				endpoint = net.JoinHostPort(hostname, defaultOTLPPort)
-				// Preserve the scheme from DD_TRACE_AGENT_URL
-				insecure = (u.Scheme == "http" || u.Scheme == "unix")
-				log.Debug("Using OTLP metrics endpoint from DD_TRACE_AGENT_URL: %s", endpoint)
-				return
-			}
-		}
-	}
-
-	// Check DD_AGENT_HOST
-	if host := env.Get(envDDAgentHost); host != "" {
-		endpoint = net.JoinHostPort(host, defaultOTLPPort)
-		insecure = true
-		return
-	}
-
-	// Default to localhost:4318
-	endpoint = "localhost:4318"
-	insecure = true
-	return
-}
-
-// resolveOTLPEndpointGRPC determines the OTLP gRPC endpoint from DD agent configuration.
-// Returns (endpoint, insecure) where:
-// - endpoint is the host:port (e.g., "localhost:4317")
-// - insecure indicates whether to use grpc (true) or grpcs (false)
-//
-// Priority order:
-// 1. DD_TRACE_AGENT_URL with port changed to 4317
-// 2. DD_AGENT_HOST:4317
-// 3. localhost:4317 (default)
-func resolveOTLPEndpointGRPC() (endpoint string, insecure bool) {
-	insecure = true // default to grpc (not grpcs)
-	const defaultGRPCPort = "4317"
-
-	// Check DD_TRACE_AGENT_URL first
-	if agentURL := env.Get(envDDTraceAgentURL); agentURL != "" {
-		u, err := url.Parse(agentURL)
-		if err != nil {
-			log.Warn("Failed to parse DD_TRACE_AGENT_URL for metrics: %s, using default", err.Error())
-		} else {
-			// Extract hostname from the agent URL and use port 4317 for gRPC
-			hostname := u.Hostname()
-			if hostname != "" {
-				endpoint = net.JoinHostPort(hostname, defaultGRPCPort)
-				// Preserve the scheme from DD_TRACE_AGENT_URL
-				insecure = (u.Scheme == "http" || u.Scheme == "unix")
-				log.Debug("Using OTLP gRPC metrics endpoint from DD_TRACE_AGENT_URL: %s", endpoint)
-				return
-			}
-		}
-	}
-
-	// Check DD_AGENT_HOST
-	if host := env.Get(envDDAgentHost); host != "" {
-		endpoint = net.JoinHostPort(host, defaultGRPCPort)
-		log.Debug("Using OTLP gRPC metrics endpoint from DD_AGENT_HOST: %s", endpoint)
-		return
-	}
-
-	// Default to localhost:4317
-	endpoint = net.JoinHostPort("localhost", defaultGRPCPort)
-	log.Debug("Using default OTLP gRPC metrics endpoint: %s", endpoint)
-	return
 }
 
 // datadogGRPCRetryConfig returns the retry configuration for OTLP gRPC exporter.

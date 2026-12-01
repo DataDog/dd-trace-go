@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 	"github.com/DataDog/dd-trace-go/instrumentation/testutils/grpc/v2/fixturepb"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -31,6 +32,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -431,6 +433,190 @@ func TestSpanTree(t *testing.T) {
 	})
 }
 
+// TestStreamPeerFromContext checks that callers can read the transport peer
+// and the stream call span from the context of a traced client stream.
+// Unary calls use the grpc.Peer call option; stream callers depend on
+// peer.FromContext(stream.Context()). This guards the fix for
+// https://github.com/DataDog/dd-trace-go/issues/5469.
+func TestStreamPeerFromContext(t *testing.T) {
+	roundTrip := func(t *testing.T, stream fixturepb.Fixture_StreamPingClient) {
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		require.NoError(t, stream.CloseSend())
+		_, err := stream.Recv()
+		require.NoError(t, err)
+	}
+	assertPeer := func(t *testing.T, sctx context.Context, wantPort string) {
+		p, ok := peer.FromContext(sctx)
+		require.True(t, ok, "the stream context must carry the transport peer")
+		require.NotNil(t, p.Addr)
+		_, port, err := net.SplitHostPort(p.Addr.String())
+		require.NoError(t, err)
+		assert.Equal(t, wantPort, port)
+	}
+
+	t.Run("no client interceptor", func(t *testing.T) {
+		rig, err := newRig(false)
+		require.NoError(t, err, "error setting up rig")
+		defer func() { require.NoError(t, rig.Close()) }()
+
+		stream, err := rig.client.StreamPing(context.Background())
+		require.NoError(t, err)
+		roundTrip(t, stream)
+		assertPeer(t, stream.Context(), rig.port)
+	})
+
+	t.Run("traced client stream", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		rig, err := newRig(true)
+		require.NoError(t, err, "error setting up rig")
+		defer func() { require.NoError(t, rig.Close()) }()
+
+		root, ctx := tracer.StartSpanFromContext(context.Background(), "root")
+		defer root.Finish()
+
+		stream, err := rig.client.StreamPing(ctx)
+		require.NoError(t, err)
+		roundTrip(t, stream)
+		assertPeer(t, stream.Context(), rig.port)
+
+		// The stream context must also carry the stream call span so that code
+		// which wraps the stream parents new spans to the grpc.client span
+		// instead of starting a new trace.
+		span, ok := tracer.SpanFromContext(stream.Context())
+		require.True(t, ok, "the stream context must carry the stream call span")
+		var found bool
+		for _, s := range mt.OpenSpans() {
+			if s.OperationName() == "grpc.client" && s.SpanID() == span.Context().SpanID() {
+				found = true
+			}
+		}
+		require.True(t, found, "the stream context must carry the grpc.client span, got span id %d", span.Context().SpanID())
+	})
+}
+
+// TestStreamMessagePeerTags checks that client grpc.message spans carry the
+// peer host and port tags. The rig runs without the server interceptor so
+// every grpc.message span comes from the client stream wrapper.
+func TestStreamMessagePeerTags(t *testing.T) {
+	t.Run("traced calls", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		rig, err := newRigWithInterceptors(nil, []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStreamInterceptor(StreamClientInterceptor()),
+		})
+		require.NoError(t, err, "error setting up rig")
+		defer func() { require.NoError(t, rig.Close()) }()
+
+		stream, err := rig.client.StreamPing(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		require.NoError(t, stream.CloseSend())
+		_, err = stream.Recv()
+		require.NoError(t, err)
+
+		var msgSpans []*mocktracer.Span
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.message" {
+				msgSpans = append(msgSpans, s)
+			}
+		}
+		require.NotEmpty(t, msgSpans)
+		for _, s := range msgSpans {
+			assert.Equal(t, "127.0.0.1", s.Tag(ext.TargetHost), "grpc.message span must carry the peer host tag")
+			assert.Equal(t, rig.port, s.Tag(ext.TargetPort), "grpc.message span must carry the peer port tag")
+		}
+	})
+
+	// With call tracing disabled, the interceptor never reads the transport
+	// context at stream creation, so transparent retries stay enabled until
+	// the first receive returns. Message spans must respect that window: the
+	// span of the first send carries no peer tags, every later span does.
+	t.Run("messages only", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		rig, err := newRigWithInterceptors(nil, []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStreamInterceptor(StreamClientInterceptor(WithStreamCalls(false))),
+		})
+		require.NoError(t, err, "error setting up rig")
+		defer func() { require.NoError(t, rig.Close()) }()
+
+		stream, err := rig.client.StreamPing(context.Background())
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		_, err = stream.Recv()
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		_, err = stream.Recv()
+		require.NoError(t, err)
+
+		var msgSpans []*mocktracer.Span
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.message" {
+				msgSpans = append(msgSpans, s)
+			}
+		}
+		// The spans finish in order: send, receive, send, receive.
+		require.Len(t, msgSpans, 4)
+		assert.Nil(t, msgSpans[0].Tag(ext.TargetHost), "the first send must not read the transport context before any receive returned")
+		assert.Nil(t, msgSpans[0].Tag(ext.TargetPort))
+		for _, s := range msgSpans[1:] {
+			assert.Equal(t, "127.0.0.1", s.Tag(ext.TargetHost), "grpc.message span must carry the peer host tag")
+			assert.Equal(t, rig.port, s.Tag(ext.TargetPort), "grpc.message span must carry the peer port tag")
+		}
+	})
+
+	// Context and Header commits the stream attempt as well. A caller that
+	// calls either method closes the retry window itself, so message spans
+	// after that point may read the transport context.
+	t.Run("messages only after Context and Header", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		rig, err := newRigWithInterceptors(nil, []grpc.DialOption{
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithStreamInterceptor(StreamClientInterceptor(WithStreamCalls(false))),
+		})
+		require.NoError(t, err, "error setting up rig")
+		defer func() { require.NoError(t, rig.Close()) }()
+
+		stream, err := rig.client.StreamPing(context.Background())
+		require.NoError(t, err)
+		// The caller closes the retry window through Context before the first
+		// send, so the send span may already read the transport context.
+		_ = stream.Context()
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		_, err = stream.Recv()
+		require.NoError(t, err)
+		// The headers arrived with the first reply, so Header returns at once.
+		// The call commits the attempt, so the send span after it may read the
+		// transport context as well.
+		_, err = stream.Header()
+		require.NoError(t, err)
+		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
+		_, err = stream.Recv()
+		require.NoError(t, err)
+
+		var msgSpans []*mocktracer.Span
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.message" {
+				msgSpans = append(msgSpans, s)
+			}
+		}
+		// The spans finish in order: send, receive, send, receive.
+		require.Len(t, msgSpans, 4)
+		for _, s := range msgSpans {
+			assert.Equal(t, "127.0.0.1", s.Tag(ext.TargetHost), "grpc.message span must carry the peer host tag")
+			assert.Equal(t, rig.port, s.Tag(ext.TargetPort), "grpc.message span must carry the peer port tag")
+		}
+	})
+}
+
 func TestPass(t *testing.T) {
 	assert := assert.New(t)
 	mt := mocktracer.Start()
@@ -517,23 +703,20 @@ func TestStreamSendsErrorCode(t *testing.T) {
 	err = stream.CloseSend()
 	require.NoError(t, err, "should not return error after closing stream")
 
-	// to flush the spans
-	_, _ = stream.Recv()
-
-	spans := mt.FinishedSpans()
-
-	// check if at least one span with spank.kind=server has error code
-	var span mocktracer.Span
-	for _, s := range spans {
-		if s.Tag(tagCode) != wantCode {
-			continue
+	// Poll as a guard. The interceptor finishes the server span before
+	// grpc-go writes the status, so the span is normally present already.
+	hasServerErrorSpan := func() bool {
+		for _, s := range mt.FinishedSpans() {
+			if s.Tag(ext.SpanKind) == ext.SpanKindServer && s.Tag(tagCode) == wantCode {
+				return true
+			}
 		}
-		if s.Tag(ext.SpanKind) != ext.SpanKindServer {
-			continue
-		}
-		span = *s
+		return false
 	}
-	assert.NotNilf(t, span, "at least one span should contain error code, the spans were:\n%v", spans)
+	if !assert.Eventuallyf(t, hasServerErrorSpan, 5*time.Second, 10*time.Millisecond,
+		"no server span has %s=%s", tagCode, wantCode) {
+		t.Logf("finished spans:\n%v", mt.FinishedSpans())
+	}
 }
 
 // rig contains all of the servers and connections we'd need for a
@@ -1452,4 +1635,92 @@ func TestOTBaggageEnforcesLimitsOverGRPC(t *testing.T) {
 	}
 	assert.LessOrEqual(t, count, 64)
 	assert.LessOrEqual(t, totalBytes, 8192)
+}
+
+// TestW3COpaqueBaggageKeyDoesNotFailGRPC verifies that extracting a valid W3C
+// baggage key containing '%' (for example, "tenant%41") and making an outbound
+// instrumented gRPC call does not fail with codes.Internal. The legacy
+// ot-baggage-tenant%2541 metadata entry cannot be represented as a gRPC
+// metadata name, so MDCarrier omits it while preserving the opaque W3C key in
+// the "baggage" metadata header and still emitting valid legacy baggage keys.
+func TestW3COpaqueBaggageKeyDoesNotFailGRPC(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	rig, err := newRig(true)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rig.Close()) }()
+
+	extracted, err := tracer.Extract(tracer.TextMapCarrier{
+		tracer.DefaultTraceIDHeader:  "1234",
+		tracer.DefaultParentIDHeader: "5678",
+		tracer.DefaultBaggageHeader:  "tenant%41=v,normal_key=ok",
+	})
+	require.NoError(t, err)
+
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "x", tracer.ChildOf(extracted))
+	_, err = rig.client.Ping(ctx, &fixturepb.FixtureRequest{Name: "pass"})
+	span.Finish()
+	require.NoError(t, err, "outbound gRPC call must not fail when baggage contains an opaque W3C key with '%'")
+
+	md := rig.fixtureServer.LastRequestMetadata.Load().(metadata.MD)
+	otBaggage := otBaggageEntries(md)
+	assert.NotContains(t, otBaggage, tracer.DefaultBaggageHeaderPrefix+"tenant%2541")
+	assert.Equal(t, []string{"ok"}, otBaggage[tracer.DefaultBaggageHeaderPrefix+"normal_key"])
+
+	baggageVals := md.Get(tracer.DefaultBaggageHeader)
+	require.NotEmpty(t, baggageVals)
+	assert.Contains(t, baggageVals[0], "tenant%41=v")
+
+	downstream, err := tracer.Extract(grpcutil.MDCarrier(md))
+	require.NoError(t, err)
+	got := map[string]string{}
+	downstream.ForeachBaggageItem(func(k, v string) bool {
+		got[k] = v
+		return true
+	})
+	assert.Equal(t, "v", got["tenant%41"], "W3C baggage key must remain opaque across the gRPC hop")
+	assert.Equal(t, "ok", got["normal_key"])
+}
+
+// TestUnknownServiceHandlerResourceName checks that calls served by
+// grpc.UnknownServiceHandler do not use the client-chosen method as the
+// span resource name, which would make resource cardinality unbounded.
+func TestUnknownServiceHandlerResourceName(t *testing.T) {
+	t.Skip("reproduces #5813; remove when fixed")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	server := grpc.NewServer(
+		grpc.StreamInterceptor(StreamServerInterceptor()),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			return status.Error(codes.Unimplemented, "catch-all")
+		}),
+	)
+	li, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go server.Serve(li)
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(li.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	methods := []string{"/junk.A/One", "/junk.B/Two", "/junk.C/Three"}
+	for _, m := range methods {
+		_ = conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	}
+
+	resources := map[any]struct{}{}
+	for _, s := range mt.FinishedSpans() {
+		if s.OperationName() == "grpc.server" {
+			resources[s.Tag(ext.ResourceName)] = struct{}{}
+		}
+	}
+	require.NotEmpty(t, resources)
+	for _, m := range methods {
+		assert.NotContains(t, resources, m, "client-chosen method must not become the resource name")
+	}
 }

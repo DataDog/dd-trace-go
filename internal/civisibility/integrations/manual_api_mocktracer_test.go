@@ -125,6 +125,26 @@ func TestPayloadFilesModeSkipsCIGitOSRuntimeTags(t *testing.T) {
 	assert.Contains(spanTags, constants.Origin)
 }
 
+func TestRuntimeTagsOverridesAreSetOnEveryLevel(t *testing.T) {
+	mockTracer.Reset()
+
+	t.Setenv(constants.CIVisibilityRuntimeTagsEnvironmentVariable, `{"os.version":"6.12.0"}`)
+	utils.ResetCITags()
+	t.Cleanup(utils.ResetCITags)
+
+	session, module, suite, test := createDDTest(time.Now())
+	test.Close(ResultStatusPass)
+	suite.Close()
+	module.Close()
+	session.Close(0)
+
+	finishedSpans := mockTracer.FinishedSpans()
+	require.Len(t, finishedSpans, 4)
+	for _, span := range finishedSpans {
+		assert.Equal(t, "6.12.0", span.Tag(constants.OSVersion), span.OperationName())
+	}
+}
+
 func TestPayloadFilesModeUsesAvailableWorkspaceMetadataForWorkingDirectory(t *testing.T) {
 	mockTracer.Reset()
 	assert := assert.New(t)
@@ -214,6 +234,50 @@ func sessionAssertions(assert *assert.Assertions, now time.Time, sessionSpan *mo
 	assert.Subset(spanTags, tags)
 	assert.Contains(spanTags, constants.TestSessionIDTag)
 	commonAssertions(assert, sessionSpan)
+}
+
+func TestTestSessionSkipIfEmpty(t *testing.T) {
+	tests := []struct {
+		name        string
+		skipIfEmpty bool
+		withModule  bool
+		exitCode    int
+		wantStatus  string
+	}{
+		{name: "empty", skipIfEmpty: true, wantStatus: constants.TestStatusSkip},
+		{name: "empty without option", wantStatus: constants.TestStatusPass},
+		{name: "empty with failure", skipIfEmpty: true, exitCode: 1, wantStatus: constants.TestStatusFail},
+		{name: "with module", skipIfEmpty: true, withModule: true, wantStatus: constants.TestStatusPass},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockTracer.Reset()
+			assert := assert.New(t)
+
+			session := createDDTestSession(time.Now())
+			if tt.withModule {
+				session.GetOrCreateModule("my-module")
+			}
+			var options []TestSessionCloseOption
+			if tt.skipIfEmpty {
+				options = append(options, WithTestSessionSkipIfEmpty())
+			}
+			session.Close(tt.exitCode, options...)
+
+			finishedSpans := mockTracer.FinishedSpans()
+			require.NotEmpty(t, finishedSpans)
+			sessionSpan := finishedSpans[len(finishedSpans)-1]
+			assert.Equal(constants.SpanTypeTestSession, sessionSpan.Tag(ext.SpanType))
+			assert.Equal(tt.wantStatus, sessionSpan.Tag(constants.TestStatus))
+			if tt.wantStatus == constants.TestStatusSkip {
+				assert.Equal(constants.TestSessionEmptySkipReason, sessionSpan.Tag(constants.TestSkipReason))
+				assert.Equal(constants.TestSessionEmptyReasonZeroTests, sessionSpan.Tag(constants.TestSessionEmptyReason))
+			} else {
+				assert.Nil(sessionSpan.Tag(constants.TestSkipReason))
+				assert.Nil(sessionSpan.Tag(constants.TestSessionEmptyReason))
+			}
+		})
+	}
 }
 
 func TestTestModule(t *testing.T) {

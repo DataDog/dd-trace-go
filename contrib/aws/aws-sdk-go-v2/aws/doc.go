@@ -5,6 +5,33 @@
 
 // Package aws provides functions to trace aws/aws-sdk-go-v2 (https://github.com/aws/aws-sdk-go-v2).
 //
+// # Trace context injection
+//
+// These environment variables control whether the integration writes the Datadog trace context
+// into the requests of each service:
+//
+//   - DD_TRACE_KINESIS_INJECT_DATADOG_ATTRIBUTE_ENABLED controls PutRecord and PutRecords.
+//   - DD_TRACE_EVENTBRIDGE_INJECT_DATADOG_ATTRIBUTE_ENABLED controls PutEvents.
+//   - DD_TRACE_SQS_INJECT_DATADOG_ATTRIBUTE_ENABLED controls SendMessage and SendMessageBatch.
+//   - DD_TRACE_SNS_INJECT_DATADOG_ATTRIBUTE_ENABLED controls Publish and PublishBatch.
+//   - DD_TRACE_SFN_INJECT_DATADOG_ATTRIBUTE_ENABLED controls StartExecution and StartSyncExecution.
+//
+// All default to true. Set them before tracer initialization and middleware installation. Existing
+// middleware does not reload values after tracer restarts.
+//
+// False skips new "_datadog" writes, not existing metadata. Spans, the SQS tag and the local Data
+// Streams checkpoint (where the service has one) remain. Consumers relying on those writes lose
+// fresh trace and pathway context.
+//
+// # Data Streams Monitoring
+//
+// With DD_DATA_STREAMS_ENABLED=true, SQS SendMessage and SendMessageBatch set
+// produce checkpoints and ReceiveMessage sets one consume checkpoint per message. ReceiveMessage
+// reads the pathway from the message's "_datadog" attribute, or from the SNS notification in the
+// body when SNS raw message delivery is off, and writes the new pathway back into the message's
+// "_datadog" attribute. To link a message that the consumer sends on, extract that pathway with
+// datastreams.ExtractFromBase64Carrier and pass the context to the next SendMessage.
+//
 // Usage Example:
 //
 //	import (

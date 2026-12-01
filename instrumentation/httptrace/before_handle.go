@@ -66,6 +66,18 @@ type ServeConfig struct {
 // It returns the "traced" http.ResponseWriter and http.Request, an additional afterHandle function
 // that should be executed after the Handler runs, and a handled bool that instructs if the request has been handled
 // or not - in case it was handled, the original handler should not run.
+//
+// The returned writer records a Flush or a Hijack as "response started", so
+// that AppSec does not write a block response after a response that is already
+// sent. This applies when the handler calls Flush or Hijack on the returned
+// writer, directly or through [http.ResponseController]. A Flush counts only
+// when it is known to be on the wire: the writer directly under it is a known
+// server writer (net/http, golang.org/x/net/http2, httptest.ResponseRecorder),
+// or another writer from BeforeHandle that recorded it. A successful Hijack
+// always counts. In all other cases the behavior is unchanged. For example,
+// these are not counted: a pass-through writer between the server and
+// BeforeHandle that forwards Flush, and an Unwrap-only writer there that lets a
+// [http.ResponseController] go around the returned writer.
 func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *http.Request, func(), bool) {
 	if cfg == nil {
 		cfg = new(ServeConfig)
@@ -100,7 +112,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	rw, ddrw := wrapResponseWriter(w)
 	rt := r.WithContext(ctx)
 	closeSpan := func() {
-		finishSpans(ddrw.status, cfg.IsStatusError, cfg.FinishOpts...)
+		finishSpans(ddrw.Status(), cfg.IsStatusError, cfg.FinishOpts...)
 	}
 	afterHandle := closeSpan
 	handled := false
@@ -124,11 +136,29 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	return rw, rt, afterHandle, handled
 }
 
-// HTTPEndpointTag returns a start option that applies http.endpoint resource-renaming configuration.
-// A non-empty route is also set as http.route and is preferred as the endpoint unless simplified endpoints are enabled.
+// HTTPEndpointTag returns a start option that sets http.route (when non-empty) and http.endpoint,
+// using HTTPEndpoint to select the endpoint value.
 func HTTPEndpointTag(route string, r *http.Request) tracer.StartSpanOption {
 	opt, _ := handleHTTPEndpoint(route, r)
 	return opt
+}
+
+// HTTPEndpoint returns the endpoint selected by resource-renaming configuration.
+// The route takes precedence over the simplified request path unless
+// DD_TRACE_RESOURCE_RENAMING_ALWAYS_SIMPLIFIED_ENDPOINT is enabled. The boolean
+// is false when endpoint resource renaming is disabled.
+func HTTPEndpoint(route string, r *http.Request) (string, bool) {
+	// This feature is currently disabled by default, except when AppSec is enabled at startup. It can be explicitly
+	// enabled or disabled for all requests by setting the value of DD_TRACE_RESOURCE_RENAMING_ENABLED.
+	if (cfg.resourceRenamingEnabled != nil && !*cfg.resourceRenamingEnabled) || (cfg.resourceRenamingEnabled == nil && !cfg.appsecEnabledMode()) {
+		return "", false
+	}
+
+	httpURL := r.URL.EscapedPath()
+	if cfg.resourceRenamingAlwaysSimplifiedEndpoint || route == "" {
+		return simplifyHTTPUrl(httpURL), true
+	}
+	return route, true
 }
 
 // handleHTTPEndpoint tags the span with http.endpoint based on the resource renaming configuration and returns the computed endpoint.
@@ -143,26 +173,11 @@ func handleHTTPEndpoint(route string, r *http.Request) (tracer.StartSpanOption, 
 				sc.Tags[ext.HTTPRoute] = route
 			}
 
-			// This feature is currently disabled by default, except when AppSec is enabled at startup. It can be explicitly
-			// enabled or disabled for all requests by setting the value of DD_TRACE_RESOURCE_RENAMING_ENABLED.
-			if (cfg.resourceRenamingEnabled != nil && !*cfg.resourceRenamingEnabled) || (cfg.resourceRenamingEnabled == nil && !cfg.appsecEnabledMode()) {
-				return
-			}
-
-			httpURL := r.URL.EscapedPath()
-			if cfg.resourceRenamingAlwaysSimplifiedEndpoint {
-				endpoint = simplifyHTTPUrl(httpURL)
+			var ok bool
+			endpoint, ok = HTTPEndpoint(route, r)
+			if ok {
 				sc.Tags[ext.HTTPEndpoint] = endpoint
-				return
 			}
-
-			if route != "" {
-				endpoint = route
-			} else {
-				endpoint = simplifyHTTPUrl(httpURL)
-			}
-
-			sc.Tags[ext.HTTPEndpoint] = endpoint
 		}, func() string {
 			return endpoint
 		}
