@@ -559,9 +559,10 @@ func TestExtractTracestateDropsOversizedOT(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	// Build an ot= entry that exceeds tracestateDDMaxSize.
-	otEntry := "ot=rv:ef284ace7a91e1;th:8;zz:" + strings.Repeat("a", tracestateDDMaxSize)
-	require.Greater(t, len(otEntry), tracestateDDMaxSize)
+	// Build an ot= entry whose value is one character over the limit.
+	prefix := "ot=rv:ef284ace7a91e1;th:8;zz:"
+	otEntry := prefix + strings.Repeat("a", tracestateOTValueMaxSize+1-len(strings.TrimPrefix(prefix, "ot=")))
+	require.Equal(t, tracestateOTValueMaxSize+1, len(strings.TrimPrefix(otEntry, "ot=")))
 
 	headers := TextMapCarrier(map[string]string{
 		traceparentHeader: "00-00000000000000000000000000000004-2222222222222222-01",
@@ -593,10 +594,11 @@ func TestExtractTracestateKeepsOTAtBoundary(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	// ot= entry exactly at the limit should be kept and parsed.
+	// ot= entry whose value is exactly at the limit (key excluded) should be
+	// kept and parsed.
 	prefix := "ot=rv:ef284ace7a91e1;th:8;zz:"
-	otEntry := prefix + strings.Repeat("a", tracestateDDMaxSize-len(prefix))
-	require.Equal(t, tracestateDDMaxSize, len(otEntry))
+	otEntry := prefix + strings.Repeat("a", tracestateOTValueMaxSize-len(strings.TrimPrefix(prefix, "ot=")))
+	require.Equal(t, tracestateOTValueMaxSize, len(strings.TrimPrefix(otEntry, "ot=")))
 
 	headers := TextMapCarrier(map[string]string{
 		traceparentHeader: "00-00000000000000000000000000000004-2222222222222222-01",
@@ -622,7 +624,7 @@ func TestExtractTracestateDropsOversizedOTWithWhitespace(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	otEntry := "ot=rv:ef284ace7a91e1;th:8;zz:" + strings.Repeat("a", tracestateDDMaxSize)
+	otEntry := "ot=rv:ef284ace7a91e1;th:8;zz:" + strings.Repeat("a", tracestateOTValueMaxSize)
 	headers := TextMapCarrier(map[string]string{
 		traceparentHeader: "00-00000000000000000000000000000004-2222222222222222-01",
 		// Optional whitespace around the oversized member.
@@ -644,7 +646,7 @@ func TestExtractTracestateOversizedOTNotInSpanLink(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	otEntry := "ot=rv:ef284ace7a91e1;th:8;zz:" + strings.Repeat("a", tracestateDDMaxSize)
+	otEntry := "ot=rv:ef284ace7a91e1;th:8;zz:" + strings.Repeat("a", tracestateOTValueMaxSize)
 	headers := TextMapCarrier(map[string]string{
 		traceparentHeader: "00-00000000000000000000000000000004-2222222222222222-01",
 		tracestateHeader:  "dd=s:1," + otEntry + ",vendor1=v1",

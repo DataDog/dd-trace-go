@@ -1151,9 +1151,14 @@ func (*propagatorB3SingleHeader) extractTextMap(reader TextMapReader) (*SpanCont
 const (
 	traceparentHeader = "traceparent"
 	tracestateHeader  = "tracestate"
-	// tracestateDDMaxSize bounds the length of the `dd=` and `ot=` list-entries
-	// in tracestate.
+	// tracestateDDMaxSize bounds the length of the `dd=` list-entry in
+	// tracestate.
 	tracestateDDMaxSize = 256
+	// tracestateOTValueMaxSize bounds the length of the `ot=` list-member
+	// value, excluding the `ot=` key. The OpenTelemetry spec limits the value
+	// to 256 characters:
+	// https://opentelemetry.io/docs/specs/otel/trace/tracestate-handling/#value
+	tracestateOTValueMaxSize = 256
 	// tracestateMaxSize bounds the total length of an incoming tracestate
 	// header. Headers larger than this are dropped entirely rather than
 	// stored and re-propagated.
@@ -1693,12 +1698,16 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 // `last parent` = `p`
 // `_dd.p.` prefix = `t.`
 // tracestateEntryOversized reports whether a tracestate list-member exceeds
-// its applicable size cap: tracestateDDMaxSize for the dd= member (Datadog's
-// own) and the ot= member (OpenTelemetry's), or tracestateMemberMaxSize for any
-// other vendor, per the W3C recommendation. entry must already be trimmed of
+// its applicable size cap: tracestateDDMaxSize for the whole dd= member
+// (Datadog's own), tracestateOTValueMaxSize for the value of the ot= member
+// (OpenTelemetry's, key excluded), or tracestateMemberMaxSize for any other
+// vendor, per the W3C recommendation. entry must already be trimmed of
 // surrounding whitespace.
 func tracestateEntryOversized(entry string) bool {
-	if strings.HasPrefix(entry, "dd=") || strings.HasPrefix(entry, "ot=") {
+	if value, ok := strings.CutPrefix(entry, "ot="); ok {
+		return len(value) > tracestateOTValueMaxSize
+	}
+	if strings.HasPrefix(entry, "dd=") {
 		return len(entry) > tracestateDDMaxSize
 	}
 	return len(entry) > tracestateMemberMaxSize
@@ -1711,8 +1720,8 @@ func parseTracestate(ctx *SpanContext, header string) {
 		return
 	}
 	if len(header) > tracestateMaxSize {
-		// Only individual members are size-checked below (dd= and ot= at 256,
-		// other vendors at 512); an oversized header is otherwise stored and
+		// Only individual members are size-checked below (dd= at 256, the ot= value
+		// at 256, other vendors at 512); an oversized header is otherwise stored and
 		// re-propagated verbatim regardless of how many members it carries.
 		// Treat it like an absent header rather than trying to selectively
 		// trim it.
@@ -1730,7 +1739,7 @@ func parseTracestate(ctx *SpanContext, header string) {
 			// below so it is not re-propagated.
 			if tracestateEntryOversized(group) {
 				// Don't log the member: it comes from an untrusted peer.
-				log.Debug("tracestate ot= member exceeds the maximum size (%d), dropping it", tracestateDDMaxSize)
+				log.Debug("tracestate ot= member value exceeds the maximum size (%d), dropping it", tracestateOTValueMaxSize)
 				needsCleaning = true
 				continue
 			}
