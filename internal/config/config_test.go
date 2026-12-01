@@ -497,37 +497,50 @@ func TestStatsAdditionalTagsKeyCap(t *testing.T) {
 	})
 }
 
-func TestStatsAdditionalTagsCardinalityLimit(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		envValue string
-		want     int
-		wantWarn bool
+func TestStatsCardinalityLimits(t *testing.T) {
+	for _, limit := range []struct {
+		key      string
+		fallback int
+		read     func(*Config) int
 	}{
-		{name: "default", want: defaultStatsAdditionalTagsCardinalityLimit},
-		{name: "valid", envValue: "42", want: 42},
-		{name: "zero", envValue: "0", want: defaultStatsAdditionalTagsCardinalityLimit, wantWarn: true},
-		{name: "negative", envValue: "-1", want: defaultStatsAdditionalTagsCardinalityLimit, wantWarn: true},
+		{"DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", 100, (*Config).StatsAdditionalTagsCardinalityLimit},
+		{"DD_TRACE_STATS_CARDINALITY_LIMIT", 2048, (*Config).StatsWholeKeyCardinalityLimit},
+		{"DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", 1024, (*Config).StatsResourceCardinalityLimit},
+		{"DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", 512, (*Config).StatsHTTPEndpointCardinalityLimit},
+		{"DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", 512, (*Config).StatsPeerTagsCardinalityLimit},
+		{"DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", 20, (*Config).StatsOriginCardinalityLimit},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resetGlobalState()
-			defer resetGlobalState()
+		t.Run(limit.key, func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				envValue    string
+				want        int
+				wantWarning bool
+			}{
+				{name: "default", want: limit.fallback},
+				{name: "positive", envValue: "+1", want: 1},
+				{name: "zero", envValue: "0", want: limit.fallback, wantWarning: true},
+				{name: "negative", envValue: "-1", want: limit.fallback, wantWarning: true},
+				{name: "malformed", envValue: "1.5", want: limit.fallback},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					resetGlobalState()
+					defer resetGlobalState()
+					t.Setenv(limit.key, tc.envValue)
+					tp := new(log.RecordLogger)
+					defer log.UseLogger(tp)()
 
-			if tc.envValue != "" {
-				t.Setenv("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", tc.envValue)
+					cfg := Get()
+					require.NotNil(t, cfg)
+					assert.Equal(t, tc.want, limit.read(cfg))
+					logs := strings.Join(tp.Logs(), "\n")
+					if tc.wantWarning {
+						assert.Contains(t, logs, "ignoring "+limit.key+": non-positive value "+tc.envValue)
+						return
+					}
+					assert.Empty(t, logs)
+				})
 			}
-			tp := new(log.RecordLogger)
-			defer log.UseLogger(tp)()
-
-			cfg := Get()
-			require.NotNil(t, cfg)
-			assert.Equal(t, tc.want, cfg.StatsAdditionalTagsCardinalityLimit())
-			logs := strings.Join(tp.Logs(), "\n")
-			if tc.wantWarn {
-				assert.Contains(t, logs, "ignoring DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT: non-positive value")
-				return
-			}
-			assert.Empty(t, logs)
 		})
 	}
 }

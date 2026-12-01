@@ -403,6 +403,14 @@ func (c *Config) loadLogStartup(p *provider.Provider) (origin telemetry.Origin) 
 	return origin
 }
 
+const statsAdditionalTagsKey = "DD_TRACE_STATS_ADDITIONAL_TAGS"
+
+const statsAdditionalTagsCardinalityLimitKey = "DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT"
+const defaultStatsAdditionalTagsCardinalityLimit = int64(100)
+
+const statsWholeKeyCardinalityLimitKey = "DD_TRACE_STATS_CARDINALITY_LIMIT"
+const defaultStatsWholeKeyCardinalityLimit = int64(2048)
+
 // SetStatsComputationEnabled sets DD_TRACE_STATS_COMPUTATION_ENABLED.
 func (c *Config) SetStatsComputationEnabled(value bool, origin telemetry.Origin, product ...Product) {
 	c.mu.Lock()
@@ -418,6 +426,18 @@ func (c *Config) loadStatsComputationEnabled(p *provider.Provider) (origin telem
 	c.statsComputationEnabled, origin = p.GetBoolWithOrigin("DD_TRACE_STATS_COMPUTATION_ENABLED", true)
 	return origin
 }
+
+const statsHTTPEndpointCardinalityLimitKey = "DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT"
+const defaultStatsHTTPEndpointCardinalityLimit = int64(512)
+
+const statsOriginCardinalityLimitKey = "DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT"
+const defaultStatsOriginCardinalityLimit = int64(20)
+
+const statsPeerTagsCardinalityLimitKey = "DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT"
+const defaultStatsPeerTagsCardinalityLimit = int64(512)
+
+const statsResourceCardinalityLimitKey = "DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT"
+const defaultStatsResourceCardinalityLimit = int64(1024)
 
 func (c *Config) loadUniversalVersion(p *provider.Provider) (origin telemetry.Origin) {
 	c.universalVersion, origin = p.GetBoolWithOrigin("DD_TRACE_UNIVERSAL_VERSION_ENABLED", false)

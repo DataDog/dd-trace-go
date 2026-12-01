@@ -51,20 +51,8 @@ const (
 	// megabytes of trace data while the worker is stalled. A larger value is
 	// rejected.
 	MaxPayloadQueueSize = 10000
-	// defaultStatsAdditionalTagsCardinalityLimit is the default per-bucket cap for additional metric tag cardinality.
-	defaultStatsAdditionalTagsCardinalityLimit = 100
 	// maxAdditionalTagKeys is the maximum number of configured additional metric tag keys.
 	maxAdditionalTagKeys = 6
-	// defaultStatsWholeKeyCardinalityLimit is the default whole-key cardinality cap per bucket.
-	defaultStatsWholeKeyCardinalityLimit = 2048
-	// defaultStatsResourceCardinalityLimit is the default per-field cap for resource cardinality.
-	defaultStatsResourceCardinalityLimit = 1024
-	// defaultStatsHTTPEndpointCardinalityLimit is the default per-field cap for http_endpoint cardinality.
-	defaultStatsHTTPEndpointCardinalityLimit = 512
-	// defaultStatsPeerTagsCardinalityLimit is the default per-field cap for peer_tags cardinality.
-	defaultStatsPeerTagsCardinalityLimit = 512
-	// defaultStatsOriginCardinalityLimit is the default per-field cap for origin cardinality.
-	defaultStatsOriginCardinalityLimit = 20
 	// MaxPropagatedTagsLength is the upper bound on DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH.
 	MaxPropagatedTagsLength = 512
 	// TraceMaxSize is the maximum number of spans we keep in memory for a

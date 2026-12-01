@@ -473,7 +473,7 @@ func loadConfig() *Config {
 	statsOrigin := cfg.loadStatsComputationEnabled(p)
 	cfg.loadTraceAnalyticsEnabled(p)
 	cfg.experimentalFeaturesEnabled = p.GetBool("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", false)
-	if v := p.GetString("DD_TRACE_STATS_ADDITIONAL_TAGS", ""); v != "" {
+	if v := p.GetString(statsAdditionalTagsKey, ""); v != "" {
 		var tags []string
 		for t := range strings.SplitSeq(v, ",") {
 			if t := strings.TrimSpace(t); t != "" {
@@ -482,35 +482,35 @@ func loadConfig() *Config {
 		}
 		cfg.statsAdditionalTags = capAdditionalTagKeys(tags)
 	}
-	cfg.statsAdditionalTagsCardinalityLimit = p.GetInt("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", defaultStatsAdditionalTagsCardinalityLimit)
+	cfg.statsAdditionalTagsCardinalityLimit = p.GetInt(statsAdditionalTagsCardinalityLimitKey, int(defaultStatsAdditionalTagsCardinalityLimit))
 	if cfg.statsAdditionalTagsCardinalityLimit <= 0 {
 		log.Warn("ignoring DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT: non-positive value %d", cfg.statsAdditionalTagsCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsAdditionalTagsCardinalityLimit = defaultStatsAdditionalTagsCardinalityLimit
+		cfg.statsAdditionalTagsCardinalityLimit = int(defaultStatsAdditionalTagsCardinalityLimit)
 	}
-	cfg.statsWholeKeyCardinalityLimit = p.GetInt("DD_TRACE_STATS_CARDINALITY_LIMIT", defaultStatsWholeKeyCardinalityLimit)
+	cfg.statsWholeKeyCardinalityLimit = p.GetInt(statsWholeKeyCardinalityLimitKey, int(defaultStatsWholeKeyCardinalityLimit))
 	if cfg.statsWholeKeyCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsWholeKeyCardinalityLimit, defaultStatsWholeKeyCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsWholeKeyCardinalityLimit = defaultStatsWholeKeyCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsWholeKeyCardinalityLimit, int(defaultStatsWholeKeyCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsWholeKeyCardinalityLimit = int(defaultStatsWholeKeyCardinalityLimit)
 	}
-	cfg.statsResourceCardinalityLimit = p.GetInt("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", defaultStatsResourceCardinalityLimit)
+	cfg.statsResourceCardinalityLimit = p.GetInt(statsResourceCardinalityLimitKey, int(defaultStatsResourceCardinalityLimit))
 	if cfg.statsResourceCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsResourceCardinalityLimit, defaultStatsResourceCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsResourceCardinalityLimit = defaultStatsResourceCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsResourceCardinalityLimit, int(defaultStatsResourceCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsResourceCardinalityLimit = int(defaultStatsResourceCardinalityLimit)
 	}
-	cfg.statsHTTPEndpointCardinalityLimit = p.GetInt("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", defaultStatsHTTPEndpointCardinalityLimit)
+	cfg.statsHTTPEndpointCardinalityLimit = p.GetInt(statsHTTPEndpointCardinalityLimitKey, int(defaultStatsHTTPEndpointCardinalityLimit))
 	if cfg.statsHTTPEndpointCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsHTTPEndpointCardinalityLimit, defaultStatsHTTPEndpointCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsHTTPEndpointCardinalityLimit = defaultStatsHTTPEndpointCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsHTTPEndpointCardinalityLimit, int(defaultStatsHTTPEndpointCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsHTTPEndpointCardinalityLimit = int(defaultStatsHTTPEndpointCardinalityLimit)
 	}
-	cfg.statsPeerTagsCardinalityLimit = p.GetInt("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", defaultStatsPeerTagsCardinalityLimit)
+	cfg.statsPeerTagsCardinalityLimit = p.GetInt(statsPeerTagsCardinalityLimitKey, int(defaultStatsPeerTagsCardinalityLimit))
 	if cfg.statsPeerTagsCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsPeerTagsCardinalityLimit, defaultStatsPeerTagsCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsPeerTagsCardinalityLimit = defaultStatsPeerTagsCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsPeerTagsCardinalityLimit, int(defaultStatsPeerTagsCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsPeerTagsCardinalityLimit = int(defaultStatsPeerTagsCardinalityLimit)
 	}
-	cfg.statsOriginCardinalityLimit = p.GetInt("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", defaultStatsOriginCardinalityLimit)
+	cfg.statsOriginCardinalityLimit = p.GetInt(statsOriginCardinalityLimitKey, int(defaultStatsOriginCardinalityLimit))
 	if cfg.statsOriginCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsOriginCardinalityLimit, defaultStatsOriginCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsOriginCardinalityLimit = defaultStatsOriginCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsOriginCardinalityLimit, int(defaultStatsOriginCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsOriginCardinalityLimit = int(defaultStatsOriginCardinalityLimit)
 	}
 	cfg.loadDataStreamsMonitoringEnabled(p)
 	cfg.dataStreamsIntakeBufferSize = readDataStreamsIntakeBufferSize(p, validateDataStreamsIntakeBufferSize)
@@ -1376,11 +1376,11 @@ func (c *Config) SetStatsAdditionalTags(tags []string, origin telemetry.Origin, 
 	tags = capAdditionalTagKeys(tags)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STATS_ADDITIONAL_TAGS", origin, tags, product...) {
+	if c.checkProductConflict(statsAdditionalTagsKey, origin, tags, product...) {
 		return
 	}
 	c.statsAdditionalTags = tags
-	configtelemetry.Report("DD_TRACE_STATS_ADDITIONAL_TAGS", tags, origin)
+	configtelemetry.Report(statsAdditionalTagsKey, tags, origin)
 }
 
 func (c *Config) StatsAdditionalTagsCardinalityLimit() int {
@@ -1402,11 +1402,11 @@ func (c *Config) SetStatsWholeKeyCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsWholeKeyCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsWholeKeyCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsWholeKeyCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsResourceCardinalityLimit() int {
@@ -1422,11 +1422,11 @@ func (c *Config) SetStatsResourceCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsResourceCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsResourceCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsResourceCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsHTTPEndpointCardinalityLimit() int {
@@ -1442,11 +1442,11 @@ func (c *Config) SetStatsHTTPEndpointCardinalityLimit(limit int, origin telemetr
 		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsHTTPEndpointCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsHTTPEndpointCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsHTTPEndpointCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsPeerTagsCardinalityLimit() int {
@@ -1462,11 +1462,11 @@ func (c *Config) SetStatsPeerTagsCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsPeerTagsCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsPeerTagsCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsPeerTagsCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsOriginCardinalityLimit() int {
@@ -1482,11 +1482,11 @@ func (c *Config) SetStatsOriginCardinalityLimit(limit int, origin telemetry.Orig
 		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsOriginCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsOriginCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsOriginCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) LogDirectory() string {
