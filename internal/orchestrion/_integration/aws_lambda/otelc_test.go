@@ -23,8 +23,17 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
+// skipUnderOtelc skips the tests that build an app with Orchestrion in the
+// otelc lane. The Orchestrion lane runs them, and each build takes minutes.
+func skipUnderOtelc(t *testing.T) {
+	t.Helper()
+	if otelc.Enabled() {
+		t.Skip("builds the app with Orchestrion, so it only runs under orchestrion go test")
+	}
+}
+
 // skipUnlessOtelc skips the tests that build an app with otelc outside the
-// otelc lane. The tests above build theirs with Orchestrion in both lanes.
+// otelc lane.
 func skipUnlessOtelc(t *testing.T) {
 	t.Helper()
 	skipUnlessLinux(t)

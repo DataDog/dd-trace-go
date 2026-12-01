@@ -14,33 +14,21 @@ lambda_handler_file:
         file: lambda_handler.go
         path: github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2
 
-# Start, StartWithContext, StartHandler and StartHandlerWithContext all call
-# StartWithOptions.
-lambda_start_with_options:
+# Every Start* entry point ends in the unexported start, with the handler
+# options already applied. Orchestrion wraps the same function.
+lambda_start:
   target: github.com/aws/aws-lambda-go/lambda
   where:
-    func: StartWithOptions
+    func: start
   do:
     - inject_code:
         raw: |-
           {{- $h := .FuncArgument 0 -}}
-          {{ $h }} = __dd_lambda_newHandler({{ $h }}, {{ .FuncArgument 1 }}...)
+          {{ $h }}.handlerFunc = __dd_lambda_wrap({{ $h }}.handlerFunc)
 
-# StartHandlerFunc does the same as StartWithOptions, but its handler has a
-# type parameter type, so it cannot hold the wrapped handler.
-lambda_start_handler_func:
-  target: github.com/aws/aws-lambda-go/lambda
-  where:
-    func: StartHandlerFunc
-  do:
-    - inject_code:
-        raw: |-
-          StartWithOptions({{ .FuncArgument 0 }}, {{ .FuncArgument 1 }}...)
-          return
-
-# The Runtime API and Extensions API clients use http.DefaultTransport, so the
-# net/http rules would trace every event fetch and response, outside any
-# trace. httptransport is in the net/http rules' list of untraced packages.
+# The net/http rules would trace every Runtime API and Extensions API call,
+# outside any trace. httptransport is in their list of untraced packages.
+# NewDirect uses no proxy, like the transport aws-lambda-go v1.55.1 sets here.
 lambda_http_client:
   target: github.com/aws/aws-lambda-go/lambda
   where:
@@ -49,6 +37,6 @@ lambda_http_client:
     - set_fields:
         field:
           - name: Transport
-            value: __dd_httptransport.New()
+            value: __dd_httptransport.NewDirect()
   imports:
     __dd_httptransport: github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2/internal/httptransport

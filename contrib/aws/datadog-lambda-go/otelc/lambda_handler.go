@@ -19,12 +19,3 @@ import (
 //
 //go:linkname __dd_lambda_wrap github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2.wrapOrchestrion
 func __dd_lambda_wrap(func(context.Context, []byte) (io.Reader, error)) func(context.Context, []byte) (io.Reader, error)
-
-// __dd_lambda_newHandler applies the options and wraps the function that runs
-// each invocation, as start receives it. newHandler returns a *handlerOptions
-// unchanged, so the options are not applied a second time.
-func __dd_lambda_newHandler(handler interface{}, options ...Option) *handlerOptions {
-	h := newHandler(handler, options...)
-	h.handlerFunc = __dd_lambda_wrap(h.handlerFunc)
-	return h
-}
