@@ -343,11 +343,32 @@ func addConfigSetter(f *jen.File, names map[string]string, key string, implement
 	if len(name) <= len("Set") || !strings.HasPrefix(name, "Set") || !token.IsIdentifier(name) {
 		return fmt.Errorf("invalid setter name %q", name)
 	}
-	if implementation.InternalPropertyName == "" || len(implementation.ConfigurationNames) == 0 {
+	field := implementation.InternalPropertyName
+	mapping := implementation.InternalInputType == "dd-map"
+	if mapping {
+		field = implementation.InternalInputName
+	}
+	if field == "" || len(implementation.ConfigurationNames) == 0 {
 		return errors.New("setter requires a Config field and a programmatic name")
 	}
 	if implementation.Allowed != "" || implementation.Transform != "" {
 		return errors.New("setter requires an untransformed field without an allowed pattern")
+	}
+	if err := reserveConfigBinding(names, name, key); err != nil {
+		return err
+	}
+	if mapping {
+		f.Comment(name + " adds or replaces an entry in " + key + ".")
+		f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).Params(
+			jen.List(jen.Id("from"), jen.Id("to")).String(),
+			jen.Id("origin").Qual(telemetryPath, "Origin"),
+			jen.Id("_").Op("...").Id("Product"),
+		).Block(jen.Id("c").Dot("setServiceMapping").Call(
+			jen.Op("&").Id("c").Dot(field), jen.Id(implementation.ConfigurationNames[0]+"Key"),
+			jen.Id("from"), jen.Id("to"), jen.Id("origin"),
+		))
+		f.Line()
+		return nil
 	}
 	var valueType string
 	switch implementation.Type {
@@ -357,9 +378,6 @@ func addConfigSetter(f *jen.File, names map[string]string, key string, implement
 		valueType = "bool"
 	default:
 		return fmt.Errorf("unsupported setter type %q", implementation.Type)
-	}
-	if err := reserveConfigBinding(names, name, key); err != nil {
-		return err
 	}
 	f.Comment(name + " sets " + key + ".")
 	f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).Params(
@@ -372,7 +390,7 @@ func addConfigSetter(f *jen.File, names map[string]string, key string, implement
 		jen.If(jen.Id("c").Dot("checkProductConflict").Call(
 			jen.Lit(key), jen.Id("origin"), jen.Id("value"), jen.Id("product").Op("..."),
 		)).Block(jen.Return()),
-		jen.Id("c").Dot(implementation.InternalPropertyName).Op("=").Id("value"),
+		jen.Id("c").Dot(field).Op("=").Id("value"),
 		jen.Qual(configTelemetryPath, "Report").Call(jen.Lit(key), jen.Id("value"), jen.Id("origin")),
 	)
 	f.Line()

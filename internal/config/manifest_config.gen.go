@@ -187,6 +187,11 @@ func (c *Config) loadServiceName(p *provider.Provider) {
 	c.serviceName = p.GetString("DD_SERVICE", "")
 }
 
+// SetServiceMapping adds or replaces an entry in DD_SERVICE_MAPPING.
+func (c *Config) SetServiceMapping(from, to string, origin telemetry.Origin, _ ...Product) {
+	c.setServiceMapping(&c.serviceMappings, serviceMappingKey, from, to, origin)
+}
+
 const serviceMappingKey = "DD_SERVICE_MAPPING"
 
 func readServiceMappings(p *provider.Provider) map[string]string {
@@ -309,6 +314,11 @@ func readPayloadQueueSize(p *provider.Provider, validate func(int) bool) int {
 func (c *Config) loadPeerServiceDefaultsEnabled(p *provider.Provider) (origin telemetry.Origin) {
 	c.peerServiceDefaultsEnabled, origin = p.GetBoolWithOrigin("DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED", false)
 	return origin
+}
+
+// SetPeerServiceMapping adds or replaces an entry in DD_TRACE_PEER_SERVICE_MAPPING.
+func (c *Config) SetPeerServiceMapping(from, to string, origin telemetry.Origin, _ ...Product) {
+	c.setServiceMapping(&c.peerServiceMappings, peerServiceMappingKey, from, to, origin)
 }
 
 const peerServiceMappingKey = "DD_TRACE_PEER_SERVICE_MAPPING"

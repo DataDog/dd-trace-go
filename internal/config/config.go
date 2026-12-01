@@ -1650,20 +1650,19 @@ func (c *Config) ServiceMapping(from string) (to string, ok bool) {
 	return to, ok
 }
 
-// SetServiceMapping adds a single service mapping entry. No cross-product gate because this is additive, not a replacement.
-func (c *Config) SetServiceMapping(from, to string, origin telemetry.Origin, product ...Product) {
+func (c *Config) setServiceMapping(mappings *map[string]string, key, from, to string, origin telemetry.Origin) {
 	c.mu.Lock()
-	if c.serviceMappings == nil {
-		c.serviceMappings = make(map[string]string)
+	if *mappings == nil {
+		*mappings = make(map[string]string)
 	}
-	c.serviceMappings[from] = to
-	all := make([]string, 0, len(c.serviceMappings))
-	for k, v := range c.serviceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
+	(*mappings)[from] = to
+	entries := make([]string, 0, len(*mappings))
+	for from, to := range *mappings {
+		entries = append(entries, fmt.Sprintf("%s:%s", from, to))
 	}
 	c.mu.Unlock()
 
-	configtelemetry.Report(serviceMappingKey, strings.Join(all, ","), origin)
+	configtelemetry.Report(key, strings.Join(entries, ","), origin)
 }
 
 // SpanAttributeSchemaVersion returns the configured DD_TRACE_SPAN_ATTRIBUTE_SCHEMA version.
@@ -1784,34 +1783,6 @@ func (c *Config) PeerServiceMapping(from string) (to string, ok bool) {
 	to, ok = m[from]
 	c.mu.RUnlock()
 	return to, ok
-}
-
-func (c *Config) SetPeerServiceMappings(mappings map[string]string, origin telemetry.Origin) {
-	c.mu.Lock()
-	c.peerServiceMappings = make(map[string]string, len(mappings))
-	maps.Copy(c.peerServiceMappings, mappings)
-	all := make([]string, 0, len(c.peerServiceMappings))
-	for k, v := range c.peerServiceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
-	}
-	c.mu.Unlock()
-
-	configtelemetry.Report(peerServiceMappingKey, strings.Join(all, ","), origin)
-}
-
-func (c *Config) SetPeerServiceMapping(from, to string, origin telemetry.Origin) {
-	c.mu.Lock()
-	if c.peerServiceMappings == nil {
-		c.peerServiceMappings = make(map[string]string)
-	}
-	c.peerServiceMappings[from] = to
-	all := make([]string, 0, len(c.peerServiceMappings))
-	for k, v := range c.peerServiceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
-	}
-	c.mu.Unlock()
-
-	configtelemetry.Report(peerServiceMappingKey, strings.Join(all, ","), origin)
 }
 
 func (c *Config) RetryInterval() time.Duration {

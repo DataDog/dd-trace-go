@@ -26,6 +26,8 @@ programmatic names for the same setting. For a string or boolean field
 with direct assignment, `internalSetterName` generates the typed singleton
 setter with the standard product-conflict and telemetry handling. Tracer
 startup options call these setters and apply any Go-specific side effects.
+For a `dd-map` input, `internalSetterName` generates a setter for one map
+entry. Use the singleton map field as `internalInputName`.
 
 Put settings that only accept code options in `programmaticConfigurations`.
 Declare their code names with `configurationNames`. Use `key` or

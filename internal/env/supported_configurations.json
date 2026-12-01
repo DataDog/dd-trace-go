@@ -1196,6 +1196,7 @@
         "configurationNames": [
           "serviceMapping"
         ],
+        "internalSetterName": "SetServiceMapping",
         "internalInputName": "serviceMappings",
         "internalInputType": "dd-map",
         "default": null
@@ -1939,6 +1940,7 @@
         "configurationNames": [
           "peerServiceMapping"
         ],
+        "internalSetterName": "SetPeerServiceMapping",
         "internalInputName": "peerServiceMappings",
         "internalInputType": "dd-map",
         "default": ""

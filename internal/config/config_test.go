@@ -262,9 +262,6 @@ var specialCaseSetters = map[string]func(*Config, telemetry.Origin){
 	"SetServiceMapping": func(c *Config, origin telemetry.Origin) {
 		c.SetServiceMapping("from-service", "to-service", origin)
 	},
-	"SetPeerServiceMappings": func(c *Config, origin telemetry.Origin) {
-		c.SetPeerServiceMappings(map[string]string{"old": "new"}, origin)
-	},
 	"SetPeerServiceMapping": func(c *Config, origin telemetry.Origin) {
 		c.SetPeerServiceMapping("old-peer", "new-peer", origin)
 	},
@@ -630,36 +627,44 @@ func TestSetFeatureFlagsReportsFullList(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "c"}, parts)
 }
 
-func TestSetServiceMappingReportsFullList(t *testing.T) {
-	resetGlobalState()
-	defer resetGlobalState()
+func TestMappingSettersReportFullList(t *testing.T) {
+	for _, test := range []struct {
+		key string
+		set func(*Config, string, string, telemetry.Origin, ...Product)
+	}{
+		{"DD_SERVICE_MAPPING", (*Config).SetServiceMapping},
+		{"DD_TRACE_PEER_SERVICE_MAPPING", (*Config).SetPeerServiceMapping},
+	} {
+		t.Run(test.key, func(t *testing.T) {
+			resetGlobalState()
+			defer resetGlobalState()
+			t.Setenv(test.key, "b:before")
 
-	rec := new(telemetrytest.RecordClient)
-	defer telemetry.MockClient(rec)()
+			rec := new(telemetrytest.RecordClient)
+			defer telemetry.MockClient(rec)()
 
-	cfg := Get()
-	require.NotNil(t, cfg)
+			cfg := Get()
+			test.set(cfg, "a", "1", telemetry.OriginCode)
+			test.set(cfg, "a", "3", telemetry.OriginCode)
 
-	cfg.SetServiceMapping("b", "2", telemetry.OriginCode)
-	cfg.SetServiceMapping("a", "1", telemetry.OriginCode)
-	cfg.SetServiceMapping("a", "3", telemetry.OriginCode) // update existing
-
-	var (
-		found bool
-		got   telemetry.Configuration
-	)
-	for _, c := range slices.Backward(rec.Configuration) {
-		if c.Name == "DD_SERVICE_MAPPING" && c.Origin == telemetry.OriginCode {
-			found = true
-			got = c
-			break
-		}
+			var (
+				found bool
+				got   telemetry.Configuration
+			)
+			for _, c := range slices.Backward(rec.Configuration) {
+				if c.Name == test.key && c.Origin == telemetry.OriginCode {
+					found = true
+					got = c
+					break
+				}
+			}
+			require.True(t, found, "expected mapping telemetry with OriginCode")
+			require.IsType(t, "", got.Value)
+			parts := strings.Split(got.Value.(string), ",")
+			sort.Strings(parts)
+			assert.Equal(t, []string{"a:3", "b:before"}, parts)
+		})
 	}
-	require.True(t, found, "expected telemetry to include DD_SERVICE_MAPPING with OriginCode")
-	require.IsType(t, "", got.Value)
-	parts := strings.Split(got.Value.(string), ",")
-	sort.Strings(parts)
-	assert.Equal(t, []string{"a:3", "b:2"}, parts)
 }
 
 func TestOTLPTraceURLResolution(t *testing.T) {

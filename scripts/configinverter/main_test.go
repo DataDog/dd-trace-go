@@ -173,15 +173,17 @@ func TestConfigSetters(t *testing.T) {
 	var cfg supportedConfiguration
 	if err := json.Unmarshal([]byte(`{"supportedConfigurations":{
 		"DD_ENV":[{"type":"string","configurationNames":["env"],"internalPropertyName":"env","internalSetterName":"SetEnv"}],
+		"DD_SERVICE_MAPPING":[{"type":"map","configurationNames":["serviceMapping"],"internalInputName":"serviceMappings","internalInputType":"dd-map","internalSetterName":"SetServiceMapping"}],
 		"DD_TRACE_STARTUP_LOGS":[{"type":"boolean","configurationNames":["startupLogs"],"internalPropertyName":"logStartup","internalSetterName":"SetLogStartup"}]
 	}}`), &cfg); err != nil {
 		t.Fatal(err)
 	}
 	settings := map[string]compiledSetting{
 		"DD_ENV":                {Name: "DD_ENV", Property: "env"},
+		"DD_SERVICE_MAPPING":    {Name: "DD_SERVICE_MAPPING", Property: "serviceMapping"},
 		"DD_TRACE_STARTUP_LOGS": {Name: "DD_TRACE_STARTUP_LOGS", Property: "logStartup"},
 	}
-	generated, err := configInitializers(&cfg, settings, []string{"DD_ENV", "DD_TRACE_STARTUP_LOGS"})
+	generated, err := configInitializers(&cfg, settings, []string{"DD_ENV", "DD_SERVICE_MAPPING", "DD_TRACE_STARTUP_LOGS"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +194,10 @@ func TestConfigSetters(t *testing.T) {
 	for _, statement := range []string{
 		"func (c *Config) SetEnv(value string, origin telemetry.Origin, product ...Product)",
 		"func (c *Config) SetLogStartup(value bool, origin telemetry.Origin, product ...Product)",
+		"func (c *Config) SetServiceMapping(from, to string, origin telemetry.Origin, _ ...Product)",
+		"c.setServiceMapping(&c.serviceMappings, serviceMappingKey, from, to, origin)",
+		"p.GetMap(serviceMappingKey, nil, provider.ParseDDMap)",
+		`const serviceMappingKey = "DD_SERVICE_MAPPING"`,
 		`c.checkProductConflict("DD_ENV", origin, value, product...)`,
 		"c.env = value",
 		`configtelemetry.Report("DD_TRACE_STARTUP_LOGS", value, origin)`,
