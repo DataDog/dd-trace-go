@@ -21,7 +21,8 @@ import (
 )
 
 // TestCaseExactSpans checks that trace.SpanFromContext returns the Datadog span in the context,
-// and that one Start call on the OpenTelemetry global tracer creates exactly one Datadog span.
+// that one Start call on the OpenTelemetry global tracer creates exactly one Datadog span with
+// the call's options, and that a nil context does not panic.
 type TestCaseExactSpans struct{ bridgeEnabled }
 
 func (*TestCaseExactSpans) Setup(_ context.Context, t *testing.T) {
@@ -31,13 +32,17 @@ func (*TestCaseExactSpans) Setup(_ context.Context, t *testing.T) {
 }
 
 func (*TestCaseExactSpans) Run(ctx context.Context, t *testing.T) {
+	//nolint:staticcheck // SA1012: the OpenTelemetry API accepts a nil context.
+	require.False(t, oteltrace.SpanFromContext(nil).IsRecording())
+
 	parent, ctx := tracer.StartSpanFromContext(ctx, "dd.parent")
 	view := oteltrace.SpanFromContext(ctx)
 	require.True(t, view.IsRecording(), "the bridge returned no Datadog span")
 	require.Equal(t, parent.Context().SpanID(), spanID(view.SpanContext().SpanID()))
 	view.SetAttributes(attribute.String("otel.view.attribute", "value"))
 
-	childCtx, child := otel.Tracer("otel_api.exact").Start(ctx, "otel.child")
+	childCtx, child := otel.Tracer("otel_api.exact").Start(ctx, "otel.child",
+		oteltrace.WithAttributes(attribute.String("otel.start.option", "value")))
 	require.True(t, child.IsRecording(), "the global tracer did not create a Datadog span")
 	// The OpenTelemetry span key now holds the child, so the bridge must keep it.
 	got := oteltrace.SpanFromContext(childCtx).SpanContext()
@@ -72,6 +77,9 @@ func (*TestCaseExactSpans) ExpectedTraces() trace.Traces {
 					Tags: map[string]any{
 						"name":     "internal",
 						"resource": "otel.child",
+					},
+					Meta: map[string]string{
+						"otel.start.option": "value",
 					},
 				},
 			},
