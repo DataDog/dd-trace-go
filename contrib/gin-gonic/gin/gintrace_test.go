@@ -423,6 +423,49 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		}
 	})
 
+	t.Run("wrapped broken connection keeps the staged status", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/gone", func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+			opErr := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)}
+			panic(fmt.Errorf("render: %w", opErr))
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/gone", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("http.ErrAbortHandler keeps the status and records no error", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/abort", func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+			panic(http.ErrAbortHandler)
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/abort", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+		assert.Nil(t, spans[0].Tag(ext.ErrorType))
+	})
+
 	t.Run("other network errors still report 500", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()

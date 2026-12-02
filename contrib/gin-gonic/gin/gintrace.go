@@ -10,10 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
-	"os"
-	"strings"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
 
@@ -101,8 +99,8 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 		}()
 		panicked = !normal
 
-		// A panicking request never reached this tag before, and the errors the
-		// user opted into are recorded by finishSpan instead.
+		// On a panic, gin.errors is not set. finishSpan records the errors when
+		// WithUseGinErrors is on.
 		if !panicked && len(c.Errors) > 0 {
 			span.SetTag("gin.errors", c.Errors.String())
 		}
@@ -149,18 +147,24 @@ func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFun
 }
 
 // isBrokenConnection reports whether v is a panic that gin.Recovery treats as a
-// dead connection, for which it aborts without writing a status.
-func isBrokenConnection(v any) bool {
-	ne, ok := v.(*net.OpError)
-	if !ok || ne == nil {
+// dead connection, for which it aborts without writing a status. It follows the
+// check of gin v1.12.0: any error value that wraps a broken pipe, a reset
+// connection or http.ErrAbortHandler.
+func isBrokenConnection(v any) (broken bool) {
+	err, ok := v.(error)
+	if !ok || err == nil {
 		return false
 	}
-	var se *os.SyscallError
-	if !errors.As(ne, &se) || se == nil {
-		return false
-	}
-	msg := strings.ToLower(se.Error())
-	return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection reset by peer")
+	// A typed nil error, such as a nil *net.OpError, makes errors.Is panic. That
+	// must not replace the panic that is being recorded.
+	defer func() {
+		if recover() != nil {
+			broken = false
+		}
+	}()
+	return errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, http.ErrAbortHandler)
 }
 
 // HTML will trace the rendering of the template as a child of the span in the given context.
