@@ -173,7 +173,7 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	if math.IsNaN(rate) {
 		return false
 	}
-	rs.applyRate(span, rate, time.Now(), samplernames.RuleRate)
+	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
 	return true
 }
 
@@ -204,20 +204,8 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	case Dynamic:
 		sampler = samplernames.RemoteDynamicRule
 	}
-	rs.applyRuleRate(span, matched, time.Now(), sampler)
+	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now())
 	return true
-}
-
-func (rs *traceRulesSampler) applyRuleRate(span *Span, rule *SamplingRule, now time.Time, sampler samplernames.SamplerName) {
-	span.applyTraceRuleSampling(rule, rule.Rate, sampler, rs.limiter, now)
-}
-
-func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, sampler samplernames.SamplerName) {
-	var limiter *samplingrules.RateLimiter
-	if rs != nil {
-		limiter = rs.limiter
-	}
-	span.applyTraceRuleSampling(nil, rate, sampler, limiter, now)
 }
 
 // fixedRate returns the global sample rate when it alone drives rule-based
