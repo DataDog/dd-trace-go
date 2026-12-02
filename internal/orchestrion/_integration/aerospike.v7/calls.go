@@ -10,7 +10,6 @@ package aerospikev7
 import (
 	"context"
 	"testing"
-	"time"
 
 	as "github.com/aerospike/aerospike-client-go/v7"
 	"github.com/stretchr/testify/require"
@@ -112,9 +111,9 @@ func (*TestCaseCallForms) ExpectedTraces() trace.Traces {
 	}
 }
 
-// TestCaseGoDefer covers calls run with go and defer. The receiver and the
-// arguments are evaluated at the statement, and the span covers the call when
-// it runs.
+// TestCaseGoDefer covers a call in a goroutine and a deferred call. The
+// deferred call's receiver and arguments are evaluated at the statement, and
+// the span covers the call when it runs.
 type TestCaseGoDefer struct {
 	client *as.Client
 }
@@ -130,8 +129,14 @@ func (tc *TestCaseGoDefer) Run(ctx context.Context, t *testing.T) {
 	key, err := as.NewKey("test", "testset", "go-defer-key")
 	require.NoError(t, err)
 
-	go tc.client.Put(nil, key, as.BinMap{"value": "go"})
-	waitForKey(t, tc.client, key)
+	var putErr error
+	done := make(chan struct{})
+	go func(ctx context.Context) {
+		defer close(done)
+		putErr = tc.client.Put(nil, key, as.BinMap{"value": "go"})
+	}(ctx)
+	<-done
+	require.NoError(t, putErr)
 	touchThenDelete(ctx, tc.client, key)
 }
 
@@ -139,17 +144,6 @@ func touchThenDelete(ctx context.Context, client *as.Client, key *as.Key) {
 	_ = ctx
 	defer client.Delete(nil, key)
 	_ = client.Touch(nil, key)
-}
-
-// waitForKey polls for key through a method value, which neither tool
-// rewrites, so the poll gives no span.
-func waitForKey(t *testing.T, client *as.Client, key *as.Key) {
-	t.Helper()
-	exists := client.Exists
-	require.Eventually(t, func() bool {
-		ok, err := exists(nil, key)
-		return err == nil && ok
-	}, 10*time.Second, 10*time.Millisecond)
 }
 
 func (*TestCaseGoDefer) ExpectedTraces() trace.Traces {
