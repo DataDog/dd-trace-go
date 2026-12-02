@@ -570,21 +570,29 @@ func stateMachineName(requestInput middleware.InitializeInput) string {
 		return aws.ToString(params.Name)
 	case *sfn.StopExecutionInput:
 		if params.ExecutionArn != nil {
-			executionArnValue := *params.ExecutionArn
-			parts := strings.Split(executionArnValue, ":")
-			return parts[len(parts)-2]
+			return stateMachineNameFromExecutionARN(*params.ExecutionArn)
 		}
 	case *sfn.DescribeExecutionInput:
 		if params.ExecutionArn != nil {
-			executionArnValue := *params.ExecutionArn
-			parts := strings.Split(executionArnValue, ":")
-			return parts[len(parts)-2]
+			return stateMachineNameFromExecutionARN(*params.ExecutionArn)
 		}
 	default:
 		stateMachineArn = stateMachineARN(requestInput)
 	}
 	parts := strings.Split(stateMachineArn, ":")
 	return parts[len(parts)-1]
+}
+
+// stateMachineNameFromExecutionARN returns the state machine name of an
+// execution ARN, arn:<partition>:states:<region>:<account>:execution:<name>:<id>,
+// or "" if executionARN does not have that shape. The SDK only checks that the
+// ARN is set, so the value can be anything.
+func stateMachineNameFromExecutionARN(executionARN string) string {
+	parts := strings.Split(executionARN, ":")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[len(parts)-2]
 }
 
 // stateMachineARN returns the StateMachineArn of a Step Functions request, or
