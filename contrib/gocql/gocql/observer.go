@@ -17,31 +17,45 @@ import (
 
 // CreateTracedSession returns a new session augmented with tracing.
 func CreateTracedSession(cluster *gocql.ClusterConfig, opts ...WrapOption) (*gocql.Session, error) {
-	setObservers(cluster, NewObserver(cluster, opts...))
+	obs := NewObserver(cluster, opts...)
+	setObservers(cluster, obs)
+	// An observer that the otelc or Orchestrion rules set is removed for an
+	// operation the options turn off. That happens on a copy, so that a later
+	// session created from cluster keeps the observers the rules set.
+	traced := *cluster
+	removeAutomatic(&traced, obs)
 	// In an otelc build, a hook on gocql's CreateSession sets the observers
 	// this function left nil. Calling NewSession, which CreateSession only
 	// forwards to, keeps them unset.
-	return gocql.NewSession(*cluster)
+	return gocql.NewSession(traced)
 }
 
 // setObservers sets obs on the observers of cluster that its options leave
-// traced. An observer that the otelc or Orchestrion rules set is removed for
-// an operation the options turn off.
+// traced.
 func setObservers(cluster *gocql.ClusterConfig, obs *Observer) {
 	cfg := obs.cfg
 	if cfg.traceQuery {
 		cluster.QueryObserver = obs
-	} else if automatic(cluster.QueryObserver) {
-		cluster.QueryObserver = nil
 	}
 	if cfg.traceBatch {
 		cluster.BatchObserver = obs
-	} else if automatic(cluster.BatchObserver) {
-		cluster.BatchObserver = nil
 	}
 	if cfg.traceConnect {
 		cluster.ConnectObserver = obs
-	} else if automatic(cluster.ConnectObserver) {
+	}
+}
+
+// removeAutomatic removes the observers that the otelc or Orchestrion rules
+// set on cluster, for each operation the options of obs leave untraced.
+func removeAutomatic(cluster *gocql.ClusterConfig, obs *Observer) {
+	cfg := obs.cfg
+	if !cfg.traceQuery && automatic(cluster.QueryObserver) {
+		cluster.QueryObserver = nil
+	}
+	if !cfg.traceBatch && automatic(cluster.BatchObserver) {
+		cluster.BatchObserver = nil
+	}
+	if !cfg.traceConnect && automatic(cluster.ConnectObserver) {
 		cluster.ConnectObserver = nil
 	}
 }
@@ -60,17 +74,17 @@ func NewObserver(cluster *gocql.ClusterConfig, opts ...WrapOption) *Observer {
 	}
 }
 
-// automaticObserver is implemented by the observers that the otelc rules set,
+// automaticMarker is implemented by the observers that the otelc rules set,
 // in contrib/gocql/gocql/otelc, and by AutomaticObserver. CreateTracedSession
 // removes such an observer for an operation its options leave untraced. The
 // otelc module cannot see this interface, so the integration tests check that
 // both sides agree.
-type automaticObserver interface {
+type automaticMarker interface {
 	DDOtelcAutomatic()
 }
 
 func automatic(o any) bool {
-	_, ok := o.(automaticObserver)
+	_, ok := o.(automaticMarker)
 	return ok
 }
 

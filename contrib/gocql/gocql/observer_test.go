@@ -8,6 +8,7 @@ package gocql
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/gocql/gocql"
 	"github.com/stretchr/testify/assert"
@@ -488,11 +489,20 @@ func TestSetObservers(t *testing.T) {
 
 	t.Run("disabled", func(t *testing.T) {
 		cluster := newCluster()
-		setObservers(cluster, NewObserver(cluster,
-			WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false)))
-		assert.Nil(t, cluster.QueryObserver)
-		assert.Nil(t, cluster.BatchObserver)
-		assert.Nil(t, cluster.ConnectObserver)
+		auto := cluster.QueryObserver
+		off := NewObserver(cluster, WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false))
+		setObservers(cluster, off)
+		// The caller's config keeps the observers the rules set.
+		assert.Same(t, auto, cluster.QueryObserver)
+		assert.Same(t, auto, cluster.BatchObserver)
+		assert.Same(t, auto, cluster.ConnectObserver)
+
+		traced := *cluster
+		removeAutomatic(&traced, off)
+		assert.Nil(t, traced.QueryObserver)
+		assert.Nil(t, traced.BatchObserver)
+		assert.Nil(t, traced.ConnectObserver)
+		assert.Same(t, auto, cluster.QueryObserver)
 	})
 
 	t.Run("application observers are kept", func(t *testing.T) {
@@ -501,12 +511,26 @@ func TestSetObservers(t *testing.T) {
 		cluster.QueryObserver = mine
 		cluster.BatchObserver = mine
 		cluster.ConnectObserver = mine
-		setObservers(cluster, NewObserver(cluster,
-			WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false)))
+		off := NewObserver(cluster, WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false))
+		setObservers(cluster, off)
+		removeAutomatic(cluster, off)
 		assert.Same(t, mine, cluster.QueryObserver)
 		assert.Same(t, mine, cluster.BatchObserver)
 		assert.Same(t, mine, cluster.ConnectObserver)
 	})
+}
+
+func TestCreateTracedSessionKeepsCallerObservers(t *testing.T) {
+	cluster := gocql.NewCluster("127.0.0.1:1")
+	cluster.ConnectTimeout = 50 * time.Millisecond
+	cluster.Timeout = 50 * time.Millisecond
+	auto := NewAutomaticObserver(cluster)
+	cluster.QueryObserver = auto
+
+	// There is no server, so the session is not created. Only the config matters.
+	_, err := CreateTracedSession(cluster, WithTraceQuery(false))
+	require.Error(t, err)
+	assert.Same(t, auto, cluster.QueryObserver)
 }
 
 func TestAutomaticObserver(t *testing.T) {
