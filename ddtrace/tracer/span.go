@@ -299,6 +299,9 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applyTraceRuleSampling applies trace rule sampling to the span.
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
+// A nil rule indicates the global-rate path. For non-nil rules, it re-checks
+// trace lock and matched rule under s.mu and records the rule after writes so
+// concurrent Inject cannot lock the trace before priority updates land.
 // Returns false if span is already finished, true otherwise.
 func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
