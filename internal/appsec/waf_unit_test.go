@@ -247,7 +247,6 @@ func TestDisableFeatures(t *testing.T) {
 		t.Skipf("AppSec is not supported on this platform: %v", err)
 	}
 
-	// Required features (waf) and unknown names are ignored.
 	t.Setenv(config.EnvDisableFeatures, "grpc, HTTP,waf,unknown")
 	Start(config.WithEnablementMode(config.ForcedOn))
 	defer Stop()
@@ -267,10 +266,7 @@ func TestDisableFeatures(t *testing.T) {
 	require.Contains(t, names, listener.FeatureWAF)
 	require.Contains(t, names, listener.FeatureGraphQL)
 
-	// The addresses of the disabled features must not be evaluated by the WAF, as some of them (e.g. HTTP body, gRPC
-	// messages) reach the WAF context without going through the feature listener.
 	require.NotContains(t, a.cfg.SupportedAddresses, addresses.ServerRequestBodyAddr)
 	require.NotContains(t, a.cfg.SupportedAddresses, addresses.GRPCServerRequestMessageAddr)
-	// The client IP address is shared by HTTP and gRPC and stays supported.
 	require.Contains(t, a.cfg.SupportedAddresses, addresses.ClientIPAddr)
 }

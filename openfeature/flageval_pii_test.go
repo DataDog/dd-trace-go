@@ -57,12 +57,9 @@ func TestHashTargetingKeyCanonicalVector(t *testing.T) {
 // so each variant must produce a DIFFERENT digest from the canonical one.
 func TestHashTargetingKeyDoesNotNormalize(t *testing.T) {
 	variants := map[string]string{
-		"leading whitespace":  " " + piiCanonicalTargetingKey,
-		"trailing whitespace": piiCanonicalTargetingKey + " ",
-		"uppercased":          strings.ToUpper(piiCanonicalTargetingKey),
-		// Same grapheme, different bytes: NFC precomposed U+00E9 vs NFD "e" + U+0301
-		// combining acute. A digest that normalized would collapse these into one subject
-		// and break the cross-SDK join; written as escapes so the distinction survives editing.
+		"leading whitespace":    " " + piiCanonicalTargetingKey,
+		"trailing whitespace":   piiCanonicalTargetingKey + " ",
+		"uppercased":            strings.ToUpper(piiCanonicalTargetingKey),
 		"NFC-composed accent":   "jos\u00e9@datadoghq.com",
 		"NFD-decomposed accent": "jose\u0301@datadoghq.com",
 	}
@@ -114,17 +111,10 @@ func TestUFCObserveFullEvaluationDataParsing(t *testing.T) {
 			want: false,
 		},
 		{
-			// Regression guard for the placement error: the field is a sibling of environment,
-			// never a field on it. A parser reading it from environment would report true here
-			// and hash forever in production, where it sits at the root.
 			name: "nested under environment is NOT read",
 			raw:  `{"format":"SERVER","environment":{"name":"Staging","observeFullEvaluationData":true},"flags":{}}`,
 			want: false,
 		},
-		// Wrong-typed values must fail closed to false WITHOUT rejecting the whole UFC.
-		// Fail-closed on privacy must not cascade into fail-closed on availability: agentless
-		// swallows the parse error, so rejecting the config strands a fresh pod on the SDK
-		// default for every flag until a well-formed UFC arrives.
 		{
 			name: "stringified true fails closed, config still parses",
 			raw:  `{"format":"SERVER","observeFullEvaluationData":"true","environment":{"name":"Staging"},"flags":{}}`,
@@ -159,9 +149,6 @@ func TestUFCObserveFullEvaluationDataParsing(t *testing.T) {
 		})
 	}
 
-	// The custom UnmarshalJSON copies only the fields its shadow struct lists, so a
-	// struct-only change would read false forever and the true opt-in would never work.
-	// Prove the value survives a round trip through the real Remote Config entry point.
 	t.Run("survives the custom unmarshaller used by Remote Config", func(t *testing.T) {
 		raw := `{"format":"SERVER","observeFullEvaluationData":true,"environment":{"name":"Staging"},` +
 			`"flags":{"f":{"key":"f","enabled":true,"variationType":"STRING",` +
@@ -179,7 +166,6 @@ func TestUFCObserveFullEvaluationDataParsing(t *testing.T) {
 		}
 	})
 
-	// Not omitempty: false must be on the wire so absent-as-false is unambiguous downstream.
 	t.Run("marshals false explicitly", func(t *testing.T) {
 		b, err := json.Marshal(universalFlagsConfiguration{Format: "SERVER"})
 		if err != nil {
@@ -315,8 +301,6 @@ func TestConsentOffDropsContextFromBucketKey(t *testing.T) {
 	})
 
 	t.Run("consent on keeps distinct contexts distinct", func(t *testing.T) {
-		// Caps well above the scenario: this test is about bucket KEYING, so tier overflow
-		// must not be what limits the bucket count.
 		agg := newTestAggregator(100, 100, 100)
 		d := evalDetails{flagKey: "f", variant: "on", targetingKey: "user-1", observeFullEvaluationData: true}
 		for i := range 5 {
@@ -333,8 +317,6 @@ func TestConsentOffDropsContextFromBucketKey(t *testing.T) {
 	// Two subjects evaluated under different consent must never share a bucket and inherit a
 	// single policy.
 	t.Run("mixed consent does not merge", func(t *testing.T) {
-		// Caps well above the scenario: this test is about bucket KEYING, so tier overflow
-		// must not be what limits the bucket count.
 		agg := newTestAggregator(100, 100, 100)
 		base := evalDetails{flagKey: "f", variant: "on", targetingKey: "user-1"}
 		consented := base
@@ -353,8 +335,6 @@ func TestConsentOffDropsContextFromBucketKey(t *testing.T) {
 	// Defense in depth: if the key ever stops carrying consent, a single consent-off
 	// observation must still force the whole bucket onto the privacy-protected path.
 	t.Run("AND-fold keeps the protected policy", func(t *testing.T) {
-		// Caps well above the scenario: this test is about bucket KEYING, so tier overflow
-		// must not be what limits the bucket count.
 		agg := newTestAggregator(100, 100, 100)
 		consented := evalDetails{flagKey: "f", variant: "on", targetingKey: "user-1", observeFullEvaluationData: true}
 		agg.add(consented, nil, nowMs)
@@ -367,7 +347,6 @@ func TestConsentOffDropsContextFromBucketKey(t *testing.T) {
 		entry := agg.full[key]
 		agg.mu.Unlock()
 
-		// Simulate key drift: replay a consent-off observation onto the consent-on bucket.
 		withheld := consented
 		withheld.observeFullEvaluationData = false
 		agg.mu.Lock()
@@ -596,8 +575,6 @@ func TestConsentIsNotReReadAfterEvaluation(t *testing.T) {
 			p := &DatadogProvider{configuration: piiTestConfig(tc.consentAtEvaluation)}
 			w := newFlagEvalLoggingWriter(ProviderConfig{})
 
-			// Evaluate against the current configuration, then run the hook exactly as the
-			// provider would.
 			res := p.evaluate(context.Background(), "pii-flag", "fallback", of.FlattenedContext{
 				of.TargetingKey: piiCanonicalTargetingKey,
 			})
@@ -605,8 +582,6 @@ func TestConsentIsNotReReadAfterEvaluation(t *testing.T) {
 			details := makeEvalDetails(res.VariantKey, res.Reason, "", of.FlagMetadata(res.Metadata))
 			w.record(hookCtx, details)
 
-			// Remote Config replaces the configuration BEFORE the event is aggregated and
-			// flushed. Nothing downstream of the evaluator may notice.
 			p.updateConfiguration(piiTestConfig(tc.consentAfterUpdate))
 
 			if len(w.events) != 1 {

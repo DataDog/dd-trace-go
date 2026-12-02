@@ -388,7 +388,6 @@ func TestAddProfileType(t *testing.T) {
 func TestWith_outputDir(t *testing.T) {
 	dir := t.TempDir()
 
-	// Use env to enable this like a user would.
 	t.Setenv("DD_PROFILING_OUTPUT_DIR", dir)
 
 	startTestProfiler(t, 1,
@@ -396,7 +395,6 @@ func TestWith_outputDir(t *testing.T) {
 		WithPeriod(10*time.Millisecond),
 	).ReceiveProfile(t)
 
-	// At least one subdirectory with .pprof files should have been written.
 	files, err := filepath.Glob(filepath.Join(dir, "*", "delta-heap.pprof"))
 	require.NoError(t, err)
 	require.NotEmpty(t, files)

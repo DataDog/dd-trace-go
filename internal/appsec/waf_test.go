@@ -208,7 +208,6 @@ func TestWAF(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// Send an LFI attack
 		req, err := http.NewRequest("POST", srv.URL+"/../../../secret.txt", nil)
 		if err != nil {
 			panic(err)
@@ -217,7 +216,6 @@ func TestWAF(t *testing.T) {
 		require.NoError(t, err)
 		defer res.Body.Close()
 
-		// Check that the handler was properly called
 		b, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, "Hello World!\n", string(b))
@@ -225,8 +223,6 @@ func TestWAF(t *testing.T) {
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 2)
 
-		// Two requests were performed by the client request (due to the 301 redirection) and the two should have the LFI
-		// attack attempt event (appsec rule id crs-930-110).
 		event := finished[0].Tag("_dd.appsec.json")
 		require.NotNil(t, event)
 		require.Contains(t, event, "crs-930-110")
@@ -266,12 +262,8 @@ func TestWAF(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// Send a malicious request with sensitive data that should be both
-		// obfuscated by the obfuscator key and value regexps.
 		form := url.Values{}
 
-		// Form value detected by a XSS attack that should be obfuscated by the
-		// obfuscator value regex.
 		const sensitivePayloadValue = `BEARER lwqjedqwdoqwidmoqwndun32i`
 		form.Add("payload", `
 {
@@ -300,8 +292,6 @@ func TestWAF(t *testing.T) {
    }
 }
 `)
-		// Form value detected by a SQLi rule that should be obfuscated by the
-		// obfuscator value regex.
 		sensitiveParamKeyValue := "I-m-sensitive-please-dont-expose-me"
 		form.Add("password", sensitiveParamKeyValue+"1234%20union%20select%20*%20from%20credit_cards"+sensitiveParamKeyValue)
 
@@ -315,7 +305,6 @@ func TestWAF(t *testing.T) {
 		require.NoError(t, err)
 		defer res.Body.Close()
 
-		// Check that the handler was properly called
 		b, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, "Hello World!\n", string(b))
@@ -323,11 +312,10 @@ func TestWAF(t *testing.T) {
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check that the tags don't hold any sensitive information
 		event := finished[0].Tag("_dd.appsec.json")
 		require.NotNil(t, event)
-		require.Contains(t, event, "crs-942-270") // SQLi
-		require.Contains(t, event, "crs-941-230") // XSS
+		require.Contains(t, event, "crs-942-270")
+		require.Contains(t, event, "crs-941-230")
 		require.NotContains(t, event, sensitiveParamKeyValue)
 		require.NotContains(t, event, sensitivePayloadValue)
 	})
@@ -654,12 +642,10 @@ func TestAPISecurity(t *testing.T) {
 			defer res.Body.Close()
 
 			spans := mt.FinishedSpans()
-			require.Len(t, spans, 2) // Includes the span from the first request...
+			require.Len(t, spans, 2)
 
-			// Verify we did make a sampling decision as expected...
 			sampler.AssertCalled(t, "DecisionFor", samplingKey)
 
-			// Make sure that the schema has NOT been extracted
 			assert.Nil(t, spans[1].Tag("_dd.appsec.s.req.headers"))
 			assert.Nil(t, spans[1].Tag("_dd.appsec.s.req.query"))
 			assert.Nil(t, spans[1].Tag("_dd.appsec.s.req.body"))
@@ -713,7 +699,6 @@ func TestAPISecurityProxy(t *testing.T) {
 	t.Run("rate-limits", func(t *testing.T) {
 		t.Setenv(config.EnvEnabled, "true")
 		t.Setenv(config.EnvAPISecEnabled, "true")
-		// Set the rate to 1 schema per minute
 		t.Setenv(config.EnvAPISecProxySampleRate, "1")
 		testutils.StartAppSec(t, config.WithAPISecOptions(config.WithProxy()))
 		require.True(t, appsec.Enabled())
@@ -721,7 +706,6 @@ func TestAPISecurityProxy(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// First request should be sampled
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
@@ -730,7 +714,6 @@ func TestAPISecurityProxy(t *testing.T) {
 		require.Len(t, spans, 1)
 		assert.NotNil(t, spans[0].Tag("_dd.appsec.s.req.query"))
 
-		// Second request should be dropped
 		res, err = srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()

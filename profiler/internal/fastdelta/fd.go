@@ -135,10 +135,6 @@ func (dc *DeltaComputer) Delta(p []byte, out io.Writer) error {
 		return err
 	}
 	if dc.poisoned {
-		// If we're recovering from a bad state, we'll use the first
-		// profile to re-set the state. Technically the profile has
-		// already been written to out, but we return an error to
-		// indicate that the profile shouldn't be used.
 		dc.poisoned = false
 		return errors.New("delta profiler recovering from bad state, skipping this profile")
 	}

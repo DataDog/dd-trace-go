@@ -60,14 +60,14 @@ func (RequestOperationRes) IsResultOf(*RequestOperation) {}
 // FromContext.
 func StartRequestOperation(ctx context.Context, span trace.TagSetter, args RequestOperationArgs) (context.Context, *RequestOperation) {
 	wafOp, found := dyngo.FindOperation[waf.ContextOperation](ctx)
-	if !found { // Usually we can find the HTTP Handler Operation as the parent, but it's technically optional
+	if !found {
 		wafOp, ctx = waf.StartContextOperation(ctx, span)
 	}
 
 	op := &RequestOperation{
 		Operation:        dyngo.NewOperation(wafOp),
 		ContextOperation: wafOp,
-		wafContextOwner:  !found, // If we started the parent operation, we finish it, otherwise we don't
+		wafContextOwner:  !found,
 	}
 
 	return dyngo.StartAndRegisterOperation(ctx, op, args), op

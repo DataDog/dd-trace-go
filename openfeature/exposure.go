@@ -133,15 +133,12 @@ func (c *exposureLRUCache) add(key exposureCacheKey, value exposureCacheValue) b
 		entry := elem.Value.(*exposureCacheEntry)
 		c.order.MoveToFront(elem)
 		if entry.value == value {
-			// Same allocation, variant and serial ID - this is a duplicate
 			return false
 		}
-		// Allocation, variant or serial ID changed - update entry
 		entry.value = value
 		return true
 	}
 
-	// New entry - add to cache
 	entry := &exposureCacheEntry{
 		key:   key,
 		value: value,
@@ -149,7 +146,6 @@ func (c *exposureLRUCache) add(key exposureCacheKey, value exposureCacheValue) b
 	elem := c.order.PushFront(entry)
 	c.items[key] = elem
 
-	// Evict if over capacity
 	if c.order.Len() > c.capacity {
 		c.evictOldest()
 	}
@@ -244,9 +240,6 @@ func (w *exposureWriter) periodicFlush() {
 	n, err := w.flush()
 	switch {
 	case err != nil:
-		// log.Error keeps only the first message's arguments when it
-		// aggregates repeats, so the per-batch count is logged at debug
-		// instead of in the error.
 		logOnboarding("dropped %d exposure event(s) after a failed send: %s", n, err.Error())
 		containLoggerPanic(func() {
 			log.Error("openfeature: failed to send exposure events, dropping them: %v", err.Error()) //errtrack:ignore remote request failure
@@ -345,10 +338,8 @@ func (w *exposureWriter) stop() {
 	w.stopped = true
 	w.mu.Unlock()
 
-	// Signal the goroutine to stop
 	close(w.stopChan)
 
-	// Stop the ticker
 	if w.ticker != nil {
 		w.ticker.Stop()
 	}

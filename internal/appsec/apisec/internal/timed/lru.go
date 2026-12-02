@@ -92,9 +92,6 @@ func NewLRU(interval time.Duration) *LRU {
 // 2^64-1 times.
 func (m *LRU) Hit(key uint64) bool {
 	if key == 0 {
-		// The 0 key is used as a way to imply a slot is empty; so we cannot store
-		// it in the table. To address this, when passed a 0 key, we will use the
-		// [Set.zeroKey] as a substitute.
 		key = m.zeroKey
 	}
 
@@ -109,93 +106,54 @@ func (m *LRU) Hit(key uint64) bool {
 		var exists bool
 		entry, exists = table.FindEntry(key)
 		if exists {
-			// The entry already exists, so we can proceed...
 			break
 		}
 
-		// We're adding a new entry to the table, so we need to:
-		// 1. Ensure we have capacity (possibly trigger an eviction rebuild)
-		// 2. Claim the slot (or look for another slot if it's already claimed)
 		newCount := table.count.Add(1)
 		if newCount > config.MaxItemCount && m.rebuilding.CompareAndSwap(false, true) {
-			// We're already holding the maximium number of items, so we will rebuild
-			// in order to perform an eviction pass. Updates made in the meantime will
-			// be lost.
 			go m.rebuild(table, threshold)
 		}
 		if newCount > capacity {
-			// We don't have space to add any new item, so we'll ignore this and
-			// decide to DROP it (we may otherwise cause a surge of inconditional
-			// keep decisions, that is not desirable). This only happens in the most
-			// dire of circumstances (a table rebuild did not complete fast enough
-			// to make up free space).
 			table.count.Add(-1)
 			return false
 		}
 
 		if entry.Key.CompareAndSwap(0, key) {
-			// We have successfully claimed the slot, so now we can proceed to set it
-			// up. If we fail to swap, another goroutine has sampled this slot just
-			// before this one, so we can DROP the sample.
 			return entry.Data.CompareAndSwap(0, newEntryData(now, now))
 		}
 
 		if entry.Key.Load() == key {
-			// Another goroutine has concurrently claimed this slot for this key, and
-			// since very little time has passed since then, so we can DROP this
-			// sample... This is extremely unlikely to happen (and nearly impossible
-			// to reliably cover in unit tests). Release the speculative count
-			// increment made above, mirroring the different-key branch below, so a
-			// lost slot race does not permanently inflate the table count.
 			table.count.Add(-1)
 			return false
 		}
 
-		// Another goroutine has concurrently claimed this slot for another key...
-		// We will try to find another slot then...
 		table.count.Add(-1)
 	}
 
-	// We have found an existing entry, so we can proceed to update it...
 	curData := entry.Data.Load()
 	if curData.SampleTime() <= threshold {
-		// We sampled this a while back (or this is the first time), so we may keep
-		// this sample!
 
-		// Store the value ahead of the for loop so we don't have to do the bit
-		// shifts over and over again (even though they're cheap to do).
 		nowEntryData := newEntryData(now, now)
 		for !entry.Data.CompareAndSwap(curData, nowEntryData) {
-			// Another goroutine has already changed it...
 			curData = entry.Data.Load()
 			if curData.LastAccessKept() {
-				// The concurrent update was a KEEP (as is indicated by the fact its
-				// atime and stime are equal), so this one is necessarily a DROP.
 				return false
 			}
 
 			if curData.SampleTime() >= now {
-				// The concurrent update was made in our future, and it somehow was not
-				// a KEEP, so we'll make a KEEP decision here, but avoid rolling back
-				// the [entryData.AccessTime] back.
 				return true
 			}
 
-			// The concurrent update was a DROP, and our clock is ahead of theirs, so
-			// we'll try again...
 		}
 
-		// We successfully swapped at this point, so we have our KEEP decision!
 		return true
 	}
 
 	newData := curData.WithAccessTime(now)
 	for curData.AccessTime() < now {
 		if entry.Data.CompareAndSwap(curData, newData) {
-			// We are done here!
 			break
 		}
-		// Another goroutine has updated the access time... We'll try again...
 		curData = entry.Data.Load()
 	}
 	return false

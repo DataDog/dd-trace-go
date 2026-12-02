@@ -75,12 +75,8 @@ func TestExperimentCreation(t *testing.T) {
 	})
 	t.Run("missing-dd-app-key-agentless", func(t *testing.T) {
 		t.Setenv("DD_API_KEY", testAPIKey)
-		// DD_APP_KEY is mandatory for experiments in agentless mode
 		t.Setenv("DD_APP_KEY", "")
 
-		// Use agentless mode to trigger app key requirement.
-		// Note: coll.TracerOption() forces AgentlessEnabled=false, so we
-		// intentionally skip it here to allow true agentless mode validation.
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
 		_, err = tracertest.Start(t, agent,
@@ -151,7 +147,6 @@ func TestExperimentCreation(t *testing.T) {
 	})
 	t.Run("project-name-from-tracer-option", func(t *testing.T) {
 
-		// Use tracer option to set project name globally
 		testTracer(t,
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLLMObsMLApp("test-app"),
@@ -164,14 +159,12 @@ func TestExperimentCreation(t *testing.T) {
 		task := createTestTask()
 		evaluators := createTestEvaluators()
 
-		// Test that project name comes from tracer option
 		exp, err := experiment.New(
 			"test-experiment-tracer-project",
 			task,
 			ds,
 			evaluators,
 			experiment.WithDescription("Test with tracer project name"),
-			// No explicit project name - should use tracer.WithLLMObsProjectName
 		)
 		require.NoError(t, err)
 		assert.NotNil(t, exp)
@@ -332,8 +325,7 @@ func TestExperimentRun(t *testing.T) {
 		results, err := exp.Run(context.Background())
 		require.NoError(t, err)
 
-		// Verify results
-		assert.Len(t, results.Results, 2) // Our test dataset has 2 records
+		assert.Len(t, results.Results, 2)
 
 		for _, result := range results.Results {
 			assert.NotEmpty(t, result.SpanID)
@@ -342,10 +334,9 @@ func TestExperimentRun(t *testing.T) {
 			assert.NotNil(t, result.Record.Input)
 			assert.NotNil(t, result.Output)
 			assert.NotNil(t, result.Record.ExpectedOutput)
-			assert.Len(t, result.Evaluations, 2) // We have 2 evaluators
+			assert.Len(t, result.Evaluations, 2)
 			assert.NoError(t, result.Error)
 
-			// Check evaluations
 			for _, eval := range result.Evaluations {
 				assert.NotEmpty(t, eval.Name)
 				assert.NotNil(t, eval.Value)
@@ -353,9 +344,8 @@ func TestExperimentRun(t *testing.T) {
 			}
 		}
 
-		// Verify experiment spans were created
 		tracer.Flush()
-		require.Equal(t, 2, coll.SpanCount()) // One span per dataset record
+		require.Equal(t, 2, coll.SpanCount())
 		span := coll.RequireSpan(t, "test-task")
 		assert.Equal(t, "experiment", span.Meta["span.kind"])
 	})
@@ -461,7 +451,6 @@ func TestExperimentRun(t *testing.T) {
 		ds := createTestDataset(t)
 		task := createTestTask()
 
-		// Create evaluators where one always fails
 		evaluators := []experiment.Evaluator{
 			experiment.NewEvaluator("working-evaluator", func(ctx context.Context, rec dataset.Record, output any) (any, error) {
 				return "success", nil
@@ -482,22 +471,19 @@ func TestExperimentRun(t *testing.T) {
 		require.NoError(t, err)
 
 		results, err := exp.Run(context.Background(),
-			experiment.WithAbortOnError(false), // Don't abort on errors
+			experiment.WithAbortOnError(false),
 		)
 		require.NoError(t, err)
 
-		// Should have results
 		assert.Len(t, results.Results, 2)
 		for _, result := range results.Results {
-			assert.NoError(t, result.Error) // Task should succeed
+			assert.NoError(t, result.Error)
 			assert.Len(t, result.Evaluations, 2)
 
-			// First evaluator should succeed
 			assert.Equal(t, "working-evaluator", result.Evaluations[0].Name)
 			assert.Equal(t, "success", result.Evaluations[0].Value)
 			assert.NoError(t, result.Evaluations[0].Error)
 
-			// Second evaluator should fail
 			assert.Equal(t, "failing-evaluator", result.Evaluations[1].Name)
 			assert.Error(t, result.Evaluations[1].Error)
 			assert.Contains(t, result.Evaluations[1].Error.Error(), "evaluator failed")
@@ -526,10 +512,8 @@ func TestExperimentMultiRun(t *testing.T) {
 		results, err := exp.Run(context.Background())
 		require.NoError(t, err)
 
-		// Should have 3 runs
 		require.Len(t, results.Runs, 3)
 
-		// Each run should have a unique ID and the correct iteration number
 		seenIDs := make(map[string]bool)
 		for i, run := range results.Runs {
 			assert.NotEmpty(t, run.Run.ID, "run ID should be set")
@@ -537,11 +521,9 @@ func TestExperimentMultiRun(t *testing.T) {
 			assert.False(t, seenIDs[run.Run.ID], "run ID should be unique across runs")
 			seenIDs[run.Run.ID] = true
 
-			// Each run should have results for all dataset records
 			assert.Len(t, run.Results, 2)
 		}
 
-		// Backward compat: Results and SummaryEvaluations point to first run
 		assert.Equal(t, results.Runs[0].Results, results.Results)
 		assert.Equal(t, results.Runs[0].SummaryEvaluations, results.SummaryEvaluations)
 	})
@@ -594,12 +576,9 @@ func TestExperimentMultiRun(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, results.Runs, 2)
 
-		// 2 runs × 2 records = 4 spans produced
 		tracer.Flush()
 		require.Equal(t, 4, coll.SpanCount())
 
-		// Verify tags are present on spans — run_id/iteration distinctness is
-		// already covered by the results.Runs assertions above.
 		span := coll.RequireSpan(t, "test-task")
 		assert.NotEmpty(t, spanTagValue(span.Tags, "run_id"), "span should have run_id tag")
 		assert.NotEmpty(t, spanTagValue(span.Tags, "run_iteration"), "span should have run_iteration tag")
@@ -1277,8 +1256,6 @@ func createTestEvaluators() []experiment.Evaluator {
 // batches when the cumulative payload size exceeds the backend limit. Without size-based flushing,
 // all span events accumulate between periodic flushes and are sent as a single oversized request.
 func TestExperimentLargeDatasetSizeBasedFlushing(t *testing.T) {
-	// numRecords is chosen so that the total span payload exceeds the 5MB per-batch limit,
-	// forcing at least one early flush. A small count is used to keep the test fast.
 	const numRecords = 12
 
 	coll := llmobstest.New(t)
@@ -1325,10 +1302,8 @@ func TestExperimentLargeDatasetSizeBasedFlushing(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// Each record carries large input and expected output fields so that the combined span
-	// payload across all records exceeds the 5MB limit, triggering size-based flushing.
-	largeContext := strings.Repeat("x", 200_000)  // ~200KB input field
-	largeExpected := strings.Repeat("z", 100_000) // ~100KB expected output field
+	largeContext := strings.Repeat("x", 200_000)
+	largeExpected := strings.Repeat("z", 100_000)
 
 	records := make([]dataset.Record, numRecords)
 	for i := range records {
@@ -1344,7 +1319,6 @@ func TestExperimentLargeDatasetSizeBasedFlushing(t *testing.T) {
 	ds, err := dataset.Create(context.Background(), "large-dataset", records, dataset.WithProjectName("test-project"))
 	require.NoError(t, err)
 
-	// Task produces a large output so that each span payload is substantial (~500KB total).
 	task := experiment.NewTask("summarizer", func(_ context.Context, _ dataset.Record, _ map[string]any) (any, error) {
 		return strings.Repeat("y", 200_000), nil
 	})

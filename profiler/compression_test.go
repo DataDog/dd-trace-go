@@ -75,17 +75,8 @@ func TestGzipDecodingRecompressorInvalidInput(t *testing.T) {
 		require.NoError(t, err)
 		r := newGzipDecodingRecompressor(gzipOut)
 		r.Reset(io.Discard)
-		// Always close so the synctest bubble drains cleanly even
-		// when the recompressor is deadlocked: pw.Close unblocks
-		// any pending Write, and <-r.err unblocks the goroutine
-		// started by Reset.
 		defer r.Close()
 
-		// Non-gzip data large enough to overflow whatever buffer
-		// kgzip.NewReader uses internally for header parsing. With
-		// io.Pipe being unbuffered, any write left over after the
-		// recompressor's goroutine errors out will block forever
-		// absent a fix.
 		data := bytes.Repeat([]byte("not a gzip stream\n"), 4096)
 
 		writeDone := make(chan error, 1)
@@ -94,12 +85,6 @@ func TestGzipDecodingRecompressorInvalidInput(t *testing.T) {
 			writeDone <- werr
 		}()
 
-		// Block until every goroutine in the bubble is either
-		// durably blocked or has exited. With the fix in place,
-		// the recompressor's goroutine closes pr with an error,
-		// Write returns that error, and writeDone receives a
-		// value. Without the fix, Write stays blocked on the
-		// pipe and writeDone is empty.
 		synctest.Wait()
 
 		select {

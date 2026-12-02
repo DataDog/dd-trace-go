@@ -42,7 +42,6 @@ func RASPEnabled() bool {
 // Start AppSec when enabled is enabled by both using the appsec build tag and
 // setting the environment variable DD_APPSEC_ENABLED to true.
 func Start(opts ...config.StartOption) {
-	// TODO: Add support to configure the tracer via a public interface
 	if globalinternal.BoolEnv("_DD_APPSEC_BLOCKING_UNAVAILABLE", false) {
 		opts = append(opts, config.WithBlockingUnavailable(true))
 	}
@@ -52,14 +51,8 @@ func Start(opts ...config.StartOption) {
 
 	startConfig := config.NewStartConfig(opts...)
 
-	// AppSec can start either:
-	// 1. Manually thanks to DD_APPSEC_ENABLED (or via [config.WithEnablementMode])
-	// 2. Remotely when DD_APPSEC_ENABLED is undefined
-	// Note: DD_APPSEC_ENABLED=false takes precedence over remote configuration
-	// and enforces to have AppSec disabled.
 	mode, modeOrigin, err := startConfig.EnablementMode()
 	if err != nil {
-		// Even when DD_APPSEC_ENABLED is an empty string or unset, an error can be returned here
 		log.Debug("appsec: could not determine the AppSec enablement mode from DD_APPSEC_ENABLED: %s", err.Error())
 	}
 
@@ -70,20 +63,15 @@ func Start(opts ...config.StartOption) {
 		return
 	}
 
-	// Check whether libddwaf - required for Threats Detection - is ok or not
 	if ok, err := libddwaf.Usable(); !ok && err != nil {
-		// We need to avoid logging an error to APM tracing users who don't necessarily intend to enable appsec
 		if mode == config.ForcedOn {
 			logUnexpectedStartError(err)
 		} else {
-			// DD_APPSEC_ENABLED is not set so we cannot know what the intent is here, we must log a
-			// debug message instead to avoid showing an error to APM-tracing-only users.
 			telemetrylog.Error("appsec: remote activation of threats detection cannot be enabled", slog.Any("error", telemetrylog.NewSafeError(err)))
 		}
 		return
 	}
 
-	// From this point we know that AppSec is either enabled or can be enabled through remote config
 	cfg, err := startConfig.NewConfig()
 	if err != nil {
 		logUnexpectedStartError(err)
@@ -91,21 +79,17 @@ func Start(opts ...config.StartOption) {
 	}
 	appsec := newAppSec(cfg)
 
-	// Start the remote configuration client
 	log.Debug("appsec: starting the remote configuration client")
 	if err := appsec.startRC(); err != nil {
 		telemetrylog.Error("appsec: Remote config: disabled due to an instantiation error", slog.Any("error", telemetrylog.NewSafeError(err)))
 	}
 
 	if mode == config.RCStandby {
-		// AppSec is not enforced by the env var and can be enabled through remote config
 		log.Debug("appsec: %s is not set, appsec won't start until activated through remote configuration", config.EnvEnabled)
 		if err := appsec.enableRemoteActivation(); err != nil {
 			if errors.Is(err, remoteconfig.ErrClientNotStarted) {
-				// RC is explicitly disabled, so AppSec can't be remotely activated. This is expected.
 				log.Debug("appsec: remote activation is not available because the remote config client is not started")
 			} else {
-				// ASM is not enabled and can't be enabled through remote configuration. Nothing more can be done.
 				logUnexpectedStartError(err)
 			}
 			appsec.close()
@@ -116,7 +100,7 @@ func Start(opts ...config.StartOption) {
 		return
 	}
 
-	if err := appsec.start(); err != nil { // AppSec is specifically enabled
+	if err := appsec.start(); err != nil {
 		logUnexpectedStartError(err)
 		appsec.close()
 		return
@@ -184,19 +168,13 @@ func newAppSec(cfg *config.Config) *appsec {
 
 // Start AppSec by registering its security protections according to the configured the security rules.
 func (a *appsec) start() error {
-	// Load the waf to catch early errors if any
 	if ok, err := libddwaf.Load(); err != nil {
-		// 1. If there is an error and the loading is not ok: log as an unexpected error case and quit appsec
-		// Note that we assume here that the test for the unsupported target has been done before calling
-		// this method, so it is now considered an error for this method
 		if !ok {
 			return fmt.Errorf("error while loading libddwaf: %w", err)
 		}
-		// 2. If there is an error and the loading is ok: log as an informative error where appsec can be used
 		log.Error("appsec: non-critical error while loading libddwaf: %s", err.Error()) //errtrack:ignore host native-library compatibility failure
 	}
 
-	// Register dyngo listeners
 	if err := a.SwapRootOperation(); err != nil {
 		return err
 	}
@@ -207,9 +185,6 @@ func (a *appsec) start() error {
 	status.MarkEnabled()
 	a.started.Store(true)
 	log.Info("appsec: up and running")
-
-	// TODO: log the config like the APM tracer does but we first need to define
-	//   an user-friendly string representation of our config and its sources
 
 	return nil
 }
@@ -228,10 +203,8 @@ func (a *appsec) stop() {
 	a.featuresMu.Lock()
 	defer a.featuresMu.Unlock()
 
-	// Disable the currently applied instrumentation
 	dyngo.SwapRootOperation(nil)
 
-	// Close the WAF manager to release all resources associated with it
 	a.cfg.WAFManager.Reset()
 
 	// TODO: block until no more requests are using dyngo operations

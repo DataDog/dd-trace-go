@@ -134,11 +134,7 @@ func TestSpanEnrichment_TruncateRuntimeDefault(t *testing.T) {
 // TestSpanEnrichment_TruncateRuntimeDefault_UTF8 verifies that truncation never
 // produces invalid UTF-8 when the cut point falls inside a multi-byte sequence.
 func TestSpanEnrichment_TruncateRuntimeDefault_UTF8(t *testing.T) {
-	// Build a string whose multi-byte character (€ = 3 bytes: \xe2\x82\xac)
-	// straddles the truncation boundary: 62 ASCII bytes + "€" = 65 bytes total.
-	// Byte-slicing at spanEnrichmentMaxDefaultValueLen (64) would leave a
-	// 2-byte incomplete sequence; ToValidUTF8 must strip it.
-	val := strings.Repeat("a", spanEnrichmentMaxDefaultValueLen-2) + "€" // 62 + 3 = 65 bytes
+	val := strings.Repeat("a", spanEnrichmentMaxDefaultValueLen-2) + "€"
 
 	se := newSpanEnrichment()
 	se.addEvaluation(&FeatureFlagEvaluation{FlagKey: "utf8-flag", DefaultValue: val})
@@ -147,7 +143,6 @@ func TestSpanEnrichment_TruncateRuntimeDefault_UTF8(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(se.GetSpanTags()["ffe_runtime_defaults"]), &defaults))
 	got := defaults["utf8-flag"]
 	assert.True(t, utf8.ValidString(got), "stored value must be valid UTF-8")
-	// Incomplete \xe2\x82 tail is dropped, only the 62 ASCII bytes survive.
 	assert.Equal(t, strings.Repeat("a", spanEnrichmentMaxDefaultValueLen-2), got)
 }
 

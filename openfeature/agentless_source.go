@@ -113,26 +113,19 @@ func newAgentlessSource(settings internalffe.Settings, selection *FlagSelection,
 		selectionSent:  selectionSent,
 		pollInterval:   settings.PollInterval,
 		requestTimeout: settings.RequestTimeout,
-		// We build our own transport rather than use http.DefaultTransport so
-		// these polls stay out of our own HTTP instrumentation and can never
-		// recurse through it (see internal/civisibility/utils/net/http.go).
-		httpClient: internal.DefaultHTTPClient(settings.RequestTimeout, false),
-		apply:      apply,
-		warned:     make(map[string]bool),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		httpClient:     internal.DefaultHTTPClient(settings.RequestTimeout, false),
+		apply:          apply,
+		warned:         make(map[string]bool),
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
-	// A fixed configuration endpoint has no legitimate reason to redirect.
-	// Refusing to follow redirects avoids forwarding DD-API-KEY to a
-	// different host: Go's client only strips Authorization/Cookie headers
-	// on a cross-origin redirect, not our custom DD-API-KEY header.
 	s.httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 	s.retryDelay = func(attempt int) time.Duration {
 		return retryDelay(s.pollInterval, attempt, rand.Float64())
 	}
-	s.usageService() // normalizes the service now, not on the first poll
+	s.usageService()
 	return s, nil
 }
 
@@ -207,9 +200,6 @@ func (s *agentlessSource) poll() {
 			return
 		}
 
-		// Honor a server-requested Retry-After (e.g. on 429) when it asks for
-		// longer than our own jittered backoff, rather than intensifying
-		// throttling across a fleet by ignoring it.
 		delay := max(s.retryDelay(attempt), retryAfter)
 		logOnboarding("agentless configuration poll retrying in %s", delay.Round(time.Millisecond).String())
 		select {
@@ -252,8 +242,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	ctx, cancel := context.WithTimeout(context.Background(), s.requestTimeout)
 	defer cancel()
 
-	// Honor Stop mid-request: cancel the in-flight request rather than
-	// waiting out the full request timeout during shutdown.
 	requestDone := make(chan struct{})
 	defer close(requestDone)
 	go func() {
@@ -282,7 +270,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	if s.apiKey != "" {
 		req.Header.Set("DD-API-KEY", s.apiKey)
 	}
-	// The CDN uses DD-Service to attribute the usage of this request.
 	if service := s.usageService(); service != "" {
 		req.Header.Set("DD-Service", service)
 	}
@@ -291,11 +278,9 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	if err != nil {
 		select {
 		case <-s.stopCh:
-			// Stop canceled this request; not a real failure worth warning about.
 			return pollOutcomeStop, 0
 		default:
 		}
-		// Unlike the warning below, this fires on every failure, not just the first.
 		logOnboarding("agentless configuration poll attempt %d/%d failed: %s", attempt, maxPollAttempts, sanitizeTransportError(err))
 		if s.warnOnce("http-transport") {
 			containLoggerPanic(func() {
@@ -309,8 +294,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	logOnboarding("agentless configuration poll attempt %d/%d returned HTTP %d", attempt, maxPollAttempts, resp.StatusCode)
 
 	if resp.StatusCode != http.StatusOK {
-		// Never decode a non-200 body; drain a bounded prefix so the
-		// connection can be reused.
 		_, _ = io.CopyN(io.Discard, resp.Body, maxDrainBytes)
 	}
 
@@ -325,7 +308,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 		}
 		return pollOutcomeStop, 0
 	case http.StatusOK:
-		// handled below
 	default:
 		if isRetryablePollStatus(resp.StatusCode) {
 			if s.warnOnce("http-status-retryable") {
@@ -346,7 +328,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	body, err := readAgentlessResponseBody(resp, maxResponseBodyBytes)
 	if err != nil {
 		if errors.Is(err, errResponseTooLarge) {
-			// Retrying cannot help: the same oversized body would come back.
 			if s.warnOnce("size") {
 				containLoggerPanic(func() {
 					log.Warn("openfeature: agentless: response exceeds the %d byte limit; keeping the last known configuration", maxResponseBodyBytes) //errtrack:ignore remote payload capacity limit
@@ -364,7 +345,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 
 	config, err := parseUFCEnvelope(body)
 	if err != nil {
-		// Unlike the warning below, this fires on every malformed response.
 		logOnboarding("agentless configuration poll attempt %d/%d returned malformed configuration: %s; keeping the last known configuration", attempt, maxPollAttempts, err.Error())
 		if s.warnOnce("config-parse") {
 			reportMalformedAgentlessConfiguration(err)
@@ -376,8 +356,6 @@ func (s *agentlessSource) pollOnce(attempt int) (pollOutcome, time.Duration) {
 	s.apply(config)
 	s.setETag(etag)
 	if s.selectionSent {
-		// Repeated fields are joined, so they sanitize to unknown rather than
-		// reporting only the first one.
 		if ignored := strings.Join(resp.Header.Values(flagSelectionIgnoredHeader), ", "); ignored != "" {
 			reportFlagSelectionIgnored(ignored)
 		}

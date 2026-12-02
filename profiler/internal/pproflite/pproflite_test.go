@@ -41,21 +41,20 @@ func TestDecoderEncoder(t *testing.T) {
 
 	outProf, err := profile.ParseData(outBuf.Bytes())
 	require.NoError(t, err)
-	require.Equal(t, len(inProf.SampleType), len(outProf.SampleType)) // 1
-	require.Equal(t, len(inProf.Sample), len(outProf.Sample))         // 2
-	require.Equal(t, len(inProf.Mapping), len(outProf.Mapping))       // 3
-	require.Equal(t, len(inProf.Location), len(outProf.Location))     // 4
-	require.Equal(t, len(inProf.Function), len(outProf.Function))     // 5
-	// 6 - StringTable is not directly exposed by google/pprof/profile
-	require.Equal(t, inProf.DropFrames, outProf.DropFrames)               // 7
-	require.Equal(t, inProf.KeepFrames, outProf.KeepFrames)               // 8
-	require.Equal(t, inProf.TimeNanos, outProf.TimeNanos)                 // 9
-	require.Equal(t, inProf.DurationNanos, outProf.DurationNanos)         // 10
-	require.Equal(t, inProf.PeriodType.Type, outProf.PeriodType.Type)     // 11
-	require.Equal(t, inProf.PeriodType.Unit, outProf.PeriodType.Unit)     // 11
-	require.Equal(t, inProf.Period, outProf.Period)                       // 12
-	require.Equal(t, inProf.Comments, outProf.Comments)                   // 13
-	require.Equal(t, inProf.DefaultSampleType, outProf.DefaultSampleType) // 14
+	require.Equal(t, len(inProf.SampleType), len(outProf.SampleType))
+	require.Equal(t, len(inProf.Sample), len(outProf.Sample))
+	require.Equal(t, len(inProf.Mapping), len(outProf.Mapping))
+	require.Equal(t, len(inProf.Location), len(outProf.Location))
+	require.Equal(t, len(inProf.Function), len(outProf.Function))
+	require.Equal(t, inProf.DropFrames, outProf.DropFrames)
+	require.Equal(t, inProf.KeepFrames, outProf.KeepFrames)
+	require.Equal(t, inProf.TimeNanos, outProf.TimeNanos)
+	require.Equal(t, inProf.DurationNanos, outProf.DurationNanos)
+	require.Equal(t, inProf.PeriodType.Type, outProf.PeriodType.Type)
+	require.Equal(t, inProf.PeriodType.Unit, outProf.PeriodType.Unit)
+	require.Equal(t, inProf.Period, outProf.Period)
+	require.Equal(t, inProf.Comments, outProf.Comments)
+	require.Equal(t, inProf.DefaultSampleType, outProf.DefaultSampleType)
 
 	require.Equal(t, inProf.String(), outProf.String())
 	require.Equal(t, inBuf.Bytes(), outBuf.Bytes())

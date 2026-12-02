@@ -128,16 +128,13 @@ func TestForwardingCallbackDeepCopiesBuffer(t *testing.T) {
 	ResetForTest()
 	defer ResetForTest()
 
-	// Create original data that we'll modify after buffering.
 	original := []byte(`{"format":"SERVER"}`)
 	update := remoteconfig.ProductUpdate{"path/1": original}
 
 	forwardingCallback(update)
 
-	// Modify the original byte slice after buffering.
 	original[0] = 'X'
 
-	// Verify buffered data is independent of the original.
 	rcState.Lock()
 	buffered := rcState.buffered["path/1"]
 	rcState.Unlock()
@@ -151,22 +148,17 @@ func TestSubscribeRCAfterTracerRestart(t *testing.T) {
 	defer ResetForTest()
 	defer remoteconfig.Reset()
 
-	// Simulate first tracer start + subscription
 	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
 	require.NoError(t, SubscribeRC())
 
-	// First update arrives, gets buffered
 	forwardingCallback(remoteconfig.ProductUpdate{"path/1": []byte(`v1`)})
 	require.NotNil(t, GetBufferedForTest())
 
-	// Simulate tracer stop + restart (RC client destroyed and recreated)
 	remoteconfig.Stop()
 	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
 
-	// Second SubscribeRC — does it actually re-subscribe on the new client?
 	require.NoError(t, SubscribeRC())
 
-	// Verify: FFE_FLAGS should be registered on the new RC client
 	has, err := remoteconfig.HasProduct(FFEProductName)
 	require.NoError(t, err)
 	assert.True(t, has, "FFE_FLAGS should be subscribed on the new RC client after restart")

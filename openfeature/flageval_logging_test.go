@@ -98,7 +98,6 @@ func TestFlattenAndPruneContextEquivalence(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Reference pipeline (the two former steps) vs the merged single-pass procedure.
 			want := pruneContext(flattenContext(tc.input))
 			got, _ := flattenAndPruneContext(tc.input)
 
@@ -106,12 +105,10 @@ func TestFlattenAndPruneContextEquivalence(t *testing.T) {
 				t.Errorf("merged flatten+prune differs from flattenContext+pruneContext:\n got=%v\nwant=%v", got, want)
 			}
 
-			// 256-field limit preserved.
 			if len(got) > maxContextFields {
 				t.Errorf("merged result has %d fields, exceeds maxContextFields %d", len(got), maxContextFields)
 			}
 
-			// Determinism: repeated calls yield an identical canonical key.
 			firstAttrs, _ := flattenAndPruneContext(tc.input)
 			first := canonicalContextKey(firstAttrs)
 			for range 25 {
@@ -244,8 +241,8 @@ func TestFlagEvaluationPayloadSchema(t *testing.T) {
 	tierTests := []struct {
 		name           string
 		event          flagEvalLoggingEvent
-		requiredFlgKey bool     // full tier additionally asserts flag.key is present
-		optionalAbsent []string // optional fields that must NOT appear for this tier
+		requiredFlgKey bool
+		optionalAbsent []string
 	}{
 		{
 			name: "full tier has all required fields",
@@ -265,7 +262,6 @@ func TestFlagEvaluationPayloadSchema(t *testing.T) {
 		},
 		{
 			name: "degraded tier omits targeting_key and context.evaluation",
-			// Degraded tier: no targeting_key, no context.evaluation; variant + allocation present.
 			event: flagEvalLoggingEvent{
 				Timestamp:       nowMs,
 				Flag:            flagEvalFlag{Key: "test-flag"},
@@ -274,22 +270,17 @@ func TestFlagEvaluationPayloadSchema(t *testing.T) {
 				EvaluationCount: 5,
 				Variant:         &flagEvalVariant{Key: "on"},
 				Allocation:      &flagEvalAllocation{Key: "default"},
-				// TargetingKey / Context intentionally absent.
 			},
 			optionalAbsent: []string{"targeting_key", "context"},
 		},
 		{
 			name: "required-only event omits all optional fields",
-			// A bare event carrying only flag key + counts; no variant, allocation, targeting,
-			// context. (This shape is not emitted by a dedicated tier, but the
-			// schema must still accept a required-fields-only event.)
 			event: flagEvalLoggingEvent{
 				Timestamp:       nowMs,
 				Flag:            flagEvalFlag{Key: "test-flag"},
 				FirstEvaluation: nowMs,
 				LastEvaluation:  nowMs,
 				EvaluationCount: 1000,
-				// All optional fields intentionally absent.
 			},
 			optionalAbsent: []string{"targeting_key", "variant", "allocation", "targeting_rule", "error", "context", "runtime_default_used"},
 		},
@@ -642,16 +633,9 @@ func TestEvaluationEntryObserveOutOfOrderTimestamps(t *testing.T) {
 // The invariant is: Σ(full+degraded counts) + droppedDegradedOverflow == add() calls.
 // No evaluation may vanish without being COUNTED — silent loss is the defect this guards against.
 func TestSaturationCountPreservation(t *testing.T) {
-	// Use small caps so we can saturate them quickly.
-	// globalCap=5 means only 5 full-tier buckets ever created.
-	// perFlagCap=2 means after 2 distinct full-tier buckets per flag, it overflows to degraded.
-	// degradedCap=3 means only 3 degraded buckets; further overflow is dropped(counted).
 	agg := newTestAggregator(5, 2, 3)
 	nowMs := time.Now().UnixMilli()
 
-	// Drive 100 distinct evaluations. Each add() must contribute exactly 1 count unit to either
-	// the full tier, the degraded tier, or the droppedDegradedOverflow counter. After all calls,
-	// Σ(full+degraded) + dropped must equal 100 — nothing silently lost.
 	const totalCalls = 100
 	for i := range totalCalls {
 		flagIdx := i % 20
@@ -665,7 +649,6 @@ func TestSaturationCountPreservation(t *testing.T) {
 		agg.add(d, nil, nowMs)
 	}
 
-	// Sum counts across both tiers plus the observable drop counter.
 	agg.mu.Lock()
 	defer agg.mu.Unlock()
 
@@ -732,13 +715,11 @@ func TestAggregatorCapOverflow(t *testing.T) {
 	})
 
 	t.Run("degradedCap overflow is dropped and counted", func(t *testing.T) {
-		agg := setupTestAggregator(t) // degradedCap=3
+		agg := setupTestAggregator(t)
 		nowMs := time.Now().UnixMilli()
 
-		// Pre-fill the degraded map to capacity by forcing overflow from full tier.
-		// Use different variants to get 3 distinct degraded buckets.
-		for i := range 4 { // 4 fills full to cap=3 then overflows once
-			for j := range 3 { // perFlagCap=3; 4 distinct allocs per flag => overflow on 4th
+		for i := range 4 {
+			for j := range 3 {
 				d := evalDetails{
 					flagKey:       fmt.Sprintf("flag-%d", i),
 					variant:       fmt.Sprintf("v%d", j),
@@ -749,14 +730,11 @@ func TestAggregatorCapOverflow(t *testing.T) {
 			}
 		}
 
-		// Continue adding until degradedCap is also exhausted. At that point, new degraded
-		// buckets must be dropped and COUNTED (droppedDegradedOverflow).
 		for i := range 10 {
 			d := evalDetails{
 				flagKey: fmt.Sprintf("overflow-flag-%d", i),
 				variant: "on",
 			}
-			// Force each into degraded by also filling its full tier
 			for j := range 4 {
 				d2 := evalDetails{
 					flagKey:       d.flagKey,
@@ -779,13 +757,9 @@ func TestAggregatorCapOverflow(t *testing.T) {
 	})
 
 	t.Run("globalCap bounds full-tier bucket growth only", func(t *testing.T) {
-		agg := setupTestAggregator(t) // globalCap=10, perFlagCap=3, degradedCap=3
+		agg := setupTestAggregator(t)
 		nowMs := time.Now().UnixMilli()
 
-		// Add 50 distinct evaluations (each a unique flag key).
-		// globalCap=10 caps the full tier; overflow cascades to degraded (then drops if degraded
-		// is also full). The full tier must stay at or below globalCap, and the total count
-		// across both tiers plus the drop counter must equal the number of add() calls.
 		const calls = 50
 		for i := range calls {
 			d := evalDetails{
@@ -798,7 +772,6 @@ func TestAggregatorCapOverflow(t *testing.T) {
 		agg.mu.Lock()
 		defer agg.mu.Unlock()
 
-		// Full tier must be bounded by globalCap.
 		if agg.globalCount > agg.globalCap {
 			t.Errorf("full-tier globalCount %d exceeds globalCap %d", agg.globalCount, agg.globalCap)
 		}
@@ -806,7 +779,6 @@ func TestAggregatorCapOverflow(t *testing.T) {
 			t.Errorf("full-tier buckets %d exceeds globalCap %d", len(agg.full), agg.globalCap)
 		}
 
-		// Every add() call must have produced a count unit somewhere observable (no silent drops).
 		var totalCounted int64
 		for _, e := range agg.full {
 			totalCounted += e.count
@@ -887,26 +859,21 @@ func TestPruneContextOversizedStringDeterministic(t *testing.T) {
 // Because the full canonical encoding IS the map key (no hash), distinct contexts ALWAYS land
 // in separate full-tier buckets via add() with ZERO misattribution.
 func TestCanonicalContextKeyEncoding(t *testing.T) {
-	// Distinct contexts must produce distinct keys — no aliasing across type or delimiter tricks.
 	inequalityTests := []struct {
 		name       string
 		mapA, mapB map[string]any
 	}{
 		{
-			// Type-tagged encoding must distinguish int 1 from string "1".
 			name: "int 1 != string 1",
 			mapA: map[string]any{"x": 1},
 			mapB: map[string]any{"x": "1"},
 		},
 		{
-			// {"a=b":"c"} vs {"a":"b=c"} render identically under key+"="+value with no
-			// length delimiter; canonical encoding must keep them distinct.
 			name: "'=' in key/value cannot alias a multi-field context",
 			mapA: map[string]any{"a=b": "c"},
 			mapB: map[string]any{"a": "b=c"},
 		},
 		{
-			// Under key+"="+value+"\n", a newline in a value would collide with a two-field map.
 			name: "'\\n' in value cannot alias a multi-field context",
 			mapA: map[string]any{"a": "x\ny", "b": "z"},
 			mapB: map[string]any{"a": "x", "y=z": ""},
@@ -950,7 +917,6 @@ func TestCanonicalContextKeyEncoding(t *testing.T) {
 		}
 	})
 
-	// Logically-identical contexts must produce the SAME key (so they aggregate into one bucket).
 	t.Run("identical contexts produce identical keys", func(t *testing.T) {
 		a := canonicalContextKey(map[string]any{"x": 1, "y": "two"})
 		b := canonicalContextKey(map[string]any{"y": "two", "x": 1})
@@ -959,14 +925,10 @@ func TestCanonicalContextKeyEncoding(t *testing.T) {
 		}
 	})
 
-	// Each distinct-context case must land in its OWN full-tier bucket via add() — the count is
-	// never misattributed to the other context (the defect the lossy FNV discriminator risked).
 	for _, tc := range inequalityTests {
 		t.Run("distinct buckets via add(): "+tc.name, func(t *testing.T) {
 			agg := setupTestAggregator(t)
 			nowMs := time.Now().UnixMilli()
-			// Consent on: the context is a bucket dimension only when it survives
-			// serialization. See TestConsentOffDropsContextFromBucketKey for the other half.
 			d := evalDetails{flagKey: "f", variant: "on", observeFullEvaluationData: true}
 			agg.add(d, tc.mapA, nowMs)
 			agg.add(d, tc.mapB, nowMs)
@@ -976,7 +938,6 @@ func TestCanonicalContextKeyEncoding(t *testing.T) {
 			if len(agg.full) != 2 {
 				t.Errorf("expected 2 full-tier buckets for distinct contexts %v vs %v, got %d", tc.mapA, tc.mapB, len(agg.full))
 			}
-			// Zero misattribution: every bucket holds exactly the one count it received.
 			for k, e := range agg.full {
 				if e.count != 1 {
 					t.Errorf("bucket %+v has count %d; distinct contexts must not merge (misattribution)", k, e.count)
@@ -985,8 +946,6 @@ func TestCanonicalContextKeyEncoding(t *testing.T) {
 		})
 	}
 
-	// A multi-field context with a key/value containing '\n' and '=' must still aggregate
-	// identically with itself (re-adding increments the SAME bucket, not a third).
 	t.Run("re-adding identical multi-field context increments same bucket", func(t *testing.T) {
 		agg := setupTestAggregator(t)
 		nowMs := time.Now().UnixMilli()
@@ -1309,7 +1268,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 	overlongValue := strings.Repeat("v", maxFieldLength+1)
 	overlongKey := strings.Repeat("k", maxKeyLength+1)
 
-	// Field-cap alone: many small fields, no oversized keys or values.
 	t.Run("fields cap alone", func(t *testing.T) {
 		attrs := map[string]any{}
 		for i := range maxContextFields + 5 {
@@ -1321,7 +1279,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Value-cap alone: one oversized string value, everything else small and in-cap.
 	t.Run("value cap alone", func(t *testing.T) {
 		attrs := map[string]any{"role": "admin", "big": overlongValue}
 		_, reasons := flattenAndPruneContext(attrs)
@@ -1330,8 +1287,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Value-cap on an oversized []byte: the byte slice is dropped WITHOUT copying it (the
-	// length is checked before the string(v) conversion), and the value-length reason fires.
 	t.Run("value cap on oversized []byte", func(t *testing.T) {
 		attrs := map[string]any{"role": "admin", "blob": make([]byte, maxFieldLength+1)}
 		got, reasons := flattenAndPruneContext(attrs)
@@ -1346,7 +1301,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// In-bounds []byte is retained as a string.
 	t.Run("in-bounds []byte retained as string", func(t *testing.T) {
 		attrs := map[string]any{"role": []byte("admin")}
 		got, reasons := flattenAndPruneContext(attrs)
@@ -1358,7 +1312,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Key-cap alone: one over-long key, everything else small.
 	t.Run("key cap alone", func(t *testing.T) {
 		attrs := map[string]any{"role": "admin", overlongKey: "small"}
 		_, reasons := flattenAndPruneContext(attrs)
@@ -1367,13 +1320,11 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Value and key caps together, no field-cap. Sorting: "aaaa..."(overlong key) < "big" < "role"
-	// so the overlong-key entry is visited before the fields cap could fire.
 	t.Run("value and key caps together", func(t *testing.T) {
 		attrs := map[string]any{
-			"aaaa" + overlongKey: "small",       // sorts first, hits key cap
-			"big":                overlongValue, // sorts middle, hits value cap
-			"role":               "admin",       // sorts last, kept
+			"aaaa" + overlongKey: "small",
+			"big":                overlongValue,
+			"role":               "admin",
 		}
 		_, reasons := flattenAndPruneContext(attrs)
 		if !slices.Contains(reasons, truncReasonMaxKeyLength) || !slices.Contains(reasons, truncReasonMaxValueLength) {
@@ -1381,7 +1332,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// No caps fire → nil reasons.
 	t.Run("nothing to truncate", func(t *testing.T) {
 		attrs := map[string]any{"role": "admin"}
 		_, reasons := flattenAndPruneContext(attrs)
@@ -1390,8 +1340,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// List-element cap: a single list with more than maxListElements scalar elements. Only the
-	// list cap fires; depth/structure/field caps do not (the kept elements stay under the field cap).
 	t.Run("list elements cap", func(t *testing.T) {
 		elems := make([]any, maxListElements+5)
 		for i := range elems {
@@ -1414,8 +1362,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Structure-property cap: a single structure with more than maxStructureProperties properties
-	// retains a bounded subset. The reason fires without dropping the whole structure.
 	t.Run("structure properties cap", func(t *testing.T) {
 		nested := make(map[string]any, maxStructureProperties+5)
 		for i := range maxStructureProperties + 5 {
@@ -1437,8 +1383,6 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Snapshot-depth cap: a chain of nested maps deeper than maxSnapshotDepth, each with a
-	// scalar sibling so shallower scalars are retained while the depth-4 container is truncated.
 	t.Run("snapshot depth cap", func(t *testing.T) {
 		var node any = map[string]any{"val": "bottom"}
 		for i := range maxSnapshotDepth + 2 {
@@ -1461,17 +1405,14 @@ func TestFlattenAndPruneContextReportsTruncationReasons(t *testing.T) {
 		}
 	})
 
-	// Cycle cap: a map that contains itself as a descendant. The walker must terminate and
-	// report the cycle reason rather than infinite-looping.
 	t.Run("cycle", func(t *testing.T) {
 		cyclic := map[string]any{"name": "x"}
-		cyclic["self"] = cyclic // self-reference
+		cyclic["self"] = cyclic
 		attrs := map[string]any{"ctx": cyclic}
 		got, reasons := flattenAndPruneContext(attrs)
 		if !slices.Contains(reasons, truncReasonCycle) {
 			t.Errorf("expected cycle reason, got %v", reasons)
 		}
-		// The non-cyclic sibling is retained; the cycle is truncated.
 		if got["ctx.name"] != "x" {
 			t.Errorf("expected ctx.name retained, got %v", got)
 		}

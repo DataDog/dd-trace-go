@@ -44,10 +44,6 @@ func (op *ContextOperation) skipRASPRuleAfterRequest(addrs addresses.RunAddressD
 }
 
 func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwaf.Runner, addrs addresses.RunAddressData, monitorOnly bool) {
-	// Remove unsupported addresses in case the listener was registered but some addresses are still unsupported
-	// Technically the WAF does this step for us but doing this check before calling the WAF makes us skip encoding huge
-	// values that may be discarded by the WAF afterward.
-	// e.g. gRPC response body address that is not in the default ruleset but will still be sent to the WAF and may be huge
 	maps.DeleteFunc(addrs.Data, func(key string, _ any) bool {
 		_, ok := op.supportedAddresses[key]
 		return !ok
@@ -62,8 +58,6 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 	op.AddEvents(result.Events...)
 	metrics := op.GetMetricsInstance()
 	// Only a WAF-scope block_request contributes to the waf.requests block outcome.
-	// A monitor-only run never requests a block, so it does not change the block
-	// outcome of the request. Its suppressed block is reported on rasp.rule.match.
 	_, blockRequested := result.Actions["block_request"]
 	blockRequested = blockRequested && addrs.TimerKey != addresses.RASPScope && !monitorOnly
 	if blockRequested && metrics != nil {
@@ -71,8 +65,6 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 	}
 	var blockFailure bool
 	if monitorOnly {
-		// Only block_request is a block outcome. A redirect is block:irrelevant on
-		// the normal path, so it stays block:irrelevant when it is suppressed.
 		_, blockFailure = result.Actions["block_request"]
 		// Observational hooks cannot stop the sink operation. Do not block the
 		// enclosing request or count it as blocked when the operation still runs.
@@ -80,18 +72,13 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 		delete(result.Actions, "redirect_request")
 	}
 	cfg := op.actionConfig()
-	// Only the block that can change the waf.requests block outcome reports its
-	// enforcement result. Redirects and RASP-scope blocks do not.
 	cfg.ReportBlockOutcome = addrs.TimerKey != addresses.RASPScope && !monitorOnly
 	blocking := actions.SendActionEvents(eventReceiver, result.Actions, cfg)
 	if blockRequested && !blocking && metrics != nil {
-		// The action could not be built, so no integration will ever enforce it.
 		metrics.SetBlockFailed()
 	}
 	op.AbsorbDerivatives(result.Derivatives)
 
-	// Set the trace to ManualKeep if the WAF instructed us to keep it, and if the limiter admits it.
-	// The limiter only decides about the keep. It never removes events.
 	rateLimited := false
 	if result.Keep {
 		if op.allowKeep() {
@@ -114,7 +101,7 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 			ruleTriggered:  result.HasEvents(),
 			wafTimeout:     wafTimeout,
 			rateLimited:    rateLimited,
-			wafError:       errCode != 0, // a real error is reported also when the run timed out
+			wafError:       errCode != 0,
 		})
 	}
 }

@@ -75,19 +75,14 @@ func (feature *DownwardRequestFeature) OnStart(op *httpsec.RoundTripOperation, a
 		WithDownwardMethod(args.Method).
 		WithDownwardRequestHeaders(headersToLower(args.Headers))
 
-	// Increment the span metric for downward requests. Metrics is nil when the WAF context could not
-	// be created (no WAF handle, or NewContext failed) yet the listener still runs on an outbound
-	// request, so guard the dereference the same way runWAF does.
 	if metrics := op.HandlerOp.ContextOperation.GetMetricsInstance(); metrics != nil {
 		metrics.SumDownstreamRequestsCalls.Add(1)
 	}
 
-	// Increment the internal sampling counter for downward requests
 	requestCount := feature.downstreamRequestAnalysis.Add(1)
 
 	hasDownstreamOverride := op.HandlerOp.HasDownstreamRequestOverride(op.URL())
 
-	// Sampling algorithm based on:
 	// https://docs.google.com/document/d/1DIGuCl1rkhx5swmGxKO7Je8Y4zvaobXBlgbm6C89yzU/edit?tab=t.0#heading=h.qawhep7pps5a
 	if !hasDownstreamOverride && op.HandlerOp.DownstreamRequestBodyAnalysis() < feature.maxDownstreamRequestBodyAnalysis &&
 		requestCount*knuthFactor <= uint64(feature.analysisSampleRate*maxUint64) {

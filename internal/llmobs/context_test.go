@@ -110,21 +110,17 @@ func TestContext(t *testing.T) {
 	t.Run("both-active-and-propagated-span-context", func(t *testing.T) {
 		_, _, ll := testTracer(t)
 
-		// Create propagated span first
 		propagatedSpan := &llmobs.PropagatedLLMSpan{
 			MLApp:   "propagated-app",
 			TraceID: "propagated-trace",
 			SpanID:  "propagated-span",
 		}
 
-		// Add propagated span to context
 		ctx := llmobs.ContextWithPropagatedLLMSpan(context.Background(), propagatedSpan)
 
-		// Create active span from context that already has propagated span
 		activeSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindLLM, "active", llmobs.StartSpanConfig{})
 		defer activeSpan.Finish(llmobs.FinishSpanConfig{})
 
-		// Both should be retrievable independently
 		retrievedActive, activeOk := llmobs.ActiveLLMSpanFromContext(ctx)
 		retrievedPropagated, propagatedOk := llmobs.PropagatedLLMSpanFromContext(ctx)
 

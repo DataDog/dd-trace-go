@@ -195,18 +195,14 @@ func TestStartSpan(t *testing.T) {
 			srv := httptest.NewServer(traceHandler(h))
 			defer srv.Close()
 
-			// Session-less root with two children: one carries a session, one doesn't.
 			rootSpan, ctxRoot := ll.StartSpan(context.Background(), llmobs.SpanKindAgent, "root-span", llmobs.StartSpanConfig{})
 			defer rootSpan.Finish(llmobs.FinishSpanConfig{})
 
-			// Publish the session onto the trace via an APM child under the session-bearing span.
 			sessionSpan, ctxSession := ll.StartSpan(ctxRoot, llmobs.SpanKindLLM, "session-span", llmobs.StartSpanConfig{SessionID: "s1"})
 			apmChild, _ := tracer.StartSpanFromContext(ctxSession, "apm.child")
 			apmChild.Finish()
 			sessionSpan.Finish(llmobs.FinishSpanConfig{})
 
-			// A later session-less sibling is the active LLM span for the outbound request. It
-			// inherits no session because its nearest LLM ancestor (the root) has none.
 			sessionlessSpan, ctxSessionless := ll.StartSpan(ctxRoot, llmobs.SpanKindLLM, "sessionless-span", llmobs.StartSpanConfig{})
 			defer sessionlessSpan.Finish(llmobs.FinishSpanConfig{})
 
@@ -381,28 +377,23 @@ func TestStartSpan(t *testing.T) {
 
 		ctx := context.Background()
 
-		// Define custom times
 		customStartTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
 		customFinishTime := customStartTime.Add(5 * time.Second)
 
-		// Start span with custom start time
 		span, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "", llmobs.StartSpanConfig{
 			StartTime: customStartTime,
 		})
 
-		// Finish span with custom finish time
 		span.Finish(llmobs.FinishSpanConfig{
 			FinishTime: customFinishTime,
 		})
 
-		// Validate APM span
 		tracer.Flush()
 		s0 := ag.RequireSpan(t, agenttest.With().Operation("llm"))
 		assert.Equal(t, "llm", s0.Operation)
 		assert.Equal(t, customStartTime.UnixNano(), s0.Start)
 		assert.Equal(t, customFinishTime.Sub(customStartTime).Nanoseconds(), s0.Duration)
 
-		// Validate LLMObs span
 		l0 := coll.RequireSpan(t, "llm")
 		assert.Equal(t, "llm", l0.Name)
 		assert.Equal(t, customStartTime.UnixNano(), l0.StartNS)
@@ -512,14 +503,11 @@ func TestStartSpan(t *testing.T) {
 			rootSpan, ctxRoot := ll.StartSpan(context.Background(), llmobs.SpanKindWorkflow, "root", llmobs.StartSpanConfig{})
 			defer rootSpan.Finish(llmobs.FinishSpanConfig{})
 
-			// Agent sibling publishes pagent tags via an APM child span.
 			agentSibling, ctxAgent := ll.StartSpan(ctxRoot, llmobs.SpanKindAgent, "agent_sibling", llmobs.StartSpanConfig{})
 			apmChild, _ := tracer.StartSpanFromContext(ctxAgent, "apm.child")
 			apmChild.Finish()
 			agentSibling.Finish(llmobs.FinishSpanConfig{})
 
-			// Non-agent sibling makes the outbound request. The pagent keys must be cleared
-			// so the downstream tool does not inherit stale attribution from the agent sibling.
 			_, ctxWF := ll.StartSpan(ctxRoot, llmobs.SpanKindWorkflow, "wf_sibling", llmobs.StartSpanConfig{})
 			req, err := http.NewRequestWithContext(ctxWF, http.MethodGet, srv.URL, nil)
 			require.NoError(t, err)
@@ -599,9 +587,6 @@ func TestStartSpan(t *testing.T) {
 		assert.Equal(t, agentSpanID, attr["pagent_span_id"])
 	})
 	t.Run("distributed-context-propagation-agent-name-dropped-when-over-budget", func(t *testing.T) {
-		// When the agent name is so long that appending it would push the x-datadog-tags
-		// header past MaxTagsHeaderLen, the name is silently dropped (id-only path) while
-		// the span ID is always propagated unconditionally.
 		_, _, ll := testTracer(t)
 
 		var capturedTags string
@@ -612,8 +597,6 @@ func TestStartSpan(t *testing.T) {
 		srv, cl := testClientServer(t, h)
 
 		genSpans := func() {
-			// 400 printable ASCII chars: wire-safe per AgentNameWireSafe but too large
-			// to fit alongside the other LLMObs propagating tags within the 512-byte budget.
 			longName := strings.Repeat("a", 400)
 			agent, ctx := ll.StartSpan(context.Background(), llmobs.SpanKindAgent, longName, llmobs.StartSpanConfig{})
 			defer agent.Finish(llmobs.FinishSpanConfig{})
@@ -1515,15 +1498,14 @@ func TestSpanTruncation(t *testing.T) {
 		ctx := context.Background()
 		span, _ := ll.StartSpan(ctx, llmobs.SpanKindTask, "", llmobs.StartSpanConfig{})
 
-		// Create very large strings that will exceed the 5MB size limit when JSON marshaled
-		largeContent := strings.Repeat("x", 3_000_000) // 3MB each
+		largeContent := strings.Repeat("x", 3_000_000)
 
 		span.Annotate(llmobs.SpanAnnotations{
 			InputText:  largeContent,
 			OutputText: largeContent,
 			Metadata: map[string]any{
-				"large_field1": strings.Repeat("a", 1_000_000), // 1MB
-				"large_field2": strings.Repeat("b", 1_000_000), // 1MB
+				"large_field1": strings.Repeat("a", 1_000_000),
+				"large_field2": strings.Repeat("b", 1_000_000),
 			},
 		})
 
@@ -1532,7 +1514,6 @@ func TestSpanTruncation(t *testing.T) {
 		tracer.Flush()
 		l0 := coll.RequireSpan(t, "task")
 
-		// Check that input and output were truncated
 		if inputMap, ok := l0.Meta["input"].(map[string]any); ok {
 			if inputValue, exists := inputMap["value"]; exists {
 				assert.Equal(t, "[This value has been dropped because this span's size exceeds the 5MB size limit.]", inputValue)
@@ -1545,10 +1526,8 @@ func TestSpanTruncation(t *testing.T) {
 			}
 		}
 
-		// Check that collection errors were set
 		assert.Contains(t, l0.CollectionErrors, "dropped_io")
 
-		// Metadata should still be present (only input/output are truncated)
 		if metadata, ok := l0.Meta["metadata"].(map[string]any); ok {
 			assert.Contains(t, metadata, "large_field1")
 			assert.Contains(t, metadata, "large_field2")
@@ -1662,11 +1641,9 @@ func TestPropagatedInfo(t *testing.T) {
 		_, _, ll := testTracer(t)
 		ctx := context.Background()
 
-		// Create parent span
 		parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{})
 		parentTraceID := parentSpan.TraceID()
 
-		// Create child span - should inherit trace ID
 		childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{})
 
 		assert.Equal(t, parentTraceID, childSpan.TraceID(), "Child should inherit parent's trace ID")
@@ -1679,7 +1656,6 @@ func TestPropagatedInfo(t *testing.T) {
 		_, _, ll := testTracer(t)
 		ctx := context.Background()
 
-		// Create propagated span context
 		propagated := &llmobs.PropagatedLLMSpan{
 			TraceID: "propagated-trace-123",
 			SpanID:  "propagated-span-456",
@@ -1687,7 +1663,6 @@ func TestPropagatedInfo(t *testing.T) {
 		}
 		ctx = llmobs.ContextWithPropagatedLLMSpan(ctx, propagated)
 
-		// Create span - should inherit propagated trace ID
 		span, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "span", llmobs.StartSpanConfig{})
 
 		assert.Equal(t, "propagated-trace-123", span.TraceID(), "Should inherit propagated trace ID")
@@ -1737,12 +1712,10 @@ func TestPropagatedInfo(t *testing.T) {
 			_, _, ll := testTracer(t)
 			ctx := context.Background()
 
-			// Create parent with ML App
 			parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{
 				MLApp: "parent-app",
 			})
 
-			// Add propagated span with different ML App
 			propagated := &llmobs.PropagatedLLMSpan{
 				MLApp:   "propagated-app",
 				TraceID: "trace-123",
@@ -1750,7 +1723,6 @@ func TestPropagatedInfo(t *testing.T) {
 			}
 			ctx = llmobs.ContextWithPropagatedLLMSpan(ctx, propagated)
 
-			// Create child with explicit ML App - should use config value
 			childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{
 				MLApp: "config-app",
 			})
@@ -1765,12 +1737,10 @@ func TestPropagatedInfo(t *testing.T) {
 			_, _, ll := testTracer(t)
 			ctx := context.Background()
 
-			// Create parent with ML App
 			parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{
 				MLApp: "parent-app",
 			})
 
-			// Add propagated span with different ML App
 			propagated := &llmobs.PropagatedLLMSpan{
 				MLApp:   "propagated-app",
 				TraceID: "trace-123",
@@ -1778,7 +1748,6 @@ func TestPropagatedInfo(t *testing.T) {
 			}
 			ctx = llmobs.ContextWithPropagatedLLMSpan(ctx, propagated)
 
-			// Create child without explicit ML App - should use parent's
 			childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{})
 
 			assert.Equal(t, "parent-app", childSpan.MLApp(), "Parent ML App should override propagated")
@@ -1791,7 +1760,6 @@ func TestPropagatedInfo(t *testing.T) {
 			_, _, ll := testTracer(t)
 			ctx := context.Background()
 
-			// Add propagated span with ML App
 			propagated := &llmobs.PropagatedLLMSpan{
 				MLApp:   "propagated-app",
 				TraceID: "trace-123",
@@ -1799,7 +1767,6 @@ func TestPropagatedInfo(t *testing.T) {
 			}
 			ctx = llmobs.ContextWithPropagatedLLMSpan(ctx, propagated)
 
-			// Create span without explicit ML App - should use propagated
 			span, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "span", llmobs.StartSpanConfig{})
 
 			assert.Equal(t, "propagated-app", span.MLApp(), "Propagated ML App should override global")
@@ -1813,12 +1780,10 @@ func TestPropagatedInfo(t *testing.T) {
 			_, coll, ll := testTracer(t)
 			ctx := context.Background()
 
-			// Create parent with session ID
 			parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{
 				SessionID: "parent-session",
 			})
 
-			// Create child with explicit session ID - should use config value
 			childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{
 				SessionID: "config-session",
 			})
@@ -1834,12 +1799,10 @@ func TestPropagatedInfo(t *testing.T) {
 			_, coll, ll := testTracer(t)
 			ctx := context.Background()
 
-			// Create parent with session ID
 			parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{
 				SessionID: "parent-session",
 			})
 
-			// Create child without explicit session ID - should inherit from parent
 			childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{})
 
 			childSpan.Finish(llmobs.FinishSpanConfig{})
@@ -1874,16 +1837,13 @@ func TestPropagatedInfo(t *testing.T) {
 
 		ctx := context.Background()
 
-		// Create grandparent span
 		grandparentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "grandparent", llmobs.StartSpanConfig{
 			MLApp:     "grandparent-app",
 			SessionID: "grandparent-session",
 		})
 
-		// Create parent span (no explicit values - should inherit)
 		parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindAgent, "parent", llmobs.StartSpanConfig{})
 
-		// Create child span (no explicit values - should inherit from grandparent through parent)
 		childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{})
 
 		assert.Equal(t, "grandparent-app", childSpan.MLApp(), "Should inherit ML App through parent chain")
@@ -1901,7 +1861,6 @@ func TestPropagatedInfo(t *testing.T) {
 		_, coll, ll := testTracer(t)
 		ctx := context.Background()
 
-		// Create span with session ID
 		span, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "test-span", llmobs.StartSpanConfig{
 			SessionID: "test-session-123",
 		})
@@ -1910,10 +1869,8 @@ func TestPropagatedInfo(t *testing.T) {
 		tracer.Flush()
 		l0 := coll.RequireSpan(t, "test-span")
 
-		// Verify SessionID field is set
 		assert.Equal(t, "test-session-123", l0.SessionID, "SessionID field should be set")
 
-		// Verify the session_id tag is also present
 		sessionIDTag := findTag(l0.Tags, "session_id")
 		assert.Equal(t, "test-session-123", sessionIDTag, "session_id tag should be present in Tags array")
 	})
@@ -1921,7 +1878,6 @@ func TestPropagatedInfo(t *testing.T) {
 		_, coll, ll := testTracer(t)
 		ctx := context.Background()
 
-		// Add propagated span context
 		propagated := &llmobs.PropagatedLLMSpan{
 			TraceID: "propagated-trace",
 			SpanID:  "propagated-span",
@@ -1929,12 +1885,10 @@ func TestPropagatedInfo(t *testing.T) {
 		}
 		ctx = llmobs.ContextWithPropagatedLLMSpan(ctx, propagated)
 
-		// Create parent span with session ID but no ML App
 		parentSpan, ctx := ll.StartSpan(ctx, llmobs.SpanKindWorkflow, "parent", llmobs.StartSpanConfig{
 			SessionID: "parent-session",
 		})
 
-		// Create child span - should get ML App from propagated and session ID from parent
 		childSpan, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "child", llmobs.StartSpanConfig{})
 
 		assert.Equal(t, "propagated-trace", childSpan.TraceID(), "Should use propagated trace ID")
@@ -2272,12 +2226,10 @@ func TestSubmitEvaluationDefaultsTimestamp(t *testing.T) {
 
 func TestLLMObsLifecycle(t *testing.T) {
 	t.Run("start-stop", func(t *testing.T) {
-		// Ensure no active LLMObs initially
 		_, err := llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
 
-		// Start LLMObs
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
 		coll := llmobstest.New(t)
@@ -2290,16 +2242,13 @@ func TestLLMObsLifecycle(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		// Now should have active LLMObs
 		ll, err := llmobs.ActiveLLMObs()
 		require.NoError(t, err)
 		assert.NotNil(t, ll)
 		assert.Equal(t, "test-app", ll.Config.MLApp)
 
-		// Stop LLMObs
 		llmobs.Stop()
 
-		// Should no longer have active LLMObs
 		_, err = llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
@@ -2358,17 +2307,12 @@ func TestLLMObsLifecycle(t *testing.T) {
 		ll, err := llmobs.ActiveLLMObs()
 		require.NoError(t, err)
 
-		// Create a span but don't wait for automatic flush
 		ctx := context.Background()
 		span, _ := ll.StartSpan(ctx, llmobs.SpanKindTask, "flush-test-span", llmobs.StartSpanConfig{})
 		span.Finish(llmobs.FinishSpanConfig{})
 
-		// Use tracer.Flush instead of llmobs.Flush to test the integration:
-		// This ensures that the main tracer's Flush() properly calls llmobs.Flush()
-		// when LLMObs is enabled, which is the expected behavior in real usage.
 		tracer.Flush()
 
-		// Verify span was flushed
 		require.Equal(t, 1, coll.SpanCount())
 		assert.Equal(t, "flush-test-span", coll.RequireSpan(t, "flush-test-span").Name)
 	})
@@ -2403,40 +2347,31 @@ func TestLLMObsLifecycle(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		// Verify LLMObs is active
 		ll, err := llmobs.ActiveLLMObs()
 		require.NoError(t, err)
 		assert.Equal(t, "stop-test", ll.Config.MLApp)
 
-		// Use tracer.Stop instead of tt.Stop to test the integration:
-		// This ensures that the main tracer's Stop() properly calls llmobs.Stop()
-		// when LLMObs is enabled, which is the expected behavior in real usage.
 		tracer.Stop()
 
-		// Verify LLMObs was stopped
 		_, err = llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
 	})
 	t.Run("llmobs-disabled", func(t *testing.T) {
-		// Start tracer without LLMObs enabled
 		_, _, err := tracertest.Bootstrap(t,
 			tracer.WithLLMObsEnabled(false),
 			tracer.WithLogStartup(false),
 		)
 		require.NoError(t, err)
 
-		// Should not have active LLMObs
 		_, err = llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
 
-		// Flush should not panic when LLMObs is disabled
 		assert.NotPanics(t, func() {
 			tracer.Flush()
 		})
 
-		// Stop should not panic when LLMObs is disabled
 		assert.NotPanics(t, func() {
 			llmobs.Stop()
 		})
@@ -2444,27 +2379,22 @@ func TestLLMObsLifecycle(t *testing.T) {
 	t.Run("llmobs-enabled-without-ml-app", func(t *testing.T) {
 		t.Setenv("DD_API_KEY", testAPIKey)
 
-		// Start tracer directly with LLMObs enabled but no ML app - should return error
 		err := tracer.Start(
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLogStartup(false),
 		)
 		defer tracer.Stop()
 
-		// Should get error from tracer.Start due to missing ML app
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "ML App is required")
 
-		// Should not have active LLMObs due to startup failure
 		_, err = llmobs.ActiveLLMObs()
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
 	})
 	t.Run("agentless-disabled-without-agent-support", func(t *testing.T) {
-		// Start tracer with agentless explicitly disabled but without agent support - should return error
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
-		// Do NOT register llmobstest - we want no evp_proxy advertised
 		_, err = tracertest.Start(t, agent,
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLLMObsMLApp("test-app"),
@@ -2536,13 +2466,8 @@ func TestLLMObsLifecycle(t *testing.T) {
 		assert.True(t, ll.Config.Enabled)
 	})
 	t.Run("agentless-defaults-false-when-evp-proxy-available", func(t *testing.T) {
-		// When agent supports evp_proxy/v2, should default to agentless=false
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
-		// tracertest.StartAgent pins /info's endpoints to ["/v0.4/traces"] via
-		// SetInfoEndpoints (to keep the wire-protocol gate stable for other
-		// suites), which overrides anything registered via HandleTraces.
-		// Override it again here to also advertise evp_proxy/v2 support.
 		agent.HandleTraces("/evp_proxy/v2/", func(io.Reader) []*agenttest.Span { return nil })
 		agent.SetInfoEndpoints([]string{"/v0.4/traces", "/evp_proxy/v2/"})
 		_, err = tracertest.Start(t, agent,
@@ -2557,13 +2482,10 @@ func TestLLMObsLifecycle(t *testing.T) {
 		assert.False(t, ll.Config.AgentlessEnabled, "Should default to agentless=false when agent supports evp_proxy")
 	})
 	t.Run("agentless-defaults-true-when-evp-proxy-unavailable", func(t *testing.T) {
-		// Set valid API key (32 chars, lowercase + numbers only)
 		t.Setenv("DD_API_KEY", testAPIKey)
 
-		// When agent doesn't support evp_proxy/v2, should default to agentless=true
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
-		// Do NOT register llmobstest - we want no evp_proxy advertised
 		_, err = tracertest.Start(t, agent,
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLLMObsMLApp("agentless-test"),
@@ -2576,45 +2498,37 @@ func TestLLMObsLifecycle(t *testing.T) {
 		assert.True(t, ll.Config.AgentlessEnabled, "Should default to agentless=true when agent doesn't support evp_proxy")
 	})
 	t.Run("agentless-fails-with-invalid-api-key", func(t *testing.T) {
-		// Set invalid API key (wrong length)
 		t.Setenv("DD_API_KEY", "invalid-key")
 
-		// When defaulting to agentless with invalid API key, should fail
 		err := tracer.Start(
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLLMObsMLApp("agentless-test"),
-			tracer.WithLLMObsAgentlessEnabled(true), // Explicitly enable agentless to trigger validation
+			tracer.WithLLMObsAgentlessEnabled(true),
 			tracer.WithLogStartup(false),
 		)
 		defer tracer.Stop()
 
-		// Should get error due to invalid API key in agentless mode
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "agentless mode requires a valid API key")
 
-		// Should not have active LLMObs due to startup failure
 		_, err = llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
 	})
 	t.Run("agentless-fails-without-api-key", func(t *testing.T) {
-		// enforce an empty DD_API_KEY
 		t.Setenv("DD_API_KEY", "")
 
-		// When defaulting to agentless but no API key is provided, should fail
 		err := tracer.Start(
 			tracer.WithLLMObsEnabled(true),
 			tracer.WithLLMObsMLApp("agentless-test"),
-			tracer.WithLLMObsAgentlessEnabled(true), // Explicitly enable agentless to trigger validation
+			tracer.WithLLMObsAgentlessEnabled(true),
 			tracer.WithLogStartup(false),
 		)
 		defer tracer.Stop()
 
-		// Should get error due to missing API key in agentless mode
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "agentless mode requires a valid API key")
 
-		// Should not have active LLMObs due to startup failure
 		_, err = llmobs.ActiveLLMObs()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "LLMObs is not enabled")
@@ -3041,9 +2955,6 @@ func assertAPMTraceID(t *testing.T, apmSpan agenttest.Span, llmSpan llmobstransp
 func TestSpanEventsSizeBasedFlushing(t *testing.T) {
 	_, coll, ll := testTracer(t, tracer.WithLLMObsAgentlessEnabled(false))
 
-	// Each span has ~1.7MB of input text. Four spans total ~6.8MB, which exceeds the 5MB limit.
-	// Without size-based flushing, all four are buffered and sent in a single HTTP request that
-	// is ~6.8MB — over the 5MB backend limit.
 	const numSpans = 4
 	largeContent := strings.Repeat("x", 1_700_000)
 
@@ -3163,9 +3074,6 @@ func TestFlushSync(t *testing.T) {
 		}
 	})
 	t.Run("waits-for-slow-transport", func(t *testing.T) {
-		// FlushSync must block the caller until the HTTP send completes.
-		// Verify by timing: if FlushSync returned before the request delay,
-		// the blocking guarantee would be violated.
 		const delay = 200 * time.Millisecond
 
 		_, coll, ll := testTracer(t)
@@ -3178,7 +3086,6 @@ func TestFlushSync(t *testing.T) {
 		ll.FlushSync()
 		elapsed := time.Since(start)
 
-		// Must have waited at least the request delay.
 		assert.GreaterOrEqual(t, elapsed, delay, "FlushSync should block until the slow HTTP send completes")
 
 		s := coll.RequireSpan(t, "slow-span")
@@ -3191,10 +3098,6 @@ func TestFlushSync(t *testing.T) {
 		})
 	})
 	t.Run("waits-for-data-queued-by-flush", func(t *testing.T) {
-		// Flush() triggers batchSend asynchronously. If FlushSync() is called
-		// right after, it should still block until that batchSend completes.
-		// Without a fix, FlushSync gets an already-empty buffer (Flush cleared
-		// it) and returns immediately while the in-flight batchSend is still running.
 		const delay = 200 * time.Millisecond
 		_, coll, ll := testTracer(t)
 		coll.SetSpanResponseDelay(delay)
@@ -3214,9 +3117,6 @@ func TestFlushSync(t *testing.T) {
 		_, _, ll := testTracer(t)
 		ll.Stop()
 
-		// After Stop the worker has exited; FlushSync must return promptly via the
-		// stopCh-guarded select instead of blocking forever on the unbuffered
-		// flushSyncCh send.
 		done := make(chan struct{})
 		go func() {
 			defer close(done)

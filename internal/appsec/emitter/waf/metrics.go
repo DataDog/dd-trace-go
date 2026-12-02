@@ -324,9 +324,6 @@ func (m *ContextMetrics) Submit(truncations libddwaf.Truncations, timerStats map
 // incWafRequestsCounts increments the `waf.requests` metric with the current milestones and creates a new metric handle if it does not exist
 func (m *ContextMetrics) incWafRequestsCounts() {
 	m.milestonesMu.Lock()
-	// Resolve the block outcome in the same critical section as the snapshot, so
-	// that a block reported earlier in Submit is not lost from the tags. The
-	// snapshot is the cutoff: an outcome reported after it is not included.
 	m.resolveBlockMilestones()
 	milestones := m.Milestones
 	m.milestonesMu.Unlock()

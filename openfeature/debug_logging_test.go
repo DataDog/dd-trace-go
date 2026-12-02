@@ -531,9 +531,8 @@ func TestInitWithContext_DebugLogs(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		require.Error(t, p.InitWithContext(ctx, of.EvaluationContext{}))
-		log.Flush() // log.Error is aggregated until flushed
+		log.Flush()
 
-		// The root cause is logged as soon as it is discovered, then summarized by Init.
 		logger.assertContains(t, "openfeature: failed to start agentless configuration source: agentless: no API key configured for the managed endpoint")
 		logger.assertContains(t, "openfeature: provider failed to initialize: ")
 		logger.assertContains(t, "no API key configured")
@@ -681,14 +680,11 @@ func TestDebugLoggingHook_ContainsPanics(t *testing.T) {
 func TestDebugLoggingHook_LogsNotReadyEvaluations(t *testing.T) {
 	internalconfig.SetUseFreshConfig(true)
 	t.Cleanup(func() { internalconfig.SetUseFreshConfig(false) })
-	// Long enough that Init is still waiting when the evaluation runs.
 	t.Setenv("DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS", "5000")
 	logger := withLogLevel(t, log.LevelDebug)
 
-	p := newDatadogProvider(ProviderConfig{}) // no configuration: Init keeps waiting
+	p := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, p)
-	// An isolated API starts with no state. On the global API, a domain inherits
-	// the default domain's state, which other tests leave READY.
 	api := isolated.NewAPI()
 	require.NoError(t, api.SetProvider(context.Background(), p))
 	t.Cleanup(func() { _ = api.Shutdown(context.Background()) })
@@ -1144,10 +1140,9 @@ func TestShutdown_ContainsLoggerPanics(t *testing.T) {
 	p := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, p)
 	m, _ := setupTestMetrics(t)
-	// A meter provider fails a second shutdown, so shutdown logs a warning.
 	require.NoError(t, m.shutdown(context.Background()))
 	p.flagEvalMetricsHook = newFlagEvalMetricsHook(m)
-	t.Cleanup(log.UseLogger(panickingLogger{})) // after withLogLevel, which checks for stray goroutines
+	t.Cleanup(log.UseLogger(panickingLogger{}))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1172,12 +1167,10 @@ func TestAgentlessPollLoop_ContainsLoggerPanics(t *testing.T) {
 	}, nil, func(*universalFlagsConfiguration) {})
 	require.NoError(t, err)
 	src.retryDelay = func(int) time.Duration { return 0 }
-	t.Cleanup(log.UseLogger(panickingLogger{})) // after withLogLevel, which checks for stray goroutines
+	t.Cleanup(log.UseLogger(panickingLogger{}))
 
 	src.start()
 	t.Cleanup(func() { stopAgentlessSource(t, src) })
-	// Attempts run in sequence, so a second request means the first
-	// attempt's warning was logged.
 	require.Eventually(t, func() bool { return requests.Load() >= 2 }, 5*time.Second, time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

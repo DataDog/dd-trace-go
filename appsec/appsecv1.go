@@ -58,8 +58,6 @@ func TrackUserLoginFailureEvent(ctx context.Context, uid string, exists bool, md
 		return
 	}
 
-	// We need to do the first call to SetTag ourselves because the map taken by TrackCustomEvent is map[string]string
-	// and not map [string]any, so the `exists` boolean variable does not fit int
 	span.SetTag("appsec.events.users.login.failure.usr.exists", strconv.FormatBool(exists))
 	span.SetTag("appsec.events.users.login.failure.usr.id", uid)
 

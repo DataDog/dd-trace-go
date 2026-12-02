@@ -343,7 +343,6 @@ func makeGolden(t testing.TB, before, after []byte, fields ...pprofutils.ValueTy
 }
 
 func TestDurationAndTime(t *testing.T) {
-	// given
 	dc := NewDeltaComputer(
 		vt("alloc_objects", "count"),
 		vt("alloc_space", "bytes"),
@@ -353,8 +352,6 @@ func TestDurationAndTime(t *testing.T) {
 	inputPprof, err := profile.ParseData(heapBytes)
 	require.NoError(t, err)
 
-	// The first expected duration is the same as the first pprof fed to dc.
-	// We need to invoke dc.Delta at least 3 times to exercise the duration logic.
 	var fixtures = []int64{inputPprof.DurationNanos, 0, 0, 0}
 	for i := 1; i < len(fixtures); i++ {
 		fixtures[i] = int64(i) * 10
@@ -374,19 +371,16 @@ func TestDurationAndTime(t *testing.T) {
 		require.Equal(t, expectedDuration, deltaPprof.DurationNanos)
 		require.Equal(t, inputPprof.TimeNanos, deltaPprof.TimeNanos)
 
-		// advance the time
 		inputPprof.TimeNanos += fixtures[i]
 	}
 }
 
 func TestCompaction(t *testing.T) {
-	// given
 
 	bigHeapBytes, err := os.ReadFile("testdata/big-heap.pprof")
 	require.NoError(t, err)
 	zeroDeltaPprof, err := profile.ParseData(bigHeapBytes)
 	require.NoError(t, err)
-	// add some string values
 	zeroDeltaPprof.Comments = []string{"hello", "world"}
 	zeroDeltaPprof.DefaultSampleType = "inuse_objects"
 	zeroDeltaPprof.DropFrames = "drop 'em"
@@ -405,9 +399,6 @@ func TestCompaction(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, zeroDeltaBuf.Len(), len(zeroDeltaBytes))
 
-	// when
-
-	// create a value delta
 	require.NoError(t, err)
 	for _, s := range zeroDeltaPprof.Sample {
 		s.Value[2] = 0
@@ -423,49 +414,37 @@ func TestCompaction(t *testing.T) {
 	firstDeltaPprof, err := profile.ParseData(delta)
 	require.NoError(t, err)
 
-	// then
-
 	require.Len(t, firstDeltaPprof.Sample, 1, "Only one expected sample")
 	require.Len(t, firstDeltaPprof.Mapping, 1, "Only one expected mapping")
 	require.Len(t, firstDeltaPprof.Location, 3, "Location should be GCd")
 	require.Len(t, firstDeltaPprof.Function, 3, "Function should be GCd")
 	require.Equal(t, int64(42), firstDeltaPprof.Sample[0].Value[0])
 
-	// make sure we shrunk the string table too (85K+ without pruning)
-	// note that most of the delta buffer is full of empty strings, highly compressible
 	require.Less(t, len(delta), 3720)
 
-	// string table checks on Profile message string fields
 	require.Equal(t, []string{"hello", "world"}, firstDeltaPprof.Comments)
 	require.Equal(t, "inuse_objects", firstDeltaPprof.DefaultSampleType)
 	require.Equal(t, "drop 'em", firstDeltaPprof.DropFrames)
 	require.Equal(t, "keep 'em", firstDeltaPprof.KeepFrames)
 
-	// check a mapping
 	m := firstDeltaPprof.Mapping[0]
 	require.Equal(t, "537aaf6df5ba3cc343a7c78738e4fe3890ab9782", m.BuildID)
 	require.Equal(t, "/usr/local/bin/nicky", m.File)
 
-	// check a value type
 	vt := firstDeltaPprof.SampleType[0]
 	require.Equal(t, "alloc_objects", vt.Type)
 	require.Equal(t, "count", vt.Unit)
 
-	// check a function
 	f := firstDeltaPprof.Sample[0].Location[0].Line[0].Function
 	require.Equal(t, "hawaii-alabama-artist", f.SystemName)
 	require.Equal(t, "hawaii-alabama-artist", f.Name)
 	require.Equal(t, "/wisconsin/video/beer/spring/delta/pennsylvania/four", f.Filename)
 
-	// check a label
 	l := firstDeltaPprof.Sample[0].NumLabel
 	require.Contains(t, l, "bytes")
 }
 
 func TestSampleHashingConsistency(t *testing.T) {
-	// f builds a profile with a single sample which has labels in the given
-	// order. We build the profile ourselves because we can control the
-	// precise binary encoding of the profile.
 	f := func(labels ...string) []byte {
 		var err error
 		b := new(bytes.Buffer)
@@ -488,9 +467,9 @@ func TestSampleHashingConsistency(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		err = ps.Int64(12, 1) // period
+		err = ps.Int64(12, 1)
 		require.NoError(t, err)
-		err = ps.Int64(9, 1) // time_nanos
+		err = ps.Int64(9, 1)
 		require.NoError(t, err)
 		err = ps.Embedded(4, func(ps *molecule.ProtoStream) error {
 			// location
@@ -504,10 +483,9 @@ func TestSampleHashingConsistency(t *testing.T) {
 		})
 		require.NoError(t, err)
 		err = ps.Embedded(2, func(ps *molecule.ProtoStream) error {
-			// samples
-			err = ps.Uint64(1, 1) // location ID
+			err = ps.Uint64(1, 1)
 			require.NoError(t, err)
-			err = ps.Uint64(2, 1) // value
+			err = ps.Uint64(2, 1)
 			require.NoError(t, err)
 			for i := 0; i < len(labels); i += 2 {
 				err = ps.Embedded(3, func(ps *molecule.ProtoStream) error {
@@ -529,16 +507,15 @@ func TestSampleHashingConsistency(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		// don't need functions
 		buf := b.Bytes()
 		writeString := func(s string) {
 			buf = protowire.AppendVarint(buf, (6<<3)|2)
 			buf = protowire.AppendVarint(buf, uint64(len(s)))
 			buf = append(buf, s...)
 		}
-		writeString("")     // 0 -- molecule doesn't let you write 0-length with ProtoStream
-		writeString("type") // 1
-		writeString("unit") // 2
+		writeString("")
+		writeString("type")
+		writeString("unit")
 		for i := 0; i < len(labels); i += 2 {
 			writeString(labels[i])
 			writeString(labels[i+1])
@@ -548,7 +525,6 @@ func TestSampleHashingConsistency(t *testing.T) {
 	a := f("foo", "bar", "abc", "123")
 	b := f("abc", "123", "foo", "bar")
 
-	// double-checks that our generated profiles are valid
 	require.NotEqual(t, a, b)
 	_, err := profile.ParseData(a)
 	require.NoError(t, err)
@@ -564,8 +540,6 @@ func TestSampleHashingConsistency(t *testing.T) {
 
 	p, err := profile.ParseData(buf.Bytes())
 	require.NoError(t, err)
-	// There should be no samples because we didn't actually change the
-	// profile, just the order of the labels.
 	require.Empty(t, p.Sample)
 }
 
@@ -760,9 +734,9 @@ func TestDuplicateSample(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		err = ps.Int64(12, 1) // period
+		err = ps.Int64(12, 1)
 		require.NoError(t, err)
-		err = ps.Int64(9, 1) // time_nanos
+		err = ps.Int64(9, 1)
 		require.NoError(t, err)
 		err = ps.Embedded(4, func(ps *molecule.ProtoStream) error {
 			// location
@@ -776,10 +750,9 @@ func TestDuplicateSample(t *testing.T) {
 		})
 		require.NoError(t, err)
 		err = ps.Embedded(2, func(ps *molecule.ProtoStream) error {
-			// samples
-			err = ps.Uint64(1, 1) // location ID
+			err = ps.Uint64(1, 1)
 			require.NoError(t, err)
-			err = ps.Uint64(2, 1) // value
+			err = ps.Uint64(2, 1)
 			require.NoError(t, err)
 			for i := 0; i < len(labels); i += 2 {
 				err = ps.Embedded(3, func(ps *molecule.ProtoStream) error {
@@ -795,10 +768,9 @@ func TestDuplicateSample(t *testing.T) {
 		})
 		require.NoError(t, err)
 		err = ps.Embedded(2, func(ps *molecule.ProtoStream) error {
-			// samples
-			err = ps.Uint64(1, 1) // location ID
+			err = ps.Uint64(1, 1)
 			require.NoError(t, err)
-			err = ps.Uint64(2, 1) // value
+			err = ps.Uint64(2, 1)
 			require.NoError(t, err)
 			for i := 0; i < len(labels); i += 2 {
 				err = ps.Embedded(3, func(ps *molecule.ProtoStream) error {
@@ -820,16 +792,15 @@ func TestDuplicateSample(t *testing.T) {
 			return nil
 		})
 		require.NoError(t, err)
-		// don't need functions
 		buf := b.Bytes()
 		writeString := func(s string) {
 			buf = protowire.AppendVarint(buf, (6<<3)|2)
 			buf = protowire.AppendVarint(buf, uint64(len(s)))
 			buf = append(buf, s...)
 		}
-		writeString("")     // 0 -- molecule doesn't let you write 0-length with ProtoStream
-		writeString("type") // 1
-		writeString("unit") // 2
+		writeString("")
+		writeString("type")
+		writeString("unit")
 		for i := 0; i < len(labels); i += 2 {
 			writeString(labels[i])
 			writeString(labels[i+1])

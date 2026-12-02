@@ -511,9 +511,8 @@ func TestNormalizeRoute(t *testing.T) {
 		params         map[string]string
 		path           string
 		literalPercent bool
-		want           string // empty: no tag
+		want           string
 	}{
-		// RFC-1125 test cases, in the grammar of a Go framework.
 		{name: "1 static", framework: chi, route: "/users", want: "/users"},
 		{name: "2 root", framework: chi, route: "/", want: "/"},
 		{name: "3 param", framework: chi, route: "/users/{id}", want: "/users/{id}"},
@@ -547,14 +546,12 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "48 prefix route, empty remainder", framework: netmux, route: "/static/", path: "/static/", want: "/static/"},
 		{name: "49 empty catch-all", framework: netmux, route: "/files/{path...}", path: "/files/", want: "/files/"},
 
-		// Regex constraints contribute nothing.
 		{name: "regex", framework: chi, route: "/r/{name:report-[a-z]+}", want: "/r/{name}"},
 		{name: "regex matching empty", framework: mux, route: "/r/{f:(?:\\.json)?}", want: "/r/{f}"},
 		{name: "regex with braces", framework: chi, route: "/r/{id:[0-9]{3}}/x", want: "/r/{id}/x"},
 		{name: "gorilla catch-all regex", framework: mux, route: "/r/{path:.*}", want: "/r/{path}"},
 		{name: "fiber constraint", framework: fiber, route: "/r/:id<int>", want: "/r/{id}"},
 
-		// Catch-alls.
 		{name: "chi empty catch-all", framework: chi, route: "/files/*", params: map[string]string{"*": "/"}, want: "/files/"},
 		{name: "chi catch-all unknown", framework: chi, route: "/files/*", want: "/files/"},
 		{name: "gin empty catch-all", framework: gin, route: "/files/*path", params: map[string]string{"path": "//"}, want: "/files/"},
@@ -568,7 +565,6 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "fiber root", framework: fiber, route: "/", want: "/"},
 		{name: "fiber escape sequence", framework: fiber, route: "/caf%c3%a9", want: "/caf%C3%A9"},
 
-		// gorilla/mux PathPrefix routes have an implicit catch-all.
 		{name: "gorilla prefix", framework: mux, route: "/api", path: "/api/x", want: "/api/{param1}"},
 		{name: "gorilla prefix in a segment", framework: mux, route: "/api", path: "/apix", want: "/api{param1}"},
 		{name: "gorilla prefix, empty remainder", framework: mux, route: "/api", path: "/api", want: "/api"},
@@ -582,13 +578,8 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "gorilla catch-all variable", framework: mux, route: "/r/{path:.*}", params: map[string]string{"path": "a/b"}, path: "/r/a/b", want: "/r/{path}"},
 		{name: "gorilla path route, longer alternative", framework: mux, route: "/f.{ext:json|jsonl}", params: map[string]string{"ext": "jsonl"}, path: "/f.jsonl", want: "/f.{ext}"},
 		{name: "gorilla path route, encoded path", framework: mux, route: "/u/{id}", params: map[string]string{"id": "a%2Fb"}, path: "/u/a%2Fb", want: "/u/{id}"},
-		// gorilla's regexp prefers the first alternative: PathPrefix("/p/{v:a|ab}")
-		// binds v to "a" in /p/ab.
 		{name: "gorilla prefix, first alternative", framework: mux, route: "/p/{v:a|ab}", params: map[string]string{"v": "a"}, path: "/p/ab", want: "/p/{v}{param1}"},
 		{name: "gorilla prefix, first alternative, rest", framework: mux, route: "/p/{v:a|ab}", params: map[string]string{"v": "a"}, path: "/p/ab/x", want: "/p/{v}{param1}"},
-		// gorilla's UseEncodedPath cannot be read: % is static text, and the
-		// catch-all comes from the unescaped path, unless only the escaped path
-		// starts with what gorilla matched.
 		{name: "gorilla static escape, encoded path", framework: mux, route: "/a%2Fb", path: "/a%2Fb", want: "/a%2Fb"},
 		{name: "gorilla static percent, unescaped path", framework: mux, route: "/a%2Fb", path: "/a%252Fb", want: "/a%252Fb"},
 		{name: "gorilla prefix, percent in route", framework: mux, route: "/a%25", path: "/a%2525/x", want: "/a%2525/{param1}"},
@@ -600,27 +591,21 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "gorilla prefix with slash, double slash", framework: mux, route: "/api/", path: "/api//x", want: "/api/{param1}"},
 		{name: "gorilla prefix, literal escaped slash", framework: mux, route: "/files/", path: "/files/%252F", want: "/files/{param1}"},
 
-		// fiber wildcard with a literal suffix.
 		{name: "fiber wildcard, literal suffix", framework: fiber, route: "/files/*.txt", params: map[string]string{"*1": "report"}, path: "/files/report.txt", want: "/files/{param1}.txt"},
-		// fiber's UnescapePath: fiber matches the unescaped path, % is static text.
-		// Without StrictRouting, fiber matches "/item" with "/item///".
 		{name: "fiber endpoint, trailing slashes", framework: fiber, route: "/item", path: "/item///", want: "/item"},
 		{name: "fiber static escape", framework: fiber, route: "/a%2Fb", path: "/a%2Fb", want: "/a%2Fb"},
 		{name: "fiber UnescapePath, static percent", framework: fiber, route: "/a%2Fb", path: "/a%2Fb", literalPercent: true, want: "/a%252Fb"},
 		{name: "fiber UnescapePath, prefix", framework: fiber, route: "/a%25", path: "/a%25/x", literalPercent: true, want: "/a%2525/{param1}"},
 
-		// chi and echo v4 match URL.RawPath when net/http sets it.
 		{name: "chi static escape, raw path", framework: chi, route: "/a%2Fb", path: "/a%2Fb", want: "/a%2Fb"},
 		{name: "chi static percent, unescaped path", framework: chi, route: "/100%", path: "/100%25", want: "/100%25"},
 		{name: "echo v4 static escape, raw path", framework: echo, route: "/a%2Fb", path: "/a%2Fb", want: "/a%2Fb"},
 
-		// echo escaped colons.
 		{name: "echo escaped colon", framework: echo, route: "/files/a\\:undelete", path: "/files/a:undelete", want: "/files/a%3Aundelete"},
 		{name: "echo inline verb", framework: echo, route: "/tasks/:id\\:cancel", path: "/tasks/1:cancel", want: "/tasks/{id}%3Acancel"},
 		{name: "echo escaped colon in a name", framework: echo, route: "/t/:a\\:b:c", path: "/t/x", want: "/t/{a__b_c}"},
 		{name: "gin backslash", framework: gin, route: "/files/a\\:b", path: "/files/a%5C:b", want: "/files/a%5C{b}"},
 
-		// fiber prefix routes (Use, Static, mounts) have an implicit catch-all.
 		{name: "fiber prefix", framework: fiber, route: "/api", path: "/api/v1/x", want: "/api/{param1}"},
 		{name: "fiber prefix in a segment", framework: fiber, route: "/api", path: "/apix", want: "/api{param1}"},
 		{name: "fiber route, trailing slash", framework: fiber, route: "/api", path: "/api/", want: "/api"},
@@ -659,7 +644,6 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "fiber constraint then segment", framework: fiber, route: "/r/:id<int>/x", params: map[string]string{"id": "1"}, path: "/r/1/x", want: "/r/{id}/x"},
 		{name: "fiber optional constraint", framework: fiber, route: "/r/:id<int>?", params: map[string]string{"id": ""}, path: "/r", want: "/r"},
 
-		// net/http patterns.
 		{name: "servemux host", framework: netmux, route: "example.com/foo/{id}", want: "/foo/{id}"},
 		{name: "servemux method", framework: netmux, route: "GET /foo/{id}", want: "/foo/{id}"},
 		{name: "servemux anchor", framework: netmux, route: "/users/{$}", want: "/users/"},
@@ -678,10 +662,8 @@ func TestNormalizeRoute(t *testing.T) {
 		{name: "servemux invalid escape", framework: netmux, route: "/100%", want: "/100%25"},
 		{name: "servemux partial wildcard", framework: netmux, route: "/users/user-{id}"},
 
-		// % is static text when the framework treats it literally.
 		{name: "gin percent", framework: gin, route: "/a%41", want: "/a%2541"},
 
-		// No tag.
 		{name: "unknown framework", framework: "github.com/julienschmidt/httprouter", route: "/users/:id"},
 		{name: "no leading slash", framework: chi, route: "users"},
 		{name: "unbalanced brace", framework: chi, route: "/users/{id"},

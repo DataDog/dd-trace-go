@@ -45,19 +45,15 @@ func (e *jsonIterEncodable) Encode(enc *libddwaf.Encoder, obj *libddwaf.WAFObjec
 	defer cfg.ReturnIterator(encoder.iter)
 
 	if err := encoder.Encode(obj, remainingDepth); err != nil && (errors.Is(err, waferrors.ErrTimeout) || !e.truncated) {
-		// Return an error if a waf timeout error occurred, or we are in normal parsing mode
 		return err
 	}
 
 	if obj.IsUnusable() {
-		// Do not return an invalid root object
 		return errors.New("invalid json at root")
 	}
 
 	head := getIteratorHead(encoder.iter)
 	if head < len(e.data) {
-		// If the iterator head is not at the end of the array, it means that there are still bytes left in the buffer,
-		// thus alerting that a structural parsing error occurred (other than due to truncation)
 		return errors.New("malformed JSON, expected end of input but found more data")
 	}
 
@@ -118,8 +114,6 @@ func (e *jsonIterEncoder) Encode(obj *libddwaf.WAFObject, remainingDepth int) er
 }
 
 func (e *jsonIterEncoder) encodeJSONNumber(num json.Number, obj *libddwaf.WAFObject) {
-	// Important to attempt int64 first, as this is lossless. Values that are either too small or too
-	// large to be represented as int64 can be represented as float64, but this can be lossy.
 	if i, err := num.Int64(); err == nil {
 		obj.SetInt(i)
 		return
@@ -130,7 +124,6 @@ func (e *jsonIterEncoder) encodeJSONNumber(num json.Number, obj *libddwaf.WAFObj
 		return
 	}
 
-	// Could not store as int64 nor float, so we'll store it as a string...
 	e.encodeString(num.String(), obj)
 }
 
@@ -166,14 +159,9 @@ func (e *jsonIterEncoder) encodeObject(parentObj *libddwaf.WAFObject, depth int)
 		}
 
 		if e.iter.Error != nil {
-			// Note: We reject the object entry where the key field could not be parsed.
-			// A valid key field is considered to be a string wrapped inside quotes followed by a colon.
-			// We don't do partial parsing of the key, like assuming the key was full even if we don't detect the closing quote,
-			// this could cause bad API Security schema generation.
 			return false
 		}
 
-		// The key of the object is set even if the value is invalid
 		slot := mb.NextValue(field)
 		if slot == nil {
 			mb.Skip()

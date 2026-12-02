@@ -400,9 +400,6 @@ func TestBodyBufferAppend(t *testing.T) {
 // ever reserving more than the limit the caller was promised.
 func TestBodyBufferGrowthStaysWithinTheLimit(t *testing.T) {
 	const (
-		// Deliberately not a power of two: append's doubling lands exactly on a
-		// power-of-two limit, which would hide the overshoot this guards against. Real
-		// limits look like the 10485760 default, not 65536.
 		sizeLimit = 100_000
 		chunkSize = 512
 	)
@@ -410,8 +407,6 @@ func TestBodyBufferGrowthStaysWithinTheLimit(t *testing.T) {
 	b := newBodyBuffer(sizeLimit)
 	chunk := bytes.Repeat([]byte("x"), chunkSize)
 
-	// Overshoot the limit deliberately so the final chunk straddles it, which is where
-	// append's own rounding would have reserved past sizeLimit.
 	for range (sizeLimit / chunkSize) + 10 {
 		b.append(chunk)
 		require.LessOrEqual(t, cap(b.buffer), sizeLimit, "capacity must never exceed the size limit")

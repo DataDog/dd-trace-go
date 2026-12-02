@@ -137,14 +137,10 @@ main;bar 0 0 8 16
 					prof1 := test.Prof1.Protobuf()
 					prof2 := test.Prof2.Protobuf()
 					out1, out2 := deltaProfiler(t, prof1, prof2, profType, true)
-					// First profile is the same since there is no basis for delta
 					requirePprofEqual(t, prof1, out1)
 
-					// Compare the text rather than protobuf for the delta,
-					// and we'll separately check the timestamp below
 					require.Equal(t, test.WantDelta.String(), protobufToText(out2))
 
-					// check delta prof details like timestamps and duration
 					deltaProf, err := pprofile.ParseData(out2)
 					require.NoError(t, err)
 					require.Equal(t, test.Prof2.Time.UnixNano(), deltaProf.TimeNanos)
@@ -184,10 +180,6 @@ func (t textProfile) Protobuf() []byte {
 	}
 	for _, st := range prof.SampleType {
 		if st.Type == "alloc_space" {
-			// this is a heap profile, add the correct period type
-			// to make pprofile.Merge happy since the C allocation
-			// profiler assumes it's generating a profile to merge
-			// with the real heap profile.
 			prof.PeriodType = &pprofile.ValueType{Type: "space", Unit: "bytes"}
 			break
 		}
@@ -225,9 +217,6 @@ func TestProfileTypeSoundness(t *testing.T) {
 		allProfileTypes := make([]ProfileType, 0, len(profileTypes))
 		for pt := range profileTypes {
 			if version.Compare(runtime.Version(), "go1.27") < 0 && pt == GoroutineLeakProfile {
-				// We don't accept GoroutineLeakProfile for Go
-				// 1.26 unless the experiment is enabled, and
-				// we're not going to test for that here.
 				continue
 			}
 			allProfileTypes = append(allProfileTypes, pt)
@@ -238,8 +227,6 @@ func TestProfileTypeSoundness(t *testing.T) {
 		require.ElementsMatch(t, types, allProfileTypes)
 
 		for _, pt := range allProfileTypes {
-			// This will panic if we didn't register a legacy
-			// compression configuration for the profile type.
 			legacyOutputCompression(pt, false)
 		}
 	})

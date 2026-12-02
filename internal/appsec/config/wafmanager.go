@@ -54,7 +54,6 @@ func NewWAFManagerWithStaticRules(obfuscator ObfuscatorConfig, staticRules []byt
 	}
 	if err := addObfuscatorConfig(builder, obfuscator); err != nil {
 		// The builder owns a native allocation. The GC cleanup attaches only after this branch.
-		// Every early-return path must close the builder, or the native allocation leaks.
 		builder.Close()
 		return nil, err
 	}
@@ -70,8 +69,6 @@ func NewWAFManagerWithStaticRules(obfuscator ObfuscatorConfig, staticRules []byt
 		return nil, err
 	}
 
-	// Attach a [runtime.Cleanup] to close the builder when the runtime collects the
-	// [WAFManager] without a call to [WAFManager.Close].
 	mgr.cleanup = runtime.AddCleanup(mgr, func(b *libddwaf.Builder) {
 		telemetrylog.Warn(wafManagerLeakedMessage)
 		b.Close()
@@ -168,7 +165,6 @@ func (m *WAFManager) AddOrUpdateConfig(path string, fragment any) (libddwaf.Diag
 		return diags, err
 	}
 
-	// Submit the telemetry metrics for error counts obtained from the [libddwaf.Diagnostics] object.
 	// See: https://docs.google.com/document/d/1lcCvURsWTS_p01-MvrI6SmDB309L1e8bx9txuUR1zCk/edit?tab=t.0#heading=h.nwzm8andnx41
 	if diags.Version != "" {
 		m.rulesVersion = diags.Version

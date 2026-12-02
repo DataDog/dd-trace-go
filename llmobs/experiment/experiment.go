@@ -306,14 +306,12 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 		opt(cfg)
 	}
 
-	// 1) Create or get the project
 	proj, err := ll.Transport.GetOrCreateProject(ctx, e.cfg.projectName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get or create project: %w", err)
 	}
 	e.projectID = proj.ID
 
-	// 2) Create the experiment, telling the backend how many runs to expect
 	expResp, err := ll.Transport.CreateExperiment(ctx, e.Name, e.dataset.ID(), proj.ID, e.dataset.Version(), e.cfg.experimentCfg, e.tagsSlice, e.description, e.cfg.runs)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create experiment: %w", err)
@@ -321,7 +319,6 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 	e.id = expResp.ID
 	e.runName = expResp.Name
 
-	// 3) Notify the backend that the experiment is now executing.
 	e.updateStatus(ctx, ll, experimentStatusRunning, "")
 
 	result = &ExperimentResult{
@@ -330,7 +327,6 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 		Runs:           make([]*RunResult, 0, e.cfg.runs),
 	}
 
-	// Ensure we send the final status in all cases.
 	defer func() {
 		if retErr != nil {
 			if ctx.Err() != nil {
@@ -352,12 +348,9 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 			ID:        uuid.New().String(),
 			Iteration: i + 1,
 		}
-		// Build metric-level tags (per-metric Tags field)
 		metricTags := e.buildRunTags(run, false)
-		// Build request-level tags (outer tags on PushExperimentEvents)
 		pushTags := e.buildRunTags(run, true)
 
-		// 4) Run the experiment task for each record in the dataset
 		results, err := e.runTask(ctx, ll, cfg, run)
 		if err != nil {
 			return nil, fmt.Errorf("run %d: failed to run experiment task: %w", run.Iteration, err)
@@ -366,13 +359,11 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 			return nil, fmt.Errorf("run %d: failed to run experiment evaluators: %w", run.Iteration, err)
 		}
 
-		// 5) Run summary evaluators
 		summaryEvals, err := e.runSummaryEvaluators(ctx, results, cfg)
 		if err != nil {
 			return nil, fmt.Errorf("run %d: failed to run summary evaluators: %w", run.Iteration, err)
 		}
 
-		// 6) Generate and publish metrics from the results
 		metrics := e.generateMetrics(results, summaryEvals, metricTags)
 		if err := ll.Transport.PushExperimentEvents(ctx, e.id, metrics, pushTags); err != nil {
 			return nil, fmt.Errorf("run %d: failed to push experiment events: %w", run.Iteration, err)
@@ -385,7 +376,6 @@ func (e *Experiment) Run(ctx context.Context, opts ...RunOption) (result *Experi
 		})
 	}
 
-	// Populate legacy fields from the first run for single-run backward compatibility.
 	if len(result.Runs) > 0 {
 		result.Results = result.Runs[0].Results
 		result.SummaryEvaluations = result.Runs[0].SummaryEvaluations
@@ -616,10 +606,8 @@ func (e *Experiment) runSummaryEvaluators(ctx context.Context, results []*Record
 func (e *Experiment) generateMetrics(results []*RecordResult, summaryEvals []*Evaluation, runTags []string) []transport.ExperimentEvalMetricEvent {
 	metrics := make([]transport.ExperimentEvalMetricEvent, 0, len(results)+len(summaryEvals))
 
-	// Track latest timestamp for summary evaluations
 	var latestTimestamp time.Time
 
-	// Generate metrics from per-record evaluations
 	for _, res := range results {
 		if res.Timestamp.After(latestTimestamp) {
 			latestTimestamp = res.Timestamp
@@ -629,7 +617,6 @@ func (e *Experiment) generateMetrics(results []*RecordResult, summaryEvals []*Ev
 		}
 	}
 
-	// Generate metrics from summary evaluations.
 	// Summary evaluations don't have associated spans, so we use empty span/trace IDs and latest timestamp.
 	for _, sumEv := range summaryEvals {
 		metrics = append(metrics, e.generateMetricFromSummaryEvaluation(sumEv, latestTimestamp, runTags))

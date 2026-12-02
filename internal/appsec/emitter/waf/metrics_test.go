@@ -291,12 +291,10 @@ func TestSubmitIncludesBlockOutcomeReportedDuringSubmit(t *testing.T) {
 			client := new(telemetrytest.RecordClient)
 			defer telemetry.MockClient(client)()
 			hm := NewMetricsInstance(nil, "test")
-			// entered is buffered, so the handle never blocks on it.
 			entered := make(chan struct{}, 1)
 			release := make(chan struct{})
 			var releaseOnce sync.Once
 			releaseSubmit := func() { releaseOnce.Do(func() { close(release) }) }
-			// Submit sends waf.duration_ext before the waf.requests snapshot.
 			hm.externalTimerDistributions[addresses.WAFScope] = pausingHandle{entered: entered, release: release}
 			m := hm.NewContextMetrics()
 
@@ -305,8 +303,6 @@ func TestSubmitIncludesBlockOutcomeReportedDuringSubmit(t *testing.T) {
 				defer close(done)
 				m.Submit(libddwaf.Truncations{}, map[timer.Key]time.Duration{timer.Key(addresses.WAFScope): time.Microsecond})
 			}()
-			// waitSubmit waits for Submit to return, at most once. The wait has a
-			// limit, so that a stalled Submit fails the test instead of blocking it.
 			var waitOnce sync.Once
 			var returned bool
 			waitSubmit := func() bool {
@@ -320,8 +316,6 @@ func TestSubmitIncludesBlockOutcomeReportedDuringSubmit(t *testing.T) {
 				})
 				return returned
 			}
-			// If the test stops early, release Submit and wait for it before the
-			// mock telemetry client is restored.
 			defer func() {
 				releaseSubmit()
 				waitSubmit()

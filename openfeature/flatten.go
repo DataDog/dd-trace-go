@@ -399,17 +399,14 @@ func extractPrimitiveAttributes(attributes map[string]any) map[string]any {
 
 	result := make(map[string]any)
 	for key, value := range attributes {
-		// Skip the targeting key as it's sent separately as subject.id
 		if strings.HasPrefix(key, "targetingKey") {
 			continue
 		}
 
-		// Only include primitive types
 		switch value.(type) {
 		case string, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64, bool:
 			result[key] = value
 		default:
-			// Skip non-primitive types (e.g., slices, maps that weren't flattened)
 			continue
 		}
 	}

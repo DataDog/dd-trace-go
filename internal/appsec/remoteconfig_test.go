@@ -542,15 +542,6 @@ func TestOnRCUpdate(t *testing.T) {
 			t.Skip("WAF needs to be available for this test (verifies WAF is provided correct data)")
 		}
 
-		// This test is cloned from https://github.com/DataDog/system-tests/blob/e3d14f27c6b8e2ca867cd4a4c423a30e0cde9f25/tests/appsec/api_security/test_custom_data_classification.py#L77
-
-		// RFC-1071:
-		// - Tracers MUST ensure that the `processor_overrides` and `scanners` key
-		//   provided by ASM configurations is forwarded to libddwaf without
-		//   alteration;
-		// - Tracers MUST provide the `ASM_PROCESSOR_OVERRIDES` and
-		//   `ASM_CUSTOM_DATA_SCANNERS` capabilities through remote configuration.
-
 		t.Setenv(config.EnvEnabled, "1")
 		Start(config.WithRCConfig(remoteconfig.DefaultClientConfig()))
 		defer Stop()
@@ -577,7 +568,6 @@ func TestOnRCUpdate(t *testing.T) {
 			assert.Equal(t, state.ApplyStatus{State: state.ApplyStateAcknowledged}, status, "did not acknowledge update to %s", path)
 		}
 
-		// At this point, ASM should be fully enabled
 		require.True(t, Enabled())
 
 		handle, _ := activeAppSec.Load().cfg.WAFManager.NewHandle()

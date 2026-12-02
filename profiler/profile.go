@@ -93,15 +93,8 @@ var profileTypes = map[ProfileType]profileType{
 		Collect: func(p *profiler) ([]byte, error) {
 			var buf bytes.Buffer
 			var outBuf bytes.Buffer
-			// Start the CPU profiler at the end of the profiling
-			// period so that we're sure to capture the CPU usage of
-			// this library, which mostly happens at the end
 			p.interruptibleSleep(p.cfg.period - p.cfg.cpuDuration)
 			if p.cfg.cpuProfileRate != 0 {
-				// The profile has to be set each time before
-				// profiling is started. Otherwise,
-				// runtime/pprof.StartCPUProfile will set the
-				// rate itself.
 				runtime.SetCPUProfileRate(p.cfg.cpuProfileRate)
 			}
 
@@ -110,9 +103,6 @@ var profileTypes = map[ProfileType]profileType{
 			}
 			p.interruptibleSleep(p.cfg.cpuDuration)
 
-			// We want the CPU profiler to finish last so that it can
-			// properly record all of our profile processing work for
-			// the other profile types
 			p.pendingProfiles.Wait()
 			pprof.StopCPUProfile()
 
@@ -126,10 +116,6 @@ var profileTypes = map[ProfileType]profileType{
 					if err != nil {
 						return nil, err
 					}
-					// Drop the old compressor, which we won't use again.
-					// This is safe because we arrange for CPU profiling to stop
-					// after all other profilers, meaning we won't race with any
-					// other access to p.compressors
 					delete(p.compressors, CPUProfile)
 				}
 				c = p.stripCPUCompressor
@@ -211,9 +197,9 @@ var profileTypes = map[ProfileType]profileType{
 			}
 			traceLogCPUProfileRate(p.cfg.cpuProfileRate)
 			select {
-			case <-p.exit: // Profiling was stopped
-			case <-time.After(p.cfg.period): // The profiling cycle has ended
-			case <-lt.done: // The trace size limit was exceeded
+			case <-p.exit:
+			case <-time.After(p.cfg.period):
+			case <-lt.done:
 			}
 			trace.Stop()
 

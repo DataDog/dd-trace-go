@@ -170,14 +170,11 @@ func withEmptyMLAppLimiter(t *testing.T) func() {
 }
 
 func TestActiveLLMSpanFromContextFlag(t *testing.T) {
-	// The flag is global and sticky; reset it here and restore it afterward
-	// so test order does not matter.
 	prev := activeLLMSpanUsed.Load()
 	activeLLMSpanUsed.Store(false)
 	t.Cleanup(func() { activeLLMSpanUsed.Store(prev) })
 
 	span := &Span{}
-	// A value stored without contextWithActiveLLMSpan is not seen while the flag is off.
 	raw := context.WithValue(context.Background(), ctxKeyActiveLLMSpan{}, span)
 	_, ok := ActiveLLMSpanFromContext(raw)
 	assert.False(t, ok)

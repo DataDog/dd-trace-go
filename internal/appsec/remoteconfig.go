@@ -29,19 +29,15 @@ import (
 func (a *appsec) onRCRulesUpdate(updates map[string]remoteconfig.ProductUpdate) map[string]state.ApplyStatus {
 	statuses := make(map[string]state.ApplyStatus)
 
-	// If appsec was deactivated through RC, stop here
 	if !a.started.Load() {
 		for _, pu := range updates {
 			for path := range pu {
-				// We are not acknowledging anything... since we are ignoring all these updates...
 				statuses[path] = state.ApplyStatus{State: state.ApplyStateUnacknowledged}
 			}
 		}
 		return statuses
 	}
 
-	// Updates the local [config.WAFManager] with the new data... We track deletions and add/updates
-	// separately as it is important to process all deletions first.
 	// See: https://docs.google.com/document/d/1t6U7WXko_QChhoNIApn0-CRNe6SAKuiiAQIyCRPUXP4/edit?tab=t.0#heading=h.pqke0ujtvm2j
 	type UpdatedConfig struct {
 		Product string
@@ -54,7 +50,6 @@ func (a *appsec) onRCRulesUpdate(updates map[string]remoteconfig.ProductUpdate) 
 			switch product {
 			case state.ProductASMDD, state.ProductASMData, state.ProductASM:
 				if data == nil {
-					// Perofrm the deletion right away; we need to do these before any other updates...
 					log.Debug("appsec: remote config: removing configuration %q", path)
 					a.cfg.WAFManager.RemoveConfig(path)
 					statuses[path] = state.ApplyStatus{State: state.ApplyStateAcknowledged}
@@ -68,36 +63,27 @@ func (a *appsec) onRCRulesUpdate(updates map[string]remoteconfig.ProductUpdate) 
 				}
 				addOrUpdates[path] = cfg
 				if product == state.ProductASMDD {
-					// Remove the default config if present when an ASM_DD config is received.
 					log.Debug("appsec: remote config: processed ASM_DD addition/update; removing default config if present")
 					if deletedDefault := a.cfg.WAFManager.RemoveDefaultConfig(); deletedDefault {
 						log.Debug("appsec: remote config: successfully removed default config")
 					}
 				}
 			case state.ProductASMFeatures:
-				// This is a global hook, so it'll receive [remoteconfig.ProductASMFeatures] updates as well, which are not
-				// relevant for this particular handler. These are handled by a product-specific handler,
-				// [appsec.handleASMFeatures].
 			default:
 				log.Debug("appsec: remote config: ignoring RC update for non-ASM product %q", path)
 			}
 		}
 	}
 
-	// Sort the paths to apply updates in a deterministic order...
 	addOrUpdatePaths := slices.Collect(maps.Keys(addOrUpdates))
 	slices.Sort(addOrUpdatePaths)
 
-	// Apply all the additions and updates
 	for _, path := range addOrUpdatePaths {
 		update := addOrUpdates[path]
 		log.Debug("appsec: remote config: adding/updating configuration %q", path)
 		diag, err := a.cfg.WAFManager.AddOrUpdateConfig(path, update.Content)
 		if err != nil {
 			log.Debug("appsec: remote config: error while adding/updating configuration %q: %s", path, err.Error())
-			// Configuration object has been fully rejected; or there was an error processing it or parsing the diagnostics
-			// value. If we have a diagnostics object, encode all errors from the diagnostics object as a JSON value, as
-			// described by:
 			// https://docs.google.com/document/d/1t6U7WXko_QChhoNIApn0-CRNe6SAKuiiAQIyCRPUXP4/edit?tab=t.0#heading=h.6ud96uy74pzs
 			type errInfo struct {
 				Error  string              `json:"error,omitempty"`
@@ -161,17 +147,13 @@ func (a *appsec) onRCRulesUpdate(updates map[string]remoteconfig.ProductUpdate) 
 	}
 
 	if log.DebugEnabled() {
-		// Avoiding the call to ConfigPaths if the Debug level is not enabled...
 		log.Debug("appsec: remote config: rules loaded after update: %q", a.cfg.WAFManager.ConfigPaths(""))
 	}
 
-	// If an error occurs while updating the WAF handle, don't swap the RulesManager and propagate the error
-	// to all config statuses since we can't know which config is the faulty one
 	if err := a.SwapRootOperation(); err != nil {
 		log.Error("appsec: remote config: could not apply the new security rules: %s", err.Error())
 		for k := range statuses {
 			if statuses[k].State == state.ApplyStateError || statuses[k].State == state.ApplyStateUnacknowledged {
-				// Leave failed & un-acknowledged configs as-is... This failure is not related to these...
 				continue
 			}
 			statuses[k] = state.ApplyStatus{State: state.ApplyStateError, Error: err.Error()}
@@ -211,7 +193,6 @@ func logDiagnosticMessages(product string, path string) func(string, *libddwaf.F
 // and starts/stops appsec accordingly.
 func (a *appsec) handleASMFeatures(u remoteconfig.ProductUpdate) map[string]state.ApplyStatus {
 	if len(u) == 0 {
-		// That should not actually happen; but would not be "invalid" per se.
 		return nil
 	}
 
@@ -235,22 +216,18 @@ func (a *appsec) handleASMFeatures(u remoteconfig.ProductUpdate) map[string]stat
 
 	log.Debug("appsec: remote config: processing %s", path)
 
-	// A nil config means ASM was disabled, and we stopped receiving the config file
-	// Don't ack the config in this case and return early
 	if raw == nil {
 		log.Debug("appsec: remote config: Stopping AppSec")
 		a.stop()
 		return map[string]state.ApplyStatus{path: {State: state.ApplyStateAcknowledged}}
 	}
 
-	// Parse the config object we just received...
 	var parsed state.ASMFeaturesData
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		log.Error("appsec: remote config: error while unmarshalling %q: %s. Configuration won't be applied.", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
 		return map[string]state.ApplyStatus{path: {State: state.ApplyStateError, Error: err.Error()}}
 	}
 
-	// RC triggers activation of ASM; ASM is not started yet... Starting it!
 	if parsed.ASM.Enabled && !a.started.Load() {
 		log.Debug("appsec: remote config: Starting AppSec")
 		if err := a.start(); err != nil {
@@ -260,7 +237,6 @@ func (a *appsec) handleASMFeatures(u remoteconfig.ProductUpdate) map[string]stat
 		registerAppsecStartTelemetry(config.RCStandby, telemetry.OriginRemoteConfig)
 	}
 
-	// RC triggers desactivation of ASM; ASM is started... Stopping it!
 	if !parsed.ASM.Enabled && a.started.Load() {
 		log.Debug("appsec: remote config: Stopping AppSec")
 		a.stop()
@@ -268,7 +244,6 @@ func (a *appsec) handleASMFeatures(u remoteconfig.ProductUpdate) map[string]stat
 		return map[string]state.ApplyStatus{path: {State: state.ApplyStateAcknowledged}}
 	}
 
-	// If we got here, we have an idempotent success!
 	return map[string]state.ApplyStatus{path: {State: state.ApplyStateAcknowledged}}
 }
 

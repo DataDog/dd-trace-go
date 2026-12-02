@@ -345,12 +345,10 @@ func TestSpanEnrichment_NoSpanInContext(t *testing.T) {
 	client := setupEnrichmentProvider(t, "span-enrichment-no-span")
 	evalCtx := of.NewEvaluationContext("user-123", map[string]any{"country": "US"})
 
-	// context.Background() carries no span; hook must return early without panicking.
 	got, err := client.BooleanValue(context.Background(), "experiment-flag", false, evalCtx)
 	require.NoError(t, err)
 	assert.True(t, got)
 
-	// No spans created, so nothing to check for ffe tags.
 	assert.Empty(t, mt.FinishedSpans())
 }
 

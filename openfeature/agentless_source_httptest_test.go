@@ -121,9 +121,6 @@ func (b *fakeUFCBackend) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"flags": [`))
 	case "malformed_with_etag":
-		// Carries its own distinct ETag so a test can tell "the held ETag did
-		// not advance to this response's ETag" apart from "there was no ETag to
-		// advance to".
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", fakeUFCBackendMalformedETag)
 		w.WriteHeader(http.StatusOK)
@@ -134,8 +131,6 @@ func (b *fakeUFCBackend) handle(w http.ResponseWriter, r *http.Request) {
 	case "server_error":
 		w.WriteHeader(http.StatusInternalServerError)
 	case "not_found":
-		// A non-retryable status that is neither 401 nor 403, so it reaches the
-		// "unexpected status" branch rather than the authentication one.
 		w.WriteHeader(http.StatusNotFound)
 	case "throttled":
 		w.Header().Set("Retry-After", "2")
@@ -160,7 +155,7 @@ func (b *fakeUFCBackend) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", fakeUFCBackendETag)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(buf.String()))
-	default: // "valid"
+	default:
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("ETag", fakeUFCBackendETag)
 		w.WriteHeader(http.StatusOK)
@@ -229,10 +224,6 @@ func TestAgentlessSource_StartDoesNotBlock(t *testing.T) {
 // produced it, not for whatever request happens to be latest.
 func TestAgentlessSource_ETagNotAdvancedOnParseFailure(t *testing.T) {
 	backend := newFakeUFCBackend(t)
-	// The malformed response carries its own distinct ETag: this test's
-	// contract is that a malformed body never advances the held ETag to a new
-	// value, and a malformed response with no ETag at all could not tell that
-	// apart from correctly not advancing.
 	backend.setResponses("valid", "malformed_with_etag", "not_modified")
 
 	var mu sync.Mutex
@@ -243,18 +234,18 @@ func TestAgentlessSource_ETagNotAdvancedOnParseFailure(t *testing.T) {
 		applied = append(applied, c)
 	})
 
-	outer, _ := src.pollOnce(1) // valid: applies configuration and stores the ETag
+	outer, _ := src.pollOnce(1)
 	require.Equal(t, pollOutcomeSuccess, outer)
 	assert.Equal(t, fakeUFCBackendETag, src.currentETag())
 
-	outer, _ = src.pollOnce(1) // malformed_with_etag: must not advance the ETag
+	outer, _ = src.pollOnce(1)
 	require.Equal(t, pollOutcomeStop, outer)
 	assert.Equal(t, fakeUFCBackendETag, src.currentETag(), "a malformed payload must never be acknowledged as received")
 
 	_, _, lastIfNoneMatch, _ := backend.status()
 	assert.Equal(t, fakeUFCBackendETag, lastIfNoneMatch, "the third request must still carry the ETag from the first, valid response")
 
-	outer, _ = src.pollOnce(1) // not_modified: confirms the server still recognizes that ETag
+	outer, _ = src.pollOnce(1)
 	require.Equal(t, pollOutcomeSuccess, outer)
 
 	mu.Lock()
@@ -295,15 +286,15 @@ func TestAgentlessSource_BlankETagClears(t *testing.T) {
 
 	src := newAgentlessSourceOnly(t, backend, time.Hour, func(*universalFlagsConfiguration) {})
 
-	outer, _ := src.pollOnce(1) // valid: stores the ETag
+	outer, _ := src.pollOnce(1)
 	require.Equal(t, pollOutcomeSuccess, outer)
 	assert.Equal(t, fakeUFCBackendETag, src.currentETag())
 
-	outer, _ = src.pollOnce(1) // valid_no_etag: must clear the held ETag
+	outer, _ = src.pollOnce(1)
 	require.Equal(t, pollOutcomeSuccess, outer)
 	assert.Empty(t, src.currentETag(), "a blank ETag response must clear the held ETag")
 
-	outer, _ = src.pollOnce(1) // valid: confirms the cleared ETag reached the request
+	outer, _ = src.pollOnce(1)
 	require.Equal(t, pollOutcomeSuccess, outer)
 	_, _, lastIfNoneMatch, _ := backend.status()
 	assert.Empty(t, lastIfNoneMatch, "the third request must not carry an ETag, since the second response cleared it")
@@ -540,7 +531,7 @@ func TestAgentlessSource_APIKeyOnlySentToManagedEndpoint(t *testing.T) {
 	backend.setResponses("valid")
 
 	src, err := newAgentlessSource(internalffe.Settings{
-		AgentlessBaseURL: backend.server.URL, // custom endpoint
+		AgentlessBaseURL: backend.server.URL,
 		APIKey:           "secret-api-key",
 		PollInterval:     time.Hour,
 		RequestTimeout:   2 * time.Second,
@@ -556,10 +547,6 @@ func TestAgentlessSource_APIKeyOnlySentToManagedEndpoint(t *testing.T) {
 	src.start()
 	t.Cleanup(func() { stopAgentlessSource(t, src) })
 
-	// Wait for the poll to actually reach the backend before asserting no
-	// Authorization header arrived — start() only schedules the poll goroutine
-	// and returns immediately, so lastAuthPresent would otherwise be read on
-	// its zero value and pass trivially.
 	require.Eventually(t, func() bool {
 		requests, _, _, _ := backend.status()
 		return requests >= 1
@@ -668,15 +655,12 @@ func TestAgentlessSource_ServiceHeaderNormalization(t *testing.T) {
 		return "openfeature: service " + strconv.Quote(service) + " has no APM name; DD-Service header not sent"
 	}
 
-	// The Agent's NormalizeService gave each apm value.
-	// The header is apm, unless the Agent returns its fallback name.
 	for _, tc := range []struct {
 		name    string
 		service string
-		apm     string // NormalizeService output; "" when it returns its fallback name
-		header  string // the DD-Service value; "" when the poll has no header
+		apm     string
+		header  string
 	}{
-		// The poll sends the name that APM shows.
 		{name: "plain", service: "checkout", apm: "checkout", header: "checkout"},
 		{name: "space and uppercase", service: "My Service", apm: "my_service", header: "my_service"},
 		{name: "uppercase", service: "My-API", apm: "my-api", header: "my-api"},
@@ -705,13 +689,11 @@ func TestAgentlessSource_ServiceHeaderNormalization(t *testing.T) {
 		{name: "leading dot", service: ".svc", apm: ".svc", header: ".svc"},
 		{name: "leading colon", service: ":svc", apm: ":svc", header: ":svc"},
 		{name: "only a hyphen", service: "-", apm: "-", header: "-"},
-		// The name that APM shows has non-ASCII letters. The poll sends it as UTF-8.
 		{name: "non-ASCII letter", service: "café-api", apm: "café-api", header: "café-api"},
 		{name: "uppercase non-ASCII letter", service: "Café", apm: "café", header: "café"},
 		{name: "non-Latin script", service: "支付", apm: "支付", header: "支付"},
 		{name: "dotted capital I", service: "İstanbul", apm: "İstanbul", header: "İstanbul"},
 		{name: "too long, non-ASCII", service: strings.Repeat("é", 60), apm: strings.Repeat("é", 50), header: strings.Repeat("é", 50)},
-		// The Agent returns its fallback name. The poll sends no header.
 		{name: "only underscores", service: "___"},
 		{name: "only spaces", service: "   "},
 		{name: "empty", service: ""},
@@ -808,9 +790,6 @@ func TestAgentlessSource_WarningDedupeIsPerCause(t *testing.T) {
 	src.start()
 	t.Cleanup(func() { stopAgentlessSource(t, src) })
 
-	// Wait on the second warning itself, not on the request count: the backend
-	// counts a request before the client has processed its response, so
-	// asserting on the count would race the log write.
 	require.Eventually(t, func() bool {
 		return logger.countContaining("unexpected status 404") == 1
 	}, 2*time.Second, time.Millisecond)

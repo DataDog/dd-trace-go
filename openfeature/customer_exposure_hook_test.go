@@ -574,8 +574,6 @@ func TestCustomerExposureHookAfterPanicLimitation(t *testing.T) {
 	var rows []ExposureEvaluation
 	h.client.AddHooks(NewExposureHook(func(e ExposureEvaluation) { rows = append(rows, e) }))
 	hook := optOutTestHook{after: func(context.Context, of.HookContext) error { panic("application panic") }}
-	// OpenFeature v1.18.0 propagates the panic but runs deferred Finally hooks
-	// without invoking Error. An application that recovers sees the consumed cache.
 	require.PanicsWithValue(t, "application panic", func() {
 		_, _ = h.client.BooleanValue(context.Background(), "experiment", false, of.NewEvaluationContext("subject", nil), of.WithHooks(hook))
 	})

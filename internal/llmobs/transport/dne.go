@@ -329,14 +329,6 @@ func (c *Transport) BatchUpdateDataset(
 		return -1, fmt.Errorf("failed to decode json response: %w", err)
 	}
 
-	// The response carries one entry per affected record, deletions included:
-	// those come back with deleted_at and ttl set. Nothing here correlates
-	// entries with what was sent, because inserts already carry a client-supplied
-	// id, so the only thing worth reading is the new version. Every entry in a
-	// batch shares it, so the first will do.
-	//
-	// A deletes-only batch returns no version, in which case the caller falls
-	// back to incrementing.
 	newDatasetVersion := -1
 	if len(resp.Data) > 0 && resp.Data[0].Attributes.Version > 0 {
 		newDatasetVersion = resp.Data[0].Attributes.Version
@@ -393,15 +385,11 @@ func (c *Transport) GetDatasetRecordsPage(ctx context.Context, projectID, datase
 // version, when non-nil, requests a specific historical snapshot; nil fetches the latest version.
 // This eagerly fetches all pages of records.
 func (c *Transport) GetDatasetWithRecords(ctx context.Context, name, projectID string, version *int) (*DatasetView, []DatasetRecordView, error) {
-	// 1) Fetch dataset by name
 	ds, err := c.GetDatasetByName(ctx, name, projectID)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	// 2) Fetch all records with pagination support.
-	// The v2 records endpoint has no per-record version field, so stamp the effective
-	// version (requested snapshot or the dataset's current version) onto every record.
 	effectiveVersion := ds.CurrentVersion
 	if version != nil {
 		effectiveVersion = *version

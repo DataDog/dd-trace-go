@@ -64,9 +64,6 @@ func AddSpanEnrichment(key any, eval *FeatureFlagEvaluation) {
 		return
 	}
 
-	// Two phase Load+LoadOrStore to avoid allocating a
-	// SpanEnrichment on the hot path (entry already present) that
-	// LoadOrStore would require.
 	var enrichment *SpanEnrichment
 	if actual, ok := spanEnrichments.Load(key); ok {
 		enrichment = actual.(*SpanEnrichment)

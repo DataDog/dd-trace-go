@@ -124,8 +124,6 @@ func setUser(ctx context.Context, id string, userEventType usersec.UserEventType
 func TrackUserLoginSuccess(ctx context.Context, login string, uid string, md map[string]string, opts ...tracer.UserMonitoringOption) error {
 	telemetry.Count(telemetry.NamespaceAppSec, "sdk.event", []string{"event_type:login_success", "sdk_version:v2"}).Submit(1)
 
-	// We need to make sure the metadata contains the correct `usr.id` and
-	// `usr.login` values, so we clone the metadata map and set these two.
 	md = maps.Clone(md)
 	if md == nil {
 		md = make(map[string]string, 2)
