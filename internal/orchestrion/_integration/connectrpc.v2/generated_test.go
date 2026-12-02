@@ -33,6 +33,10 @@ func TestClientStream(t *testing.T) {
 	harness.Run(t, new(TestCaseClientStream))
 }
 
+func TestDependency(t *testing.T) {
+	harness.Run(t, new(TestCaseDependency))
+}
+
 func TestGRPCHealth(t *testing.T) {
 	harness.Run(t, new(TestCaseGRPCHealth))
 }

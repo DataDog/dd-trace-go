@@ -33,11 +33,12 @@
 // overwrote stay overwritten. The outer call injects its trace headers again once its stream is
 // open and, if the stream is traced (it has a call span or message spans), before its first method
 // that sends the request header. That covers calls made before then, such as by the stream wrapper
-// of an interceptor outside the tracing one, the order Orchestrion uses. It doesn't cover a call
-// that an interceptor within the tracing one makes while it opens the stream, if the request
-// header is sent before the stream is open, nor one that the stream wrapper of such an interceptor
-// makes; nor, for an outer call that is untraced or whose stream isn't traced, a call made once its
-// stream is open. Give such calls a CallInfo of their own with connect.NewClientContext.
+// of an interceptor outside the tracing one, the order Orchestrion and otelc use. It doesn't cover
+// a call that an interceptor within the tracing one makes while it opens the stream, if the
+// request header is sent before the stream is open, nor one that the stream wrapper of such an
+// interceptor makes; nor, for an outer call that is untraced or whose stream isn't traced, a call
+// made once its stream is open. Give such calls a CallInfo of their own with
+// connect.NewClientContext.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
@@ -73,9 +74,9 @@
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)
 // or enable partial flushing (DD_TRACE_PARTIAL_FLUSH_ENABLED).
 //
-// With Orchestrion, direct calls to connect.NewClient and connect.NewServer are instrumented
-// automatically, including generated clients and handlers. Calls through constructor function
-// values are not matched, and earlier interceptors can reject an RPC before tracing runs.
+// With Orchestrion or otelc, direct calls to connect.NewClient and connect.NewServer are
+// instrumented automatically, including generated clients and handlers. Calls through constructor
+// function values are not matched, and earlier interceptors can reject an RPC before tracing runs.
 package connect
 
 import (
