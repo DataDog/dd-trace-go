@@ -2599,30 +2599,41 @@ func TestRulesSamplerRateLimitNoDoubleConsumption(t *testing.T) {
 	})
 
 	t.Run("concurrent-inject-and-finish-after-rule-change", func(t *testing.T) {
+		const iterations = 100
 		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"tags":{"vip":"true"},"sample_rate":1},{"sample_rate":0}]`)
-		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(iterations))
 		tr, _, _, stop, err := startTestTracer(t)
 		assert.NoError(t, err)
 		defer stop()
 
-		root := tr.StartSpan("web.request")
-		root.SetTag("vip", "true")
+		limiter := tr.rulesSampling.traces.limiter
+		initTime := limiter.PrevTime
+		for range iterations {
+			root := tr.StartSpan("web.request")
+			root.SetTag("vip", "true")
 
-		headers := TextMapCarrier(map[string]string{})
-		var wg sync.WaitGroup
-		wg.Go(func() {
-			_ = tr.Inject(root.Context(), headers)
-		})
-		wg.Go(func() {
-			root.Finish()
-		})
-		wg.Wait()
+			headers := TextMapCarrier(map[string]string{})
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-start
+				_ = tr.Inject(root.Context(), headers)
+			})
+			wg.Go(func() {
+				<-start
+				root.Finish()
+			})
+			close(start)
+			wg.Wait()
 
-		priority, ok := root.Context().SamplingPriority()
-		assert.True(t, ok)
-		assert.Equal(t, ext.PriorityUserKeep, priority)
-		assert.Equal(t, strconv.Itoa(ext.PriorityUserKeep), headers[DefaultPriorityHeader])
-		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+			priority, ok := root.Context().SamplingPriority()
+			assert.True(t, ok)
+			assert.Equal(t, ext.PriorityUserKeep, priority)
+			assert.Equal(t, strconv.Itoa(ext.PriorityUserKeep), headers[DefaultPriorityHeader])
+		}
+		if time.Since(initTime) < 1800*time.Millisecond {
+			assert.Equal(t, float64(iterations), limiter.PrevSeen+limiter.Seen)
+		}
 	})
 }
 
