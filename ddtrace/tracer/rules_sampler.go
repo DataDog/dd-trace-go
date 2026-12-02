@@ -209,11 +209,7 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 }
 
 func (rs *traceRulesSampler) applyRuleRate(span *Span, rule *SamplingRule, now time.Time, sampler samplernames.SamplerName) {
-	var limiter *samplingrules.RateLimiter
-	if rs != nil {
-		limiter = rs.limiter
-	}
-	span.applyTraceRuleSampling(rule, rule.Rate, sampler, limiter, now)
+	span.applyTraceRuleSampling(rule, rule.Rate, sampler, rs.limiter, now)
 }
 
 func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, sampler samplernames.SamplerName) {
