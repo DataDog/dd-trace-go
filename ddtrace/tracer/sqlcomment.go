@@ -157,10 +157,6 @@ func computeBaseHash() string {
 	if containerTagsHash == "" {
 		return ""
 	}
-	// The cache is keyed only on containerTagsHash, yet the result also depends on svc, env
-	// and process tags. This is safe because those are assumed immutable for the cache's
-	// lifetime: svc/env are installed during newTracer and process tags are stable, while
-	// resetBaseHashCache() runs on every Start to drop stale values across tracer restarts.
 	if entry := cachedBaseHash.Load(); entry != nil && entry.containerHash == containerTagsHash {
 		return entry.result
 	}
@@ -251,8 +247,6 @@ func commentQuery(query string, tags map[string]string) string {
 // Extract parses for key value attributes in a sql query injected with trace information in order to build a span context
 func (c *SQLCommentCarrier) Extract() (*SpanContext, error) {
 	var ctx *SpanContext
-	// There may be multiple comments within the sql query, so we must identify which one contains trace information.
-	// We look at each comment until we find one that contains a traceparent
 	if traceComment, found := findTraceComment(c.Query); found {
 		var err error
 		if ctx, err = spanContextFromTraceComment(traceComment); err != nil {
@@ -330,26 +324,20 @@ func findTraceComment(query string) (traceComment string, found bool) {
 	qLength := len(query)
 	for i := 0; i < qLength-1; {
 		if query[i] == '/' && query[i+1] == '*' {
-			// look for leading /*
 			startIndex = i
 			i += 2
 			containsTrace = false
 		} else if query[i] == '*' && query[i+1] == '/' {
-			// look for closing */
 			if startIndex == -1 {
-				// malformed comment, it did not have a leading /*
 				return "", false
 			}
 			if !containsTrace {
-				// ignore this comment, it was not a trace comment
 				startIndex = -1
 				i += 2
 			} else {
-				// do not return the query with the leading /* or trailing */
 				return query[startIndex+2 : i], true
 			}
 		} else if !containsTrace && i+keyLength < qLength && query[i:i+keyLength] == sqlCommentTraceParent {
-			// look for occurrence of keyword in the query if not yet found and make sure we don't go out of range
 			containsTrace = true
 			i += keyLength
 		} else {

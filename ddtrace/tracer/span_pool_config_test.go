@@ -78,9 +78,6 @@ func latestConfig(t *testing.T, cfgs []telemetry.Configuration, name string) tel
 // but the option's entry must be the one with the highest SeqID.
 func TestSpanPoolConfigTelemetry(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
-		// Force the var unset regardless of the invoking environment: an
-		// inherited "true" would report OriginEnvVar instead of OriginDefault
-		// and break this assertion.
 		t.Setenv("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", "")
 		telemetryClient := new(telemetrytest.RecordClient)
 		defer telemetry.MockClient(telemetryClient)()
@@ -108,9 +105,6 @@ func TestSpanPoolConfigTelemetry(t *testing.T) {
 	})
 
 	t.Run("option", func(t *testing.T) {
-		// Unset too: the option wins over any env value regardless (proven by
-		// the "contradicting" case below), but pinning the starting state keeps
-		// this subtest from silently depending on that fact.
 		t.Setenv("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", "")
 		telemetryClient := new(telemetrytest.RecordClient)
 		defer telemetry.MockClient(telemetryClient)()

@@ -59,12 +59,10 @@ func TestNewSpanContextPushError(t *testing.T) {
 	_, _, _, stop, err := startTestTracer(t, WithLogger(tp), WithLambdaMode(true), WithEnv("testEnv"))
 	assert.Nil(t, err)
 	defer stop()
-	parent := newBasicSpan("test1")                  // 1st span in trace
-	parent.context.trace.push(newBasicSpan("test2")) // 2nd span in trace
+	parent := newBasicSpan("test1")
+	parent.context.trace.push(newBasicSpan("test2"))
 	child := newSpan("child", "", "", 0, 0, 0)
 
-	// new context having a parent with a trace of two spans.
-	// One more should overflow.
 	child.context = newSpanContext(child, parent.context)
 
 	log.Flush()
@@ -109,10 +107,6 @@ func TestIncident37240DoubleFinish(t *testing.T) {
 		defer stop()
 
 		root, _ := StartSpanFromContext(context.Background(), "root", Tag(ext.ManualKeep, true))
-		// My theory is that contrib/aws/internal/span_pointers/span_pointers.go
-		// adds a span link which is causes `serializeSpanLinksInMeta` to write to
-		// `s.Meta` without holding the lock. This crashes when the span flushing
-		// code tries to read `s.Meta` without holding the lock.
 		root.AddLink(SpanLink{TraceID: 1, SpanID: 2})
 		for range 1000 {
 			root.Finish()
@@ -174,8 +168,6 @@ func TestAsyncSpanRacePartialFlush(t *testing.T) {
 }
 
 func testAsyncSpanRace(t *testing.T) {
-	// disabling process tags as it causes map writes on span.meta and span.metrics (due to key deletion)
-	// defeating the purpose of testAsyncSpanRace and trigerring systematically a read/write race
 	t.Setenv("DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED", "false")
 	processtags.Reload()
 	defer func() {
@@ -183,14 +175,11 @@ func testAsyncSpanRace(t *testing.T) {
 		// reloading as this is a shared var process and can impact other tests
 		processtags.Reload()
 	}()
-	// This tests a regression where asynchronously finishing spans would
-	// modify a flushing root's sampling priority.
 	_, _, _, stop, err := startTestTracer(t)
 	assert.Nil(t, err)
 	defer stop()
 
 	for range 100 {
-		// The test has 100 iterations because it is not easy to reproduce the race.
 		t.Run("", func(_ *testing.T) {
 			var (
 				wg, finishes sync.WaitGroup
@@ -200,31 +189,22 @@ func testAsyncSpanRace(t *testing.T) {
 			finishes.Add(2)
 			wg.Go(func() {
 				for range 500 {
-					// Spamming Finish to emulate concurrent Finish calls.
 					root.Finish()
 				}
 
-				// Syncing the finishes to ensure the rest of the test is executed after the Finish calls.
 				finishes.Done()
 				finishes.Wait()
 
-				// Closing will attempt trigger the goroutines at approximately the same time.
-				// Closing it in the test function will cause a data race that doesn't happen in the wild.
-				// Here it's simulating the real Finish flow, as the meta/metrics iteration happen after
-				// the span is pushed to the tracer's t.out channel.
 				close(done)
 
 				for range 500 {
 					for range root.metrics {
-						// this range simulates iterating over the metrics map
-						// as we do when encoding msgpack upon flushing.
 						continue
 					}
 				}
 			})
 			wg.Go(func() {
 				for range 500 {
-					// Spamming Finish to emulate concurrent Finish calls.
 					root.Finish()
 				}
 
@@ -233,8 +213,6 @@ func testAsyncSpanRace(t *testing.T) {
 
 				for range 500 {
 					for range root.meta.All() {
-						// this range simulates iterating over the meta map
-						// as we do when encoding msgpack upon flushing.
 					}
 				}
 			})
@@ -251,7 +229,6 @@ func testAsyncSpanRace(t *testing.T) {
 		})
 	}
 
-	// Test passes if no panic occurs while running.
 }
 
 func TestSpanTracePushOne(t *testing.T) {
@@ -380,8 +357,6 @@ func TestPartialFlush(t *testing.T) {
 		comparePayloadSpans(t, children[2], tsRoot[0][1])
 	})
 
-	// Verify partition correctness when finished and unfinished spans interleave in t.spans.
-	// t.spans order: [root, c0, c1, c2, c3]. Finish c1 and c3 first; root, c0, c2 stay open.
 	t.Run("InterleavedFinishOrder", func(t *testing.T) {
 		tracer, transport, flush, stop, err := startTestTracer(t)
 		assert.Nil(t, err)
@@ -392,9 +367,8 @@ func TestPartialFlush(t *testing.T) {
 		for i := range 4 {
 			children = append(children, tracer.StartSpan(fmt.Sprintf("child%d", i), ChildOf(root.Context())))
 		}
-		// Finish interleaved: child[1] and child[3]; leave root, child[0], child[2] open.
 		children[1].Finish()
-		children[3].Finish() // triggers partial flush (t.finished == 2 >= min 2)
+		children[3].Finish()
 		flush(1)
 
 		ts := transport.Traces()
@@ -404,12 +378,10 @@ func TestPartialFlush(t *testing.T) {
 		assert.True(t, flushedNames["child1"], "child1 must be in first chunk")
 		assert.True(t, flushedNames["child3"], "child3 must be in first chunk")
 
-		// Finish remaining spans. With min=2 a second partial flush may fire (root+c0),
-		// then c2 completes the trace. Collect all remaining chunks and flatten.
 		root.Finish()
 		children[0].Finish()
 		children[2].Finish()
-		flush(2) // wait for the two remaining chunks: {root,c0} and {c2}
+		flush(2)
 
 		remainingNames := map[string]bool{}
 		for _, chunk := range transport.Traces() {
@@ -424,8 +396,6 @@ func TestPartialFlush(t *testing.T) {
 		assert.False(t, remainingNames["child3"], "child3 must not reappear")
 	})
 
-	// Verify originalFirst is captured correctly when t.spans[0] (root) is itself flushed.
-	// root finishes before children, triggering a partial flush where originalFirst == s == root.
 	t.Run("OriginalFirstSpanFlushed", func(t *testing.T) {
 		t.Setenv("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", "3")
 		tracer, transport, flush, stop, err := startTestTracer(t)
@@ -471,11 +441,6 @@ func TestPartialFlush(t *testing.T) {
 		assert.True(t, remainingNames["child3"])
 	})
 
-	// Regression test for the partial-flush path where the span that triggers the
-	// flush is NOT the first span in the chunk. In finishedOneLocked this is the
-	// !finishingSpanIsFirstInChunk branch: the trace-level tags and sampling
-	// priority must still be written onto the first span (root here), even though
-	// it finished earlier and s.mu is released around the fSpan update.
 	t.Run("FirstSpanInChunkUpdatedWhenNotFinishingSpan", func(t *testing.T) {
 		t.Setenv("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", "3")
 		tracer, transport, flush, stop, err := startTestTracer(t)
@@ -503,8 +468,6 @@ func TestPartialFlush(t *testing.T) {
 		require.Equal(t, "someValue", ts[0][0].meta.Map(true)["someTraceTag"])
 	})
 
-	// Verify that the backing array tail is cleared after in-place compaction so that
-	// flushed spans are not kept alive through stale pointers past len(t.spans).
 	t.Run("TailClearedAfterFlush", func(t *testing.T) {
 		tracer, _, _, stop, err := startTestTracer(t)
 		assert.Nil(t, err)
@@ -531,7 +494,6 @@ func TestPartialFlush(t *testing.T) {
 		root.Finish()
 	})
 
-	// This test covers an issue where partial flushing + a rate sampler would panic
 	t.Run("WithRateSamplerNoPanic", func(t *testing.T) {
 		tracer, _, _, stop, err := startTestTracer(t, WithSamplerRate(0.000001))
 		assert.Nil(t, err)
@@ -1221,8 +1183,6 @@ func TestSpanDDBaseService(t *testing.T) {
 		spans := run(t, nil, spanOpts)
 		for _, s := range spans {
 			assert.Equal(t, "span-service", s.service)
-			// in this case we don't assert to a concrete value because the default tracer service name is calculated
-			// based on the process name and might change depending on how tests are run.
 			v, _ := s.meta.Get("_dd.base_service")
 			assert.NotEmpty(t, v)
 		}
@@ -1708,10 +1668,6 @@ func TestFromGenericCtxDecisionMakerCached(t *testing.T) {
 
 func TestFromGenericCtxSamplingDecision(t *testing.T) {
 	t.Run("drop_preserves_CAS", func(t *testing.T) {
-		// When an external context (e.g. OTel bridge) signals a drop decision,
-		// FromGenericCtx should NOT set samplingDecision to decisionDrop directly.
-		// It should leave it as decisionNone so that the keep()/drop() CAS flow
-		// works normally — allowing error spans to rescue the trace.
 		p := float64(ext.PriorityAutoReject)
 		ctx := &genericCtxWithDM{
 			decision: uint32(decisionDrop),
@@ -1720,23 +1676,19 @@ func TestFromGenericCtxSamplingDecision(t *testing.T) {
 		sc := FromGenericCtx(ctx)
 		require.NotNil(t, sc.trace)
 
-		// samplingDecision must be decisionNone, not decisionDrop.
 		got := samplingDecision(sc.trace.samplingDecision)
 		assert.Equal(t, decisionNone, got,
 			"drop decision from external context should not be propagated directly; "+
 				"samplingDecision should remain decisionNone so keep()/drop() CAS works")
 
-		// Priority should still reflect the external intent (P0).
 		pri, ok := sc.SamplingPriority()
 		require.True(t, ok)
 		assert.Equal(t, int(ext.PriorityAutoReject), pri,
 			"priority should be set to AutoReject (P0) to preserve the external sampling intent")
 
-		// Trace should be locked to prevent the DD sampler from overriding P0.
 		assert.True(t, sc.trace.isLocked(),
 			"trace should be locked to prevent resampling")
 
-		// keep() CAS should succeed since samplingDecision is decisionNone.
 		sc.trace.keep()
 		got = samplingDecision(sc.trace.samplingDecision)
 		assert.Equal(t, decisionKeep, got,
@@ -1745,9 +1697,6 @@ func TestFromGenericCtxSamplingDecision(t *testing.T) {
 	})
 
 	t.Run("keep_propagated", func(t *testing.T) {
-		// When an external context signals a keep decision, FromGenericCtx
-		// should propagate decisionKeep directly so the trace is guaranteed
-		// to be sent.
 		p := float64(ext.PriorityAutoKeep)
 		ctx := &genericCtxWithDM{
 			decision: uint32(decisionKeep),
@@ -1769,9 +1718,6 @@ func TestFromGenericCtxSamplingDecision(t *testing.T) {
 	})
 
 	t.Run("drop_error_span_rescue", func(t *testing.T) {
-		// Simulate the OTel bridge scenario: unsampled parent produces a child
-		// span that has an error. The error span should rescue the trace via
-		// keep(), which only works if samplingDecision starts as decisionNone.
 		p := float64(ext.PriorityAutoReject)
 		ctx := &genericCtxWithDM{
 			decision: uint32(decisionDrop),
@@ -1780,17 +1726,14 @@ func TestFromGenericCtxSamplingDecision(t *testing.T) {
 		sc := FromGenericCtx(ctx)
 		require.NotNil(t, sc.trace)
 
-		// Simulate an error on the trace (as setErrorFlagLocked would do).
 		sc.errors.Add(1)
 		assert.Greater(t, sc.errors.Load(), int32(0))
 
-		// keep() must succeed: CAS(decisionNone -> decisionKeep).
 		sc.trace.keep()
 		got := samplingDecision(sc.trace.samplingDecision)
 		assert.Equal(t, decisionKeep, got,
 			"error span should rescue the trace: keep() must CAS to decisionKeep")
 
-		// After keep(), drop() should be a no-op (CAS from decisionNone fails).
 		sc.trace.drop()
 		got = samplingDecision(sc.trace.samplingDecision)
 		assert.Equal(t, decisionKeep, got,
@@ -1824,14 +1767,13 @@ func TestExtractedContextOriginMarkedOnFirstChildOnly(t *testing.T) {
 	require.NoError(t, err)
 	defer stop()
 
-	// Simulate a remote extracted context with an origin.
 	// +checklocksignore — initialization time, not yet shared.
 	remoteCtx := &SpanContext{
 		traceID: traceIDFrom64Bits(42),
 		spanID:  99,
 		origin:  "synthetics",
 	}
-	remoteCtx.trace = newTrace() // trace.root is nil — no local spans yet
+	remoteCtx.trace = newTrace()
 
 	child := trc.StartSpan("local-op", ChildOf(remoteCtx))
 	defer child.Finish()
@@ -1840,7 +1782,6 @@ func TestExtractedContextOriginMarkedOnFirstChildOnly(t *testing.T) {
 	assert.True(t, ok, "first local span from remote context should have origin marked")
 	assert.Equal(t, "synthetics", origin)
 
-	// Grandchild: parent.Context().trace.root is now non-nil, so origin must not be set.
 	grandchild := trc.StartSpan("grandchild", ChildOf(child.Context()))
 	defer grandchild.Finish()
 

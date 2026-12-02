@@ -68,13 +68,10 @@ func TestCiVisibilityEncodeFailureAggregation(t *testing.T) {
 	require.NoError(t, err)
 	w := newCiVisibilityTraceWriter(cfg)
 
-	// Simulate three per-event encode failures, as add() would record them.
 	encErr := errors.New("msgp encode failed")
 	w.encodeFailures.Store(3)
 	w.encodeErr.Store(&encErr)
 
-	// The payload is empty (every event failed to encode); the report must
-	// still fire from before the empty-payload early return.
 	w.flush()
 	client.Flush()
 
@@ -87,7 +84,6 @@ func TestCiVisibilityEncodeFailureAggregation(t *testing.T) {
 	assert.Contains(t, entry.StackTrace, "civisibility_writer.go")
 	assert.Contains(t, entry.StackTrace, "reportEncodeFailures")
 
-	// A later flush must not re-report the aggregate.
 	w.flush()
 	client.Flush()
 	assert.Len(t, capture.LogMessages(), 1, "the aggregate must be reported once per writer lifetime")

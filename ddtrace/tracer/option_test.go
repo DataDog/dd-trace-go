@@ -255,8 +255,6 @@ func TestAutoDetectStatsd(t *testing.T) {
 }
 
 func TestWithStatsdClient(t *testing.T) {
-	// Create a real *statsd.ClientDirect — it satisfies both statsd.ClientInterface
-	// and internal.StatsdClient, which is the contract WithStatsdClient documents.
 	client, err := statsd.NewDirect("localhost:8125", statsd.WithMaxMessagesPerPayload(40))
 	require.NoError(t, err)
 	defer client.Close()
@@ -264,7 +262,6 @@ func TestWithStatsdClient(t *testing.T) {
 	cfg, err := newTestConfig(WithStatsdClient(client))
 	require.NoError(t, err)
 
-	// The injected client should be used directly instead of creating a new one.
 	got, err := newStatsdClient(cfg)
 	require.NoError(t, err)
 	assert.Equal(t, client, got, "WithStatsdClient: tracer should use the provided client")
@@ -676,17 +673,14 @@ func TestTracerOptionsDefaults(t *testing.T) {
 		})
 		t.Run("override-chain", func(t *testing.T) {
 			assert := assert.New(t)
-			// option override otel
 			t.Setenv("OTEL_LOG_LEVEL", "debug")
 			c, err := newTestConfig(WithDebugMode(false))
 			assert.NoError(err)
 			assert.False(c.internalConfig.Debug())
-			// env override otel
 			t.Setenv("DD_TRACE_DEBUG", "false")
 			c, err = newTestConfig()
 			assert.NoError(err)
 			assert.False(c.internalConfig.Debug())
-			// option override env
 			c, err = newTestConfig(WithDebugMode(true))
 			assert.NoError(err)
 			assert.True(c.internalConfig.Debug())
@@ -2104,14 +2098,6 @@ func TestWithStatsComputation(t *testing.T) {
 		assert.True(c.internalConfig.StatsComputationEnabled())
 	})
 	t.Run("disabled-via-option", func(t *testing.T) {
-		// Regression pin for the CSS<->trace-protocol decoupling: disabling
-		// client-side stats must not change the wire protocol. Previously this
-		// subtest asserted a v0.4 downgrade, but that assertion was
-		// environment-ambiguous — plain newTestConfig makes a real /info
-		// request, so it passed in CI (no local agent, v1 unavailable anyway)
-		// for a reason unrelated to CSS, and would have failed on a dev machine
-		// with a v1-capable agent running locally. Pin it against a stub that
-		// unambiguously advertises v1 instead.
 		assert := assert.New(t)
 		url := mockAgentEndpoint(t, "/v1.0/traces")
 		c, err := newTestConfig(
@@ -2427,9 +2413,6 @@ func TestWithTags(t *testing.T) {
 		)
 		defer s.Finish()
 
-		// The map passed to WithTags must remain untouched by later
-		// options (WithStartSpanConfig, Tag) in the same option list, so
-		// callers can safely reuse it across spans.
 		assert.Len(dynamic, 1)
 		_, ok := dynamic["static1"]
 		assert.False(ok)
@@ -2460,8 +2443,6 @@ func TestWithTags(t *testing.T) {
 		defer tracer.Stop()
 		assert.NoError(err)
 
-		// A single WithTags call, cached and reused across spans, as
-		// documented as safe in CONTRIBUTING.md.
 		opt := WithTags(map[string]any{"component": "client"})
 
 		s1 := tracer.StartSpan("test", opt, Tag("request", "id1"))
@@ -2470,8 +2451,6 @@ func TestWithTags(t *testing.T) {
 		s2 := tracer.StartSpan("test", opt)
 		defer s2.Finish()
 
-		// The per-span Tag call on s1 must not leak into s2 through a
-		// map shared by the cached opt.
 		v, _ := s2.meta.Get("component")
 		assert.Equal("client", v)
 		_, ok := s2.meta.Get("request")
@@ -2493,9 +2472,6 @@ func TestWithTags(t *testing.T) {
 		)
 		defer s.Finish()
 
-		// base.Tags must remain untouched even when the preceding WithTags call
-		// carried an empty map — it must still force a non-nil, distinct Tags
-		// map before WithStartSpanConfig runs.
 		assert.Len(base.Tags, 1)
 		_, ok := base.Tags["extra"]
 		assert.False(ok)
@@ -2520,15 +2496,12 @@ func TestWithStartSpanConfigAliasesCachedBaseWhenCalledFirst(t *testing.T) {
 	defer tracer.Stop()
 	assert.NoError(err)
 
-	// Wrong order: WithStartSpanConfig(base) first, dynamic Tag second.
 	s := tracer.StartSpan("test",
 		WithStartSpanConfig(base),
 		Tag("dynamic", "d1"),
 	)
 	s.Finish()
 
-	// The per-call dynamic tag leaked into the cached base config, which
-	// would corrupt every future span built from it.
 	assert.Len(base.Tags, 2)
 	v, ok := base.Tags["dynamic"]
 	assert.True(ok, "base.Tags was mutated by a later Tag call because WithStartSpanConfig ran first and aliased it")
@@ -2660,9 +2633,6 @@ func BenchmarkTagsVsWithTags(b *testing.B) {
 	for _, n := range []int{1, 2, 4, 6} {
 		keys := dynamicKeys[:n]
 
-		// Baseline: no caching at all, every tag (static and dynamic) goes
-		// through its own Tag() call every span. This is what the 12
-		// migrated contribs looked like before this PR.
 		b.Run(fmt.Sprintf("n=%d/Tag_per_call_no_caching", n), func(b *testing.B) {
 			tracer, err := newTracer()
 			defer tracer.Stop()
@@ -2686,9 +2656,6 @@ func BenchmarkTagsVsWithTags(b *testing.B) {
 			}
 		})
 
-		// Isolates WithTags' own marginal effect: the static base is
-		// already cached in both this scenario and the next one, so the
-		// only difference is how the n dynamic tags are set.
 		b.Run(fmt.Sprintf("n=%d/Tag_per_call_with_cached_base", n), func(b *testing.B) {
 			tracer, err := newTracer()
 			defer tracer.Stop()
@@ -2736,12 +2703,6 @@ func BenchmarkTagsVsWithTags(b *testing.B) {
 				for _, k := range keys {
 					opts = append(opts, Tag(k, "some-value"))
 				}
-				// Order matters here for correctness, not just cost: the
-				// freshly built per-call config must be merged in before
-				// staticBase, or WithStartSpanConfig would alias
-				// staticBase.Tags onto the live config and the next line
-				// would corrupt the shared, reused base. See
-				// TestWithStartSpanConfigAliasesCachedBaseWhenCalledFirst.
 				dynamic := NewStartSpanConfig(opts...)
 				s := tracer.StartSpan("test",
 					WithStartSpanConfig(dynamic),
@@ -2804,8 +2765,6 @@ func TestNoHTTPClientOverride(t *testing.T) {
 
 func TestCanComputeStats(t *testing.T) {
 	t.Run("no-stats-endpoint", func(t *testing.T) {
-		// When the agent does not support the /v0.6/stats endpoint,
-		// client-side stats should not be computed
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":[],"client_drop_p0s":true}`))
 		}))
@@ -2817,8 +2776,6 @@ func TestCanComputeStats(t *testing.T) {
 	})
 
 	t.Run("no-client-drop-p0s", func(t *testing.T) {
-		// When the agent does not support client_drop_p0s,
-		// client-side stats should not be computed
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":["/v0.6/stats"],"client_drop_p0s":false}`))
 		}))
@@ -2830,8 +2787,6 @@ func TestCanComputeStats(t *testing.T) {
 	})
 
 	t.Run("stats-disabled", func(t *testing.T) {
-		// When stats computation is explicitly disabled,
-		// client-side stats should not be computed even if agent supports it
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":["/v0.6/stats"],"client_drop_p0s":true}`))
 		}))
@@ -2843,8 +2798,6 @@ func TestCanComputeStats(t *testing.T) {
 	})
 
 	t.Run("both-conditions-met", func(t *testing.T) {
-		// When both conditions are met (stats endpoint + client_drop_p0s),
-		// client-side stats should be computed
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":["/v0.6/stats"],"client_drop_p0s":true}`))
 		}))
@@ -2856,8 +2809,6 @@ func TestCanComputeStats(t *testing.T) {
 	})
 
 	t.Run("discovery-feature-flag", func(t *testing.T) {
-		// When discovery feature flag is enabled and agent supports both features,
-		// client-side stats should be computed
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":["/v0.6/stats"],"client_drop_p0s":true}`))
 		}))
@@ -2869,8 +2820,6 @@ func TestCanComputeStats(t *testing.T) {
 	})
 
 	t.Run("discovery-flag-missing-client-drop-p0s", func(t *testing.T) {
-		// When discovery flag is enabled but client_drop_p0s is not supported,
-		// client-side stats should not be computed
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Write([]byte(`{"endpoints":["/v0.6/stats"],"client_drop_p0s":false}`))
 		}))

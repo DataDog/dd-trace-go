@@ -33,7 +33,6 @@ func TestSpanClearZeroesFields(t *testing.T) {
 
 	s.clear()
 
-	// Serialized fields must be zeroed.
 	assert.Equal(t, "", s.name)
 	assert.Equal(t, "", s.service)
 	assert.Equal(t, "", s.resource)
@@ -46,18 +45,13 @@ func TestSpanClearZeroesFields(t *testing.T) {
 	assert.Equal(t, int32(0), s.error)
 	assert.False(t, s.finished)
 
-	// Maps must be empty.
 	require.NotNil(t, s.metrics)
 	assert.True(t, s.meta.IsZero())
 	assert.Empty(t, s.metrics)
 
-	// Slices and pointer fields must be nil.
 	assert.Nil(t, s.spanLinks)
 	assert.Nil(t, s.spanEvents)
 
-	// s.context is intentionally NOT cleared: Context() is lock-free and
-	// external code may still read it after Finish(). spanStart reassigns
-	// it on reuse.
 }
 
 func TestSpanPoolPayloadCorrectness(t *testing.T) {
@@ -977,14 +971,6 @@ func BenchmarkSpanPoolEndToEnd(b *testing.B) {
 			b.ReportMetric(float64(received)/float64(b.N)*100, "delivery%")
 		})
 
-		// concurrent measures pool throughput under goroutine contention.
-		// delivery% is expected to be well below 100% because pushChunk
-		// (tracer.go) drops trace chunks when the tracer.out channel
-		// (default capacity 1000) is full. Under RunParallel,
-		// goroutines produce spans far faster than the single worker can
-		// drain the channel, so most chunks are silently dropped. This is
-		// intentional production back-pressure behaviour; the metric
-		// captures the drop rate under saturation.
 		b.Run(pm.name+"/concurrent", func(b *testing.B) {
 			agent := startTestAgent(b)
 			tr := newTracerTest(b, agent, WithSpanPool(pm.enabled))
@@ -1011,14 +997,9 @@ func BenchmarkSpanPoolEndToEnd(b *testing.B) {
 // never drops chunks and we can assert exact delivery.
 func TestSpanPoolEndToEndConcurrentCorrectness(t *testing.T) {
 	const numGoroutines = 10
-	const spansPerGoroutine = 50 // 500 total, well within the payload queue capacity
+	const spansPerGoroutine = 50
 
 	agent := startTestAgent(t)
-	// The send loop drops a payload after one failed attempt when send retries
-	// are unset (the default). A transient loopback failure on a loaded CI
-	// runner, such as windows-latest, then fails the exact-count assertion
-	// below with a shortfall equal to one payload. Retry sends so this test
-	// measures span delivery, not transport luck.
 	tr := newTracerTest(t, agent, WithSpanPool(true), WithSendRetries(3))
 
 	var wg sync.WaitGroup
@@ -1138,9 +1119,6 @@ func TestSpanPoolEndToEndCorrectness(t *testing.T) {
 	const numSpans = 500
 
 	agent := startTestAgent(t)
-	// Like TestSpanPoolEndToEndConcurrentCorrectness, this test asserts exact
-	// delivery. Retry sends so a transient loopback failure on a loaded CI
-	// runner does not drop a payload and fail the exact-count assertion.
 	tr := newTracerTest(t, agent, WithSpanPool(true), WithSendRetries(3))
 
 	for i := range numSpans {
@@ -1169,7 +1147,6 @@ func TestSpanPoolEndToEndCorrectness(t *testing.T) {
 		seen[iter] = struct{}{}
 	}
 
-	// Verify all iter values 0..499 are present.
 	for i := range numSpans {
 		_, ok := seen[float64(i)]
 		require.True(t, ok, "missing iter value %d", i)

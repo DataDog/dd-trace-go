@@ -148,8 +148,6 @@ func TestLLMObsBaggageInject(t *testing.T) {
 	})
 
 	t.Run("the local root of an inbound request carries the inbound context", func(t *testing.T) {
-		// A proxy that injects its server span directly, with no child span and no
-		// context.Context to pass the LLMObs context on.
 		tr, err := newTracer()
 		require.NoError(t, err)
 		defer tr.Stop()
@@ -325,9 +323,6 @@ func TestSpanContextSizeClass(t *testing.T) {
 }
 
 func TestLLMObsBaggageValuesRoundTrip(t *testing.T) {
-	// The injector escapes "%" as %25 and spaces as %20, and it keeps "+" literal.
-	// The extractor percent-decodes values and keeps "+" literal too.
-	// Base64 session IDs contain "+".
 	for _, v := range []string{"abc+def==", "app%41", "a b"} {
 		carrier := TextMapCarrier{}
 		sc := &SpanContext{trace: newTrace()}
@@ -384,9 +379,6 @@ func TestLLMObsInjectSkipsPaddedLLMObsBaggageKey(t *testing.T) {
 }
 
 func TestLLMObsStaleOptionalTagsDoNotCountAgainstTheBudget(t *testing.T) {
-	// A previous injection left a long session in the trace-wide tags. This request
-	// has no session and a long ml_app, which fits the tracestate budget only once
-	// the stale session is gone.
 	defer illmobs.SetEnabledForTesting(true)()
 	sc := &SpanContext{trace: newTrace()}
 	sc.trace.setPropagatingTag(keyPropagatedLLMObsSessionID, strings.Repeat("s", 80))

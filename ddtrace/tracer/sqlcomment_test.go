@@ -516,8 +516,6 @@ func BenchmarkSQLCommentInjectionDynamicService(b *testing.B) {
 	defer tracer.Stop()
 	carrier.Mode = DBMPropagationModeDynamicService
 
-	// dynamic_service derives ddsh from the container tags hash; populate it so the
-	// hot path computes once and then hits the cache on every subsequent Inject.
 	processtags.SetContainerTagsHash("benchmark-container-hash")
 	defer processtags.SetContainerTagsHash("")
 

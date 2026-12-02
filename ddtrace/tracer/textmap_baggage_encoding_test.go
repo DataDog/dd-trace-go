@@ -132,12 +132,12 @@ func TestBaggageWireFormatIsPercentEncoded(t *testing.T) {
 			for _, v := range []struct {
 				in, wire string
 			}{
-				{"a+b", "a%2Bb"},                       // '+' escapes to %2B so older Go receivers do not decode it as space
-				{"x y", "x%20y"},                       // space is %20, never '+'
-				{"100%", "100%25"},                     // '%' escapes to %25
-				{"a%2Fb", "a%252Fb"},                   // escape-looking text must survive a hop
-				{"a + b % c", "a%20%2B%20b%20%25%20c"}, // combination
-				{"Am\u00e9lie", "Am%C3%A9lie"},         // non-ASCII still percent-encoded
+				{"a+b", "a%2Bb"},
+				{"x y", "x%20y"},
+				{"100%", "100%25"},
+				{"a%2Fb", "a%252Fb"},
+				{"a + b % c", "a%20%2B%20b%20%25%20c"},
+				{"Am\u00e9lie", "Am%C3%A9lie"},
 			} {
 				ctx := &SpanContext{traceID: traceIDFrom64Bits(1), spanID: 1}
 				ctx.setBaggageItem("k", v.in)
@@ -153,8 +153,6 @@ func TestBaggageWireFormatIsPercentEncoded(t *testing.T) {
 				}
 				assert.Equal(t, v.wire, got, "value %q", v.in)
 
-				// Simulate a Go receiver on the base revision (url.QueryUnescape):
-				// mixed-version rolling upgrades must preserve the original value.
 				legacyDecoded, err := url.QueryUnescape(got)
 				require.NoError(t, err, "wire value %q must query-unescape", got)
 				assert.Equal(t, v.in, legacyDecoded, "older Go receiver must preserve %q", v.in)
@@ -198,9 +196,6 @@ func TestBaggageKeyEncodingIsStyleSplit(t *testing.T) {
 	})
 
 	t.Run("w3c_foreign_key_not_decoded", func(t *testing.T) {
-		// An OTel/JS app injects keys as opaque tokens. Extraction must not
-		// change a key's identity, even when the key contains what looks
-		// like an escape sequence.
 		t.Setenv(envPropagationStyleExtract, "baggage")
 		tr, err := newTracer()
 		require.NoError(t, err)
@@ -301,13 +296,8 @@ func TestDecodeBaggageFieldMixedEscapes(t *testing.T) {
 // ot-baggage-* prefix and the W3C "baggage" header.
 func TestBaggageRoundTripsPlusAndPercent(t *testing.T) {
 	tests := []struct {
-		name  string
-		style string
-		// Extra key/value pair specific to the style. The W3C key grammar is
-		// the RFC 7230 token set. A key that contains a space is out-of-spec
-		// there, and OTel/JS reject such members outright. The legacy prefix
-		// has no key grammar, so its round trip still covers space-bearing
-		// keys.
+		name               string
+		style              string
 		extraKey, extraVal string
 	}{
 		{"legacy_ot_prefix", "datadog", "key with + and space", "val with + and space"},
@@ -400,10 +390,10 @@ func TestExtractForeignBaggageHeaders(t *testing.T) {
 		defer tr.Stop()
 
 		for _, tc := range []struct{ header, value, want string }{
-			{"ot-baggage-js-verbatim-plus", "a+b", "a+b"},      // js/py: verbatim
-			{"ot-baggage-js-verbatim-percent", "100%", "100%"}, // js/py: invalid escape kept raw
-			{"ot-baggage-encoded-space", "x%20y", "x y"},       // go/java: %20 (the only legacy injectors that percent-encode)
-			{"ot-baggage-java-plus", "a%2Bb", "a+b"},           // java: %2B (URLEncoder)
+			{"ot-baggage-js-verbatim-plus", "a+b", "a+b"},
+			{"ot-baggage-js-verbatim-percent", "100%", "100%"},
+			{"ot-baggage-encoded-space", "x%20y", "x y"},
+			{"ot-baggage-java-plus", "a%2Bb", "a+b"},
 		} {
 			t.Run(tc.header, func(t *testing.T) {
 				in := TextMapCarrier{
@@ -430,10 +420,10 @@ func TestExtractForeignBaggageHeaders(t *testing.T) {
 		defer tr.Stop()
 
 		for _, tc := range []struct{ header, want string }{
-			{"k=a+b", "a+b"},   // literal '+' per the W3C baggage spec (py/ruby/otel inject it verbatim)
-			{"k=a%2Bb", "a+b"}, // js: encodeURIComponent escapes a literal '+' as %2B
-			{"k=x%20y", "x y"}, // percent-encoded space
-			{"k=100%", "100%"}, // invalid escape kept raw
+			{"k=a+b", "a+b"},
+			{"k=a%2Bb", "a+b"},
+			{"k=x%20y", "x y"},
+			{"k=100%", "100%"},
 		} {
 			t.Run(tc.header, func(t *testing.T) {
 				in := TextMapCarrier{DefaultBaggageHeader: tc.header}

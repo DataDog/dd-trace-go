@@ -91,22 +91,18 @@ func TestCiVisibilityPayloadEnvelope(t *testing.T) {
 	p := newCiVisibilityPayload()
 	payload := p.writeEnvelope("none", []byte{})
 
-	// Encode the payload to message pack
 	encodedBuf := new(bytes.Buffer)
 	err := msgp.Encode(encodedBuf, payload)
 	assert.NoError(err)
 
-	// Convert the message pack to json
 	jsonBuf := new(bytes.Buffer)
 	_, err = msgp.CopyToJSON(jsonBuf, encodedBuf)
 	assert.NoError(err)
 
-	// Decode the json payload
 	var testCyclePayload ciTestCyclePayload
 	err = json.Unmarshal(jsonBuf.Bytes(), &testCyclePayload)
 	assert.NoError(err)
 
-	// Now let's assert the decoded envelope metadata
 	assert.Contains(testCyclePayload.Metadata, "*")
 	assert.Subset(testCyclePayload.Metadata["*"], map[string]string{
 		"language":        "go",

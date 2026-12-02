@@ -38,15 +38,10 @@ func TestEmptyPayloadRotatesOnProtocolDowngrade(t *testing.T) {
 	w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "payload created while v1 was in effect must be v1")
 
-	// Drive the downgrade through the real /info path, not a raw config
-	// mutation, so refreshAgentFeatures's real state transition is exercised too.
 	agent.SetInfo(`{"endpoints":["/v0.4/traces","/v0.6/stats"],"client_drop_p0s":true}`)
 	tr.refreshAgentFeatures()
 	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "sanity check: the poll must downgrade")
 
-	// The writer was idle across the downgrade and a trace arrives before any
-	// scheduled flush: add() itself, not just flush(), must rotate the stale
-	// v1 payload so this trace is not pushed into it.
 	agent.Reset()
 	w.add([]*Span{makeSpan(1)})
 	require.Equal(t, traceProtocolV04, w.payload.protocol(), "a trace accepted after a protocol downgrade must not land in the stale payload")
@@ -76,18 +71,13 @@ func TestNonEmptyPayloadSealsOnProtocolDowngrade(t *testing.T) {
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "payload created while v1 was in effect must be v1")
 	require.Equal(t, 1, w.payload.itemCount(), "sanity check: the pre-downgrade trace must be buffered")
 
-	// Drive the downgrade through the real /info path, not a raw config
-	// mutation, so refreshAgentFeatures's real state transition is exercised too.
 	agent.SetInfo(`{"endpoints":["/v0.4/traces","/v0.6/stats"],"client_drop_p0s":true}`)
 	tr.refreshAgentFeatures()
 	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "sanity check: the poll must downgrade")
 
 	agent.Reset()
-	// The writer already holds a buffered v1 trace across the downgrade: add()
-	// must seal it via flush() before pushing this trace, rather than mixing
-	// it into the stale payload.
 	w.add([]*Span{makeSpan(2)})
-	w.wg.Wait() // wait for the seal flush spawned inside add() before ordering-sensitive assertions below
+	w.wg.Wait()
 	require.Equal(t, traceProtocolV04, w.payload.protocol(), "a trace accepted after a protocol downgrade must not land in the sealed payload")
 	require.Equal(t, 1, w.payload.itemCount(), "the sealed payload's trace must not carry over into the new one")
 
@@ -127,16 +117,14 @@ func TestAddSendsSealedPayloadWhenPushFails(t *testing.T) {
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "payload created while v1 was in effect must be v1")
 	require.Equal(t, 1, w.payload.itemCount(), "sanity check: the pre-transition trace is buffered")
 
-	// Force a protocol transition so add()'s seal path activates.
 	require.True(t, tr.config.advanceTraceProtocolState(protoV04))
 	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol())
 
-	// The incoming trace fails to encode into the new (v0.4) payload.
 	bad := makeSpan(2)
 	bad.SetMetaStruct("boom", failingMarshaler{})
 	w.add([]*Span{bad})
 
-	w.wg.Wait() // wait for the seal's async send spawned inside add()
+	w.wg.Wait()
 	assert.Equal(t, []string{tracesAPIPathV1}, agent.Requests(),
 		"the sealed pre-transition trace must still be sent, not orphaned by the unrelated push error")
 }
@@ -240,14 +228,6 @@ func TestConcurrentAddNeverResurrectsDowngradedPayload(t *testing.T) {
 	require.Equal(t, traceProtocolV1, tr.config.effectiveTraceProtocol(), "sanity check: agent must resolve to v1")
 
 	w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
-	// Seed a real trace into the payload before the race starts, so it is
-	// never empty when the downgrade lands. rotateStalePayload swaps an empty
-	// stale payload for free, without sending it -- if the downgrade instead
-	// won the race against every storm add() below while the payload was
-	// still the empty one newAgentTraceWriter created, that free rotation
-	// would consume the one legitimate v1->v0.4 transition with no
-	// /v1.0/traces request at all, leaving a lone resurrected v1 request
-	// looking like the expected one instead of the regression it is.
 	w.add([]*Span{makeSpan(1)})
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "sanity check: the seed trace must land in a v1 payload")
 
@@ -282,29 +262,10 @@ func TestConcurrentAddNeverResurrectsDowngradedPayload(t *testing.T) {
 
 	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "sanity check: the downgrade must have applied")
 
-	// Drain every async send the storm's add() calls spawned (the seal that
-	// fires when a call detects a protocol mismatch sends the sealed payload
-	// in the background -- see add()'s sealed branch), then flush whatever
-	// add() left behind in h.payload. Deliberately not an extra add(): a
-	// manufactured add() here would read the now-settled protocol itself and
-	// silently repair a resurrected payload before anything inspects it,
-	// laundering the exact regression this test exists to catch. flush()
-	// makes no such repair -- it sends h.payload under its own recorded
-	// protocol, whatever that is -- so a still-resurrected v1 payload shows
-	// up here as a genuine /v1.0/traces request instead of being fixed away.
 	w.wg.Wait()
 	w.flush()
 	w.wg.Wait()
 
-	// Exactly one /v1.0/traces request is expected: because the seed above
-	// guarantees the payload is never empty, whichever add()/flush() call
-	// first observes the (monotone, one-way) downgrade must seal and send a
-	// real v1 payload -- there is no free, unsent rotation path available to
-	// consume that transition silently. A reintroduced stale-read race
-	// resurrects a second v1 payload after the downgrade settled; whether
-	// that resurrection happens mid-storm (caught by the very next add()
-	// detecting the mismatch again) or lingers unflushed until the flush()
-	// above, it always ends up as an extra /v1.0/traces request here.
 	v1Requests := 0
 	for _, path := range agent.Requests() {
 		if path == tracesAPIPathV1 {

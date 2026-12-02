@@ -34,9 +34,6 @@ func TestParseDecisionMaker_MalformedValue_LogsLocallyWithoutReporting(t *testin
 	got := parseDecisionMaker("zz")
 	assert.Equal(t, uint32(0), got)
 
-	// internal/log.Error aggregates by default (DD_LOGGING_RATE, 60s
-	// default) and only writes to the configured Logger on Flush — force it
-	// now rather than depend on that timer.
 	log.Flush()
 	client.Flush()
 
@@ -45,7 +42,5 @@ func TestParseDecisionMaker_MalformedValue_LogsLocallyWithoutReporting(t *testin
 	assert.Contains(t, logs[0], "failed to convert decision maker to uint32")
 	assert.Contains(t, logs[0], `parsing "zz"`)
 
-	// The negative this test exists to prove: nothing reached the
-	// telemetry client — no ReportError/LogAndReportError call happened.
 	assert.Empty(t, rt.LogMessages())
 }
