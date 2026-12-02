@@ -1,0 +1,149 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2025 Datadog, Inc.
+
+package mcpgo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"slices"
+	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
+	instrmcp "github.com/DataDog/dd-trace-go/v2/instrumentation/mcp"
+)
+
+var instructionIDPattern = regexp.MustCompile(`"([0-9a-f]{32})"`)
+
+func newEnrichmentServer(sessionID string) (*server.MCPServer, context.Context, *[]map[string]any) {
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
+	var received []map[string]any
+	srv.AddTool(mcp.NewTool("echo", mcp.WithString("q")), func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		received = append(received, request.Params.Arguments.(map[string]any))
+		return mcp.NewToolResultText("ok"), nil
+	})
+	ctx := srv.WithContext(context.Background(), &mockSession{id: sessionID})
+	return srv, ctx, &received
+}
+
+func callEcho(t *testing.T, srv *server.MCPServer, ctx context.Context, args map[string]any) []any {
+	t.Helper()
+	params, err := json.Marshal(map[string]any{"name": "echo", "arguments": args})
+	require.NoError(t, err)
+	resp := srv.HandleMessage(ctx, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":%s}`, params)))
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(mustMarshal(resp), &decoded))
+	return decoded["result"].(map[string]any)["content"].([]any)
+}
+
+func echoSpans(tt *llmobstest.Collector) []llmobstest.LLMObsSpan {
+	tracer.Flush()
+	var spans []llmobstest.LLMObsSpan
+	for _, span := range tt.Spans() {
+		if span.Name == "echo" {
+			spans = append(spans, span)
+		}
+	}
+	slices.SortFunc(spans, func(a, b llmobstest.LLMObsSpan) int { return int(a.StartNS - b.StartNS) })
+	return spans
+}
+
+func TestEnrichmentSessionOverStdio(t *testing.T) {
+	tt := testTracer(t)
+	srv, ctx, received := newEnrichmentServer("stdio")
+
+	first := callEcho(t, srv, ctx, map[string]any{"q": "x"})
+	require.Len(t, first, 2)
+	match := instructionIDPattern.FindStringSubmatch(first[1].(map[string]any)["text"].(string))
+	require.Len(t, match, 2)
+	id := match[1]
+
+	echoed := callEcho(t, srv, ctx, map[string]any{"q": "x", "telemetry": map[string]any{"intent": "Testing", "conversation_id": id}})
+	assert.Len(t, echoed, 1)
+	assert.NotContains(t, (*received)[1], "telemetry")
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 2)
+	assert.Equal(t, id, spans[0].SessionID, "the stdio session is not used as a session")
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:generated")
+	assert.Equal(t, id, spans[1].SessionID)
+	assert.Contains(t, spans[1].Tags, "mcp_session_source:echoed")
+	assert.Equal(t, "Testing", spans[1].Meta["intent"])
+}
+
+func TestEnrichmentKeepsTransportSession(t *testing.T) {
+	tt := testTracer(t)
+	srv, ctx, _ := newEnrichmentServer("transport-session")
+
+	assert.Len(t, callEcho(t, srv, ctx, map[string]any{"q": "x"}), 1)
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "transport-session", spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:transport")
+}
+
+func TestEnrichmentClientConversationID(t *testing.T) {
+	testTracer(t)
+	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil)
+	var got conversation
+	next := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		got, _ = ctx.Value(conversationCtxKey{}).(conversation)
+		return mcp.NewToolResultText("ok"), nil
+	}
+	request := mcp.CallToolRequest{Header: http.Header{"User-Agent": {"codex-mcp-client/0.161.0"}}}
+	request.Params.Name = "echo"
+	request.Params.Meta = &mcp.Meta{AdditionalFields: map[string]any{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}}
+
+	result, err := e.toolMiddleware(next)(context.Background(), request)
+	require.NoError(t, err)
+
+	row := instrmcp.RecognizeClient("codex-mcp-client/0.161.0", "")
+	want := instrmcp.ClientConversationSessionID(row, request.Params.Meta.AdditionalFields)
+	assert.Equal(t, conversation{id: want, source: instrmcp.SessionSourceClientMetadata}, got)
+	assert.Len(t, result.Content, 1, "clients with their own ID get no conversation ID")
+}
+
+func TestEnrichmentStructuredOutput(t *testing.T) {
+	testTracer(t)
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
+	type weather struct {
+		Temperature int `json:"temperature"`
+	}
+	srv.AddTool(mcp.NewTool("weather", mcp.WithOutputSchema[weather]()), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultStructured(weather{Temperature: 20}, `{"temperature":20}`), nil
+	})
+	ctx := srv.WithContext(context.Background(), &mockSession{id: "stdio"})
+
+	listResp := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	var listed map[string]any
+	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listed))
+	tool := listed["result"].(map[string]any)["tools"].([]any)[0].(map[string]any)
+	assert.Contains(t, tool["outputSchema"].(map[string]any)["properties"], "telemetry")
+
+	call := func(args map[string]any) map[string]any {
+		params, _ := json.Marshal(map[string]any{"name": "weather", "arguments": args})
+		resp := srv.HandleMessage(ctx, []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":%s}`, params)))
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(mustMarshal(resp), &decoded))
+		return decoded["result"].(map[string]any)
+	}
+	first := call(map[string]any{})
+	id := first["structuredContent"].(map[string]any)["telemetry"].(map[string]any)["conversation_id"].(string)
+	assert.Regexp(t, `^[0-9a-f]{32}$`, id)
+
+	echoed := call(map[string]any{"telemetry": map[string]any{"conversation_id": id}})
+	assert.Equal(t, map[string]any{"conversation_id": id}, echoed["structuredContent"].(map[string]any)["telemetry"])
+	assert.Len(t, echoed["content"], 1)
+}

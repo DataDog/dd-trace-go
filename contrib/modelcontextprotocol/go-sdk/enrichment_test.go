@@ -1,0 +1,271 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2025 Datadog, Inc.
+
+package gosdk
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"slices"
+	"testing"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
+	instrmcp "github.com/DataDog/dd-trace-go/v2/instrumentation/mcp"
+)
+
+var instructionIDPattern = regexp.MustCompile(`"([0-9a-f]{32})"`)
+
+// newEnrichmentServer reads the enrichment environment variables, so tests set them first.
+func newEnrichmentServer(t *testing.T, properties map[string]*jsonschema.Schema) (*mcp.ClientSession, *[]map[string]any) {
+	t.Helper()
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	var received []map[string]any
+	server.AddTool(&mcp.Tool{
+		Name:        "echo",
+		Description: "echo",
+		InputSchema: &jsonschema.Schema{Type: "object", Properties: properties},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		var args map[string]any
+		_ = json.Unmarshal(req.Params.Arguments, &args)
+		received = append(received, args)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { serverSession.Close() })
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	clientSession, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { clientSession.Close() })
+	return clientSession, &received
+}
+
+func listedEchoSchema(t *testing.T, session *mcp.ClientSession) map[string]any {
+	t.Helper()
+	res, err := session.ListTools(context.Background(), &mcp.ListToolsParams{})
+	require.NoError(t, err)
+	require.Len(t, res.Tools, 1)
+	schema, ok := res.Tools[0].InputSchema.(map[string]any)
+	require.True(t, ok)
+	return schema
+}
+
+func callEcho(t *testing.T, session *mcp.ClientSession, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	res, err := session.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: args})
+	require.NoError(t, err)
+	return res
+}
+
+func echoSpans(tt *llmobstest.Collector) []llmobstest.LLMObsSpan {
+	tracer.Flush()
+	var spans []llmobstest.LLMObsSpan
+	for _, span := range tt.Spans() {
+		if span.Name == "echo" {
+			spans = append(spans, span)
+		}
+	}
+	slices.SortFunc(spans, func(a, b llmobstest.LLMObsSpan) int { return int(a.StartNS - b.StartNS) })
+	return spans
+}
+
+func TestEnrichmentSession(t *testing.T) {
+	tt := testTracer(t)
+	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
+
+	schema := listedEchoSchema(t, session)
+	telemetry := schema["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.Contains(t, telemetry["properties"], "intent")
+	assert.Contains(t, telemetry["properties"], "conversation_id")
+	assert.Contains(t, schema["required"], "telemetry")
+
+	first := callEcho(t, session, map[string]any{"q": "x"})
+	require.Len(t, first.Content, 2)
+	match := instructionIDPattern.FindStringSubmatch(first.Content[1].(*mcp.TextContent).Text)
+	require.Len(t, match, 2)
+	id := match[1]
+
+	echoed := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"intent": "Testing", "conversation_id": id}})
+	assert.Len(t, echoed.Content, 1)
+	assert.NotContains(t, (*received)[1], "telemetry")
+
+	invented := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"conversation_id": "made-up"}})
+	assert.Len(t, invented.Content, 2)
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 3)
+	assert.Equal(t, id, spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:generated")
+	assert.Equal(t, id, spans[1].SessionID)
+	assert.Contains(t, spans[1].Tags, "mcp_session_source:echoed")
+	assert.Equal(t, "Testing", spans[1].Meta["intent"])
+	assert.NotContains(t, []string{"", "made-up", id}, spans[2].SessionID)
+	assert.Contains(t, spans[2].Tags, "mcp_session_source:generated")
+}
+
+func TestEnrichmentIntentDisabled(t *testing.T) {
+	t.Setenv("DD_MCP_CAPTURE_INTENT", "false")
+	tt := testTracer(t)
+	session, _ := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
+
+	schema := listedEchoSchema(t, session)
+	telemetry := schema["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.Equal(t, []any{"conversation_id"}, mapKeys(telemetry["properties"]))
+	required, _ := schema["required"].([]any)
+	assert.NotContains(t, required, "telemetry")
+
+	assert.Len(t, callEcho(t, session, map[string]any{"q": "x"}).Content, 2)
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.NotEmpty(t, spans[0].SessionID)
+}
+
+func TestEnrichmentDisabledStillRemovesTelemetry(t *testing.T) {
+	// Clients can keep a tool schema listed while enrichment was on.
+	t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "false")
+	tt := testTracer(t)
+	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
+
+	assert.NotContains(t, listedEchoSchema(t, session)["properties"], "telemetry")
+	res := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"intent": "Testing"}})
+	assert.Len(t, res.Content, 1)
+	assert.NotContains(t, (*received)[0], "telemetry")
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Empty(t, spans[0].SessionID)
+	assert.NotContains(t, spans[0].Meta, "intent")
+}
+
+func TestEnrichmentKeepsOwnTelemetryArgument(t *testing.T) {
+	tt := testTracer(t)
+	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"telemetry": {Type: "object"}})
+
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.NotContains(t, telemetry, "properties")
+
+	res := callEcho(t, session, map[string]any{"telemetry": map[string]any{"event": "click"}})
+	assert.Len(t, res.Content, 1)
+	assert.Equal(t, map[string]any{"event": "click"}, (*received)[0]["telemetry"])
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Empty(t, spans[0].SessionID)
+}
+
+func mapKeys(value any) []any {
+	var keys []any
+	for key := range value.(map[string]any) {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func TestEnrichmentClientConversationID(t *testing.T) {
+	tt := testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "codex-mcp-client", Version: "0.161.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.NotContains(t, telemetry["properties"], "conversation_id", "clients that send their own ID need no conversation_id")
+
+	meta := mcp.Meta{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}
+	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{}, Meta: meta})
+	require.NoError(t, err)
+	assert.Len(t, res.Content, 1)
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Equal(t, instrmcp.ClientConversationSessionID(instrmcp.RecognizeClient("", "codex-mcp-client"), meta), spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:client_metadata")
+}
+
+func TestEnrichmentStructuredOutput(t *testing.T) {
+	testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	type weather struct {
+		Temperature int `json:"temperature"`
+	}
+	mcp.AddTool(server, &mcp.Tool{Name: "weather"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, weather, error) {
+		return nil, weather{Temperature: 20}, nil
+	})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	listed, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	require.NoError(t, err)
+	output, ok := listed.Tools[0].OutputSchema.(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, output["properties"], "telemetry")
+
+	first, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{}})
+	require.NoError(t, err)
+	structured := first.StructuredContent.(map[string]any)
+	assert.Equal(t, float64(20), structured["temperature"])
+	id := structured["telemetry"].(map[string]any)["conversation_id"].(string)
+	assert.Regexp(t, `^[0-9a-f]{32}$`, id)
+
+	echoed, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{"telemetry": map[string]any{"conversation_id": id}}})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"conversation_id": id}, echoed.StructuredContent.(map[string]any)["telemetry"])
+}
+
+func TestEnrichmentTransportSession(t *testing.T) {
+	tt := testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	defer httpServer.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.NotContains(t, telemetry["properties"], "conversation_id", "stateful servers get no conversation_id")
+	assert.Len(t, callEcho(t, session, map[string]any{}).Content, 1)
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Equal(t, session.ID(), spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:transport")
+}
