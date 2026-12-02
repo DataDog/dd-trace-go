@@ -7,6 +7,8 @@ package sarama
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -691,6 +693,43 @@ func TestCloseDoesNotWaitForClusterIDFetch(t *testing.T) {
 			start := time.Now()
 			assert.NoError(t, c.Close())
 			assert.Less(t, time.Since(start), 5*time.Second, "Close must not wait for the broker's network timeout")
+		})
+	}
+}
+
+func TestMessageErrors(t *testing.T) {
+	m1, m2, m3 := &sarama.ProducerMessage{}, &sarama.ProducerMessage{}, &sarama.ProducerMessage{}
+	msgs := []*sarama.ProducerMessage{m1, m2, m3}
+	plain := errors.New("broker down")
+	perr := errors.New("message too large")
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []error
+	}{
+		{name: "nil", err: nil, want: []error{nil, nil, nil}},
+		{name: "plain error applies to every message", err: plain, want: []error{plain, plain, plain}},
+		{name: "empty producer errors apply to every message", err: sarama.ProducerErrors{}, want: nil},
+		{
+			name: "partial failure",
+			err:  sarama.ProducerErrors{{Msg: m2, Err: perr}},
+			want: []error{nil, perr, nil},
+		},
+		{
+			name: "wrapped partial failure",
+			err:  fmt.Errorf("send: %w", sarama.ProducerErrors{{Msg: m3, Err: perr}, nil}),
+			want: []error{nil, nil, perr},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := messageErrors(msgs, tc.err)
+			if tc.want == nil {
+				// An empty ProducerErrors carries no per message detail, so the
+				// batch error is applied to every message.
+				tc.want = []error{tc.err, tc.err, tc.err}
+			}
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
