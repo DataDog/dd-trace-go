@@ -28,7 +28,11 @@ func (tc *TestCaseUntracedClient) Setup(_ context.Context, t *testing.T) {
 	registerEchoServiceHandler(srv, echoService{})
 	tc.start(t, srv)
 	tc.httpClient.client = tc.srv.Client()
-	tc.client = newEchoServiceClient(newUntracedClient(connecthttp.NewTransport(&tc.httpClient, tc.srv.URL)))
+	transport := connecthttp.NewTransport(&tc.httpClient, tc.srv.URL)
+	//orchestrion:ignore
+	//otelc:ignore
+	client := connect.NewClient(transport)
+	tc.client = newEchoServiceClient(client)
 }
 
 func (tc *TestCaseUntracedClient) Run(ctx context.Context, t *testing.T) {
