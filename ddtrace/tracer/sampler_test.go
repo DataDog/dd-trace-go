@@ -2587,8 +2587,10 @@ func TestRulesSamplerRateLimitNoDoubleConsumption(t *testing.T) {
 				_ = tr.Inject(root.Context(), TextMapCarrier(map[string]string{}))
 			})
 		}
+		wg.Go(func() {
+			root.Finish()
+		})
 		wg.Wait()
-		root.Finish()
 
 		priority, ok := root.Context().SamplingPriority()
 		assert.True(t, ok)
