@@ -6,6 +6,8 @@
 package datastreams
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,8 +55,9 @@ func TestFastQueueDrainWaitsForStalledWriter(t *testing.T) {
 	assert.Empty(t, got)
 	assert.Equal(t, int64(0), q.readPos.Load())
 
-	stalled := &processorInput{point: statsPoint{hash: 1}, queuePos: reserved - 1}
-	q.elements[(reserved-1)%q.size].Store(stalled)
+	slot := &q.elements[(reserved-1)%q.size]
+	slot.input = processorInput{point: statsPoint{hash: 1}}
+	slot.seq.Store(reserved)
 	q.drain(time.Now().Add(time.Second), collect)
 	assert.Equal(t, []uint64{1, 2}, got)
 }
@@ -77,4 +80,86 @@ func TestFastQueueDrainSkipsLaterPushes(t *testing.T) {
 	})
 	assert.Equal(t, []uint64{1}, got)
 	assert.Equal(t, uint64(2), q.pop().point.hash)
+}
+
+func TestFastQueueDropsWhenFullAndReusesSlots(t *testing.T) {
+	q := newFastQueue(3)
+	assert.False(t, q.push(&processorInput{point: statsPoint{hash: 1, edgeTags: []string{"t:1"}}}))
+	assert.False(t, q.push(&processorInput{point: statsPoint{hash: 2}}))
+	assert.False(t, q.push(&processorInput{point: statsPoint{hash: 3}}))
+	assert.True(t, q.push(&processorInput{point: statsPoint{hash: 4}}))
+
+	first := q.pop()
+	assert.Equal(t, uint64(1), first.point.hash)
+	// Popped slot must be cleared so references aren't retained while idle.
+	assert.Nil(t, q.elements[0].input.point.edgeTags)
+
+	assert.False(t, q.push(&processorInput{point: statsPoint{hash: 5}}))
+	assert.Equal(t, uint64(2), q.pop().point.hash)
+	assert.Equal(t, uint64(3), q.pop().point.hash)
+	assert.Equal(t, uint64(5), q.pop().point.hash)
+	assert.Nil(t, q.pop())
+}
+
+func TestFastQueueConcurrentMPSC(t *testing.T) {
+	const (
+		writers    = 8
+		perWriter  = 2000
+		queueSlots = 64
+	)
+	q := newFastQueue(queueSlots)
+	var (
+		dropped atomic.Int64
+		done    atomic.Bool
+		popped  int64
+		seen    = make(map[uint64]bool, writers*perWriter)
+	)
+
+	var readerWG sync.WaitGroup
+	readerWG.Go(func() {
+		var in processorInput
+		for {
+			if q.popInto(&in) {
+				assert.False(t, seen[in.point.hash], "duplicate element popped: %d", in.point.hash)
+				assert.Equal(t, int64(in.point.hash), in.point.payloadSize, "torn read detected")
+				seen[in.point.hash] = true
+				popped++
+				continue
+			}
+			if done.Load() {
+				for q.popInto(&in) {
+					assert.False(t, seen[in.point.hash], "duplicate element popped: %d", in.point.hash)
+					assert.Equal(t, int64(in.point.hash), in.point.payloadSize, "torn read detected")
+					seen[in.point.hash] = true
+					popped++
+				}
+				return
+			}
+		}
+	})
+
+	var writerWG sync.WaitGroup
+	for w := range writers {
+		writerWG.Go(func() {
+			base := uint64(w*perWriter) + 1
+			for i := range perWriter {
+				id := base + uint64(i)
+				in := processorInput{
+					typ: pointTypeStats,
+					point: statsPoint{
+						hash:        id,
+						payloadSize: int64(id),
+					},
+				}
+				if q.push(&in) {
+					dropped.Add(1)
+				}
+			}
+		})
+	}
+	writerWG.Wait()
+	done.Store(true)
+	readerWG.Wait()
+
+	assert.Equal(t, int64(writers*perWriter), popped+dropped.Load())
 }

@@ -25,23 +25,39 @@ func hashCacheExpected(i int) uint64 {
 
 func TestHashCache(t *testing.T) {
 	cache := newHashCache()
-	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka"}, nil, ""), 1234), cache.get("service", "env", []string{"type:kafka"}, nil, "", 1234))
+	h, tags := cache.get("service", "env", []string{"type:kafka"}, nil, "", 1234)
+	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka"}, nil, ""), 1234), h)
+	assert.Equal(t, []string{"type:kafka"}, tags)
 	assert.Equal(t, int32(1), cache.size.Load())
-	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka"}, nil, ""), 1234), cache.get("service", "env", []string{"type:kafka"}, nil, "", 1234))
+	h, tags = cache.get("service", "env", []string{"type:kafka"}, nil, "", 1234)
+	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka"}, nil, ""), 1234), h)
+	assert.Equal(t, []string{"type:kafka"}, tags)
 	assert.Equal(t, int32(1), cache.size.Load())
-	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka2"}, nil, ""), 1234), cache.get("service", "env", []string{"type:kafka2"}, nil, "", 1234))
+	h, tags = cache.get("service", "env", []string{"type:kafka2"}, nil, "", 1234)
+	assert.Equal(t, pathwayHash(nodeHash("service", "env", []string{"type:kafka2"}, nil, ""), 1234), h)
+	assert.Equal(t, []string{"type:kafka2"}, tags)
 	assert.Equal(t, int32(2), cache.size.Load())
 
 	pTags := []string{"entrypoint.name:something", "entrypoint.type:executable"}
 	h1 := pathwayHash(nodeHash("service", "env", []string{"type:kafka"}, pTags, "container-hash"), 1234)
-	h2 := cache.get("service", "env", []string{"type:kafka"}, pTags, "container-hash", 1234)
+	h2, _ := cache.get("service", "env", []string{"type:kafka"}, pTags, "container-hash", 1234)
 
 	assert.Equal(t, h1, h2)
 	assert.Equal(t, int32(3), cache.size.Load())
 
-	h3 := cache.get("service", "env", []string{"type:kafka"}, pTags, "other-container-hash", 1234)
+	h3, _ := cache.get("service", "env", []string{"type:kafka"}, pTags, "other-container-hash", 1234)
 	assert.NotEqual(t, h2, h3)
 	assert.Equal(t, int32(4), cache.size.Load())
+}
+
+func TestHashCacheDoesNotAliasEdgeTags(t *testing.T) {
+	cache := newHashCache()
+	caller := []string{"direction:in", "topic:orders", "type:kafka"}
+	_, cached1 := cache.get("service", "env", caller, nil, "", 0)
+	caller[1] = "topic:mutated"
+	_, cached2 := cache.get("service", "env", []string{"direction:in", "topic:orders", "type:kafka"}, nil, "", 0)
+	assert.Equal(t, []string{"direction:in", "topic:orders", "type:kafka"}, cached1)
+	assert.Equal(t, cached1, cached2)
 }
 
 // TestHashCacheConcurrent drives concurrent misses then hits over distinct keys, checking each against a reference (run under -race).
@@ -64,7 +80,7 @@ func TestHashCacheConcurrent(t *testing.T) {
 			for range iters {
 				for i := range keys {
 					et, parentHash := hashCacheKey(i) // fresh slice per call
-					if got := cache.get("svc", "env", et, nil, "", parentHash); got != expected[i] {
+					if got, _ := cache.get("svc", "env", et, nil, "", parentHash); got != expected[i] {
 						select {
 						case errs <- strconv.Itoa(i) + ": got " + strconv.FormatUint(got, 10) + " want " + strconv.FormatUint(expected[i], 10):
 						default:
@@ -89,12 +105,16 @@ func TestHashCacheEviction(t *testing.T) {
 	n := maxHashCacheSize + 50
 	for i := range n {
 		et, parentHash := hashCacheKey(i)
-		assert.Equal(t, hashCacheExpected(i), cache.get("svc", "env", et, nil, "", parentHash))
+		got, gotTags := cache.get("svc", "env", et, nil, "", parentHash)
+		assert.Equal(t, hashCacheExpected(i), got)
+		assert.Equal(t, et, gotTags)
 		assert.LessOrEqual(t, cache.size.Load(), int32(maxHashCacheSize))
 	}
 	// Uncached keys past the bound still return the correct value (recomputed).
 	et, parentHash := hashCacheKey(n)
-	assert.Equal(t, hashCacheExpected(n), cache.get("svc", "env", et, nil, "", parentHash))
+	got, gotTags := cache.get("svc", "env", et, nil, "", parentHash)
+	assert.Equal(t, hashCacheExpected(n), got)
+	assert.Equal(t, et, gotTags)
 }
 
 func TestComputeFingerprint(t *testing.T) {
