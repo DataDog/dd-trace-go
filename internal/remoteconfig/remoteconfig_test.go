@@ -1112,3 +1112,22 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 		t.Fatal("RegisterProduct blocked on clientMux")
 	}
 }
+
+func TestSubscriptionTokenClientIdentity(t *testing.T) {
+	Reset()
+	t.Cleanup(Reset)
+	var empty SubscriptionToken
+	require.False(t, empty.IsCurrentClient())
+	client, err := newClient(DefaultClientConfig())
+	require.NoError(t, err)
+	clientSingleton.Store(client)
+	token, err := Subscribe("FFE_FLAGS", func(ProductUpdate) map[string]state.ApplyStatus { return nil })
+	require.NoError(t, err)
+	require.True(t, token.IsCurrentClient())
+	require.NoError(t, Unsubscribe(token))
+	require.True(t, token.IsCurrentClient(), "replay can outlive the subscription on the same client")
+	replacement, err := newClient(DefaultClientConfig())
+	require.NoError(t, err)
+	clientSingleton.Store(replacement)
+	require.False(t, token.IsCurrentClient())
+}

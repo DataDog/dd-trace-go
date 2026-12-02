@@ -791,3 +791,15 @@ func BenchmarkEnvironmentIdentityEvaluation(b *testing.B) {
 		})
 	}
 }
+
+func TestOrdinaryRootAllocationBudget(t *testing.T) {
+	const baselineAllocations = 5
+	provider := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, provider)
+	provider.updateConfiguration(createTestConfig())
+	flatCtx := openfeature.FlattenedContext{"targetingKey": "user-123", "country": "US"}
+	allocations := testing.AllocsPerRun(100, func() {
+		_ = provider.BooleanEvaluation(context.Background(), "bool-flag", false, flatCtx)
+	})
+	require.LessOrEqual(t, allocations, float64(baselineAllocations), "ordinary roots must not allocate a dependency resolver")
+}

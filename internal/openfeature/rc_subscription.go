@@ -40,6 +40,7 @@ type ProviderToken uint64
 var rcState struct {
 	sync.Mutex
 	subscribed           bool
+	replayOwner          remoteconfig.SubscriptionToken
 	callback             Callback
 	callbackToken        ProviderToken
 	buffered             remoteconfig.ProductUpdate // pending changes received while no provider is attached
@@ -49,12 +50,37 @@ var rcState struct {
 	nextProviderToken    ProviderToken
 }
 
+// resetStaleReplayLocked discards callbacks and configuration from a retired client.
+// The caller holds rcState. Draining callbacks also check their issuing token.
+func resetStaleReplayLocked() {
+	if rcState.replayOwner.IsZero() || rcState.replayOwner.IsCurrentClient() {
+		return
+	}
+	rcState.subscribed = false
+	rcState.callback = nil
+	rcState.callbackToken = 0
+	rcState.buffered = nil
+	rcState.delivered = nil
+	rcState.providerSubscription = remoteconfig.SubscriptionToken{}
+	rcState.providerToken = 0
+	rcState.replayOwner = remoteconfig.SubscriptionToken{}
+}
+
+func acknowledgedSnapshotLocked() remoteconfig.ProductUpdate {
+	snapshot := make(remoteconfig.ProductUpdate, len(rcState.delivered))
+	for path, data := range rcState.delivered {
+		snapshot[path] = bytes.Clone(data)
+	}
+	return snapshot
+}
+
 // SubscribeRC subscribes to the FFE_FLAGS RC product using a forwarding
 // callback. It is called by the tracer during startRemoteConfig() so that
 // FFE_FLAGS is included in the first RC poll.
 func SubscribeRC() error {
 	rcState.Lock()
 	defer rcState.Unlock()
+	resetStaleReplayLocked()
 
 	if rcState.subscribed {
 		// Verify the subscription is still live (it won't be after a tracer restart
@@ -75,23 +101,39 @@ func SubscribeRC() error {
 		return nil
 	}
 
-	if _, err := remoteconfig.Subscribe(FFEProductName, forwardingCallback, remoteConfigCapabilities(EvaluatorCapabilities())...); err != nil {
+	var subscription remoteconfig.SubscriptionToken
+	var err error
+	subscription, err = remoteconfig.Subscribe(FFEProductName, func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+		return forwardingUpdate(&subscription, update)
+	}, remoteConfigCapabilities(EvaluatorCapabilities())...)
+	if err != nil {
 		return err
 	}
-
+	rcState.replayOwner = subscription
 	rcState.subscribed = true
 	log.Debug("openfeature: subscribed to RC product %s via tracer", FFEProductName)
 	return nil
 }
 
-// forwardingCallback is the RC callback registered by SubscribeRC. If a
-// provider callback is attached, it forwards directly and records only the
-// paths the provider acknowledged. Otherwise, it buffers changes for replay
-// when the provider attaches.
+// forwardingUpdate rejects late polls from retired forwarding subscriptions.
+func forwardingUpdate(subscription *remoteconfig.SubscriptionToken, update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+	rcState.Lock()
+	defer rcState.Unlock()
+	if !subscription.IsCurrentClient() || rcState.replayOwner != *subscription || !rcState.subscribed {
+		return nil
+	}
+	return forwardUpdateLocked(update)
+}
+
+// forwardingCallback is the test delivery seam. Registered subscriptions use
+// forwardingUpdate to check client ownership before forwarding or buffering.
 func forwardingCallback(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
 	rcState.Lock()
 	defer rcState.Unlock()
+	return forwardUpdateLocked(update)
+}
 
+func forwardUpdateLocked(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
 	if rcState.callback != nil {
 		statuses := rcState.callback(update)
 		applyAcknowledgedUpdateLocked(update, statuses)
@@ -139,6 +181,7 @@ func applyAcknowledgedUpdateLocked(update remoteconfig.ProductUpdate, statuses m
 func AttachCallback(cb Callback) (ProviderToken, bool) {
 	rcState.Lock()
 	defer rcState.Unlock()
+	resetStaleReplayLocked()
 
 	if !rcState.subscribed {
 		return 0, false
@@ -154,7 +197,7 @@ func AttachCallback(cb Callback) (ProviderToken, bool) {
 	rcState.callbackToken = token
 
 	if len(rcState.delivered) > 0 {
-		cb(rcState.delivered)
+		cb(acknowledgedSnapshotLocked())
 		containLoggerPanic(func() {
 			log.Debug("openfeature: replayed last acknowledged RC config to replacement provider")
 		})
@@ -183,35 +226,72 @@ func containLoggerPanic(logf func()) {
 // SubscribeProvider attempts to subscribe a provider callback to RC. A
 // provider-owned slow-path subscription returns its ownership token; the
 // tracer-owned fast path returns a zero token until AttachCallback succeeds.
-// It holds the subscription mutex to prevent races with SubscribeRC.
+// Registration is serialized with SubscribeRC. Replay runs outside the shared
+// mutex and completes before polls can deliver updates to the new callback.
 func SubscribeProvider(cb remoteconfig.ProductCallback) (tracerOwnsSubscription bool, token ProviderToken, err error) {
 	rcState.Lock()
-	defer rcState.Unlock()
-
+	locked := true
+	defer func() {
+		if locked {
+			rcState.Unlock()
+		}
+	}()
+	resetStaleReplayLocked()
 	if rcState.subscribed {
 		return true, 0, nil
 	}
-
-	// Slow path: tracer didn't subscribe, so we need to start RC and subscribe ourselves.
 	if err := remoteconfig.Start(remoteconfig.DefaultClientConfig()); err != nil {
 		return false, 0, fmt.Errorf("failed to start Remote Config: %w", err)
 	}
-
 	if has, _ := remoteconfig.HasProduct(FFEProductName); has {
 		return false, 0, fmt.Errorf("RC product %s already subscribed", FFEProductName)
 	}
 
+	// A newly requested poll must wait until replay completes. Application callbacks
+	// run without rcState held, so re-entrant shutdown can release provider ownership.
+	var deliveryMu sync.Mutex
+	deliveryMu.Lock()
+	defer deliveryMu.Unlock()
 	capabilities := remoteConfigCapabilities(EvaluatorCapabilities())
-	subscription, err := remoteconfig.Subscribe(FFEProductName, cb, capabilities...)
+	providerToken := nextProviderTokenLocked()
+	var subscription remoteconfig.SubscriptionToken
+	subscription, err = remoteconfig.Subscribe(FFEProductName, func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+		deliveryMu.Lock()
+		defer deliveryMu.Unlock()
+		return providerUpdate(&subscription, providerToken, cb, update)
+	}, capabilities...)
 	if err != nil {
 		return false, 0, err
 	}
-	token = nextProviderTokenLocked()
 	rcState.providerSubscription = subscription
-	rcState.providerToken = token
-
+	rcState.providerToken = providerToken
+	rcState.replayOwner = subscription
+	snapshot := acknowledgedSnapshotLocked()
+	rcState.Unlock()
+	locked = false
+	if len(snapshot) > 0 {
+		cb(snapshot)
+	}
 	log.Debug("openfeature: provider subscribed to RC product %s", FFEProductName)
-	return false, token, nil
+	return false, providerToken, nil
+}
+
+// providerUpdate ignores callbacks still draining after a provider or client retires.
+// Callers serialize replay and subsequent updates for the same subscription.
+func providerUpdate(subscription *remoteconfig.SubscriptionToken, token ProviderToken, cb remoteconfig.ProductCallback, update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+	rcState.Lock()
+	current := subscription.IsCurrentClient() && rcState.providerToken == token
+	rcState.Unlock()
+	if !current {
+		return nil
+	}
+	statuses := cb(update)
+	rcState.Lock()
+	defer rcState.Unlock()
+	if subscription.IsCurrentClient() && rcState.providerToken == token {
+		applyAcknowledgedUpdateLocked(update, statuses)
+	}
+	return statuses
 }
 
 // nextProviderTokenLocked returns a non-zero token. The caller holds rcState.

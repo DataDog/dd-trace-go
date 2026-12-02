@@ -458,6 +458,11 @@ func (p *DatadogProvider) setConfiguration(config *universalFlagsConfiguration) 
 		// configuration after Shutdown.
 		return readinessUnchanged
 	}
+	if config != nil {
+		for _, flag := range config.Flags {
+			flag.mayEvaluateDependencies()
+		}
+	}
 	p.configuration = config
 	if config == nil {
 		p.dependencyEvaluatorState = nil
@@ -948,13 +953,11 @@ func (p *DatadogProvider) Hooks() []openfeature.Hook {
 	// the fixed release and the After/Error bridge can be removed.
 	// Direct OpenFeature clients call Hooks once per evaluation. Composed providers
 	// are guarded in the hook because they can retain this instance. See go-sdk#623.
-	// The slice copy and bridge add two allocations with the default four hooks.
+	// Exposure and telemetry bridges keep mutable outcome state per evaluation.
 	// BenchmarkExposureHooks measures this cost until the bridge can be removed.
 	hooks := slices.Clone(p.hooks)
 	for i, hook := range hooks {
-		if exposure, ok := hook.(*exposureHook); ok {
-			hooks[i] = &exposureHook{writer: exposure.writer, warnUnsupported: exposure.warnUnsupported}
-		}
+		hooks[i] = cloneEvaluationHook(hook)
 	}
 	return hooks
 }

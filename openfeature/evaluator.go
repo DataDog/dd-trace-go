@@ -289,6 +289,9 @@ func evaluateConfiguredFlagLookedUpWithState(
 		}
 		return evaluateConfiguredFlagOnce(config, flagKey, defaultValue, context, now, exclusion, nil)
 	}
+	if flag.dependencyPresenceKnown && !flag.containsDependencies {
+		return evaluateConfiguredFlagOnce(config, flagKey, defaultValue, context, now, exclusion, nil)
+	}
 	resolver := &lazyDependencyResolver{
 		config:         config,
 		rootFlagKey:    flagKey,
@@ -1314,4 +1317,22 @@ func validateVariantType(value any, expectedType valueType) error {
 		return fmt.Errorf("unknown value type: %s", expectedType)
 	}
 	return nil
+}
+
+// mayEvaluateDependencies caches authored dependency presence for an immutable flag.
+func (f *flag) mayEvaluateDependencies() bool {
+	f.dependencyPresenceOnce.Do(func() {
+		f.dependencyPresenceKnown = true
+		for _, allocation := range f.Allocations {
+			for _, rule := range allocation.Rules {
+				for _, condition := range rule.Conditions {
+					if condition.FlagEvaluation != nil {
+						f.containsDependencies = true
+						return
+					}
+				}
+			}
+		}
+	})
+	return f.containsDependencies
 }

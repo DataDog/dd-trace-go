@@ -16,6 +16,7 @@ func ResetForTest() {
 	rcState.Lock()
 	defer rcState.Unlock()
 	rcState.subscribed = false
+	rcState.replayOwner = remoteconfig.SubscriptionToken{}
 	rcState.callback = nil
 	rcState.callbackToken = 0
 	rcState.buffered = nil

@@ -457,6 +457,12 @@ func (token SubscriptionToken) IsZero() bool {
 	return token.client == nil
 }
 
+// IsCurrentClient reports whether the token belongs to the running RC client.
+// It does not report whether the subscription is still registered.
+func (token SubscriptionToken) IsCurrentClient() bool {
+	return token.client != nil && token.client == clientSingleton.Load()
+}
+
 // Subscribe registers a product and its callback to be invoked when the client
 // receives configuration updates for the specified product. The returned token
 // can be passed to Unsubscribe to remove the subscription.

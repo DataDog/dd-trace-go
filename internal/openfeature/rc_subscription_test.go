@@ -312,3 +312,117 @@ func TestAttachReplacementReplaysDeliveredStateWithPanickingDebugLogger(t *testi
 	require.Equal(t, []string{"delivered/state", "live/state"}, replacementUpdates)
 	require.NoError(t, UnsubscribeProvider(replacementToken))
 }
+
+func TestSlowPathReplacementReplaysOnlyAcknowledgedState(t *testing.T) {
+	for _, removed := range []bool{false, true} {
+		name := "rejected_update_keeps_last_good"
+		if removed {
+			name = "acknowledged_removal_clears_last_good"
+		}
+		t.Run(name, func(t *testing.T) {
+			ResetForTest()
+			remoteconfig.Reset()
+			t.Cleanup(func() { ResetForTest(); remoteconfig.Reset() })
+			callback := func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+				statuses := acknowledgedStatuses(update)
+				for path, data := range update {
+					if string(data) == "malformed" {
+						statuses[path] = rc.ApplyStatus{State: rc.ApplyStateError}
+					}
+				}
+				return statuses
+			}
+			fast, first, err := SubscribeProvider(callback)
+			require.NoError(t, err)
+			require.False(t, fast)
+			subscription := rcState.providerSubscription
+			original := []byte("accepted")
+			providerUpdate(&subscription, first, callback, remoteconfig.ProductUpdate{"path/ffe": original})
+			original[0] = 'X'
+			providerUpdate(&subscription, first, callback, remoteconfig.ProductUpdate{"path/ffe": []byte("malformed")})
+			if removed {
+				providerUpdate(&subscription, first, callback, remoteconfig.ProductUpdate{"path/ffe": nil})
+			}
+			require.NoError(t, UnsubscribeProvider(first))
+			var received []remoteconfig.ProductUpdate
+			fast, replacement, err := SubscribeProvider(func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+				received = append(received, update)
+				return acknowledgedStatuses(update)
+			})
+			require.NoError(t, err)
+			require.False(t, fast)
+			t.Cleanup(func() { require.NoError(t, UnsubscribeProvider(replacement)) })
+			if removed {
+				require.Empty(t, received)
+			} else {
+				require.Len(t, received, 1)
+				require.Equal(t, []byte("accepted"), received[0]["path/ffe"])
+				received[0]["path/ffe"][0] = 'Y'
+				require.Equal(t, []byte("accepted"), rcState.delivered["path/ffe"], "replay must be detached")
+			}
+			require.Nil(t, providerUpdate(&subscription, first, callback, remoteconfig.ProductUpdate{"path/ffe": []byte("retired")}))
+			if !removed {
+				require.Equal(t, []byte("accepted"), rcState.delivered["path/ffe"])
+			}
+		})
+	}
+}
+
+func TestSlowPathReplayDoesNotCrossClientGenerations(t *testing.T) {
+	ResetForTest()
+	remoteconfig.Reset()
+	t.Cleanup(func() { ResetForTest(); remoteconfig.Reset() })
+	callback := remoteconfig.ProductCallback(acknowledgedStatuses)
+	_, first, err := SubscribeProvider(callback)
+	require.NoError(t, err)
+	oldSubscription := rcState.providerSubscription
+	providerUpdate(&oldSubscription, first, callback, remoteconfig.ProductUpdate{"path/old": []byte("old")})
+	require.NoError(t, UnsubscribeProvider(first))
+	remoteconfig.Stop()
+	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
+	var received []remoteconfig.ProductUpdate
+	_, replacement, err := SubscribeProvider(func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+		received = append(received, update)
+		return acknowledgedStatuses(update)
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, UnsubscribeProvider(replacement)) })
+	require.Empty(t, received, "old-client configuration must not seed a new client")
+	require.Nil(t, providerUpdate(&oldSubscription, first, callback, remoteconfig.ProductUpdate{"path/old": []byte("late")}))
+	require.Empty(t, rcState.delivered, "draining old callbacks must not repopulate replay state")
+}
+
+func TestForwardingReplayRejectsRetiredClientUpdates(t *testing.T) {
+	ResetForTest()
+	remoteconfig.Reset()
+	t.Cleanup(func() { ResetForTest(); remoteconfig.Reset() })
+	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
+	require.NoError(t, SubscribeRC())
+	oldSubscription := rcState.replayOwner
+	remoteconfig.Stop()
+	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
+	require.NoError(t, SubscribeRC())
+	require.Nil(t, forwardingUpdate(&oldSubscription, remoteconfig.ProductUpdate{"path/old": []byte("late")}))
+	require.Empty(t, rcState.buffered)
+	_, attached := AttachCallback(acknowledgedStatuses)
+	require.True(t, attached)
+	current := rcState.replayOwner
+	require.NotNil(t, forwardingUpdate(&current, remoteconfig.ProductUpdate{"path/new": []byte("current")}))
+	require.Equal(t, remoteconfig.ProductUpdate{"path/new": []byte("current")}, rcState.delivered)
+}
+
+func TestSlowPathCallbackCanReleaseItsOwnSubscription(t *testing.T) {
+	ResetForTest()
+	remoteconfig.Reset()
+	t.Cleanup(func() { ResetForTest(); remoteconfig.Reset() })
+	var token ProviderToken
+	callback := func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+		require.NoError(t, UnsubscribeProvider(token))
+		return acknowledgedStatuses(update)
+	}
+	_, token, err := SubscribeProvider(callback)
+	require.NoError(t, err)
+	subscription := rcState.providerSubscription
+	providerUpdate(&subscription, token, callback, remoteconfig.ProductUpdate{"path/retired": []byte("ignored")})
+	require.Empty(t, rcState.delivered, "a callback retired before acknowledgement cannot advance replay")
+}
