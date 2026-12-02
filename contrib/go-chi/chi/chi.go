@@ -4,11 +4,12 @@
 // Copyright 2016 Datadog, Inc.
 
 // Package chi provides tracing functions for tracing the go-chi/chi package (https://github.com/go-chi/chi).
-package chi // import "github.com/DataDog/dd-trace-go/contrib/go-chi/chi/v2"
+package chi
 
 import (
 	"math"
 	"net/http"
+	"sync"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -29,6 +30,17 @@ func init() {
 }
 
 // Middleware returns middleware that will trace incoming requests.
+//
+// # AppSec
+//
+// Add Middleware before any middleware that writes or flushes the response, and
+// make the response writers of the middlewares after it implement Unwrap(): AppSec
+// must see the response to decide if a block can still replace it.
+//
+// With Use before routing, chi selects the route after Middleware starts, so AppSec
+// gets the route after the handler returns. With Use at the root, it gets no path
+// parameters. Use r.With(Middleware()) on the endpoint to get the route and the path
+// parameters before the handler (for example for rules on path parameters).
 func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 	cfg := new(config)
 	defaults(cfg)
@@ -40,6 +52,10 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		tracer.Tag(ext.Component, componentName),
 		tracer.Tag(ext.SpanKind, ext.SpanKindServer))
 	return func(next http.Handler) http.Handler {
+		// The cache of method and pattern chain -> served by a mount handler (see
+		// servesMount), scoped to this handler: a chain is only meaningful relative
+		// to the router that recorded it.
+		var mountCache sync.Map
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if cfg.ignoreRequest(r) {
 				next.ServeHTTP(w, r)
@@ -62,7 +78,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 
 			next := next // avoid modifying the value of next in the outer closure scope
 			if instr.AppSecEnabled() {
-				next = withAppsec(next, r, span)
+				next = withAppsec(next, span, &mountCache)
 				// Note that the following response writer passed to the handler
 				// implements the `interface { Status() int }` expected by httpsec.
 			}

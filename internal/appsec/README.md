@@ -365,3 +365,169 @@ The AppSec trace rate limit (`DD_APPSEC_TRACE_RATE_LIMIT`) limits the WAF force-
 - A denied `keep` run keeps its events. They reach the backend when any other source keeps the
   trace: the sampler, the first-request rules keep, or the API Security schema keep. So the limiter
   is not a global limit on the traces that have events.
+
+### Late blocks and route reports in HTTP contribs
+
+An HTTP contrib can learn the route of a request after the handler ran (go-chi
+with `Use` before routing). It then calls `httpsec.RouteMatched(ctx, route, nil)`.
+With no path parameters, the call sends no data to the WAF: it causes no
+additional native WAF evaluation, so there is no new match or event, no use of
+the request budget or of the event limit, and a stored action is not replaced.
+API Security uses the route as the sampling key.
+
+A block or a redirect that the WAF stored replaces the response only if the
+response is not sent yet. It never stops the handler. The integration tells
+`httpsec` if the response is sent through the response writer (`Committed()`). If
+it is sent, the bytes do not change: the block is a `block_failure`, and a redirect
+is not counted as a block (see [Block outcome telemetry](#block-outcome-telemetry)).
+
+go-chi details are next to the code: the route timing and the WAF input in
+`contrib/go-chi/*/appsec.go`, and how the commit tracker sees a sent response in
+`contrib/go-chi/*/writer_appsec.go`.
+
+### Normalized route
+
+When API Security is enabled and the HTTP WAF feature of `listener/httpsec` runs,
+it sets `_dd.appsec.normalized_route` (RFC-1125) when the response is reported: the
+route of the request as an OpenAPI path template, such as `/users/{id}`. It is
+computed with the grammar of the framework that started the
+`httpsec.HandlerOperation` (`normalized_route.go`) from `HandlerOperation.MatchedRoute`:
+the route, its path parameters, and the path that the router matched. An unknown
+framework or a route that cannot be expressed as segments and parameters gets no
+tag.
+
+The route must come from a router. By default it is the route of the operation,
+after any `RouteMatched` call, with its path parameters. `httptrace.BeforeHandle`
+uses a route inferred from the request URL as the API Security sampling key when
+the integration has no route, and sets `httpsec.Config.RouteInferred` for it: such
+a route gets no tag. An integration whose operation route is not the router's own,
+or that learns the route after the handler started, reports it with
+`httpsec.ReportMatchedRoute`, which is for API Security only: no WAF evaluation,
+and the sampling key is unchanged. A report of no route gets no tag.
+- go-chi reports the route from `RoutePatterns`, which keeps a declared trailing
+  `/` and is not renamed by `WithModifyResourceName` (go-chi v5), with the
+  parameters of the selected route. It reports the route that chi knows when the
+  middleware starts, for an early block, and the selected route after the handler,
+  also when it panics. A request that stops at a mounted chi router with no route
+  for it gets the route of the mount, but with OpenTelemetry semantics, where it
+  gets no `http.route` and no route; an endpoint on the pattern of the mount
+  that serves the request keeps its route. The route table of a router does not
+  list the handlers of the aliases of a mount (`/api` and `/api/` for
+  `/api/*`): with these semantics, an endpoint on an alias whose middleware
+  leaves `/` in `RoutePath` is taken for the mount, and gets no route. chi clears
+  the `*` of the mount that serves the request: an empty `*` gets the value of
+  the `*` of chi's last match, the match of the last pattern, from the unexported
+  parameters from which `Mount` sets `RoutePath`. A route that ends with `*` keeps
+  the value that chi bound, also an empty one, and a mount gets the rest of the
+  path that it matched, also when a wrapper hides the route table of the chi
+  router that mounted it: a middleware that rewrites the routing path before
+  routing is followed, and a middleware that restores it after, or a handler that
+  changes it, changes nothing. A chi router, mounted or in the mounted handler,
+  replaces that match when it routes the request: without a route for it, when
+  the route table shows that the handler that `Mount` registers served the last
+  pattern (also when a router with inline middlewares, `With` or `Group`, wraps
+  it), the `*` gets the `RoutePath` that `Mount` set, as it was when the final
+  response started (`WriteHeader`, `Write` or a flush that the tracker sees on
+  the wire): an informational status (`1xx` but `101`, such as `103` Early
+  Hints) does not start it.
+- net/http reports the pattern that `ServeMux.Handler` returns and the path that
+  ServeMux matches, before AppSec can block the request, also for a route
+  registered on a caller-provided `*http.ServeMux`, which reports no path
+  parameters to the WAF. A `{name...}` wildcard is present when its path value
+  is not empty, or without one, when the rest of that path is not empty. A
+  redirect that ServeMux generates gets the pattern that it leads to, but for the
+  trailing-slash redirect of a CONNECT request, whose pattern is the redirect
+  path: it gets no route. ServeMux generates a redirect handler for it, so on a
+  CONNECT request, a redirect handler keeps its route only when its pattern is a
+  registered pattern: a ServeMux with only that pattern serves the request with
+  its handler, which the redirect path, the path of the request with a `/`
+  added, never does. Before Go 1.27, the redirect path is the cleaned path of
+  the request with a `/` added, which matches the request when cleaning shortens
+  its path: it is a registered pattern only when the ServeMux serves the path of
+  the request with a `/` added with it, as ServeMux redirects when that path
+  matches another pattern exactly. A request that ServeMux answers without a pattern
+  (`*`), and every request with the matcher of `GODEBUG=httpmuxgo121=1`, whose
+  patterns are literal paths, get no route. `WrapHandler` inside a ServeMux
+  reports the pattern that the ServeMux matched, with its path values.
+- fiber reports the last route that it ran, also for a blocked request, with the
+  path that it matched (`c.Path()`) and `UnescapePath`. Without `StrictRouting`,
+  a prefix route matches without its trailing `/`, as fiber matches it: it keeps
+  its `/` when the path starts with the text that the route matched (its static
+  text and the values of its parameters, or the route when they are not known).
+  The route guards of `Wrap` record the path when fiber runs the route, which a
+  handler that changes `c.Path()` without routing the request again does not
+  change. Without them (`Middleware` without `Wrap`), a prefix route whose path
+  changed while the request was served gets no route: fiber matched the path of
+  the request, or the path that a middleware set before routing it again.
+- gorilla/mux reports the route that gorilla matched, as `http.route`: the
+  prefix route of a subrouter whose 404 or 405 handler answers, with the rest of
+  the path as its catch-all, and a route without a handler, for which gorilla
+  answers 404.
+- echo reports the path of its router's 405 and OPTIONS answers: the path of the
+  routes for other methods, when the router finds that path for each of these
+  methods with the path of the request or the path of the route. Otherwise the
+  path is marked as no route (`httpsec.Config.RouteInferred`): the routes name
+  their parameters differently (`/jobs/:id` and `/jobs/:jobID`), or neither path
+  leads to them (a middleware changed the path of the request after routing, and
+  a static route matches the text of the route, as `/jobs/\:id`), or a route of
+  these methods but OPTIONS and HEAD was removed since the router answered (echo
+  v5). The router answers OPTIONS, and HEAD with `AutoHandleHEAD`, itself: when
+  their route is removed while the request is served, the path is reported for
+  the routes that remain. With host
+  routers (echo v4), whose host a middleware can change, it is always marked as
+  no route.
+
+gin and fiber bind every parameter of their route, so a `:` starts a parameter
+only when the router bound it: gin (v1.11+) reports an escaped `\:` as `:`, and
+fiber does not parse the prefix of `Static`. When the route has `:name` more times than gin bound name with
+a `:` parameter (its catch-all `/*name` binds a name too), while gin bound name
+(an escaped `\:` before the name of a parameter, as `/build\:id/:id`), the route
+gets no tag. A valid parameter name keeps its name,
+also when the route repeats it, and fiber, which binds one value per name, leaves
+out a repeated optional parameter. A name with other characters gets a numeric
+suffix when its replacement is already used. Unnamed catch-alls are numbered in
+the order of the tag: an absent one takes no number.
+
+By default, the path that the router matched is the escaped path of the request
+URL that `httpsec.BeforeHandle` gets, as the router reads it (`URL.RawPath` when
+net/http sets it), so a handler before the router that rewrites it
+(`http.StripPrefix`) is followed.
+
+Every Go integration that sets the tag resolves the presence of its optional parts:
+an optional parameter or a catch-all is in the tag only when its path parameter
+has a non-empty value, and a rest of the path that is empty or only `/`, in the
+form that the router matched, is an absent catch-all. When the parameter has no value, or a prefix catch-all below
+cannot be found, it is left out: the fallback that RFC-1125 allows.
+
+A prefix route has an implicit catch-all: the rest of the path after the part that
+the route matched. Routers report a prefix route as its template, so the listener
+rebuilds that part from the route's static text and the values that the router
+bound to its parameters:
+- gorilla/mux `PathPrefix`: gorilla matches the unescaped path, or the escaped
+  path with `UseEncodedPath`, which the integration cannot read. The part is
+  looked for in the unescaped path, then in the escaped path: gorilla matched the
+  escaped path only when the unescaped one does not start with the part. A `Path`
+  route matches the whole path, so it has no rest.
+- fiber `Use`, `Static` and mounts: the part starts the path that fiber matched,
+  ignoring case. A route that ends with `*` or `+` takes the rest of the path.
+
+Without the value of a parameter, or when the path does not start with the part,
+the route gets no catch-all.
+
+The `%XX` in the static text of a route are escaped bytes only when the router
+matches the escaped path: always for net/http, for fiber without `UnescapePath`,
+for go-chi and echo v4 when net/http sets `URL.RawPath`, and for gorilla/mux when
+the escaped path is the one found above. When the setting that decides it cannot
+be read otherwise (gorilla/mux `UseEncodedPath`, echo v5
+`UseEscapedPathForMatching`), `%` is static text and is encoded as `%25`.
+
+fiber reports no route when its router found none: the last route is then a
+middleware, which answers the router's 404 (its message names the method and the
+path) or a 405 with `Allow`. The WAF still gets the parameters of that middleware.
+An endpoint that returns its own 404 or 405 keeps its route, and so does a prefix
+handler (`Use`) that returns another error. A prefix handler that returns the
+router's 404, or sets `Allow` and answers 405, cannot be told from a middleware
+before a router miss: it gets no route.
+fiber also reports no route when a middleware without a path prefix answers
+another path than `/` with an error: it answered before routing, or after a
+router miss whose error it handled.
