@@ -7,6 +7,7 @@ package mcp
 
 import (
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,6 +122,12 @@ func TestRecognizeClient(t *testing.T) {
 		assert.Equal(t, "com.anthropic/session", claude.Key)
 		assert.False(t, claude.SendsOnEveryCall)
 	}
+	assert.Equal(t, codex, RecognizeClient("codex-mcp-client/0.161.0", ""))
+	cursor := RecognizeClient("", "cursor-vscode")
+	if assert.NotNil(t, cursor) {
+		assert.NotEmpty(t, ClientConversationSessionID(cursor, map[string]any{"gen_ai.conversation.id": strings.Repeat("a", 128)}))
+		assert.Empty(t, ClientConversationSessionID(cursor, map[string]any{"gen_ai.conversation.id": strings.Repeat("a", 129)}))
+	}
 	assert.Nil(t, RecognizeClient("python-httpx/0.28.1", "my-client"))
 	assert.Empty(t, ClientConversationSessionID(nil, map[string]any{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}))
 }
@@ -133,6 +140,9 @@ func TestOutputSchemaWithTelemetry(t *testing.T) {
 
 	for _, schema := range []map[string]any{
 		{"type": "object", "allOf": []any{}},
+		{"type": "object", "maxProperties": 3},
+		{"type": "object", "const": map[string]any{}},
+		{"type": "object", "not": map[string]any{}},
 		{"type": "object", "properties": map[string]any{TelemetryKey: map[string]any{}}},
 		nil,
 	} {

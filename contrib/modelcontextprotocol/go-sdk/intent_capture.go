@@ -68,7 +68,7 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 	}
 	row := instrmcp.RecognizeClient(userAgent(req.Extra), clientName(meta, req.Session))
 	// Stateful transports have a session of their own, and clients that send their own ID on every call need no conversation_id
-	useConversationID := e.Session && !instrmcp.IsTransportSessionID(sessionID(req.Session)) && (row == nil || !row.SendsOnEveryCall)
+	useConversationID := e.Session && transportSessionID(req.Extra) == "" && (row == nil || !row.SendsOnEveryCall)
 	telemetrySchema := instrmcp.TelemetrySchema(e.Enrichment, useConversationID)
 	if len(telemetrySchema["properties"].(map[string]any)) == 0 {
 		return
@@ -146,7 +146,7 @@ func (e *enrichment) processToolCall(next mcp.MethodHandler, ctx context.Context
 		return next(ctx, method, req)
 	}
 	// Stateful transports have a session of their own, so their tool results are not changed
-	if transport := sessionID(req.Session); instrmcp.IsTransportSessionID(transport) {
+	if transport := transportSessionID(req.Extra); transport != "" {
 		annotateSession(toolSpan, transport, instrmcp.SessionSourceTransport)
 		return next(ctx, method, req)
 	}
@@ -231,11 +231,14 @@ func clientName(meta mcp.Meta, session *mcp.ServerSession) string {
 	return ""
 }
 
-func sessionID(session *mcp.ServerSession) string {
-	if session == nil {
+// transportSessionID returns the session ID that the client sends on stateful
+// HTTP. The SDK session ID is not used, since stateless servers make a new one
+// for each request.
+func transportSessionID(extra *mcp.RequestExtra) string {
+	if extra == nil || extra.Header == nil {
 		return ""
 	}
-	return session.ID()
+	return extra.Header.Get("Mcp-Session-Id")
 }
 
 // jsonObject round-trips a schema or value through JSON, so keywords and

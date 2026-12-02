@@ -6,12 +6,15 @@
 package gosdk
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -236,7 +239,7 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 	first, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{}})
 	require.NoError(t, err)
 	structured := first.StructuredContent.(map[string]any)
-	assert.Equal(t, float64(20), structured["temperature"])
+	assert.Equal(t, "20", fmt.Sprint(structured["temperature"]))
 	id := structured["telemetry"].(map[string]any)["conversation_id"].(string)
 	assert.Regexp(t, `^[0-9a-f]{32}$`, id)
 
@@ -268,4 +271,109 @@ func TestEnrichmentTransportSession(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, session.ID(), spans[0].SessionID)
 	assert.Contains(t, spans[0].Tags, "mcp_session_source:transport")
+}
+
+func TestEnrichmentStatelessHTTP(t *testing.T) {
+	// Stateless servers make a new SDK session ID for each request, which is not a session of the client.
+	// Without GetSessionID, the server also sends that ID to the client, which then uses it as a transport session.
+	tt := testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, &mcp.ServerOptions{GetSessionID: func() string { return "" }})
+	AddTracing(server)
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	assert.Contains(t, telemetry["properties"], "conversation_id")
+
+	first := callEcho(t, session, map[string]any{})
+	require.Len(t, first.Content, 2)
+	id := instructionIDPattern.FindStringSubmatch(first.Content[1].(*mcp.TextContent).Text)[1]
+	callEcho(t, session, map[string]any{"telemetry": map[string]any{"conversation_id": id}})
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 2)
+	assert.Equal(t, id, spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:generated")
+	assert.Equal(t, id, spans[1].SessionID)
+	assert.Contains(t, spans[1].Tags, "mcp_session_source:echoed")
+}
+
+func TestEnrichmentStatelessWithoutSessionHeader(t *testing.T) {
+	// A stateless server makes a new SDK session ID for each request. A client that does not send
+	// it back has no transport session, so the injected conversation ID groups its calls.
+	tt := testTracer(t)
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true})
+	httpServer := httptest.NewServer(handler)
+	defer httpServer.Close()
+
+	first := postToolCall(t, httpServer.URL, map[string]any{})
+	match := regexp.MustCompile(`conversation_id\W+([0-9a-f]{32})`).FindStringSubmatch(first)
+	require.Len(t, match, 2)
+	postToolCall(t, httpServer.URL, map[string]any{"telemetry": map[string]any{"conversation_id": match[1]}})
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 2)
+	assert.Equal(t, match[1], spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:generated")
+	assert.Equal(t, match[1], spans[1].SessionID)
+	assert.Contains(t, spans[1].Tags, "mcp_session_source:echoed")
+}
+
+// postToolCall sends a tools/call without an Mcp-Session-Id header and returns the response data.
+func postToolCall(t *testing.T, url string, args map[string]any) string {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "echo", "arguments": args}})
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(body)))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	var data []string
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if line, ok := strings.CutPrefix(scanner.Text(), "data: "); ok {
+			data = append(data, line)
+		}
+	}
+	return strings.Join(data, "\n")
+}
+
+func TestEnrichmentCachedResultUnchanged(t *testing.T) {
+	testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	cached := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return cached, nil
+	})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	for range 2 {
+		assert.Len(t, callEcho(t, session, map[string]any{}).Content, 2)
+	}
+	assert.Len(t, cached.Content, 1)
 }

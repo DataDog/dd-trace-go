@@ -147,3 +147,29 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 	assert.Equal(t, map[string]any{"conversation_id": id}, echoed["structuredContent"].(map[string]any)["telemetry"])
 	assert.Len(t, echoed["content"], 1)
 }
+
+func TestEnrichmentClientsWithOwnIDGetNoConversationID(t *testing.T) {
+	testTracer(t)
+	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil)
+	for _, userAgent := range []string{"openai-mcp/1.0.0 (ChatGPT)", "codex-mcp-client/0.161.0", "claude-code/2.1.333"} {
+		result := &mcp.ListToolsResult{Tools: []mcp.Tool{mcp.NewTool("echo", mcp.WithString("q"))}}
+		e.listToolsHook(context.Background(), 1, &mcp.ListToolsRequest{Header: http.Header{"User-Agent": {userAgent}}}, result)
+		telemetry := result.Tools[0].InputSchema.Properties["telemetry"].(map[string]any)
+		_, offered := telemetry["properties"].(map[string]any)["conversation_id"]
+		assert.Equal(t, userAgent == "claude-code/2.1.333", offered, userAgent)
+	}
+}
+
+func TestEnrichmentCachedResultUnchanged(t *testing.T) {
+	testTracer(t)
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
+	cached := mcp.NewToolResultText("ok")
+	srv.AddTool(mcp.NewTool("echo"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return cached, nil
+	})
+	ctx := srv.WithContext(context.Background(), &mockSession{id: "stdio"})
+	for range 2 {
+		assert.Len(t, callEcho(t, srv, ctx, map[string]any{}), 2)
+	}
+	assert.Len(t, cached.Content, 1)
+}
