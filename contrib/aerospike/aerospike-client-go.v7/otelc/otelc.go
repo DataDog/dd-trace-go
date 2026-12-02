@@ -65,11 +65,13 @@ func embeddedClient(recv any) *as.Client {
 		}
 		v = v.Field(i)
 	}
+	// Interface panics on a field embedded through an unexported alias, such
+	// as `type client = as.Client`, so read the pointer instead.
 	switch v.Type() {
 	case clientPtrType:
-		return v.Interface().(*as.Client)
+		return (*as.Client)(v.UnsafePointer())
 	case clientType:
-		return v.Addr().Interface().(*as.Client)
+		return (*as.Client)(v.Addr().UnsafePointer())
 	}
 	return nil
 }

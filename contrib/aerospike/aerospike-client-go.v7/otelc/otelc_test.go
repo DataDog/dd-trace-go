@@ -37,6 +37,24 @@ type shallow struct {
 	ptrStore
 }
 
+// An embedded field takes the alias name, so these fields are unexported.
+type (
+	clientAlias    = as.Client
+	clientPtrAlias = *as.Client
+)
+
+type aliasPtrStore struct {
+	*clientAlias
+}
+
+type aliasPtrTypeStore struct {
+	clientPtrAlias
+}
+
+type aliasValueStore struct {
+	clientAlias
+}
+
 func TestWrapReceiver(t *testing.T) {
 	client := &as.Client{DefaultPolicy: as.NewPolicy()}
 	other := &as.Client{DefaultPolicy: as.NewPolicy()}
@@ -74,5 +92,11 @@ func TestWrapReceiver(t *testing.T) {
 	})
 	t.Run("shallowest wins", func(t *testing.T) {
 		assert.Same(t, client, WrapReceiver(shallow{client, ptrStore{other}}, context.Background()).Client)
+	})
+	t.Run("unexported alias", func(t *testing.T) {
+		assert.Same(t, client, WrapReceiver(aliasPtrStore{client}, context.Background()).Client)
+		assert.Same(t, client, WrapReceiver(aliasPtrTypeStore{client}, context.Background()).Client)
+		vs := &aliasValueStore{*client}
+		assert.Same(t, &vs.clientAlias, WrapReceiver(vs, context.Background()).Client)
 	})
 }
