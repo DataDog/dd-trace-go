@@ -6,11 +6,15 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,6 +30,9 @@ const (
 // integrationRoot is where the orchestrion integration suites live, relative
 // to the repository root.
 const integrationRoot = "internal/orchestrion/_integration"
+
+const contribTree = "contrib"
+const instrumentationTree = "instrumentation"
 
 // otelcExternalAppPrefixes are the inputs of the otelc lane's external-app
 // job: it builds one application and runs no suites. Such a change
@@ -159,32 +166,206 @@ func expandImporters(set map[string]bool, importers map[string][]string, allowed
 	return out
 }
 
-// loadOtelcSuites reads OTELC_TEST_PACKAGES from .github/workflows/otelc.yml,
-// the single reviewable copy of the otelc lane's suite set. The folded scalar
-// decodes to one whitespace-separated string, so Fields splits it into names.
-func loadOtelcSuites(root string) (map[string]bool, error) {
-	path := filepath.Join(root, workflowDir, "otelc.yml")
+// loadOtelcSuitesOnly parses only the integration-suites section of
+// .github/ci-components.yml, skipping full classifier validation so the
+// fail-open ALL path in .github/workflows/otelc.yml still lists otelc suites
+// when an unrelated gate or component rule is invalid. The integration-suites
+// section itself is decoded with KnownFields(true) so a misspelled key such as
+// otelc-extra-suite fails loudly instead of silently dropping suites.
+func loadOtelcSuitesOnly(root string) (map[string]bool, error) {
+	path := filepath.Join(root, tableRelPath)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	var doc struct {
-		Env struct {
-			OtelcTestPackages string `yaml:"OTELC_TEST_PACKAGES"`
-		} `yaml:"env"`
+	var rootDoc struct {
+		IntegrationSuites yaml.Node `yaml:"integration-suites"`
 	}
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
+	if err := yaml.Unmarshal(raw, &rootDoc); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
-	fields := strings.Fields(doc.Env.OtelcTestPackages)
-	if len(fields) == 0 {
-		return nil, fmt.Errorf("%s: OTELC_TEST_PACKAGES is empty", path)
+	if rootDoc.IntegrationSuites.Kind == 0 {
+		return nil, fmt.Errorf("%s: missing integration-suites section", path)
 	}
-	out := make(map[string]bool, len(fields))
-	for _, s := range fields {
+	rawSection, err := yaml.Marshal(&rootDoc.IntegrationSuites)
+	if err != nil {
+		return nil, fmt.Errorf("encode integration-suites in %s: %w", path, err)
+	}
+	t := &table{}
+	dec := yaml.NewDecoder(bytes.NewReader(rawSection))
+	dec.KnownFields(true)
+	if err := dec.Decode(&t.IntegrationSuites); err != nil {
+		return nil, fmt.Errorf("parse integration-suites in %s: %w", path, err)
+	}
+	if err := expandOtelcModuleSuites(root, t.IntegrationSuites.Modules); err != nil {
+		return nil, fmt.Errorf("expand integration-suites in %s: %w", path, err)
+	}
+	return t.otelcSuites()
+}
+
+// otelcSuites returns the set of internal/orchestrion/_integration suite names
+// that the otelc lane runs. The set is the union of:
+//   - t.IntegrationSuites.OtelcExtraSuites (suites declared in
+//     .github/ci-components.yml under integration-suites.otelc-extra-suites), and
+//   - every suite listed in integration-suites.modules for a directory whose
+//     path ends with "/otelc" (the otelc harness modules).
+func (t *table) otelcSuites() (map[string]bool, error) {
+	out := make(map[string]bool)
+	for _, s := range t.IntegrationSuites.OtelcExtraSuites {
 		out[s] = true
 	}
+	for dir, suites := range t.IntegrationSuites.Modules {
+		if !strings.HasSuffix(dir, "/otelc") {
+			continue
+		}
+		for _, s := range suites {
+			out[s] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New(".github/ci-components.yml: otelc suite set is empty")
+	}
 	return out, nil
+}
+
+// discoverOtelcModules walks the repository for go.mod files inside a directory
+// named "otelc" (skipping dot-prefixed directories and testdata). For each such
+// directory it emits the otelc directory itself, its parent directory when the
+// parent has its own go.mod (skipping root-module directories such as contrib/os
+// that have no go.mod), and "otelc/all" (once). Returns a sorted, deduplicated
+// list.
+func discoverOtelcModules(root string) ([]string, error) {
+	// Verify otelc/all has a go.mod.
+	if _, err := os.Stat(filepath.Join(root, "otelc", "all", "go.mod")); err != nil {
+		return nil, fmt.Errorf("otelc/all/go.mod: %w", err)
+	}
+
+	set := map[string]bool{"otelc/all": true}
+	if err := walkOtelcModuleDirs(root, root, func(otelcDir string) error {
+		set[otelcDir] = true
+		parent, err := otelcParentModule(root, otelcDir)
+		if err != nil {
+			return err
+		}
+		if parent != "" {
+			set[parent] = true
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(set)), nil
+}
+
+func discoverOtelcIntegrationPaths(root string) ([]string, error) {
+	otelcDirs, err := collectOtelcModuleDirs(root, filepath.Join(root, contribTree))
+	if err != nil {
+		return nil, err
+	}
+	return otelcIntegrationPaths(root, otelcDirs)
+}
+
+func otelcIntegrationPaths(root string, otelcDirs []string) ([]string, error) {
+	paths := map[string]bool{}
+	prefix := contribTree + "/"
+	for _, otelcDir := range otelcDirs {
+		if !strings.HasPrefix(otelcDir, prefix) {
+			continue
+		}
+		parent, err := otelcParentModule(root, otelcDir)
+		if err != nil {
+			return nil, err
+		}
+		if parent != "" {
+			paths[parent+"/**"] = true
+		} else {
+			paths[otelcDir+"/**"] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(paths)), nil
+}
+
+func otelcParentModule(root, otelcDir string) (string, error) {
+	parent := filepath.ToSlash(filepath.Dir(otelcDir))
+	if parent == "." {
+		return "", nil
+	}
+	info, err := os.Stat(filepath.Join(root, parent, "go.mod"))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s/go.mod: %w", parent, err)
+	}
+	if info.IsDir() {
+		return "", nil
+	}
+	return parent, nil
+}
+
+func expandOtelcModuleSuites(root string, modules map[string][]string) error {
+	if len(modules) == 0 {
+		return nil
+	}
+	otelcDirs, err := collectOtelcModuleDirs(root, root)
+	if err != nil {
+		return err
+	}
+	expandOtelcModuleSuitesFromDirs(otelcDirs, modules)
+	return nil
+}
+
+func expandOtelcModuleSuitesFromDirs(otelcDirs []string, modules map[string][]string) {
+	if len(modules) == 0 {
+		return
+	}
+	for _, otelcDir := range otelcDirs {
+		if _, ok := modules[otelcDir]; ok {
+			continue
+		}
+		parent := filepath.ToSlash(filepath.Dir(otelcDir))
+		if suites, ok := modules[parent]; ok {
+			modules[otelcDir] = slices.Clone(suites)
+		}
+	}
+}
+
+func collectOtelcModuleDirs(root, dir string) ([]string, error) {
+	var otelcDirs []string
+	if err := walkOtelcModuleDirs(root, dir, func(otelcDir string) error {
+		otelcDirs = append(otelcDirs, otelcDir)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	slices.Sort(otelcDirs)
+	return otelcDirs, nil
+}
+
+func walkOtelcModuleDirs(root, dir string, visit func(string) error) error {
+	return filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != dir && (strings.HasPrefix(d.Name(), ".") || d.Name() == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		otelcDir := filepath.Dir(p)
+		if d.Name() != "go.mod" || filepath.Base(otelcDir) != "otelc" {
+			return nil
+		}
+		rel, err := filepath.Rel(root, otelcDir)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		return visit(filepath.ToSlash(rel))
+	})
 }
 
 // selectSuites narrows the orchestrion and otelc lanes to the
@@ -215,7 +396,7 @@ func (t *table) selectSuites(root string, res *result) error {
 		return nil
 	}
 
-	otelcSuite, err := loadOtelcSuites(root)
+	otelcSuite, err := t.otelcSuites()
 	if err != nil {
 		return err
 	}
