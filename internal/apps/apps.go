@@ -31,32 +31,26 @@ type Config struct {
 }
 
 func (c *Config) RunHTTP(handler func() http.Handler) {
-	// Parse common test app flags
 	var (
 		httpF   = flag.String("http", "localhost:8080", "HTTP addr to listen on.")
 		periodF = flag.Duration("period", 60*time.Second, "Profiling period.")
 	)
 	flag.Parse()
 
-	// Configure non-stop execution tracing by default
 	if v := env.Get("DD_PROFILING_EXECUTION_TRACE_PERIOD"); v == "" && !c.DisableExecutionTracing {
 		os.Setenv("DD_PROFILING_EXECUTION_TRACE_PERIOD", "1s")
 	}
 
-	// Enabled runtime metrics v2 by default
 	if v := env.Get("DD_RUNTIME_METRICS_V2_ENABLED"); v == "" {
 		os.Setenv("DD_RUNTIME_METRICS_V2_ENABLED", "true")
 	}
 
-	// Setup context that gets canceled on receiving SIGINT
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	// Start tracer
 	tracer.Start(tracer.WithRuntimeMetrics())
 	defer tracer.Stop()
 
-	// Start the profiler
 	if err := profiler.Start(
 		profiler.WithPeriod(*periodF),
 		profiler.WithProfileTypes(
@@ -71,7 +65,6 @@ func (c *Config) RunHTTP(handler func() http.Handler) {
 	}
 	defer profiler.Stop()
 
-	// Start http server
 	l, err := net.Listen("tcp", *httpF)
 	if err != nil {
 		log.Fatalf("failed to listen: %s", err.Error())
@@ -84,7 +77,6 @@ func (c *Config) RunHTTP(handler func() http.Handler) {
 	server := http.Server{Handler: handler()}
 	go server.Serve(l)
 
-	// Wait until SIGINT is received, then shut down
 	<-ctx.Done()
 	log.Printf("Received interrupt, shutting down")
 }

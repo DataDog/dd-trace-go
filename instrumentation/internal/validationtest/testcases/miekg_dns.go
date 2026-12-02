@@ -34,7 +34,6 @@ func (i *DNS) Name() string {
 }
 
 func (i *DNS) Init(t *testing.T) {
-	// TODO: enable when the integration implements naming schema
 	t.Skip("not implemented yet")
 
 	t.Helper()
@@ -44,11 +43,9 @@ func (i *DNS) Init(t *testing.T) {
 		Net:     "udp",
 		Handler: dnstrace.WrapHandler(&handler{t: t, ig: i}),
 	}
-	// start the traced server
 	go func() {
 		require.NoError(t, server.ListenAndServe())
 	}()
-	// wait for the server to be ready
 	waitServerReady(t, server.Addr)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

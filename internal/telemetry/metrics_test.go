@@ -31,12 +31,8 @@ func TestGaugeInterval(t *testing.T) {
 		g := m.LoadOrStore(NamespaceTracers, transport.GaugeMetric, "init_time", nil).(*gauge)
 		g.Submit(1)
 
-		// Less than one whole second elapsed since handle creation. The client
-		// sends no series rather than a series with a wrong interval.
 		assert.Empty(t, g.Payload().Type)
 
-		// The first payload reports the interval since handle creation. The
-		// payload does not change the value.
 		time.Sleep(2 * time.Second)
 		payload := g.Payload()
 		require.Equal(t, transport.GaugeMetric, payload.Type)
@@ -44,8 +40,6 @@ func TestGaugeInterval(t *testing.T) {
 		require.Len(t, payload.Points, 1)
 		assert.Equal(t, 1.0, payload.Points[0][1])
 
-		// The next payload reports the interval that elapsed since the previous
-		// flush.
 		g.Submit(3)
 		time.Sleep(3 * time.Second)
 		payload = g.Payload()

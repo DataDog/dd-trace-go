@@ -356,14 +356,13 @@ func parseWire(res *Result) {
 	for {
 		resp, err := http.ReadResponse(br, nil)
 		if err != nil {
-			return // no response on the wire
+			return
 		}
-		// Like a client, skip the informational responses (not 101).
 		if resp.StatusCode >= 100 && resp.StatusCode < 200 && resp.StatusCode != http.StatusSwitchingProtocols {
 			continue
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body) // a truncated body is reported as is
+		body, _ := io.ReadAll(resp.Body)
 		res.Status = resp.StatusCode
 		res.Body = string(body)
 		res.Location = resp.Header.Get("Location")

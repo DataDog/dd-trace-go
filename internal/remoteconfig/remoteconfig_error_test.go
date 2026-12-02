@@ -20,7 +20,6 @@ func TestConfigStatesPreservedDuringError(t *testing.T) {
 	client, err := newClient(DefaultClientConfig())
 	require.NoError(t, err)
 
-	// Simulate having some config states from a previous successful update
 	client.lastConfigStates = []*configState{
 		{
 			ID:      "test-config-1",
@@ -34,23 +33,18 @@ func TestConfigStatesPreservedDuringError(t *testing.T) {
 		},
 	}
 
-	// Simulate an error state
 	client.lastError = assert.AnError
 
-	// Build a new update request
 	buf, err := client.newUpdateRequest()
 	require.NoError(t, err)
 
-	// Parse the request
 	var req clientGetConfigsRequest
 	err = json.NewDecoder(&buf).Decode(&req)
 	require.NoError(t, err)
 
-	// Verify that config_states are present
 	assert.NotNil(t, req.Client.State.ConfigStates)
 	assert.Len(t, req.Client.State.ConfigStates, 2)
 
-	// Verify the config states match what we saved
 	assert.Equal(t, "test-config-1", req.Client.State.ConfigStates[0].ID)
 	assert.Equal(t, uint64(1), req.Client.State.ConfigStates[0].Version)
 	assert.Equal(t, "ASM_DD", req.Client.State.ConfigStates[0].Product)
@@ -59,7 +53,6 @@ func TestConfigStatesPreservedDuringError(t *testing.T) {
 	assert.Equal(t, uint64(2), req.Client.State.ConfigStates[1].Version)
 	assert.Equal(t, "ASM_FEATURES", req.Client.State.ConfigStates[1].Product)
 
-	// Verify has_error is true
 	assert.True(t, req.Client.State.HasError)
 	assert.NotEmpty(t, req.Client.State.Error)
 }

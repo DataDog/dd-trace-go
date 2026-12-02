@@ -134,10 +134,6 @@ func BenchmarkXSyncMapCounterMap(b *testing.B) {
 		b.ResetTimer()
 		cm := NewXSyncMapCounterMap()
 		for i := range b.N {
-			// We increment the first key w 75% probability and the rest
-			// increment the rest of the keys.
-			// This is to benchmark the expected case of most spans starting
-			// from the same one integration, with less starting from other sources.
 			if i%4 == 0 {
 				cm.Inc(keys[i/4%n])
 			} else {
@@ -145,7 +141,6 @@ func BenchmarkXSyncMapCounterMap(b *testing.B) {
 			}
 		}
 
-		// Ensure that the values in the map are as expected (monotically decreasing)
 		counts := cm.GetAndReset()
 		for i := 1; i < n; i++ {
 			assert.LessOrEqual(b, counts[keys[i]], counts[keys[i-1]])

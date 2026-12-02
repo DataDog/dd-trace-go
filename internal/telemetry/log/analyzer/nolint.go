@@ -65,11 +65,7 @@ func nolintSuppressed(pass *analysis.Pass, pos, enclosingStart token.Pos, names 
 			cLine := pass.Fset.Position(c.Pos()).Line
 			switch {
 			case cLine == line:
-				// Trailing on pos's own line: always counts, same as golangci-lint.
 			case cLine < line && cLine >= minLine-1 && standaloneComment(pass, c):
-				// Standalone above pos: directly above it, or anywhere between
-				// the enclosing call's first line and pos. A directive trailing
-				// unrelated code on one of those lines still does not count.
 			default:
 				continue
 			}

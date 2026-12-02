@@ -18,7 +18,6 @@ import (
 func TestBool(t *testing.T) {
 	// Test typical operation with valid files
 	t.Run("valid configurations", func(t *testing.T) {
-		// Setup mock telemetry client
 		telemetryClient := new(telemetrytest.MockClient)
 		telemetryClient.On("RegisterAppConfigs", []telemetry.Configuration{{Name: "UNKNOWN_KEY", Value: true, Origin: telemetry.OriginDefault, ID: telemetry.EmptyID}}).Return()
 		telemetryClient.On("RegisterAppConfigs", []telemetry.Configuration{{Name: "DD_KEY", Value: true, Origin: telemetry.OriginLocalStableConfig, ID: "100"}}).Return()
@@ -28,17 +27,16 @@ func TestBool(t *testing.T) {
 
 		tests := []struct {
 			name           string
-			localYaml      string           // YAML content for local config file
-			managedYaml    string           // YAML content for managed config file
-			envValue       string           // Environment variable value
-			key            string           // Configuration key to test
-			defaultValue   bool             // Default value to use
-			expectedValue  bool             // Expected result value
-			expectedOrigin telemetry.Origin // Expected origin of the value
-			expectedID     string           // Expected Config ID of the value
-			expectedErr    error            // Expected error, if any
+			localYaml      string
+			managedYaml    string
+			envValue       string
+			key            string
+			defaultValue   bool
+			expectedValue  bool
+			expectedOrigin telemetry.Origin
+			expectedID     string
+			expectedErr    error
 		}{
-			// When no config exists, return default value
 			{
 				name:           "default value",
 				key:            "UNKNOWN_KEY",
@@ -47,7 +45,6 @@ func TestBool(t *testing.T) {
 				expectedOrigin: telemetry.OriginDefault,
 				expectedID:     telemetry.EmptyID,
 			},
-			//  Local config overrides default
 			{
 				name:           "local config only",
 				localYaml:      "config_id: 100\napm_configuration_default:\n    DD_KEY: true",
@@ -57,7 +54,6 @@ func TestBool(t *testing.T) {
 				expectedOrigin: telemetry.OriginLocalStableConfig,
 				expectedID:     "100",
 			},
-			// Env var overrides local config
 			{
 				name:           "env overrides local",
 				localYaml:      "config_id: 100\napm_configuration_default:\n    DD_KEY: true",
@@ -68,7 +64,6 @@ func TestBool(t *testing.T) {
 				expectedOrigin: telemetry.OriginEnvVar,
 				expectedID:     telemetry.EmptyID,
 			},
-			// Managed config overrides env var
 			{
 				name:           "managed overrides env",
 				localYaml:      "config_id: 100\napm_configuration_default:\n    DD_KEY: true",

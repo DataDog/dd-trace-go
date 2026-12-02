@@ -34,18 +34,11 @@ func TestExecutionTraceAnnotations(t *testing.T) {
 		t.Skip("execution tracing is already enabled")
 	}
 
-	// In-memory server & client which discards everything, to avoid
-	// slowness from unnecessary network I/O
 	s, c := httpmem.ServerAndClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	defer s.Close()
 	tracer.Start(tracer.WithHTTPClient(c), tracer.WithLogStartup(false))
 	defer tracer.Stop()
 
-	// sleepDuration is the amount of time our mock DB operations should
-	// take. We are going to assert that the execution trace tasks
-	// corresponding with the duration are at least as long as this. In
-	// reality they could be longer than this due to slow CI, scheduling
-	// jitter, etc., but we know that they should be at least this long.
 	const sleepDuration = 10 * time.Millisecond
 	sleep := func() int {
 		time.Sleep(sleepDuration)
@@ -71,10 +64,6 @@ func TestExecutionTraceAnnotations(t *testing.T) {
 		stmt := must(conn.PrepareContext(ctx, "select sleep()"))
 		must(stmt.Exec())
 		rows = must(stmt.Query())
-		// NB: the sleep() is only actually evaluated when
-		// we iterate over the rows, and that part isn't traced,
-		// so we won't make assertions about the duration of the
-		// "Query" task later
 		rows.Close()
 		tx := must(conn.BeginTx(ctx, nil))
 		must(tx.ExecContext(ctx, "select sleep()"))

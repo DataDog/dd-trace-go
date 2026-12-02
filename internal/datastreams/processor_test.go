@@ -995,17 +995,11 @@ func BenchmarkSetCheckpointSustained(b *testing.B) {
 
 				var pushNanos, pushed atomic.Int64
 				perProducer := rate / float64(producers)
-				// Pace in roughly 1ms units whatever the producer count: with
-				// a fixed batch, a producer's share of a low rate turns into a
-				// sleep of hundreds of milliseconds, and what the timer then
-				// samples is mostly cold caches rather than the call.
 				batchSize := int64(perProducer / 1000)
 				batchSize = max(1, min(int64(benchPacingBatch), batchSize))
 				var wg sync.WaitGroup
 				start := time.Now()
 				for w := range producers {
-					// b.N is split across producers rather than using
-					// b.Loop, which a single goroutine has to own.
 					iters := int64(b.N / producers)
 					if w < b.N%producers {
 						iters++

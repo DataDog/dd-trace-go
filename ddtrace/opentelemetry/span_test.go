@@ -239,7 +239,6 @@ func TestSpanLink(t *testing.T) {
 	tr := otel.Tracer("")
 	defer cleanup()
 
-	// Use traceID, spanID, and traceflags that can be unmarshalled from unint64 to float64 without loss of precision
 	traceID, _ := oteltrace.TraceIDFromHex("00000000000001c8000000000000007b")
 	spanID, _ := oteltrace.SpanIDFromHex("000000000000000f")
 	traceStateVal := "dd_origin=ci"
@@ -254,7 +253,6 @@ func TestSpanLink(t *testing.T) {
 		},
 	)
 
-	// Create a span with a link to a remote span
 	_, span := tr.Start(context.Background(), "span_with_link",
 		oteltrace.WithLinks(oteltrace.Link{
 			SpanContext: remoteSpanContext,
@@ -268,22 +266,20 @@ func TestSpanLink(t *testing.T) {
 		t.Fatal(err.Error())
 	}
 	assert.NotNil(payload)
-	assert.Len(payload, 1)    // only one trace
-	assert.Len(payload[0], 1) // only one span
+	assert.Len(payload, 1)
+	assert.Len(payload[0], 1)
 
-	// Convert the span_links field from type []map[string]interface{} to a struct
 	var spanLinks []tracer.SpanLink
 	spanLinkBytes, _ := json.Marshal(payload[0][0]["span_links"])
 	json.Unmarshal(spanLinkBytes, &spanLinks)
-	assert.Len(spanLinks, 1) // only one span link
+	assert.Len(spanLinks, 1)
 
-	// Ensure the span link has the correct values
 	assert.Equal(uint64(123), spanLinks[0].TraceID)
 	assert.Equal(uint64(456), spanLinks[0].TraceIDHigh)
 	assert.Equal(uint64(15), spanLinks[0].SpanID)
 	assert.Equal(map[string]string{"link.name": "alpha_transaction"}, spanLinks[0].Attributes)
 	assert.Equal(traceStateVal, spanLinks[0].Tracestate)
-	assert.Equal(uint32(0x80000001), spanLinks[0].Flags) // sampled and set
+	assert.Equal(uint32(0x80000001), spanLinks[0].Flags)
 }
 
 func TestSpanEnd(t *testing.T) {
@@ -481,9 +477,6 @@ func TestSpanSetStatus(t *testing.T) {
 					t.Fatal(err.Error())
 				}
 				p := traces[0]
-				// An error description is set IFF the span has an error
-				// status code value. Messages related to any other status code
-				// are ignored.
 				meta := fmt.Sprintf("%v", p[0]["meta"])
 				if test.code == codes.Error {
 					assert.Contains(meta, test.msg)
@@ -513,14 +506,10 @@ func TestSpanAddEvent(t *testing.T) {
 	t.Run("event with attributes", func(t *testing.T) {
 		assert := assert.New(t)
 		_, sp := tr.Start(context.Background(), "span_event")
-		// When no timestamp option is provided, otel will generate a timestamp for the event
-		// We can't know the exact time that the event is added, but we can create start and end "bounds" and assert
-		// that the event's eventual timestamp is between those bounds
 		timeStartBound := time.Now().UnixNano()
 		sp.AddEvent("My event!", oteltrace.WithAttributes(
 			attribute.Int("pid", 4328),
 			attribute.String("signal", "SIGHUP"),
-			// two attributes with same key, last-set attribute takes precedence
 			attribute.Bool("condition", true),
 			attribute.Bool("condition", false),
 		))
@@ -528,7 +517,6 @@ func TestSpanAddEvent(t *testing.T) {
 		sp.End()
 		dd := sp.(*span)
 
-		// Assert event exists under span events
 		assert.Len(dd.events, 1)
 		e := dd.events[0]
 		assert.Equal(e.name, "My event!")
@@ -537,12 +525,8 @@ func TestSpanAddEvent(t *testing.T) {
 		for _, opt := range e.options {
 			opt(&cfg)
 		}
-		// assert event timestamp is [around] the expected time
 		assert.True((cfg.Time.UnixNano()) >= timeStartBound && cfg.Time.UnixNano() <= timeEndBound)
-		// Assert both attributes exist on the event
 		assert.Len(cfg.Attributes, 3)
-		// Assert attribute key-value fields
-		// note that attribute.Int("pid", 4328) created an attribute with value int64(4328), hence why the `want` is in int64 format
 		wantAttrs := map[string]any{
 			"pid":       int64(4328),
 			"signal":    "SIGHUP",
@@ -555,10 +539,8 @@ func TestSpanAddEvent(t *testing.T) {
 	t.Run("event with timestamp", func(t *testing.T) {
 		assert := assert.New(t)
 		_, sp := tr.Start(context.Background(), "span_event")
-		// generate micro and nano second timestamps
 		now := time.Now()
 		timeMicro := now.UnixMicro()
-		// pass microsecond timestamp into timestamp option
 		sp.AddEvent("My event!", oteltrace.WithTimestamp(time.UnixMicro(timeMicro)))
 		sp.End()
 
@@ -570,7 +552,6 @@ func TestSpanAddEvent(t *testing.T) {
 		for _, opt := range e.options {
 			opt(&cfg)
 		}
-		// assert resulting timestamp is in nanoseconds
 		assert.Equal(timeMicro*1000, cfg.Time.UnixNano())
 	})
 	t.Run("mulitple events", func(t *testing.T) {
@@ -867,16 +848,12 @@ func TestSpanSetAttributes(t *testing.T) {
 
 	toBeIgnored := map[string]string{"k1": "v1_old"}
 	attributes := map[string]string{
-		"k2": "v2",
-		"k1": "v1_new",
-		// maps to 'name'
+		"k2":             "v2",
+		"k1":             "v1_new",
 		"operation.name": "ops",
-		// maps to 'service'
-		"service.name": "srv",
-		// maps to 'resource'
-		"resource.name": "rsr",
-		// maps to 'type'
-		"span.type": "db",
+		"service.name":   "srv",
+		"resource.name":  "rsr",
+		"span.type":      "db",
 	}
 
 	_, sp := tr.Start(context.Background(), "test")
@@ -886,7 +863,6 @@ func TestSpanSetAttributes(t *testing.T) {
 	for k, v := range attributes {
 		sp.SetAttributes(attribute.String(k, v))
 	}
-	// maps to '_dd1.sr.eausr'
 	sp.SetAttributes(attribute.Int("analytics.event", 1))
 
 	sp.End()
@@ -903,7 +879,6 @@ func TestSpanSetAttributes(t *testing.T) {
 	assert.Contains(meta, fmt.Sprintf("%s:%s", "k1", "v1_new"))
 	assert.Contains(meta, fmt.Sprintf("%s:%s", "k2", "v2"))
 
-	// reserved attributes
 	assert.NotContains(meta, fmt.Sprintf("%s:%s", "name", "ops"))
 	assert.NotContains(meta, fmt.Sprintf("%s:%s", "service", "srv"))
 	assert.NotContains(meta, fmt.Sprintf("%s:%s", "resource", "rsr"))
@@ -1148,7 +1123,6 @@ func TestRemapWithMultipleSetAttributes(t *testing.T) {
 func TestToReservedAttributesOtelSemantics(t *testing.T) {
 	assert := assert.New(t)
 
-	// Under OTel semantics, reserved tags are passed through unchanged.
 	k, v := toReservedAttributes("operation.name", attribute.StringValue("Op"), true)
 	assert.Equal("operation.name", k)
 	assert.Equal("Op", v)
@@ -1160,7 +1134,6 @@ func TestToReservedAttributesOtelSemantics(t *testing.T) {
 	assert.Equal("http.response.status_code", k)
 	assert.Equal(int64(500), v)
 
-	// Without OTel semantics, the same tags are remapped to Datadog conventions.
 	k, _ = toReservedAttributes("operation.name", attribute.StringValue("Op"), false)
 	assert.Equal(ext.SpanName, k)
 	k, _ = toReservedAttributes("http.response.status_code", attribute.IntValue(500), false)
@@ -1257,8 +1230,6 @@ func TestSpanEndErrorTypeOtelSemantics(t *testing.T) {
 func TestSpanEndErrorTypeOtelSemanticsOTLPRoundTrip(t *testing.T) {
 	assert := assert.New(t)
 
-	// The OTLP writer builds its own HTTP client, so httpmem/WithHTTPClient cannot be
-	// used here; it needs a real listener.
 	bodies := make(chan []byte, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if b, err := io.ReadAll(r.Body); err == nil && len(b) > 0 {
@@ -1271,8 +1242,6 @@ func TestSpanEndErrorTypeOtelSemanticsOTLPRoundTrip(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Reload global config on cleanup so the flags don't leak; LIFO order runs this
-	// after t.Setenv restores the env.
 	t.Cleanup(func() { internalconfig.CreateNew() })
 	t.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", "true")
 	t.Setenv("OTEL_TRACES_EXPORTER", "otlp")
@@ -1281,12 +1250,9 @@ func TestSpanEndErrorTypeOtelSemanticsOTLPRoundTrip(t *testing.T) {
 
 	tp := NewTracerProvider()
 	_, sp := tp.Tracer("").Start(context.Background(), "op")
-	// Instrumentation sets the stable OTel error.type attribute (as otelhttp does on a
-	// failed request), then reports the error status.
 	sp.SetAttributes(attribute.String(ext.ErrorType, "*net.OpError"))
 	sp.SetStatus(codes.Error, "boom")
 	sp.End()
-	// Shutdown drains the OTLP writer; tracer.Flush() does not cover it.
 	if err := tp.Shutdown(); err != nil {
 		t.Fatalf("Tracer Provider shutdown failure: %v", err)
 	}
@@ -1322,12 +1288,9 @@ func TestSpanEndErrorTypeOtelSemanticsOTLPRoundTrip(t *testing.T) {
 		attrs[kv.GetKey()] = kv.GetValue().GetStringValue()
 	}
 
-	// The error state rides on the OTLP status, and the instrumentation-set error.type
-	// survives as a span attribute.
 	assert.Equal(otlptrace.Status_STATUS_CODE_ERROR, found.GetStatus().GetCode())
 	assert.Equal("boom", found.GetStatus().GetMessage())
 	assert.Equal("*net.OpError", attrs[ext.ErrorType])
-	// DD-only tags stay out of the OTLP attributes.
 	for _, k := range []string{ext.ErrorMsg, ext.ErrorStack, ext.ErrorHandlingStack, ext.SpanKind, "operation.name", ext.ResourceName} {
 		_, ok := attrs[k]
 		assert.Falsef(ok, "%q should not be exported under OTel semantics", k)

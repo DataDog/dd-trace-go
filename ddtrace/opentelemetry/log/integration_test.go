@@ -33,7 +33,6 @@ func TestStart(t *testing.T) {
 	})
 
 	t.Run("initializes LoggerProvider when DD_LOGS_OTEL_ENABLED=true", func(t *testing.T) {
-		// Clean up any existing provider
 		_ = ShutdownGlobalLoggerProvider(context.Background())
 
 		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
@@ -43,17 +42,14 @@ func TestStart(t *testing.T) {
 		err := Start(context.Background())
 		require.NoError(t, err)
 
-		// Provider should be initialized
 		provider := GetGlobalLoggerProvider()
 		assert.NotNil(t, provider)
 
-		// Clean up
 		err = Stop()
 		assert.NoError(t, err)
 	})
 
 	t.Run("is idempotent", func(t *testing.T) {
-		// Clean up any existing provider
 		_ = ShutdownGlobalLoggerProvider(context.Background())
 
 		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
@@ -66,17 +62,14 @@ func TestStart(t *testing.T) {
 		provider1 := GetGlobalLoggerProvider()
 		require.NotNil(t, provider1)
 
-		// Call again
 		err2 := Start(context.Background())
 		require.NoError(t, err2)
 
 		provider2 := GetGlobalLoggerProvider()
 		require.NotNil(t, provider2)
 
-		// Should be the same instance
 		assert.Same(t, provider1, provider2)
 
-		// Clean up
 		err := Stop()
 		assert.NoError(t, err)
 	})
@@ -97,28 +90,23 @@ func TestStop(t *testing.T) {
 	})
 
 	t.Run("shuts down initialized provider", func(t *testing.T) {
-		// Initialize provider
 		err := InitGlobalLoggerProvider(context.Background())
 		require.NoError(t, err)
 
 		provider := GetGlobalLoggerProvider()
 		require.NotNil(t, provider)
 
-		// Stop
 		err = Stop()
 		assert.NoError(t, err)
 
-		// Provider should be nil after stop
 		provider = GetGlobalLoggerProvider()
 		assert.Nil(t, provider)
 	})
 
 	t.Run("is idempotent", func(t *testing.T) {
-		// Initialize provider
 		err := InitGlobalLoggerProvider(context.Background())
 		require.NoError(t, err)
 
-		// Stop multiple times
 		err = Stop()
 		assert.NoError(t, err)
 		err = Stop()
@@ -126,7 +114,6 @@ func TestStop(t *testing.T) {
 		err = Stop()
 		assert.NoError(t, err)
 
-		// Provider should be nil
 		provider := GetGlobalLoggerProvider()
 		assert.Nil(t, provider)
 	})
@@ -134,7 +121,6 @@ func TestStop(t *testing.T) {
 
 func TestIntegration(t *testing.T) {
 	t.Run("full lifecycle with DD_LOGS_OTEL_ENABLED=true", func(t *testing.T) {
-		// Clean up any existing provider
 		_ = ShutdownGlobalLoggerProvider(context.Background())
 
 		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
@@ -144,14 +130,12 @@ func TestIntegration(t *testing.T) {
 		config.SetUseFreshConfig(true)
 		defer config.SetUseFreshConfig(false)
 
-		// Start
 		err := Start(context.Background())
 		require.NoError(t, err)
 
 		provider := GetGlobalLoggerProvider()
 		require.NotNil(t, provider)
 
-		// Stop
 		err = Stop()
 		assert.NoError(t, err)
 
@@ -160,20 +144,17 @@ func TestIntegration(t *testing.T) {
 	})
 
 	t.Run("full lifecycle with DD_LOGS_OTEL_ENABLED=false", func(t *testing.T) {
-		// Clean up any existing provider
 		_ = ShutdownGlobalLoggerProvider(context.Background())
 
 		config.SetUseFreshConfig(true)
 		defer config.SetUseFreshConfig(false)
 
-		// Start (should be no-op)
 		err := Start(context.Background())
 		require.NoError(t, err)
 
 		provider := GetGlobalLoggerProvider()
 		assert.Nil(t, provider)
 
-		// Stop (should be no-op)
 		err = Stop()
 		assert.NoError(t, err)
 

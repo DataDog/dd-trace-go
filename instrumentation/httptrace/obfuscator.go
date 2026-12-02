@@ -38,17 +38,16 @@ var sensitiveKeywords = func() []string {
 	keyIDs := []string{"", "id", "-id", "_id"}
 	consumerKeys := []string{"id", "key", "secret"}
 
-	// (?:old[-_]?|new[-_]?)?p(?:ass)?w(?:or)?d(?:1|2)?
 	pwPrefixes := make([]string, 1, 1+len(pwBases)*len(seps))
 	kws := make([]string, 0,
-		cap(pwPrefixes)*len(pws)*len(pwDigits)+ // password variants
-			4+ // pass, passphrase, pass-phrase, pass_phrase
-			1+ // secret
-			len(keyPrefixes)*len(seps)*len(keyIDs)+ // key variants
-			1+ // token
-			len(seps)*len(consumerKeys)+ // consumer variants
-			3+ // sign, signed, signature
-			3, // auth, authentication, authorization
+		cap(pwPrefixes)*len(pws)*len(pwDigits)+
+			4+
+			1+
+			len(keyPrefixes)*len(seps)*len(keyIDs)+
+			1+
+			len(seps)*len(consumerKeys)+
+			3+
+			3,
 	)
 	for _, p := range pwBases {
 		for _, sep := range seps {
@@ -62,11 +61,8 @@ var sensitiveKeywords = func() []string {
 			}
 		}
 	}
-	// pass(?:[-_]?phrase)?
 	kws = append(kws, "pass", "passphrase", "pass-phrase", "pass_phrase")
-	// secret
 	kws = append(kws, "secret")
-	// (?:api|private|public|access|secret|app|application)[-_]?key(?:[-_]?id)?
 	for _, p := range keyPrefixes {
 		for _, sep := range seps {
 			for _, id := range keyIDs {
@@ -74,17 +70,13 @@ var sensitiveKeywords = func() []string {
 			}
 		}
 	}
-	// token
 	kws = append(kws, "token")
-	// consumer[-_]?(?:id|key|secret)
 	for _, sep := range seps {
 		for _, k := range consumerKeys {
 			kws = append(kws, "consumer"+sep+k)
 		}
 	}
-	// sign(?:ed|ature)?
 	kws = append(kws, "sign", "signed", "signature")
-	// auth(?:entication|orization)?
 	kws = append(kws, "auth", "authentication", "authorization")
 	return kws
 }()
@@ -230,18 +222,15 @@ var matcherStart = func() [128]uint8 {
 // single load + bitmask test.
 var asciiClass = func() [128]uint8 {
 	var t [128]uint8
-	// Alpha: [a-zA-Z] — member of all classes that include alpha.
 	allAlpha := classAlpha | classAlphaNum | classWord | classBearer | classSSHBody | classJWTSeg | classJWTSig
 	for c := byte('a'); c <= 'z'; c++ {
 		t[c] |= allAlpha
-		t[c-32] |= allAlpha // A-Z
+		t[c-32] |= allAlpha
 	}
-	// Digits: [0-9] — member of all classes that include digits.
 	allDigit := classDigit | classAlphaNum | classWord | classBearer | classSSHBody | classJWTSeg | classJWTSig
 	for c := byte('0'); c <= '9'; c++ {
 		t[c] |= allDigit
 	}
-	// Extra single chars per class.
 	t['_'] |= classWord | classBearer | classJWTSeg | classJWTSig
 	t['.'] |= classBearer | classSSHBody | classJWTSig
 	t['-'] |= classBearer | classJWTSeg | classJWTSig
@@ -335,9 +324,6 @@ func obfuscateQueryStringDefaultLiteral(s string) string {
 func obfuscateQueryStringStateMachine(s string, keepDelimiter bool) string {
 	var b strings.Builder
 	last, pos := 0, 0
-	// The '^' JWT delimiter can only match at the start of s. No other
-	// alternative can start with 'e', thus alt 5 is the first alternative that
-	// can match there.
 	if end, ok := matchJWTBody(s, 0); ok {
 		last = emitObfuscated(&b, s, last, 0, end, 0)
 		pos = last
@@ -352,15 +338,11 @@ func obfuscateQueryStringStateMachine(s string, keepDelimiter bool) string {
 				pos++
 				continue
 			}
-			// Fast path for the JWT delimiters: a JWT header starts with
-			// 'e', and no non-ASCII rune folds to 'e', thus the byte after a
-			// 1-byte delimiter must be 'e' or 'E'.
 			if mask == matcherJWT && (pos+1 >= len(s) || s[pos+1]|0x20 != 'e') {
 				pos++
 				continue
 			}
 		} else {
-			// Non-ASCII: any matcher may match via Unicode fold; try all.
 			_, width = utf8.DecodeRuneInString(s[pos:])
 			mask = 0xff
 		}
@@ -392,8 +374,6 @@ func obfuscateQueryStringStateMachine(s string, keepDelimiter bool) string {
 				continue
 			}
 		}
-		// Fast pre-check for matchJWT: the byte after the delimiter must be
-		// 'e' or 'E' (see above). matchJWT validates the delimiter.
 		if next := pos + width; mask&matcherJWT != 0 &&
 			((c == '%' && pos+3 < len(s) && s[pos+3]|0x20 == 'e') || (next < len(s) && s[next]|0x20 == 'e')) {
 			if n, keep, ok := matchJWT(s, pos); ok {
@@ -695,11 +675,6 @@ func matchPEMPrivateKey(s string, pos int) (int, bool) {
 	if pos, ok = matchFoldLiteral(s, pos, "BEGIN"); !ok {
 		return 0, false
 	}
-	// Scan label chars for "PRIVATE KEY", attempt body+end from each hit.
-	// Because the label charset excludes '-', only the occurrence directly
-	// before the fence "-----" can produce a successful body+end match; all
-	// earlier hits fail matchHyphens in O(1).  We must continue (not break)
-	// after a failed hit to reach that final occurrence.
 	labelPos, ok := consumePEMLabelChar(s, pos)
 	if !ok {
 		return 0, false
@@ -709,7 +684,6 @@ func matchPEMPrivateKey(s string, pos int) (int, bool) {
 			if end, ok := matchPEMBodyAndEnd(s, afterKey); ok {
 				return end - start, true
 			}
-			// afterKey was not at the fence; keep scanning for a later hit.
 		}
 		next, ok := consumePEMLabelChar(s, labelPos)
 		if !ok {

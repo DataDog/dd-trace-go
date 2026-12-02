@@ -28,12 +28,6 @@ func (s otelAppSecSpanTagSetter) SetTag(key string, value any) {
 // AppSec writes to spans. This affects trace metadata only; values sent to the
 // WAF, including http.client_ip, are unchanged.
 func AppSecSpanTagSetter(setter appsectrace.TagSetter, otelSemanticsEnabled bool) appsectrace.TagSetter {
-	// TODO: Replace this adapter by passing OTelSemanticsEnabled through
-	// httpsec.Config and httpsec.HandlerOperationArgs to extractRequestHeaders
-	// in internal/appsec/listener/httpsec. Rename the two client IP span tags
-	// there, leaving WithClientIP's http.client_ip WAF address unchanged.
-	// Update Gin's useAppSec, Echo's withAppSec, and Chi's withAppsec to pass
-	// the mode and the original span instead of wrapping it here.
 	if otelSemanticsEnabled {
 		return otelAppSecSpanTagSetter{TagSetter: setter}
 	}

@@ -124,9 +124,6 @@ func readSupportedConfigurations(filePath string) (*supportedConfiguration, erro
 }
 
 func writeSupportedConfigurations(filePath string, cfg *supportedConfiguration) error {
-	// Write the JSON file. We explicitly disable HTML escaping so strings like "&"
-	// remain readable (and stable across test runs) instead of being rendered as
-	// "\u0026". Map keys are still deterministically sorted by encoding/json.
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

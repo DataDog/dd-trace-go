@@ -38,15 +38,11 @@ func TestEndpointsAndCodeHotspots(t *testing.T) {
 
 	// testCommon runs the common parts of this test.
 	testCommon := func(t *testing.T, c AppConfig) (*pb.WorkRes, *CPUProfile) {
-		// Simulate a cpu-heavy request with a short sql query. This is a best-case
-		// scenario for CPU Code Hotspots.
 		req := &pb.WorkReq{
 			CpuDuration: int64(90 * time.Millisecond),
 			SqlDuration: int64(10 * time.Millisecond),
 		}
 
-		// Rerun test a few times with doubled duration until it passes to avoid
-		// flaky behavior in CI.
 		var (
 			prof *CPUProfile
 			res  *pb.WorkRes
@@ -71,7 +67,6 @@ func TestEndpointsAndCodeHotspots(t *testing.T) {
 			require.True(t, ValidSpanID(res.SpanId))
 			return res, prof
 		}
-		// Failed after 5 attempts, identify which condition wasn't met
 		require.GreaterOrEqual(t, prof.Duration(), minCPUDuration)
 		require.GreaterOrEqual(t, prof.LabelsDuration(CustomLabels), minCPUDuration)
 		if c.Endpoints {
@@ -233,9 +228,6 @@ func TestOverrideResourceName(t *testing.T) {
 	tracer.Start(tracer.WithProfilerEndpoints(true))
 	defer tracer.Stop()
 
-	// Running for an arbitrary amount of time is a possible source of
-	// flakiness, but the most we can do is keep trying longer and longer
-	// until what we want shows up in the CPU profile.
 	duration := 100 * time.Millisecond
 	maxDuration := 5 * time.Second
 	for duration <= maxDuration {

@@ -250,20 +250,17 @@ func testExec(cfg *Config) func(*testing.T) {
 		)
 
 		cfg.mockTracer.Reset()
-		tx, err := cfg.DB.BeginTx(ctx, nil) // Generates 2 spans with `sql.query_type` Connect & Begin
+		tx, err := cfg.DB.BeginTx(ctx, nil)
 		assert.Equal(nil, err)
-		// Generates 1 span with `sql.query_type` Exec, but 3 spans for the mssql driver (Prepare, Exec, Close)
 		_, err = tx.ExecContext(ctx, query)
 		assert.Equal(nil, err)
-		err = tx.Commit() // Generates 1 span with `sql.query_type` Commit
+		err = tx.Commit()
 		assert.Equal(nil, err)
 
-		parent.Finish() // flush children
+		parent.Finish()
 
 		spans := cfg.mockTracer.FinishedSpans()
 		if cfg.DriverName == "sqlserver" {
-			//The mssql driver doesn't support non-prepared exec so there are 2 extra spans for the exec:
-			//prepare, exec, and then a close
 			assert.Len(spans, 6)
 			span := spans[2]
 			cfg.ExpectTags["sql.query_type"] = "Prepare"

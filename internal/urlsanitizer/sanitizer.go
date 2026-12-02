@@ -21,50 +21,37 @@ func SanitizeURL(rawURL string) string {
 
 	parsedURL, err := url.Parse(rawURL)
 	if err != nil {
-		// If parsing fails but we suspect credentials,
-		// redact entirely for safety.
 		if containsCredentials(rawURL) {
 			return "[REDACTED_URL_WITH_CREDENTIALS]"
 		}
-		// If no credentials suspected,
-		// return as-is (might just be a malformed URL without sensitive data)
 		return rawURL
 	}
 
-	// If URL has user info,
-	// use Go's built-in redaction (preserves username, redacts password).
 	if parsedURL.User != nil {
 		return parsedURL.Redacted()
 	}
 
-	// No credentials detected, return as-is
 	return rawURL
 }
 
 // containsCredentials checks if a URL string might contain credentials
 func containsCredentials(rawURL string) bool {
-	// Look for patterns that suggest credentials: username:password@host
-	// This is a simple heuristic - if we see :...@ we assume credentials.
 	if !strings.Contains(rawURL, "://") {
 		return false
 	}
 
-	// Find the scheme part.
 	_, after, ok := strings.Cut(rawURL, "://")
 	if !ok {
 		return false
 	}
 
-	// Look in the part after the scheme for credentials.
 	rest := after
 
-	// If we see a colon followed by an @ sign, likely credentials.
 	colonIndex := strings.Index(rest, ":")
 	if colonIndex == -1 {
 		return false
 	}
 
-	// Check if there's an @ after the colon
 	atIndex := strings.Index(rest[colonIndex:], "@")
 	return atIndex != -1
 }

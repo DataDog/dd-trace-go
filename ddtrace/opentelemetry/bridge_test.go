@@ -412,8 +412,6 @@ func TestBridgeSpanFromContextRawKeyUnsupported(t *testing.T) {
 
 	ddSpan := tracer.StartSpan("dd.op")
 	bindOwner(ddSpan)
-	// A context that stores the span under the raw active-span key has no context snapshot.
-	// The bridge reads only the snapshot that ContextWithSpan stores.
 	ctx := context.WithValue(context.Background(), sharedinternal.ActiveSpanKey, ddSpan)
 	got, ok := bridgeSpanFromContext(ctx, nil)
 	assert.False(t, ok)
@@ -591,8 +589,6 @@ func TestBorrowedSpanEndTimestamp(t *testing.T) {
 	defer cleanup()
 
 	_, _, b := borrowDatadogSpan(t)
-	// The tracer clock can be more precise than time.Now, for example on Windows, so an end time
-	// from time.Now can come before the start. Use an end time that is surely after the start.
 	end := time.Now().Add(time.Second)
 	b.End(oteltrace.WithTimestamp(end))
 
@@ -604,7 +600,6 @@ func TestBorrowedSpanEndTimestamp(t *testing.T) {
 	duration, ok := s["duration"].(float64)
 	require.True(t, ok)
 	assert.Greater(t, duration, float64(0))
-	// The msgp JSON numbers lose nanosecond precision at these magnitudes.
 	assert.InDelta(t, float64(end.UnixNano()), start+duration, 1000)
 }
 
@@ -696,8 +691,6 @@ func TestSpanContextConcurrentWithEnd(t *testing.T) {
 }
 
 func TestSpanContextStableAfterRealPoolReuse(t *testing.T) {
-	// This test does not read payloads, so its agent only answers 200. A handler
-	// that sends on a channel could block after cleanup if a flush is still in flight.
 	srv, c := httpmem.ServerAndClient(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -714,10 +707,6 @@ func TestSpanContextStableAfterRealPoolReuse(t *testing.T) {
 	ended := sp.(*span).DD
 	sp.End()
 
-	// The tracer worker returns the spans of a finished trace to the pool on its
-	// own goroutine, without waiting for an upload. sync.Pool gives no promise about
-	// which item Get returns (and the race detector drops some Puts), so retry a
-	// bounded number of times until a new span reuses the ended span's *tracer.Span.
 	const maxTries = 1000
 	reused := false
 	for range maxTries {

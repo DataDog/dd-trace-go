@@ -37,21 +37,14 @@ type oteltracer struct {
 
 func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltrace.SpanStartOption) (context.Context, oteltrace.Span) {
 	if datadogTracerInactive() {
-		// The Datadog tracer does not record. Return a non-recording span that keeps the parent
-		// span context, as the OpenTelemetry no-op tracer does.
 		return noop.NewTracerProvider().Tracer("").Start(ctx, spanName, opts...)
 	}
 	var ssConfig = oteltrace.NewSpanStartConfig(opts...)
-	// OTel name is akin to resource name in Datadog
 	var ddopts = []tracer.StartSpanOption{tracer.ResourceName(spanName)}
 	if !ssConfig.NewRoot() {
 		if s, ok := tracer.SpanFromContext(ctx); ok {
-			// if the span originates from the Datadog tracer,
-			// inherit given span context as a parent
 			ddopts = append(ddopts, tracer.ChildOf(s.Context()))
 		} else if sctx := oteltrace.SpanFromContext(ctx).SpanContext(); sctx.IsValid() {
-			// if the span doesn't originate from the Datadog tracer,
-			// use SpanContextW3C implementation struct to pass span context information
 			ddopts = append(ddopts, tracer.ChildOf(tracer.FromGenericCtx(&otelCtxToDDCtx{sctx})))
 		}
 	}
@@ -77,7 +70,6 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 		}
 		cfg.Tags[k] = attr.Value.AsInterface()
 	}
-	// Add provide OTel Span Links to the underlying Datadog span.
 	if len(ssConfig.Links()) > 0 {
 		links := make([]tracer.SpanLink, 0, len(ssConfig.Links()))
 		for _, link := range ssConfig.Links() {
@@ -92,26 +84,13 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 				SpanID:      ctx.SpanID(),
 				Tracestate:  link.SpanContext.TraceState().String(),
 				Attributes:  attrs,
-				// To distinguish between "not sampled" and "not set", Datadog
-				// will rely on the highest bit being set. The OTel API doesn't
-				// differentiate this, so we will just always mark it as set.
-				Flags: uint32(link.SpanContext.TraceFlags()) | (1 << 31),
+				Flags:       uint32(link.SpanContext.TraceFlags()) | (1 << 31),
 			})
 		}
 		ddopts = append(ddopts, tracer.WithSpanLinks(links))
 	}
-	// Since there is no way to see if and how the span operation name was set,
-	// we have to record the attributes  locally.
-	// The span operation name will be calculated when it's ended.
-	//
-	// The parent is decided above, so detach any ambient Datadog span to keep
-	// StartSpanFromContext from choosing its own. It is used for its context handling:
-	// the caller's context becomes the span's context, which keeps the application's
-	// pprof labels on the goroutine, and the context it returns carries this span's
-	// profiling labels to its children.
 	s, ctx := tracer.StartSpanFromContext(tracer.ContextWithSpan(ctx, nil), spanName, ddopts...)
 
-	// Merge baggage from otel and dd, update Datadog baggage, and update the context.
 	mergedBag, ddBag := mergeBaggageFromContext(ctx)
 	ctx = baggage.SetAll(ctx, ddBag)
 	ctx = otelbaggage.ContextWithBaggage(ctx, mergedBag)
@@ -124,10 +103,7 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 		attributes:           cfg.Tags,
 		otelSemanticsEnabled: t.otelSemanticsEnabled,
 	})
-	// Erase the start span options from the context to prevent them from being propagated to children
 	ctx = context.WithValue(ctx, startOptsKey, nil)
-	// Wrap the span in the OpenTelemetry context to propagate span context values.
-	// StartSpanFromContext already put the Datadog span on the context.
 	ctx = oteltrace.ContextWithSpan(ctx, os)
 	return ctx, os
 }

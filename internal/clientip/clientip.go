@@ -29,7 +29,6 @@ import (
 // [Resolve] is the entry point callers use; this variant exists so the policy
 // can be exercised against an explicit header list.
 func resolveWith(hdrs map[string][]string, hasCanonicalHeaders bool, remoteAddr string, monitoredHeaders []string) (remoteIP, clientIP netip.Addr) {
-	// Walk IP-related headers
 	var foundIP netip.Addr
 headersLoop:
 	for _, headerName := range monitoredHeaders {
@@ -39,19 +38,15 @@ headersLoop:
 
 		headerValues, exists := hdrs[headerName]
 		if !exists {
-			continue // this monitored header is not present
+			continue
 		}
 
-		// Assuming a list of comma-separated IP addresses, split them and build
-		// the list of values to try to parse as IP addresses.
-		// isForwarded is computed once per header, not per value.
 		isForwarded := strings.EqualFold(headerName, "forwarded")
 		ips := make([]string, 0, len(headerValues))
 		for _, headerValue := range headerValues {
 			if isForwarded {
 				ips = append(ips, parseForwardedHeader(headerValue)...)
 			} else {
-				// Scan comma-separated IPs without allocating a []string via Split.
 				for headerValue != "" {
 					var ip string
 					ip, headerValue, _ = strings.Cut(headerValue, ",")
@@ -60,13 +55,11 @@ headersLoop:
 			}
 		}
 
-		// Look for the first valid or global IP address in the comma-separated list
 		for _, ipstr := range ips {
 			ip := parseIP(strings.TrimSpace(ipstr))
 			if !ip.IsValid() {
 				continue
 			}
-			// Replace foundIP if still not valid in order to keep the oldest
 			if !foundIP.IsValid() {
 				foundIP = ip
 			}
@@ -77,13 +70,11 @@ headersLoop:
 		}
 	}
 
-	// Decide which IP address is the client one by starting with the remote IP
 	if ip := parseIP(remoteAddr); ip.IsValid() {
 		remoteIP = ip
 		clientIP = ip
 	}
 
-	// The IP address found in the headers supersedes a private remote IP address.
 	if foundIP.IsValid() && !isGlobalIP(remoteIP) || isGlobalIP(foundIP) {
 		clientIP = foundIP
 	}
@@ -101,25 +92,21 @@ headersLoop:
 // See: https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Forwarded
 // See: https://www.rfc-editor.org/rfc/rfc7239
 func parseForwardedHeader(value string) []string {
-	// State machine states
 	const (
-		stateKey          = iota // reading parameter key (token)
-		stateTokenValue          // reading/emitted token value, waiting for delimiter
-		stateQuotedValue         // reading quoted-string value
-		stateQuotedEscape        // after '\' inside quoted-string
+		stateKey = iota
+		stateTokenValue
+		stateQuotedValue
+		stateQuotedEscape
 	)
 
-	// Pre-allocate to avoid slice growth (covers most real-world cases)
 	result := make([]string, 0, 3)
 	state := stateKey
 
-	// Index-based tracking to avoid allocations
 	keyStart := -1
 	valStart := -1
 	isForKey := false
 	hasEscape := false
 
-	// Buffer only used when quoted values contain escape sequences
 	var escapeBuf strings.Builder
 
 	for i := 0; i < len(value); i++ {
@@ -129,19 +116,12 @@ func parseForwardedHeader(value string) []string {
 		case stateKey:
 			switch {
 			case c == '=' && keyStart >= 0:
-				// Check if key is "for" (case-insensitive) without allocating
 				keyLen := i - keyStart
 				isForKey = keyLen == 3 &&
-					// Bitwise trick for case-insensitive ASCII comparison.
-					// Uppercase and lowercase characters differ only in bit 5
-					// (value 32 = 0x20). ORing with 0x20 sets bit 5, forcing
-					// any character to lowercase.
 					(value[keyStart]|0x20) == 'f' &&
 					(value[keyStart+1]|0x20) == 'o' &&
 					(value[keyStart+2]|0x20) == 'r'
 				keyStart = -1
-				// Peek next char to determine value type.
-				// This avoids tracking an additional state.
 				i++
 				if i >= len(value) {
 					log.Debug("invalid Forwarded header: unexpected end of input after '='")
@@ -164,13 +144,11 @@ func parseForwardedHeader(value string) []string {
 					keyStart = i
 				}
 			case isOWS(c):
-				// Skip optional whitespace before key
 			default:
 				log.Debug("invalid Forwarded header: unexpected character %q in key", c)
 				return nil
 			}
 		case stateTokenValue:
-			// Handles both reading value (valStart >= 0) and waiting for delimiter (valStart < 0)
 			switch {
 			case c == ';', c == ',':
 				if valStart >= 0 && isForKey {
@@ -187,13 +165,11 @@ func parseForwardedHeader(value string) []string {
 					valStart = -1
 					isForKey = false
 				}
-				// Stay in stateTokenValue, waiting for delimiter
 			case internal.IsHTTPTokenChar(c):
 				if valStart < 0 {
 					log.Debug("invalid Forwarded header: unexpected character %q after value", c)
 					return nil
 				}
-				// Continue reading token
 			default:
 				log.Debug("invalid Forwarded header: unexpected character %q in token value", c)
 				return nil
@@ -202,7 +178,6 @@ func parseForwardedHeader(value string) []string {
 			switch {
 			case c == '\\':
 				if !hasEscape {
-					// First escape: copy everything so far to buffer
 					hasEscape = true
 					escapeBuf.Reset()
 					escapeBuf.WriteString(value[valStart:i])
@@ -221,7 +196,7 @@ func parseForwardedHeader(value string) []string {
 				valStart = -1
 				isForKey = false
 				hasEscape = false
-				state = stateTokenValue // Reuse stateTokenValue for waiting
+				state = stateTokenValue
 			default:
 				if hasEscape {
 					escapeBuf.WriteByte(c)
@@ -233,16 +208,13 @@ func parseForwardedHeader(value string) []string {
 			state = stateQuotedValue
 		}
 	}
-	// Handle end-of-input based on final state
 	switch state {
 	case stateKey:
-		// Valid: empty input, trailing separator, or whitespace-only
 		if keyStart >= 0 {
 			log.Debug("invalid Forwarded header: unexpected end of input while reading key")
 			return nil
 		}
 	case stateTokenValue:
-		// Valid if we already emitted (valStart < 0) or emit final value now
 		if valStart >= 0 && isForKey {
 			result = append(result, extractForValue(value[valStart:]))
 		}
@@ -262,23 +234,19 @@ func extractForValue(s string) string {
 	if len(s) == 0 {
 		return s
 	}
-	// Remove brackets from IPv6 values: "[ipv6]" or "[ipv6]:port"
 	if s[0] == '[' {
 		for i := 1; i < len(s); i++ {
 			if s[i] == ']' {
-				return s[1:i] // Zero-copy substring
+				return s[1:i]
 			}
 		}
 		return s
 	}
-	// If it's already a valid IP without port, return as-is
 	if _, err := netip.ParseAddr(s); err == nil {
 		return s
 	}
-	// At this point we have an IPv4 with port - find colon and strip port
 	i := strings.IndexRune(s, ':')
 	if i == -1 {
-		// Not sure what we have here, returning as-is.
 		return s
 	}
 	return s[:i]
@@ -310,8 +278,6 @@ var (
 )
 
 func isGlobalIP(ip netip.Addr) bool {
-	// IsPrivate also checks for ipv6 ULA.
-	// We care to check for these addresses are not considered public, hence not global.
 	// See https://www.rfc-editor.org/rfc/rfc4193.txt for more details.
 	isGlobal := ip.IsValid() && !ip.IsPrivate() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() && !k8sInternalIPv4Prefix.Contains(ip)
 	if !isGlobal || !ip.Is6() {

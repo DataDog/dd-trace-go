@@ -70,8 +70,6 @@ func (s *Span) Tag(k string) any {
 	if s == nil {
 		return nil
 	}
-	// It's possible that a tag wasn't set through mocktracer.Span.SetTag,
-	// in which case we need to retrieve it from the underlying tracer.Span.
 	v := s.sp.AsMap()[k]
 	if v != nil {
 		return v

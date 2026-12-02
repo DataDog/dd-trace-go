@@ -111,22 +111,17 @@ func recursive(i int) StackTrace {
 func TestTruncatedStack(t *testing.T) {
 	stack := recursive(defaultMaxDepth * 2)
 
-	// With internal stacktrace method filtering, we get fewer frames than before
-	// since recursive() calls are now filtered out as internal plumbing
 	require.Greater(t, len(stack), 0, "should capture some frames")
 	require.LessOrEqual(t, len(stack), defaultMaxDepth, "should not exceed max depth")
 
-	// Verify that all returned frames have valid content
 	for i, frame := range stack {
 		require.NotEmpty(t, frame.Function, "frame should have function name")
 		require.NotEmpty(t, frame.File, "frame should have file path")
 		require.Greater(t, frame.Line, uint32(0), "frame should have valid line number")
 		require.NotEmpty(t, frame.Namespace, "frame should have namespace")
-		// Frame index represents original stack position, not array index after filtering
 		require.GreaterOrEqual(t, int(frame.Index), i, "frame index should be >= array position")
 	}
 
-	// The last frame should typically be runtime.goexit (if we have enough frames)
 	if len(stack) > 1 {
 		lastFrame := stack[len(stack)-1]
 		if lastFrame.Function == "goexit" {
@@ -137,22 +132,17 @@ func TestTruncatedStack(t *testing.T) {
 }
 
 func TestCaptureRaw(t *testing.T) {
-	// Test basic raw capture
-	rawStack := CaptureRaw(0) // Don't skip any frames
+	rawStack := CaptureRaw(0)
 	require.Greater(t, len(rawStack.PCs), 0, "should capture at least one frame")
 
-	// Test empty raw stack symbolication
 	emptyRaw := RawStackTrace{PCs: nil}
 	stack := emptyRaw.Symbolicate()
 	require.Nil(t, stack, "empty raw stack should produce nil StackTrace")
 
-	// Test non-empty raw stack symbolication - use SymbolicateWithRedaction
-	// since regular Symbolicate() skips internal frames and this test is internal
 	stack = rawStack.SymbolicateWithRedaction()
 	require.Greater(t, len(stack), 0, "should produce at least one frame")
 	require.NotEmpty(t, stack[0].Function, "should symbolicate at least one frame")
 
-	// Check that we captured some valid frame (don't require specific function due to skipping)
 	frame := stack[0]
 	require.NotEmpty(t, frame.Function, "should have function name")
 	require.NotEmpty(t, frame.File, "should have file name")
@@ -160,15 +150,13 @@ func TestCaptureRaw(t *testing.T) {
 }
 
 func TestRawStackSymbolicateWithRedaction(t *testing.T) {
-	rawStack := CaptureRaw(0) // Don't skip any frames
+	rawStack := CaptureRaw(0)
 	require.Greater(t, len(rawStack.PCs), 0, "should capture at least one frame")
 
-	// Test symbolication with redaction
 	stack := rawStack.SymbolicateWithRedaction()
 	require.Greater(t, len(stack), 0, "should produce at least one frame")
 	require.NotEmpty(t, stack[0].Function, "should symbolicate at least one frame")
 
-	// Check that we can find the test function in the stack
 	found := false
 	for _, frame := range stack {
 		if frame.Function == "TestRawStackSymbolicateWithRedaction" {
@@ -181,16 +169,12 @@ func TestRawStackSymbolicateWithRedaction(t *testing.T) {
 }
 
 func TestRawStackEquivalence(t *testing.T) {
-	// Test that raw capture + symbolication produces functionally equivalent results to direct capture
-	// Note: We can't expect exact equivalence because the approaches use different skip levels internally
 
-	// Raw capture + symbolication with redaction
 	rawStack := CaptureRaw(0)
 	symbolicatedStack := rawStack.SymbolicateWithRedaction()
 
 	require.Greater(t, len(symbolicatedStack), 0, "should have at least one frame")
 
-	// Find this test function in the symbolicated stack
 	found := false
 	for _, frame := range symbolicatedStack {
 		if frame.Function == "TestRawStackEquivalence" {
@@ -202,7 +186,6 @@ func TestRawStackEquivalence(t *testing.T) {
 	}
 	require.True(t, found, "should find TestRawStackEquivalence in the stack")
 
-	// Test that Format works correctly with symbolicated stack
 	formatted := Format(symbolicatedStack)
 	require.NotEmpty(t, formatted, "formatted stack should not be empty")
 	require.Contains(t, formatted, "TestRawStackEquivalence", "formatted stack should contain test function")
@@ -540,27 +523,22 @@ func TestIsStandardLibraryPackage(t *testing.T) {
 		pkg      string
 		expected bool
 	}{
-		// Standard library - single element packages
 		{"fmt package", "fmt", true},
 		{"os package", "os", true},
 		{"runtime package", "runtime", true},
 
-		// Standard library - multi-element packages
 		{"net/http package", "net/http", true},
 		{"encoding/json", "encoding/json", true},
 		{"crypto/tls", "crypto/tls", true},
 
-		// Standard library - special cases
 		{"go tools", "go/ast", true},
 		{"cmd tools", "cmd/link/internal/ld", true},
 
-		// Standard library test packages
 		{"strconv.test", "strconv.test", true},
 		{"net/http.test", "net/http.test", true},
 		{"encoding/json.test", "encoding/json.test", true},
 		{"go/ast.test", "go/ast.test", true},
 
-		// Non-standard library
 		{"main package", "main", false},
 		{"main.test", "main.test", false},
 		{"third-party github", "github.com/user/repo", false},
@@ -580,8 +558,6 @@ func TestIsStandardLibraryPackage(t *testing.T) {
 }
 
 func TestUnwindRedactedStackFromPC_CustomerCodeRedaction(t *testing.T) {
-	// This test is tricky because we need to simulate customer code
-	// We'll check that the redaction mechanism works by looking at the output format
 
 	var pcs [1]uintptr
 	n := runtime.Callers(1, pcs[:])
@@ -591,16 +567,12 @@ func TestUnwindRedactedStackFromPC_CustomerCodeRedaction(t *testing.T) {
 	result := Format(stack)
 	require.NotEmpty(t, result, "Should return non-empty string")
 
-	// The result should be formatted as "function\n\tfile:line"
 	lines := strings.Split(result, "\n")
 	require.GreaterOrEqual(t, len(lines), 2, "Should have at least function and file:line")
 
-	// Check that we have the expected format
 	for i := 0; i < len(lines); i += 2 {
 		if i+1 < len(lines) {
-			// Function line
 			require.NotEmpty(t, lines[i], "Function line should not be empty")
-			// File:line should start with tab
 			require.True(t, strings.HasPrefix(lines[i+1], "\t"), "File:line should start with tab")
 		}
 	}
@@ -662,10 +634,9 @@ func TestCaptureWithOptions(t *testing.T) {
 	})
 
 	t.Run("with internal frames disabled", func(t *testing.T) {
-		stack := SkipAndCapture(0) // Note: internal frames test simplified
+		stack := SkipAndCapture(0)
 		require.NotEmpty(t, stack, "Should return non-empty stack")
 
-		// Check that no internal DD frames are present
 		for _, frame := range stack {
 			fullFunc := frame.Namespace + "." + frame.Function
 			for _, prefix := range internalSymbolPrefixes {
@@ -755,12 +726,10 @@ func stackTrace() ([]uintptr, int, RawStackTrace) {
 
 // TestFormatMatchesRuntime ensures Format() output matches Go's standard runtime.CallersFrames format
 func TestFormatMatchesRuntime(t *testing.T) {
-	// Capture both stack traces from the exact same line to ensure identical line numbers.
 	pcs, n, rawStack := stackTrace()
 	require.Greater(t, n, 0, "Should capture frames")
 	require.Greater(t, len(rawStack.PCs), 0, "Should capture frames")
 
-	// Copied from span.go#takeStacktrace
 	var builder strings.Builder
 	frames := runtime.CallersFrames(pcs[:n])
 	for i := 0; ; i++ {
@@ -780,10 +749,9 @@ func TestFormatMatchesRuntime(t *testing.T) {
 	}
 	standardFormat := builder.String()
 
-	// Create our format using raw capture with no filtering
 	opts := frameOptions{
-		skipInternalFrames:      false, // Don't skip any frames
-		redactCustomerFrames:    false, // Don't redact anything
+		skipInternalFrames:      false,
+		redactCustomerFrames:    false,
 		internalPackagePrefixes: internalSymbolPrefixes,
 	}
 	iterator := iteratorFromRaw(rawStack.PCs, opts)
@@ -791,16 +759,13 @@ func TestFormatMatchesRuntime(t *testing.T) {
 	require.NotEmpty(t, stack, "Should capture stack frames")
 	ourFormat := Format(stack)
 
-	// Both should not be empty
 	require.NotEmpty(t, standardFormat, "Standard format should not be empty")
 	require.NotEmpty(t, ourFormat, "Our format should not be empty")
 
-	// Compare the formats - they should be identical since captured from same line
 	require.Equal(t, standardFormat, ourFormat,
 		"Format() output should match standard Go runtime format.\n\nStandard format:\n%s\n\nOur format:\n%s",
 		standardFormat, ourFormat)
 
-	// Verify both contain expected elements (sanity checks)
 	require.Contains(t, standardFormat, "TestFormatMatchesRuntime", "Standard format should contain test function name")
 	require.Contains(t, ourFormat, "TestFormatMatchesRuntime", "Our format should contain test function name")
 	require.Contains(t, standardFormat, ".go:", "Standard format should contain file extension and line separator")
@@ -813,12 +778,10 @@ func TestStackTraceCapture(t *testing.T) {
 		stack := SkipAndCapture(0)
 		require.NotEmpty(t, stack, "Should capture stack frames")
 
-		// Verify frame structure
 		for i, frame := range stack {
 			assert.NotEmpty(t, frame.Function, "Frame should have function name")
 			assert.NotEmpty(t, frame.File, "Frame should have file path")
 			assert.Greater(t, frame.Line, uint32(0), "Frame should have valid line number")
-			// Note: frame.Index reflects original position in full stack, not array index
 			t.Logf("Frame %d: index=%d, function=%s", i, frame.Index, frame.Function)
 		}
 
@@ -831,12 +794,9 @@ func TestStackTraceCapture(t *testing.T) {
 		stack := CaptureWithRedaction(0)
 		require.NotEmpty(t, stack, "Should capture stack frames with redaction")
 
-		// Verify frame structure
 		for i, frame := range stack {
 			assert.NotEmpty(t, frame.Function, "Frame should have function name")
-			// File might be redacted for customer code, so don't assert NotEmpty
 			assert.GreaterOrEqual(t, frame.Line, uint32(0), "Frame should have valid line number")
-			// Note: frame.Index reflects original position in full stack, not array index
 			t.Logf("Frame %d: index=%d, function=%s", i, frame.Index, frame.Function)
 		}
 
@@ -849,13 +809,12 @@ func TestStackTraceCapture(t *testing.T) {
 	})
 
 	t.Run("frame filtering comparison", func(t *testing.T) {
-		skipStack := SkipAndCapture(0)            // Filters internal frames
-		redactionStack := CaptureWithRedaction(0) // Keeps internal frames
+		skipStack := SkipAndCapture(0)
+		redactionStack := CaptureWithRedaction(0)
 
 		require.NotEmpty(t, skipStack, "SkipAndCapture should return frames")
 		require.NotEmpty(t, redactionStack, "CaptureWithRedaction should return frames")
 
-		// CaptureWithRedaction should have same or more frames since it keeps internal frames
 		assert.GreaterOrEqual(t, len(redactionStack), len(skipStack),
 			"CaptureWithRedaction should have >= frames than SkipAndCapture")
 
@@ -903,27 +862,22 @@ func TestStackTraceRealCapture(t *testing.T) {
 		formatted := Format(stack)
 		t.Logf("Full captured stack trace (%d frames):\n%s", len(stack), formatted)
 
-		// Verify we have the expected frames with explicit content checks
 		require.GreaterOrEqual(t, len(stack), 3, "Should have at least 3 frames")
 
-		// Check that our test functions appear in the stack (Go names them as func1, func2, etc.)
 		assert.Contains(t, formatted, "TestStackTraceRealCapture.func1", "Stack should contain captureAtLevel3 (func1)")
 		assert.Contains(t, formatted, "TestStackTraceRealCapture.func2", "Stack should contain callLevel2 (func2)")
 		assert.Contains(t, formatted, "TestStackTraceRealCapture.func3", "Stack should contain callLevel1 (func3)")
 
-		// Verify individual frames have proper structure
 		for i, frame := range stack {
 			t.Logf("Frame %d: %s.%s at %s:%d (index=%d)",
 				i, frame.Namespace, frame.Function, frame.File, frame.Line, frame.Index)
 
-			// Each frame should have valid content
 			assert.NotEmpty(t, frame.Function, "Frame %d should have function name", i)
 			assert.NotEmpty(t, frame.File, "Frame %d should have file path", i)
 			assert.Greater(t, frame.Line, uint32(0), "Frame %d should have valid line number", i)
 			assert.NotEmpty(t, frame.Namespace, "Frame %d should have namespace", i)
 		}
 
-		// Check that internal frames are preserved (not redacted)
 		hasInternalFrames := false
 		for _, frame := range stack {
 			if strings.Contains(frame.Namespace, "github.com/DataDog/dd-trace-go/v2/internal/stacktrace") {
@@ -937,8 +891,8 @@ func TestStackTraceRealCapture(t *testing.T) {
 	})
 
 	t.Run("compare SkipAndCapture vs CaptureWithRedaction explicit content", func(t *testing.T) {
-		skipStack := SkipAndCapture(0)            // Filters internal frames
-		redactionStack := CaptureWithRedaction(0) // Keeps internal frames
+		skipStack := SkipAndCapture(0)
+		redactionStack := CaptureWithRedaction(0)
 
 		skipFormatted := Format(skipStack)
 		redactionFormatted := Format(redactionStack)
@@ -946,21 +900,17 @@ func TestStackTraceRealCapture(t *testing.T) {
 		t.Logf("SkipAndCapture result (%d frames):\n%s", len(skipStack), skipFormatted)
 		t.Logf("CaptureWithRedaction result (%d frames):\n%s", len(redactionStack), redactionFormatted)
 
-		// SkipAndCapture should filter out internal DD frames
 		assert.NotContains(t, skipFormatted, "github.com/DataDog/dd-trace-go/v2/internal/stacktrace",
 			"SkipAndCapture should filter out internal frames")
 
-		// CaptureWithRedaction should keep internal DD frames
 		assert.Contains(t, redactionFormatted, "github.com/DataDog/dd-trace-go/v2/internal/stacktrace",
 			"CaptureWithRedaction should keep internal frames")
 
-		// CaptureWithRedaction should have more detailed stack
 		assert.Greater(t, len(redactionStack), len(skipStack),
 			"CaptureWithRedaction should have more frames than SkipAndCapture")
 	})
 
 	t.Run("verify telemetry integration stack trace", func(t *testing.T) {
-		// Test the actual usage pattern from telemetry backend
 		telemetryStack := func() StackTrace {
 			return CaptureWithRedaction(1)
 		}
@@ -970,13 +920,10 @@ func TestStackTraceRealCapture(t *testing.T) {
 
 		t.Logf("Telemetry pattern stack trace (%d frames):\n%s", len(stack), formatted)
 
-		// Should not contain our telemetryStack function (skipped by skip=4)
 		assert.NotContains(t, formatted, "telemetryStack", "Should skip telemetryStack function")
 
-		// Should contain the test function that called it
 		assert.Contains(t, formatted, "TestStackTraceRealCapture", "Should contain calling test function")
 
-		// Verify all frames have proper structure
 		for i, frame := range stack {
 			assert.NotEmpty(t, frame.Function, "Frame %d function should not be empty", i)
 			assert.NotEmpty(t, frame.File, "Frame %d file should not be empty", i)

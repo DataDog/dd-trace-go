@@ -387,13 +387,6 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	if ddtags == "" {
 		t.Error("ddtags is empty")
 	}
-	// data_schema_version, incomplete, is_crash, and uuid travel as ddtags
-	// entries, not top-level fields: libdatadog's own wire payload
-	// (ErrorsIntakePayload in errors_intake.rs) has no such top-level fields
-	// either, folding them into ddtags via build_crash_info_tags instead.
-	// Asserted against the schema version literal directly (not the
-	// package's internal constant), since this is a black-box check of the
-	// wire contract, not of the implementation.
 	const wantSchemaVersion = "1.8"
 	if !strings.Contains(ddtags, "data_schema_version:"+wantSchemaVersion) {
 		t.Errorf("ddtags = %q, want it to contain %q", ddtags, "data_schema_version:"+wantSchemaVersion)
@@ -426,12 +419,6 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 		t.Error("error.type missing")
 	}
 
-	// A report is permitted to have no primary stack at all (crashingThread
-	// returns nil for a dump with zero parsed threads) or a present-but-empty
-	// one (reportIncomplete's Stack.Incomplete case, when parseFrames bails
-	// before capturing a single frame): asserting non-empty frames
-	// unconditionally would fail on a shape production is allowed to emit.
-	// Only assert format/frames when the stack is both present and complete.
 	if stack, ok := errObj["stack"].(map[string]any); ok && incompleteVal != "true" {
 		if stack["format"] != "Datadog Crashtracker 1.0" {
 			t.Errorf("error.stack.format = %q, want Datadog Crashtracker 1.0", stack["format"])
@@ -482,18 +469,6 @@ func filterE2EEnv(env []string) []string {
 			strings.HasPrefix(kv, "DD_TRACE_ENABLED=") ||
 			strings.HasPrefix(kv, "DD_INSTRUMENTATION_TELEMETRY_ENABLED=") ||
 			strings.HasPrefix(kv, "DD_REMOTE_CONFIGURATION_ENABLED=") ||
-			// An ambient DD_API_KEY (set in a developer's shell or a CI
-			// environment that dogfoods its own tracer) would otherwise make
-			// defaultConfig resolve the crash-victim subprocess into agentless
-			// mode, which takes precedence over the test's WithAgentURL/
-			// DD_TRACE_AGENT_URL (see resolveUploadTarget). The subprocess
-			// would then try to upload its synthetic crash to the real
-			// configured site instead of the test's mock server, and the test
-			// would hang waiting on a report that never arrives. DD_SITE
-			// shapes that same agentless target, so it is stripped alongside it.
-			// DD-API-KEY (hyphenated) is a registered alias internal/env also
-			// resolves DD_API_KEY from (see supported_configurations.gen.go),
-			// so it needs stripping too or it would survive this filter intact.
 			strings.HasPrefix(kv, "DD_API_KEY=") ||
 			strings.HasPrefix(kv, "DD-API-KEY=") ||
 			strings.HasPrefix(kv, "DD_SITE=") {
