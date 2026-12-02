@@ -577,16 +577,13 @@ func TestProviderConfigurationUpdate(t *testing.T) {
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 
-	// Initially no config
 	if provider.getConfiguration() != nil {
 		t.Error("expected nil configuration initially")
 	}
 
-	// Update config
 	config := createTestConfig()
 	provider.updateConfiguration(config)
 
-	// Verify config was updated
 	if provider.getConfiguration() == nil {
 		t.Error("expected configuration to be set")
 	}
@@ -630,12 +627,9 @@ func TestSetProviderWithContextAndWaitTimeout(t *testing.T) {
 	openfeature.Shutdown()
 	t.Cleanup(openfeature.Shutdown)
 
-	// Create a provider that doesn't have configuration loaded
-	// This will cause InitWithContext to wait for configuration
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 
-	// Use a very short timeout context (50ms)
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 
@@ -705,8 +699,6 @@ func TestInitWithContext_LateConfigurationStillBecomesReady(t *testing.T) {
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 
-	// Init gives up on its deadline while delivery is still running. It reports
-	// not ready, but the provider must still pick up a later configuration.
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	err := provider.InitWithContext(ctx, openfeature.EvaluationContext{})
@@ -718,7 +710,6 @@ func TestInitWithContext_LateConfigurationStillBecomesReady(t *testing.T) {
 		t.Fatal("no configuration should be stored yet")
 	}
 
-	// The configuration arrives late, after Init already returned.
 	provider.updateConfiguration(createTestConfig())
 
 	if provider.getConfiguration() == nil {
@@ -737,8 +728,6 @@ func TestInitWithContext_LateConfigurationStillBecomesReady(t *testing.T) {
 		t.Error("the late configuration must promote the provider to ready")
 	}
 
-	// The periodic writers must be started by that late configuration too,
-	// otherwise they would never flush for the rest of the process.
 	provider.mu.RLock()
 	writersStarted := provider.writersStarted
 	provider.mu.RUnlock()
@@ -746,7 +735,6 @@ func TestInitWithContext_LateConfigurationStillBecomesReady(t *testing.T) {
 		t.Error("the late configuration must also start the periodic writers")
 	}
 
-	// Evaluation works, which is the user-visible point of all this.
 	result := provider.BooleanEvaluation(context.Background(), "bool-flag", false, openfeature.FlattenedContext{
 		"targetingKey": "user-123",
 		"country":      "US",
@@ -903,24 +891,20 @@ func TestInitWithContext_ConfigurationArrivesDuringWait(t *testing.T) {
 }
 
 func TestSetProviderWithContextAndWaitSuccess(t *testing.T) {
-	// Create a provider and set up its configuration immediately
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 	config := createTestConfig()
 	provider.updateConfiguration(config)
 
-	// Use a reasonable timeout context
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Set the provider with context and wait - should succeed quickly
 	err := openfeature.SetProviderWithContextAndWait(ctx, provider)
 
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
 
-	// Verify the provider was set by doing a flag evaluation
 	client := openfeature.NewClient("test-client")
 	evalCtx := openfeature.NewEvaluationContext("user-123", map[string]any{
 		"country": "US",
@@ -939,27 +923,19 @@ func TestSetProviderWithContextAndWaitSuccess(t *testing.T) {
 }
 
 func TestShutdownWithContextTimeout(t *testing.T) {
-	// Create and configure a provider
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 	config := createTestConfig()
 	provider.updateConfiguration(config)
 
-	// Use a very short timeout context for shutdown (1ms)
-	// This tests the timeout behavior of ShutdownWithContext
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
 	defer cancel()
 
-	// Try to shutdown with context - should respect the timeout
 	err := provider.ShutdownWithContext(ctx)
 
-	// For test providers without remote config, we expect a specific error
-	// The key is that the method respects the context and doesn't hang
 	if err != nil {
 		t.Logf("Shutdown returned error: %v", err)
 
-		// We expect either a timeout error OR a remote config error (both are valid)
-		// The important thing is that the method doesn't hang and respects context
 		if errors.Is(err, context.DeadlineExceeded) {
 			t.Log("Got expected timeout error")
 		} else if err.Error() == "failed to unregister OpenFeature product: remote config client not started" {
@@ -973,21 +949,16 @@ func TestShutdownWithContextTimeout(t *testing.T) {
 }
 
 func TestShutdownWithContextSuccess(t *testing.T) {
-	// Create and configure a provider
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 	config := createTestConfig()
 	provider.updateConfiguration(config)
 
-	// Use a reasonable timeout context for shutdown
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// Shutdown with adequate timeout
 	err := provider.ShutdownWithContext(ctx)
 
-	// For test providers without remote config, we expect a specific error
-	// but the shutdown should complete without timing out
 	if err != nil {
 		if err.Error() == "failed to unregister OpenFeature product: remote config client not started" {
 			t.Log("Got expected remote config error (test provider has no remote config client)")

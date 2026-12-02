@@ -96,36 +96,29 @@ func (h *exposureHook) Finally(
 	if flagEvaluationDetails.ErrorCode != "" || flagEvaluationDetails.Reason == of.ErrorReason {
 		return
 	}
-	// The provider checks cancellation before resolving. Cancellation after a
-	// successful resolution must not discard an exposure for the returned value.
 	evaluation := ExposureEvaluation{Details: flagEvaluationDetails}
 	if !evaluation.IsExposure() {
 		logOnboarding("skipping ineligible exposure event for flag %q", hookContext.FlagKey())
 		return
 	}
 
-	allocationKey, _ := evaluation.AllocationKey() // IsExposure established its presence.
+	allocationKey, _ := evaluation.AllocationKey()
 	var serialID *uint32
 	if id, ok := evaluation.SplitSerialID(); ok {
 		serialID = new(id)
 	}
 
-	// Get targeting key (subject ID) from evaluation context
 	evalContext := hookContext.EvaluationContext()
 	targetingKey := evalContext.TargetingKey()
 
-	// Build flat context from evaluation context
 	flatContext := make(map[string]any)
 	flatContext[of.TargetingKey] = targetingKey
 	maps.Copy(flatContext, evalContext.Attributes())
 
-	// Flatten attributes for exposure event
 	flattenedAttrs := flattenContext(flatContext)
 
-	// Extract only primitive attributes for the subject
 	subjectAttrs := extractPrimitiveAttributes(flattenedAttrs)
 
-	// Create exposure event
 	event := exposureEvent{
 		Timestamp: time.Now().UnixMilli(),
 		Allocation: exposureAllocation{
@@ -139,23 +132,18 @@ func (h *exposureHook) Finally(
 		},
 		Subject: exposureSubject{
 			ID:         targetingKey,
-			Type:       "",           // Type is optional
-			Attributes: subjectAttrs, // Flattened, primitive-only attributes
+			Type:       "",
+			Attributes: subjectAttrs,
 		},
 		SerialID:    serialID,
 		featuresKey: featureValuesKey(flagEvaluationDetails.FlagMetadata, metadataExposureFeaturesKey),
 	}
 
-	// Send to writer for buffering and eventual flushing
-	// Decide once for all destinations. Customer hooks run after provider hooks
-	// and read this stamp without consuming another cache entry.
 	isNew, known := h.writer.appendWithDecision(event)
 	if known {
 		flagEvaluationDetails.FlagMetadata[metadataExposureCacheHitKey] = !isNew
 	}
 
-	// Checked first: duplicates are the common case, and boxing the
-	// arguments would allocate on every evaluation while debug logging is off.
 	if !log.DebugEnabled() {
 		return
 	}

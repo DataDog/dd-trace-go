@@ -363,13 +363,10 @@ func TestUsage(t *testing.T) {
 	})
 
 	t.Run("concurrency", func(t *testing.T) {
-		// root is the shared operation having concurrent accesses in this test
 		root := startOperation(RootArgs{}, nil)
 		defer dyngo.FinishOperation(root, RootRes{})
 
-		// Create nbGoroutines registering event listeners concurrently
 		nbGoroutines := 1000
-		// The concurrency is maximized by using start barriers to sync the goroutine launches
 		var done, started, startBarrier sync.WaitGroup
 
 		started.Add(nbGoroutines)
@@ -377,8 +374,6 @@ func TestUsage(t *testing.T) {
 
 		var calls atomic.Uint32
 		for range nbGoroutines {
-			// Start a goroutine that registers its event listeners to root.
-			// This allows to test the thread-safety of the underlying list of listeners.
 			done.Go(func() {
 				started.Done()
 				startBarrier.Wait()
@@ -387,19 +382,13 @@ func TestUsage(t *testing.T) {
 			})
 		}
 
-		// Wait for all the goroutines to be started
 		started.Wait()
-		// Release the start barrier
 		startBarrier.Done()
-		// Wait for the goroutines to be done
 		done.Wait()
 
-		// Create nbGoroutines emitting events concurrently
 		started.Add(nbGoroutines)
 		startBarrier.Add(1)
 		for range nbGoroutines {
-			// Start a goroutine that emits the events with a new operation. This allows to test the thread-safety of
-			// while emitting events.
 			done.Go(func() {
 				started.Done()
 				startBarrier.Wait()
@@ -408,14 +397,10 @@ func TestUsage(t *testing.T) {
 			})
 		}
 
-		// Wait for all the goroutines to be started
 		started.Wait()
-		// Release the start barrier
 		startBarrier.Done()
-		// Wait for the goroutines to be done
 		done.Wait()
 
-		// The number of calls should be equal to the expected number of events
 		require.Equal(t, uint32(nbGoroutines*2*nbGoroutines), calls.Load())
 	})
 }
@@ -543,22 +528,18 @@ func TestOperationEvents(t *testing.T) {
 		op2 := startOperation(MyOperation2Args{}, op1)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
 
-		// Called once
 		require.Equal(t, 1, called)
 
 		op2 = startOperation(MyOperation2Args{}, op1)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
 
-		// Called again
 		require.Equal(t, 2, called)
 
-		// Finish the operation so that it gets disabled and its listeners removed
 		dyngo.FinishOperation(op1, MyOperationRes{})
 
 		op2 = startOperation(MyOperation2Args{}, op1)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
 
-		// No longer called
 		require.Equal(t, 2, called)
 	})
 
@@ -572,35 +553,28 @@ func TestOperationEvents(t *testing.T) {
 
 		op2 := startOperation(MyOperation2Args{}, op1)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// Called once
 		require.Equal(t, 1, called)
 
 		op2 = startOperation(MyOperation2Args{}, op1)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// Called again
 		require.Equal(t, 2, called)
 
 		op3 := startOperation(MyOperation3Args{}, op2)
 		dyngo.FinishOperation(op3, MyOperation3Res{})
-		// Not called
 		require.Equal(t, 2, called)
 
 		op2 = startOperation(MyOperation2Args{}, op3)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// Called again
 		require.Equal(t, 3, called)
 
-		// Finish the operation so that it gets disabled and its listeners removed
 		dyngo.FinishOperation(op1, MyOperationRes{})
 
 		op2 = startOperation(MyOperation2Args{}, op3)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// No longer called
 		require.Equal(t, 3, called)
 
 		op2 = startOperation(MyOperation2Args{}, op2)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// No longer called
 		require.Equal(t, 3, called)
 	})
 
@@ -615,32 +589,22 @@ func TestOperationEvents(t *testing.T) {
 			})
 		}
 
-		// Start an operation and register event listeners to it.
-		// This step allows to test the listeners are called when the operation is alive
 		op := startOperation(MyOperationArgs{}, nil)
 		registerTo(op)
 
-		// Trigger the registered events
 		op2 := startOperation(MyOperation2Args{}, op)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// We should have 4 calls
 		require.Equal(t, 2, calls)
 
-		// Finish the operation to disable it. Its event listeners should then be removed.
 		dyngo.FinishOperation(op, MyOperationRes{})
 
-		// Trigger the same events
 		op2 = startOperation(MyOperation2Args{}, op)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// The number of calls should be unchanged
 		require.Equal(t, 2, calls)
 
-		// Register again, but it shouldn't work because the operation is finished.
 		registerTo(op)
-		// Trigger the same events
 		op2 = startOperation(MyOperation2Args{}, op)
 		dyngo.FinishOperation(op2, MyOperation2Res{})
-		// The number of calls should be unchanged
 		require.Equal(t, 2, calls)
 	})
 
@@ -649,14 +613,12 @@ func TestOperationEvents(t *testing.T) {
 			op := startOperation(MyOperationArgs{}, nil)
 			defer dyngo.FinishOperation(op, MyOperationRes{})
 
-			// Panic on start
 			calls := 0
 			dyngo.On(op, func(operation, MyOperationArgs) {
 				// Call counter to check we actually call this listener
 				calls++
 				panic(errors.New("oops"))
 			})
-			// Start the operation triggering the event: it should not panic
 			require.NotPanics(t, func() {
 				op := startOperation(MyOperationArgs{}, op)
 				require.NotNil(t, op)
@@ -668,14 +630,12 @@ func TestOperationEvents(t *testing.T) {
 		t.Run("finish", func(t *testing.T) {
 			op := startOperation(MyOperationArgs{}, nil)
 			defer dyngo.FinishOperation(op, MyOperationRes{})
-			// Panic on finish
 			calls := 0
 			dyngo.OnFinish(op, func(operation, MyOperationRes) {
 				// Call counter to check we actually call this listener
 				calls++
 				panic(errors.New("oops"))
 			})
-			// Run the operation triggering the finish event: it should not panic
 			require.NotPanics(t, func() {
 				op := startOperation(MyOperationArgs{}, op)
 				require.NotNil(t, op)

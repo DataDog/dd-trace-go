@@ -286,7 +286,6 @@ func (c *Transport) request(ctx context.Context, method, path, subdomain string,
 			}
 		}()
 
-		// Reset body reader if it's seekable (for retries)
 		if body != nil {
 			if seeker, ok := body.(io.Seeker); ok {
 				if _, err := seeker.Seek(0, io.SeekStart); err != nil {
@@ -300,18 +299,14 @@ func (c *Transport) request(ctx context.Context, method, path, subdomain string,
 			return requestResult{}, err
 		}
 
-		// Set headers for datasets and experiments endpoints (both unstable and stable v2 paths)
 		if strings.HasPrefix(path, endpointPrefixDNE) || strings.HasPrefix(path, endpointPrefixDNEStable) {
 			if c.agentless && c.appKey != "" {
-				// In agentless mode, set the app key header if available
 				req.Header.Set("DD-APPLICATION-KEY", c.appKey)
 			} else if !c.agentless {
-				// In agent mode, always set the NeedsAppKey header (app key is ignored)
 				req.Header.Set("X-Datadog-NeedsAppKey", "true")
 			}
 		}
 
-		// Set per-endpoint timeout
 		timeoutCtx, cancel := context.WithTimeout(ctx, lim.timeout)
 		defer cancel()
 		req = req.WithContext(timeoutCtx)
@@ -336,11 +331,6 @@ func (c *Transport) request(ctx context.Context, method, path, subdomain string,
 				return requestResult{}, fmt.Errorf("failed to read response body: %w", readErr)
 			}
 			if int64(len(b)) > lim.maxResponseSize {
-				// Left undrained on purpose, unlike the branches below: the remainder
-				// is already past what we agreed to read, and draining it to salvage
-				// the connection would mean reading up to 1MiB more that we would
-				// still abandon whenever the body is far oversize.
-				// Retrying would only buffer the same oversized body again.
 				last = requestResult{statusCode: code, attempts: attempts}
 				return requestResult{}, backoff.Permanent(fmt.Errorf("%w: over %d bytes", errResponseTooLarge, lim.maxResponseSize))
 			}

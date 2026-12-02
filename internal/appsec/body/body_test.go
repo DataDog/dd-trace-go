@@ -116,8 +116,6 @@ func TestNewEncodable_ReaderErrorReplaysConsumedBytes(t *testing.T) {
 	assert.Nil(t, enc)
 	assert.Error(t, err)
 
-	// The reader must be restored so the caller can still read the bytes AppSec consumed
-	// (e.g. http.MaxBytesReader returns data alongside its limit error).
 	got, _ := io.ReadAll(*reader)
 	assert.Equal(t, payload, got)
 }

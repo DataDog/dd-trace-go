@@ -40,29 +40,24 @@ func TestStartSpan(t *testing.T) {
 		)
 		span.Finish()
 
-		// Verify span properties
 		assert.NotEmpty(t, span.SpanID())
 		assert.NotEmpty(t, span.TraceID())
 		assert.NotEmpty(t, span.APMTraceID())
 		assert.Equal(t, "llm", span.Kind())
 
-		// Verify context propagation
 		retrievedSpan, ok := llmobs.SpanFromContext(spanCtx)
 		assert.True(t, ok)
 		assert.Equal(t, span.SpanID(), retrievedSpan.SpanID())
 
-		// Verify type conversion
 		llmSpan, ok := retrievedSpan.AsLLM()
 		assert.True(t, ok)
 		assert.NotNil(t, llmSpan)
 
-		// Should fail to convert to other types
 		_, ok = retrievedSpan.AsWorkflow()
 		assert.False(t, ok)
 		_, ok = retrievedSpan.AsAgent()
 		assert.False(t, ok)
 
-		// Verify span was actually sent
 		tracer.Flush()
 		span0 := tt.RequireSpan(t, "test-llm-span")
 		assert.Equal(t, "test-llm-span", span0.Name)
@@ -274,15 +269,12 @@ func TestStartSpan(t *testing.T) {
 	t.Run("parent-child-spans", func(t *testing.T) {
 		testTracer(t)
 
-		// Create parent span
 		parentSpan, parentCtx := llmobs.StartWorkflowSpan(ctx, "parent-workflow")
 		defer parentSpan.Finish()
 
-		// Create child span from parent context
 		childSpan, childCtx := llmobs.StartLLMSpan(parentCtx, "child-llm")
 		defer childSpan.Finish()
 
-		// Both spans should be retrievable from their contexts
 		retrievedParent, ok := llmobs.SpanFromContext(parentCtx)
 		require.True(t, ok)
 		assert.Equal(t, parentSpan.SpanID(), retrievedParent.SpanID())
@@ -291,7 +283,6 @@ func TestStartSpan(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, childSpan.SpanID(), retrievedChild.SpanID())
 
-		// Child and parent should have different span IDs but same trace ID
 		assert.NotEqual(t, parentSpan.SpanID(), childSpan.SpanID())
 		assert.Equal(t, parentSpan.TraceID(), childSpan.TraceID())
 	})
@@ -501,11 +492,9 @@ func TestSpanAnnotations(t *testing.T) {
 		span.AnnotateTextIO("input text", "output text",
 			llmobs.WithAnnotatedTags(map[string]string{"version": "1.0"}),
 		)
-		// call it again with empty values to test it does not override info
 		span.AnnotateTextIO("", "")
 		span.Finish()
 
-		// Verify span was actually sent
 		tracer.Flush()
 		span0 := tt.RequireSpan(t, "test-workflow-annotations")
 		assert.Equal(t, "test-workflow-annotations", span0.Name)
@@ -523,11 +512,9 @@ func TestSpanAnnotations(t *testing.T) {
 		}
 		span.AnnotateEmbeddingIO(docs, "embedding output")
 
-		// call it again with empty values to test it does not override info
 		span.AnnotateEmbeddingIO(nil, "")
 		span.Finish()
 
-		// Verify span was actually sent
 		tracer.Flush()
 		span0 := tt.RequireSpan(t, "test-embedding-annotations")
 		assert.Equal(t, "test-embedding-annotations", span0.Name)
@@ -545,11 +532,9 @@ func TestSpanAnnotations(t *testing.T) {
 
 		span.AnnotateRetrievalIO("search query", docs)
 
-		// call it again with empty values to test it does not override info
 		span.AnnotateRetrievalIO("", nil)
 		span.Finish()
 
-		// Verify span was actually sent
 		tracer.Flush()
 		span0 := tt.RequireSpan(t, "test-retrieval-annotations")
 		assert.Equal(t, "test-retrieval-annotations", span0.Name)
@@ -743,12 +728,10 @@ func TestEvaluationMetrics(t *testing.T) {
 		tt.RequireMetric(t, "retrieval_relevance")
 	})
 	t.Run("tracer-not-running", func(t *testing.T) {
-		// ensure tracer is not running
 		tracer.Stop()
 
 		span, _ := llmobs.StartLLMSpan(ctx, "noop-span")
 
-		// Evaluation submissions should not panic even with noop span
 		assert.NotPanics(t, func() {
 			llmobs.SubmitEvaluationFromSpan("test", "value", span)
 		})

@@ -71,8 +71,6 @@ func TestTryUploadUDS(t *testing.T) {
 }
 
 func Test202Accepted(t *testing.T) {
-	// startTestProfiler's fakeBackend returns 202; ReceiveProfile confirms
-	// the profiler treats 202 as success and continues uploading.
 	backend := startTestProfiler(t, 1,
 		WithProfileTypes(),
 		WithPeriod(10*time.Millisecond),

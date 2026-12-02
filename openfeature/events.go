@@ -54,13 +54,9 @@ func (p *DatadogProvider) emitFirstOrChangeEvent(config *universalFlagsConfigura
 	case !p.ready:
 		p.ready = true
 		if !p.initialReadyHandoffComplete {
-			// The SDK emits its own ProviderReady when Init returns, so
-			// emitting the first transition here fires handlers twice.
 			p.initialReadyHandoffComplete = true
 			return readinessUnchanged
 		}
-		// Init already returned (timed out or canceled), or configuration
-		// had been removed: this is a recovery the customer should see.
 		p.emitEvent(openfeature.Event{EventType: openfeature.ProviderReady, ProviderEventDetails: openfeature.ProviderEventDetails{
 			Message: "configuration received",
 		}})

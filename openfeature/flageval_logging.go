@@ -421,20 +421,14 @@ func (w *flagEvalLoggingWriter) start() {
 // stop stops the flush ticker and marks the writer as stopped.
 func (w *flagEvalLoggingWriter) stop() {
 	w.enqueueMu.Lock()
-	// Single idempotency gate: the atomic Swap is the guard for both "mark stopped" and the
-	// downstream close(stopChan). enqueueMu prevents a record() call that observed stopped=false
-	// from sending into events after the worker has drained and exited.
 	if w.stopped.Swap(true) {
 		w.enqueueMu.Unlock()
 		return
 	}
 
-	// Signal the worker to drain the queue and do a final flush.
 	close(w.stopChan)
 	w.enqueueMu.Unlock()
 	if w.ticker != nil {
-		// Worker was started: wait for its final flush before returning, then stop the
-		// ticker. (ticker is set only in start(), so it gates "was the worker started".)
 		<-w.workerDone
 		w.ticker.Stop()
 	}
@@ -450,10 +444,6 @@ func reportFlagEvalPayloadEncodingError(err error) {
 }
 
 func (w *flagEvalLoggingWriter) flush() {
-	// Drain the backpressure counters and surface them as telemetry metrics + best-effort debug
-	// logs. Each counter maps to a Java metric (FlagEvaluationWriterImpl) so Go's counts are
-	// queryable alongside Java's. Metrics are emitted under NamespaceGeneral with a "reason:"
-	// tag matching Java's countMetric(reason) convention.
 	if d := w.preQueueOverflow.Swap(0); d > 0 {
 		countMetric(metricFlagEvalDropped, d, dropReasonQueueOverflow)
 		containLoggerPanic(func() {
@@ -487,9 +477,6 @@ func (w *flagEvalLoggingWriter) flush() {
 		return
 	}
 
-	// Cardinality-cap degradation: count evaluations routed into the degraded tier by the
-	// aggregator (per-flag/global cap pressure), distinct from payload-limit degradation
-	// applied at encode time below.
 	if d := w.aggregator.swapDegradedRows(); d > 0 {
 		countMetric(metricFlagEvalDegraded, d, degradedReasonCardinality)
 	}
@@ -536,12 +523,9 @@ func (w *flagEvalLoggingWriter) flush() {
 func (w *flagEvalLoggingWriter) buildFlushEvents(flushTimeMs int64) []flagEvalLoggingEvent {
 	w.aggregator.mu.Lock()
 
-	// Under lock: drain both maps.
 	full := w.aggregator.full
 	degraded := w.aggregator.degraded
 
-	// Surface degraded-overflow drops so an undersized degradedCap is observable rather than
-	// a silent loss of legitimate counts.
 	degradedOverflow := w.aggregator.droppedDegradedOverflow
 
 	if (len(full) + len(degraded)) == 0 {
@@ -555,7 +539,6 @@ func (w *flagEvalLoggingWriter) buildFlushEvents(flushTimeMs int64) []flagEvalLo
 		return nil
 	}
 
-	// Reset maps.
 	w.aggregator.full = make(map[evaluationAggregationKey]*evaluationEntry)
 	w.aggregator.degraded = make(map[evaluationDegradedKey]*evaluationEntry)
 	w.aggregator.perFlagFull = make(map[string]int)
@@ -573,8 +556,6 @@ func (w *flagEvalLoggingWriter) buildFlushEvents(flushTimeMs int64) []flagEvalLo
 
 	var events []flagEvalLoggingEvent
 
-	// Full tier: required fields + variant + allocation + targeting_key + context + error.
-	// runtime_default_used decorates this tier when the caller default was returned.
 	for key, e := range full {
 		ev := baseFlagEvalLoggingEvent(key.flagKey, e, flushTimeMs)
 		if key.environment != (environment{}) {
@@ -582,9 +563,6 @@ func (w *flagEvalLoggingWriter) buildFlushEvents(flushTimeMs int64) []flagEvalLo
 			ev.Environment = &identity
 		}
 		ev.RuntimeDefault = e.runtimeDefault
-		// Consent-on emits raw targeting_key + context; consent-off emits the hashed key and
-		// omits context (absent, not empty). Consent is read from the bucket snapshot, never
-		// from live configuration.
 		if e.observeFullEvaluationData {
 			ev.TargetingKey = e.targetingKey
 			if len(e.contextAttrs) > 0 {
@@ -605,8 +583,6 @@ func (w *flagEvalLoggingWriter) buildFlushEvents(flushTimeMs int64) []flagEvalLo
 		events = append(events, ev)
 	}
 
-	// Degraded tier: required fields + variant + allocation + error; no targeting_key, no context.
-	// runtime_default_used decorates this tier when the caller default was returned.
 	for key, e := range degraded {
 		ev := baseFlagEvalLoggingEvent(key.flagKey, e, flushTimeMs)
 		if key.environment != (environment{}) {
@@ -662,18 +638,11 @@ func (w *flagEvalLoggingWriter) record(hookContext of.HookContext, details of.In
 	w.enqueueMu.RLock()
 	defer w.enqueueMu.RUnlock()
 
-	// Post-stop no-op: after stop() the worker no longer drains w.events, so enqueuing would
-	// silently lose the event. Check the atomic gate lock-free (reading under the aggregator
-	// lock would add hot-path contention) and count the event as a closed drop (distinct from
-	// queue-overflow) so shutdown loss stays observable with its own reason tag.
 	if w.stopped.Load() {
 		w.closedDrop.Add(1)
 		return
 	}
 	if len(w.events) == cap(w.events) {
-		// Queue full at hook time — O(1) drop, no copy work. This is the hot signal for an
-		// undersized cap. Counted separately from the racy send-site loss below so the two
-		// causes stay distinguishable.
 		w.preQueueOverflow.Add(1)
 		return
 	}
@@ -687,9 +656,6 @@ func (w *flagEvalLoggingWriter) record(hookContext of.HookContext, details of.In
 		evaluationTimeMs: evaluationTimeMs,
 	}
 	if d.observeFullEvaluationData {
-		// Bound the context ON THE EVALUATION THREAD, before the async queue. The worker
-		// then only ever sees the pruned snapshot, and the caller's context reference is
-		// released as soon as record() returns.
 		attrs, truncReasons := flattenAndPruneContext(hookContext.EvaluationContext().Attributes())
 		ev.contextAttrs = attrs
 		for _, reason := range truncReasons {
@@ -834,7 +800,6 @@ func countMetric(name string, value int64, reason string) {
 // degradedPayloadLimit carry the evaluation_count totals for the two payload-limit tiers so the
 // caller can emit the matching metrics.
 func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEvent) (payloads [][]byte, droppedPayloadLimit, degradedPayloadLimit int64, err error) {
-	// Encode the envelope prefix (context object + array opener) once; every payload shares it.
 	prefix, perr := w.evp.marshalJSON(struct {
 		Context         flagEvalDDContext      `json:"context"`
 		FlagEvaluations []flagEvalLoggingEvent `json:"flagEvaluations"`
@@ -842,11 +807,8 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 	if perr != nil {
 		return nil, 0, 0, perr
 	}
-	// prefix is `{"context":{...},"flagEvaluations":null}\n`; rebuild as the opener
-	// `{"context":{...},"flagEvaluations":[` and precompute the closer `]}`.
 	opener, closer := envelopeFraming(prefix)
 
-	// suffixLen is the bytes needed to close the envelope: `]}` plus jsoniter's trailing newline.
 	suffixLen := len(closer) + 1
 
 	var current []byte
@@ -867,7 +829,6 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 			return nil, 0, 0, eerr
 		}
 
-		// Needs a leading comma if this isn't the first event in the current payload.
 		sep := 0
 		if len(current) > len(opener) {
 			sep = 1
@@ -875,7 +836,6 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 		fits := len(current)+sep+len(eventBytes)+suffixLen <= payloadSizeLimitBytes
 
 		if !fits && len(current) > len(opener) {
-			// Close the current payload and start a fresh one for this event.
 			closePayload()
 			startPayload()
 			sep = 0
@@ -890,8 +850,6 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 			continue
 		}
 
-		// Single event too large for an empty payload: retry as degraded (drop targeting_key +
-		// context, the bulky fields). This is the encode-time payload-limit degradation path.
 		degraded := ev
 		degraded.TargetingKey = ""
 		degraded.Context = nil
@@ -900,7 +858,6 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 			return nil, 0, 0, eerr
 		}
 		if len(current) > len(opener) {
-			// Close current and start fresh before the degraded retry.
 			closePayload()
 			startPayload()
 		}
@@ -910,11 +867,9 @@ func (w *flagEvalLoggingWriter) buildFlagEvalPayloads(events []flagEvalLoggingEv
 			continue
 		}
 
-		// Even the degraded event doesn't fit: drop it and count the lost evaluations.
 		droppedPayloadLimit += ev.EvaluationCount
 	}
 
-	// Flush the final payload if it has any events.
 	if len(current) > len(opener) {
 		closePayload()
 	}
@@ -950,17 +905,11 @@ func envelopeFraming(envelope []byte) (opener, closer []byte) {
 // follows the degraded path — keeping the per-flag overflow path alive even after the
 // global full-tier cap is exhausted.
 func (a *flagEvalLoggingAggregator) add(d evalDetails, contextAttrs map[string]any, evaluationTimeMs int64) {
-	// Enforce the consent-off invariant for every caller: no context on the wire → no context
-	// in the key (see evaluationAggregationKey).
 	if !d.observeFullEvaluationData {
 		contextAttrs = nil
 	}
-	// Reuse the split's immutable feature encoding in both tiers. Decode once per
-	// distinct feature set in this flush window, only if a new bucket is admitted.
 	featuresKey := d.featuresKey
 
-	// Build the full key from schema-visible dimensions including the canonical context encoding.
-	// No hash, so distinct contexts get distinct buckets.
 	fullKey := evaluationAggregationKey{
 		environment:               d.environment,
 		flagKey:                   d.flagKey,
@@ -976,41 +925,24 @@ func (a *flagEvalLoggingAggregator) add(d evalDetails, contextAttrs map[string]a
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	// Fast path: this exact full-tier bucket already exists → increment its count. Because
-	// contextKey is the full canonical encoding (not a digest), this fast path is hit only by a
-	// genuinely identical pruned context — never by an aliasing collision.
 	if e, ok := a.full[fullKey]; ok {
-		// Defense in depth: AND-fold so if consent ever leaves the key, one consent-off
-		// observation still forces the whole bucket to the privacy-protected path.
 		e.observeFullEvaluationData = e.observeFullEvaluationData && d.observeFullEvaluationData
 		e.observe(evaluationTimeMs)
 		return
 	}
 
-	// Check per-flag cap.
 	if a.perFlagFull[d.flagKey] >= a.perFlagCap {
-		// perFlagCap exceeded — route to degraded tier.
 		a.addToDegraded(d, featuresKey, evaluationTimeMs)
 		return
 	}
 
-	// Per-flag cap not yet reached. Increment the attempt count for this flag
-	// regardless of whether we can actually create a full-tier bucket. This ensures
-	// the degraded overflow path activates correctly even when globalCap is full.
 	a.perFlagFull[d.flagKey]++
 
-	// Check globalCap before creating a new full-tier bucket.
 	if a.globalCount >= a.globalCap {
-		// Global full-tier cap full — count must not be lost. Route into the degraded tier
-		// (which drops targeting_key + context), sized to hold the legitimate degraded
-		// cardinality at the target scale. The per-flag attempt counter was
-		// already incremented above; once it reaches perFlagCap this flag routes through
-		// addToDegraded directly as well.
 		a.addToDegraded(d, featuresKey, evaluationTimeMs)
 		return
 	}
 
-	// New full-tier entry.
 	a.full[fullKey] = &evaluationEntry{
 		count:                     1,
 		firstEvaluation:           evaluationTimeMs,
@@ -1042,9 +974,6 @@ func (a *flagEvalLoggingAggregator) addToDegraded(d evalDetails, featuresKey str
 		featuresKey:    featuresKey,
 	}
 
-	// Count every evaluation routed into the degraded tier (cardinality-cap pressure) so the
-	// flagevaluation.rows.degraded reason:cardinality_cap metric reflects the volume degraded
-	// for cardinality reasons (distinct from payload-limit degradation applied at encode time).
 	a.degradedRows.Add(1)
 
 	if e, ok := a.degraded[degKey]; ok {
@@ -1052,10 +981,7 @@ func (a *flagEvalLoggingAggregator) addToDegraded(d evalDetails, featuresKey str
 		return
 	}
 
-	// New degraded bucket — check degradedCap.
 	if len(a.degraded) >= a.degradedCap {
-		// degradedCap exceeded — terminal tier full. Drop the count but keep it observable so an
-		// undersized cap surfaces in the flush warning instead of silently losing legitimate data.
 		a.droppedDegradedOverflow++
 		return
 	}
@@ -1099,20 +1025,15 @@ func canonicalContextKey(attrs map[string]any) string {
 	if len(attrs) == 0 {
 		return ""
 	}
-	// Encode over a deterministic key ordering. Go map iteration is randomized, and the
-	// concatenated encoding is order-sensitive, so ranging the map directly would produce a
-	// different key for identical contexts and fragment aggregation buckets.
 	keys := make([]string, 0, len(attrs))
 	for k := range attrs {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	// Build the encoding into a single buffer, then convert once to a string for the key. The
-	// per-field append uses the same canonical, allocation-light path as before.
 	var buf []byte
 	for _, k := range keys {
-		buf = appendLengthDelimited(buf, []byte(k)) // length-delimited key
-		buf = appendContextValue(buf, attrs[k])     // tag + length-delimited value
+		buf = appendLengthDelimited(buf, []byte(k))
+		buf = appendContextValue(buf, attrs[k])
 	}
 	return string(buf)
 }
@@ -1216,15 +1137,7 @@ func extractEvalDetails(hookContext of.HookContext, details of.InterfaceEvaluati
 	evalTimeMs, _ := details.FlagMetadata[metadataEvalTimeKey].(int64)
 	environmentID, _ := details.FlagMetadata[metadataEnvironmentIDKey].(string)
 	environmentName, _ := details.FlagMetadata[metadataEnvironmentNameKey].(string)
-	// Fail closed: a missing or non-bool consent stamp yields false, so an evaluation that
-	// never passed through the evaluator cannot emit raw PII.
 	observeFullEvaluationData, _ := details.FlagMetadata[metadataObserveFullEvaluationDataKey].(bool)
-	// error.message can carry raw evaluation-context values verbatim: our own evaluator wraps
-	// user-supplied attributes in error strings (variant/type mismatches, regex/version parse
-	// errors), and third-party providers can do the same. Under consent-off we drop the raw
-	// text and substitute ErrorCode so operators keep a stable, non-PII signal. Redacted here
-	// so the raw string never enters the aggregation key or the async writer queue — both live
-	// beyond the evaluation call and would leak PII if we deferred redaction to emit time.
 	errMsg := details.ErrorMessage
 	if !observeFullEvaluationData {
 		if details.ErrorCode != "" {
@@ -1233,7 +1146,6 @@ func extractEvalDetails(hookContext of.HookContext, details of.InterfaceEvaluati
 			errMsg = ""
 		}
 	} else if errMsg == "" && details.ErrorCode != "" {
-		// Consent-on fallback preserved: some providers populate only ErrorCode.
 		errMsg = string(details.ErrorCode)
 	}
 	return evalDetails{

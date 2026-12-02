@@ -70,7 +70,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 	if flag == nil {
 		return evaluationResult{Value: defaultValue, Reason: of.DefaultReason}
 	}
-	// Check if flag is enabled
 	if !flag.Enabled {
 		return evaluationResult{
 			Value:  defaultValue,
@@ -78,9 +77,7 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 		}
 	}
 
-	// Evaluate allocations in order - first match wins (using the caller-supplied eval time)
 	for _, allocation := range flag.Allocations {
-		// Exclude before targeting or sharding, without changing eligible subjects' buckets.
 		if exclusion.active() && exclusion.excludes(allocation) {
 			continue
 		}
@@ -93,7 +90,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 			}
 		}
 		if matched && split != nil {
-			// Find the variant for this split
 			variant, ok := flag.Variations[split.VariationKey]
 			if !ok {
 				return evaluationResult{
@@ -103,7 +99,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 				}
 			}
 
-			// Validate variant type matches flag type
 			if err := validateVariantType(variant.Value, flag.VariationType); err != nil {
 				return evaluationResult{
 					Value:  defaultValue,
@@ -112,7 +107,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 				}
 			}
 
-			// Reserve allocation/doLog, four provider stamps, feature metadata, and the optional serial ID.
 			features := split.featureMetadata()
 			fixedEntries := 6
 			if split.SerialID != nil {
@@ -125,7 +119,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 			metadata := make(map[string]any, capacity)
 			metadata[metadataAllocationKey] = allocation.Key
 
-			// Get doLog value (defaults to true if not specified)
 			doLog := true
 			if allocation.DoLog != nil {
 				doLog = *allocation.DoLog
@@ -137,11 +130,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 			}
 			maps.Copy(metadata, features)
 
-			// Determine reason:
-			//   rules matched                         → TARGETING_MATCH
-			//   temporal allocation with one split   → DEFAULT
-			//   no rules, shards used                 → SPLIT
-			//   no rules, no shards                   → STATIC
 			var reason of.Reason
 			switch {
 			case len(allocation.Rules) > 0:
@@ -164,7 +152,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 		}
 	}
 
-	// No allocations matched, return default
 	return evaluationResult{
 		Value:  defaultValue,
 		Reason: of.DefaultReason,
@@ -208,7 +195,6 @@ func evaluateConfiguredFlag(
 
 // evaluateAllocation evaluates an allocation and returns the matching split if any.
 func evaluateAllocation(allocation *allocation, context map[string]any, currentTime time.Time) (*split, bool, error) {
-	// Check time window constraints
 	if allocation.StartAt != nil && currentTime.Before(*allocation.StartAt) {
 		return nil, false, nil
 	}
@@ -216,8 +202,6 @@ func evaluateAllocation(allocation *allocation, context map[string]any, currentT
 		return nil, false, nil
 	}
 
-	// Check if any rule matches (OR logic between rules)
-	// If there are no rules, the allocation matches everyone
 	ruleMatched := len(allocation.Rules) == 0
 	for _, rule := range allocation.Rules {
 		if evaluateRule(rule, context) {
@@ -230,7 +214,6 @@ func evaluateAllocation(allocation *allocation, context map[string]any, currentT
 		return nil, false, nil
 	}
 
-	// Evaluate splits to determine which variant
 	for _, split := range allocation.Splits {
 		matched, err := evaluateSplit(split, context)
 		if err != nil {
@@ -305,16 +288,12 @@ var regexCache sync.Map // map[string]*regexp.Regexp
 // loadRegex loads or compiles a regex pattern with caching.
 // Returns the compiled regex or an error if compilation fails.
 func loadRegex(pattern string) (*regexp.Regexp, error) {
-	// First, check if it's already compiled
 	if regexAny, ok := regexCache.Load(pattern); ok {
 		if regex, ok := regexAny.(*regexp.Regexp); ok {
 			return regex, nil
 		}
 	}
 
-	// Not in cache, compile it (we are probably in the remote config goroutine, so this is acceptable)
-	// Go regular expressions are Unicode-aware by default and do not support
-	// the explicit (?u) mode accepted by some other SDK runtimes.
 	compiled, err := regexp.Compile(strings.TrimPrefix(pattern, "(?u)"))
 	if err != nil {
 		return nil, err
@@ -499,16 +478,13 @@ func evaluateSplit(split *split, context map[string]any) (bool, error) {
 
 // evaluateShard evaluates a shard using consistent hashing.
 func evaluateShard(shard *shard, context map[string]any) (bool, error) {
-	// Get targeting key from context
 	targetingKey, ok := context[of.TargetingKey].(string)
 	if !ok {
 		return false, errTargetingKeyMissing
 	}
 
-	// Compute shard index using MD5 hash (matching Eppo's implementation)
 	shardIndex := computeShardIndex(shard.Salt, targetingKey, shard.TotalShards)
 
-	// Check if shard index falls within any of the ranges
 	for _, shardRange := range shard.Ranges {
 		if shardIndex >= shardRange.Start && shardIndex < shardRange.End {
 			return true, nil

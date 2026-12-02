@@ -62,13 +62,6 @@ func (m *metrics) reset(now time.Time) {
 func (m *metrics) report(now time.Time, w io.Writer) error {
 	period := now.Sub(m.collectedAt)
 	if period <= 0 {
-		// It is technically possible, though very unlikely, for period
-		// to be 0 if the monotonic clock did not advance at all or if
-		// we somehow collected two metrics profiles closer together
-		// than the clock can measure. If the period is negative, this
-		// might be a Go runtime bug, since time.Time.Sub is supposed to
-		// work with monotonic time. Either way, bail out since
-		// something is probably going wrong
 		return fmt.Errorf(
 			"unexpected duration %v between metrics collections, first at %v, second at %v",
 			period, m.collectedAt, now,
@@ -81,7 +74,6 @@ func (m *metrics) report(now time.Time, w io.Writer) error {
 	points := m.compute(&previousStats, &m.snapshot, period, now)
 	data, err := json.Marshal(removeInvalid(points))
 	if err != nil {
-		// NB removeInvalid ensures we don't hit this case by dropping inf/NaN
 		return err
 	}
 
@@ -109,14 +101,10 @@ func rate(curr, prev uint64, period float64) float64 {
 
 // maxPauseNs returns maximum pause time within the recent period, assumes stats populated at period end
 func maxPauseNs(stats *runtime.MemStats, periodStart time.Time) (maxPause uint64) {
-	// NB
-	// stats.PauseEnd is a circular buffer of recent GC pause end times as nanoseconds since the epoch.
-	// stats.PauseNs is a circular buffer of recent GC pause times in nanoseconds.
 	// The most recent pause is indexed by (stats.NumGC+255)%256
 
 	for i := range 256 {
 		offset := (int(stats.NumGC) + 255 - i) % 256
-		// Stop searching if we find a PauseEnd outside the period
 		if time.Unix(0, int64(stats.PauseEnd[offset])).Before(periodStart) {
 			break
 		}

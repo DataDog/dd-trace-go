@@ -151,8 +151,6 @@ func TestLLMObsBaggageWrite(t *testing.T) {
 		assert.Contains(t, tags, "_dd.p.llmobs_trace_id="+span.TraceID())
 	})
 	t.Run("llmobs-items-are-not-stored-in-span-baggage", func(t *testing.T) {
-		// Items stored in a span's baggage are copied into every child span. The
-		// items are made at injection instead.
 		_, _, ll := testTracer(t)
 		span, ctx := ll.StartSpan(context.Background(), llmobs.SpanKindWorkflow, "root", llmobs.StartSpanConfig{})
 		defer span.Finish(llmobs.FinishSpanConfig{})
@@ -331,8 +329,6 @@ func TestLLMObsBaggageRead(t *testing.T) {
 		assert.Equal(t, "1", items["llmobs.sampling_decision"], "dd-trace-py's decision is forwarded")
 	})
 	t.Run("a-pass-through-hop-after-a-baggage-only-hop-also-writes-the-tags", func(t *testing.T) {
-		// As in dd-trace-py, so that a downstream tracer that reads only the tags
-		// still continues the trace. The tag trace ID is decimal.
 		_, _, _ = testTracer(t)
 		out := newOutboundCapture(t)
 		inbound := http.Header{}
@@ -372,8 +368,6 @@ func TestLLMObsBaggageRead(t *testing.T) {
 	})
 
 	t.Run("a-pass-through-request-after-an-llmobs-span-finished-names-the-inbound-parent", func(t *testing.T) {
-		// The handler runs an LLMObs span, then calls another service outside it.
-		// Neither carrier may name the finished span.
 		_, _, ll := testTracer(t)
 		out := newOutboundCapture(t)
 		inbound := http.Header{}
@@ -390,8 +384,6 @@ func TestLLMObsBaggageRead(t *testing.T) {
 	})
 
 	t.Run("an-apm-span-reattached-to-a-new-context-keeps-its-llmobs-parent", func(t *testing.T) {
-		// A common way to detach cancellation: start goroutine work from
-		// ContextWithSpan(context.Background(), span).
 		_, coll, ll := testTracer(t)
 		l, lctx := ll.StartSpan(context.Background(), llmobs.SpanKindWorkflow, "l", llmobs.StartSpanConfig{})
 		apm, _ := tracer.StartSpanFromContext(lctx, "apm-child")

@@ -47,18 +47,12 @@ func stripPPROFLabels(data []byte, w io.Writer) error {
 	}
 
 	if n > math.MaxUint32 {
-		// It is extremely unlikely to have 4 billion strings in a
-		// profile, but limiting to 32 bits' worth lets us use smaller
-		// indices.
 		return errors.New("too many strings in profile")
 	}
 
-	// indices is zero for unreferenced strings and otherwise stores its new
-	// index (plus one, to distinguish between index 0 and an unreferenced
-	// string)
 	indices := make([]uint32, n)
 	if len(indices) > 0 {
-		indices[0] = 1 // The empty string is always the first string
+		indices[0] = 1
 	}
 	mark := func(index int64) { indices[index] = 1 }
 	isStrippedLabel := func(label pproflite.Label) bool {
@@ -66,7 +60,6 @@ func stripPPROFLabels(data []byte, w io.Writer) error {
 		return ok
 	}
 
-	// First find strings used by all fields that will remain in the profile.
 	if err := decoder.FieldEach(func(field pproflite.Field) error {
 		switch field := field.(type) {
 		case *pproflite.SampleType:
@@ -112,7 +105,6 @@ func stripPPROFLabels(data []byte, w io.Writer) error {
 			indices[i] = next
 		}
 	}
-	// translate maps a string table reference to its new location.
 	translate := func(index *int64) { *index = int64(indices[*index] - 1) }
 
 	encoder := pproflite.NewEncoder(w)

@@ -31,7 +31,6 @@ func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
 	)
 
 	// Subscribe via the internal package, which serializes with tracer subscription
-	// and starts RC only if needed (slow path).
 	tracerOwnsSubscription, err := internalffe.SubscribeProvider(provider.rcCallback)
 	if err != nil {
 		return nil, fmt.Errorf("failed to subscribe to Remote Config: %w", err)
@@ -42,7 +41,6 @@ func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
 		return provider, nil
 	}
 	if !attachProvider(provider) {
-		// This shouldn't happen since SubscribeProvider just told us tracer subscribed.
 		return nil, errors.New("failed to attach to tracer's RC subscription")
 	}
 	log.Debug("openfeature: attached to tracer's RC subscription")
@@ -63,23 +61,18 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 
 // processConfigUpdate processes a single configuration update from Remote Config.
 func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc.ApplyStatus {
-	// Handle configuration deletion (nil data means the config was removed)
 	if data == nil {
 		logOnboarding("remote_config configuration %q removed", path)
-		// For now, we treat deletion as clearing the configuration
-		// In a multi-config scenario, we might track configs per path
 		provider.updateConfiguration(nil)
 		return rc.ApplyStatus{
 			State: rc.ApplyStateAcknowledged,
 		}
 	}
 
-	// Parse the configuration
 	logOnboarding("remote_config configuration %q received", path)
 
 	var config universalFlagsConfiguration
 	if err := json.Unmarshal(data, &config); err != nil {
-		// Remote Config callbacks run on the Remote Config client goroutine.
 		containLoggerPanic(func() {
 			log.Error("openfeature: remote config: failed to unmarshal configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
 		})
@@ -89,10 +82,8 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 		}
 	}
 
-	// Validate the configuration
 	err := validateConfiguration(&config)
 	if err != nil {
-		// Remote Config callbacks run on the Remote Config client goroutine.
 		containLoggerPanic(func() {
 			log.Error("openfeature: remote config: invalid configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
 		})
@@ -102,11 +93,8 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 		}
 	}
 
-	// Update the provider with the new configuration
 	provider.updateConfiguration(&config)
 	if log.DebugEnabled() {
-		// sdk_env is the environment the Remote Config client reports to the
-		// Agent; config_env is the one the delivered configuration names.
 		logOnboarding("remote_config configuration %q applied successfully (%d flag(s), %d rejected, sdk_env=%s, config_env=%s, created_at=%s)",
 			path, len(config.Flags), len(config.invalidFlags),
 			cmp.Or(remoteconfig.ActiveEnv(), "unset"), cmp.Or(config.Environment.Name, "unset"),

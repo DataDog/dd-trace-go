@@ -34,13 +34,9 @@ func NewEncodableFromData(data []byte, truncated bool) libddwaf.Encodable {
 }
 
 func (e *Encodable) Encode(enc *libddwaf.Encoder, obj *libddwaf.WAFObject, remainingDepth int) error {
-	// Parse here rather than in NewEncodableFromData, so the pooled ParsedJson is borrowed and returned by the same
-	// call and an Encodable that is never encoded holds nothing from the pool.
 	reuse, _ := parsedJSONPool.Get().(*json.ParsedJson)
 	pj, err := json.Parse(e.data, reuse, json.WithCopyStrings(false))
 	if err != nil {
-		// This can happen if a trivial JSON type is found like a string or number, if the input is truncated, or if
-		// the CPU is not supported by simdjson. In these cases, fall back to the jsoniter encoder.
 		return newJSONIterEncodableFromData(e.data, e.truncated).Encode(enc, obj, remainingDepth)
 	}
 	defer parsedJSONPool.Put(pj)
@@ -52,12 +48,10 @@ func (e *Encodable) Encode(enc *libddwaf.Encoder, obj *libddwaf.WAFObject, remai
 
 	iter := pj.Iter()
 	if err := encoder.Encode(obj, iter.Advance(), &iter, remainingDepth); err != nil && (errors.Is(err, waferrors.ErrTimeout) || !e.truncated) {
-		// Return an error if a waf timeout error occurred, or we are in normal parsing mode
 		return err
 	}
 
 	if obj.IsUnusable() {
-		// Do not return an invalid root object
 		return errors.New("invalid json at root")
 	}
 

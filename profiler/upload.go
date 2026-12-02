@@ -172,16 +172,10 @@ type profilerInfo struct {
 func encode(bat batch, cfg *config) (contentType string, body io.Reader, err error) {
 	tags := append(cfg.tags.Slice(),
 		"service:"+cfg.service,
-		// The profile_seq tag can be used to identify the first profile
-		// uploaded by a given runtime-id, identify missing profiles, etc.. See
-		// PROF-5612 (internal) for more details.
 		fmt.Sprintf("profile_seq:%d", bat.seq),
 		"runtime:go",
 	)
 	tags = append(tags, bat.extraTags...)
-	// If the user did not configure an "env" in the client, we should omit
-	// the tag so that the agent has a chance to supply a default tag.
-	// Otherwise, the tag supplied by the client will have priority.
 	if cfg.env != "" {
 		tags = append(tags, "env:"+cfg.env)
 	}
@@ -204,11 +198,6 @@ func encode(bat batch, cfg *config) (contentType string, body io.Reader, err err
 		ProcessTags:      processtags.GlobalTags().String(),
 	}
 
-	// DD_PROFILING_ENABLED is only used to enable profiling when added with
-	// Orchestrion. The "auto" value comes from the Datadog Kubernetes
-	// admission controller. Otherwise, the client library doesn't care
-	// about the value and assumes it was something "truthy", or this code
-	// wouldn't run. We just track it to be consistent with other languages
 	if env.Get("DD_PROFILING_ENABLED") == "auto" {
 		event.Info.Profiler.Activation = "auto"
 	} else {

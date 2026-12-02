@@ -43,7 +43,6 @@ func TestAttachProviderReplaysBufferedConfig(t *testing.T) {
 	internalffe.ResetForTest()
 	defer internalffe.ResetForTest()
 
-	// Build a valid config payload.
 	config := universalFlagsConfiguration{
 		Format:    "SERVER",
 		CreatedAt: time.Now(),
@@ -62,7 +61,6 @@ func TestAttachProviderReplaysBufferedConfig(t *testing.T) {
 	data, err := json.Marshal(&config)
 	require.NoError(t, err)
 
-	// Simulate SubscribeRC + a buffered update arriving before provider exists.
 	internalffe.SetSubscribedForTest(true)
 	internalffe.SetBufferedForTest(remoteconfig.ProductUpdate{"path/config": data})
 
@@ -71,12 +69,10 @@ func TestAttachProviderReplaysBufferedConfig(t *testing.T) {
 	got := attachProvider(provider)
 	assert.True(t, got)
 
-	// The buffered config should have been replayed into the provider.
 	cfg := provider.getConfiguration()
 	require.NotNil(t, cfg, "provider should have configuration after replay")
 	assert.Contains(t, cfg.Flags, "test-flag")
 
-	// Buffer should be cleared.
 	assert.Nil(t, internalffe.GetBufferedForTest(), "buffer should be nil after replay")
 }
 
@@ -100,7 +96,6 @@ func TestStartWithRemoteConfigFastPath(t *testing.T) {
 	internalffe.ResetForTest()
 	defer internalffe.ResetForTest()
 
-	// Simulate tracer having subscribed and buffered a config.
 	config := universalFlagsConfiguration{
 		Format: "SERVER",
 		Flags: map[string]*flag{
@@ -117,15 +112,12 @@ func TestStartWithRemoteConfigFastPath(t *testing.T) {
 	internalffe.SetSubscribedForTest(true)
 	internalffe.SetBufferedForTest(remoteconfig.ProductUpdate{"path/fast": data})
 
-	// Verify SubscribeProvider returns fast path (tracer subscribed)
-	// without touching global remoteconfig state.
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
 	tracerOwnsSubscription, err := internalffe.SubscribeProvider(provider.rcCallback)
 	require.NoError(t, err)
 	require.True(t, tracerOwnsSubscription, "SubscribeProvider should report tracer subscribed")
 
-	// Attach the provider, which replays the buffered config.
 	attached := attachProvider(provider)
 	require.True(t, attached, "attachProvider should succeed when tracer subscribed")
 

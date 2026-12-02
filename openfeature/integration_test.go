@@ -24,17 +24,11 @@ import (
 // TestEndToEnd_BooleanFlag tests the complete flow from configuration to flag evaluation
 // using the actual OpenFeature SDK client.
 func TestEndToEnd_BooleanFlag(t *testing.T) {
-	// Create provider and configuration. ExposureFlushInterval is set far
-	// beyond this test's runtime: this test only asserts on the writer's
-	// buffer, which append populates synchronously, but SetProviderAndWait
-	// below starts the background flush ticker, which could otherwise drain
-	// a correctly recorded event out of the buffer before a subtest reads it.
 	provider := newDatadogProvider(ProviderConfig{ExposureFlushInterval: time.Hour})
 	cleanupProvider(t, provider)
 	config := createE2EBooleanConfig()
 	provider.updateConfiguration(&config)
 
-	// Register with OpenFeature SDK and wait for initialization
 	err := of.SetProviderAndWait(provider)
 	if err != nil {
 		t.Fatalf("failed to set provider: %v", err)
@@ -310,10 +304,6 @@ func TestEndToEnd_IntegerFlag(t *testing.T) {
 
 // TestEndToEnd_FloatFlag tests float flag evaluation.
 func TestEndToEnd_FloatFlag(t *testing.T) {
-	// ExposureFlushInterval is set far beyond this test's runtime for the same
-	// reason as TestEndToEnd_BooleanFlag: this test only asserts on the
-	// writer's buffer, and the background flush ticker could otherwise drain
-	// it first.
 	provider := newDatadogProvider(ProviderConfig{ExposureFlushInterval: time.Hour})
 	cleanupProvider(t, provider)
 	config := createE2EFloatConfig()
@@ -331,7 +321,6 @@ func TestEndToEnd_FloatFlag(t *testing.T) {
 		"experiment_group": "test",
 	})
 
-	// Get initial buffer size
 	writer := getExposureWriter(provider)
 	initialBufferSize := len(getExposureBuffer(writer))
 
@@ -344,9 +333,6 @@ func TestEndToEnd_FloatFlag(t *testing.T) {
 		t.Errorf("expected 0.15, got %f", value)
 	}
 
-	// Verify exposure event was recorded. append is synchronous, and the
-	// background flush ticker cannot fire within this test's runtime (see
-	// the ExposureFlushInterval comment above), so no sleep is needed here.
 	exposures := getExposureBuffer(writer)
 	if len(exposures) <= initialBufferSize {
 		t.Error("expected exposure event to be recorded")
@@ -1361,12 +1347,10 @@ func TestEndToEnd_IdAttributeFallback(t *testing.T) {
 
 // TestEndToEnd_ExposurePayloadStructure tests that exposure events are sent to agent with correct payload structure.
 func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
-	// Create a fake agent server to capture exposure payloads
 	var receivedPayloads []exposurePayload
 	var mu sync.Mutex
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Verify request path
 		wantPath := joinEVPPath(evpProxyV2Path, exposureEndpoint)
 		if r.URL.Path != wantPath {
 			t.Errorf("unexpected path: expected %s, got %s", wantPath, r.URL.Path)
@@ -1374,14 +1358,12 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 			return
 		}
 
-		// Verify HTTP method
 		if r.Method != "POST" {
 			t.Errorf("unexpected method: expected POST, got %s", r.Method)
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
 
-		// Verify headers
 		if r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("unexpected Content-Type: expected application/json, got %s", r.Header.Get("Content-Type"))
 		}
@@ -1389,7 +1371,6 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 			t.Errorf("unexpected %s header: expected %s, got %s", evpSubdomainHeader, evpSubdomainValue, r.Header.Get(evpSubdomainHeader))
 		}
 
-		// Parse the payload
 		var payload exposurePayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("failed to decode payload: %v", err)
@@ -1405,8 +1386,6 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 	}))
 	defer server.Close()
 
-	// Set the agent URL to our test server BEFORE creating provider
-	// Use os.Setenv since t.Setenv doesn't work with internal env package
 	oldAgentURL := os.Getenv("DD_TRACE_AGENT_URL")
 	oldService := os.Getenv("DD_SERVICE")
 	oldVersion := os.Getenv("DD_VERSION")
@@ -1424,7 +1403,6 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		os.Setenv("DD_ENV", oldEnv)
 	})
 
-	// Create provider with short flush interval (must be after setting env vars)
 	provider := newDatadogProvider(ProviderConfig{
 		ExposureFlushInterval: 50 * time.Millisecond,
 	})
@@ -1440,19 +1418,16 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		provider.Shutdown()
 	})
 
-	// Give provider time to start properly
 	time.Sleep(20 * time.Millisecond)
 
 	client := of.NewClient("test-app-exposure-payload")
 	ctx := context.Background()
 
-	// Clear any old buffer state
 	writer := getExposureWriter(provider)
 	writer.mu.Lock()
 	writer.buffer = make([]exposureEvent, 0)
 	writer.mu.Unlock()
 
-	// Evaluate multiple flags to generate exposure events
 	evalCtx1 := of.NewEvaluationContext("user-abc", map[string]any{
 		"country": "US",
 		"tier":    "premium",
@@ -1473,14 +1448,6 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Wait for both exposures to reach the fake agent, across however many
-	// payloads they land in. The 50ms flush interval can legitimately drain
-	// the buffer between the two evaluations above, splitting them into two
-	// one-exposure payloads instead of a single two-exposure one: this test's
-	// contract is that both exposures arrive with the right fields, not that
-	// they share a batch boundary. Polling rather than sleeping a fixed
-	// interval: the flush is asynchronous, so a loaded CI runner can take
-	// longer than any interval short enough to keep the test fast.
 	var allExposures []exposureEvent
 	var firstPayloadContext exposureContext
 	require.Eventually(t, func() bool {
@@ -1496,10 +1463,8 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		return len(allExposures) >= 2
 	}, 5*time.Second, time.Millisecond, "expected both exposures to be sent to agent")
 
-	// Log context for debugging
 	t.Logf("Payload context: %+v", firstPayloadContext)
 
-	// Verify context (be lenient since env vars might not always work in tests)
 	if firstPayloadContext.Service == "" {
 		t.Logf("Warning: service name is empty (expected 'test-service')")
 	}
@@ -1510,14 +1475,10 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		t.Logf("Warning: env is empty (expected 'testing')")
 	}
 
-	// Verify exposures
 	if len(allExposures) != 2 {
 		t.Fatalf("expected 2 exposures, got %d", len(allExposures))
 	}
 
-	// Index by subject rather than position: which evaluation's exposure lands
-	// in which payload is not part of this test's contract, only that both
-	// arrived with the right fields.
 	exposuresBySubject := make(map[string]exposureEvent, len(allExposures))
 	for _, exp := range allExposures {
 		exposuresBySubject[exp.Subject.ID] = exp
@@ -1540,7 +1501,6 @@ func TestEndToEnd_ExposurePayloadStructure(t *testing.T) {
 		t.Error("expected non-zero timestamp")
 	}
 
-	// Verify subject attributes are included
 	if exp1.Subject.Attributes == nil {
 		t.Error("expected subject attributes to be present")
 	} else {
@@ -1572,7 +1532,6 @@ func TestEndToEnd_ExposureFlushInterval(t *testing.T) {
 	t.Setenv("DD_TRACE_AGENT_URL", server.URL)
 	t.Setenv("DD_SERVICE", "flush-test")
 
-	// Create provider with very short flush interval
 	flushInterval := 50 * time.Millisecond
 	provider := newDatadogProvider(ProviderConfig{
 		ExposureFlushInterval: flushInterval,
@@ -1594,18 +1553,11 @@ func TestEndToEnd_ExposureFlushInterval(t *testing.T) {
 	client := of.NewClient("test-app-flush")
 	ctx := context.Background()
 
-	// Clear buffer
 	writer := getExposureWriter(provider)
 	writer.mu.Lock()
 	writer.buffer = make([]exposureEvent, 0)
 	writer.mu.Unlock()
 
-	// Generate one event, wait for it to be flushed, then repeat: generating
-	// all events upfront let a delayed flush worker drain every one of them
-	// into a single request, after which an empty buffer produces no further
-	// flushes no matter how long the test then waits for a second one.
-	// Producing the next event only after observing a flush guarantees the
-	// buffer is non-empty for the next tick.
 	for i := range 5 {
 		evalCtx := of.NewEvaluationContext(fmt.Sprintf("user-%d", i), map[string]any{
 			"country": "US",
@@ -1616,9 +1568,6 @@ func TestEndToEnd_ExposureFlushInterval(t *testing.T) {
 		}
 
 		wantFlushes := i + 1
-		// Polling rather than sleeping a fixed interval: the flush ticker is
-		// asynchronous, so a loaded CI runner can take longer than any interval
-		// short enough to keep the test fast.
 		require.Eventually(t, func() bool {
 			mu.Lock()
 			defer mu.Unlock()
@@ -1641,26 +1590,16 @@ func TestEndToEnd_ExposureDoLogFalse(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 		}
 	}))
-	// The explicit flush below must reach this server, so close it only
-	// after the provider (registered via t.Cleanup below) has stopped:
-	// t.Cleanup runs in LIFO order, so registering this Close first runs it
-	// last.
 	t.Cleanup(server.Close)
 
 	t.Setenv("DD_TRACE_AGENT_URL", server.URL)
 	t.Setenv("DD_SERVICE", "dolog-test")
 
-	// A background flush ticker would race the buffer assertions below, so
-	// this test flushes explicitly instead of waiting on ExposureFlushInterval.
 	provider := newDatadogProvider(ProviderConfig{
 		ExposureFlushInterval: time.Hour,
 	})
 	cleanupProvider(t, provider)
 
-	// no-log-flag has DoLog=false: evaluating it must never buffer an event.
-	// logged-flag has the default DoLog (true) and is the positive control:
-	// without it, a regression that stopped buffering for every flag would
-	// pass this test for the wrong reason.
 	config := &universalFlagsConfiguration{
 		Format: "SERVER",
 		Environment: environment{
@@ -1677,7 +1616,7 @@ func TestEndToEnd_ExposureDoLogFalse(t *testing.T) {
 				Allocations: []*allocation{
 					{
 						Key:   "test-allocation",
-						DoLog: new(false), // Disable logging
+						DoLog: new(false),
 						Rules: []*rule{},
 						Splits: []*split{
 							{
@@ -1723,15 +1662,11 @@ func TestEndToEnd_ExposureDoLogFalse(t *testing.T) {
 	client := of.NewClient("test-app-dolog")
 	ctx := context.Background()
 
-	// Clear buffer
 	writer := getExposureWriter(provider)
 	writer.mu.Lock()
 	writer.buffer = make([]exposureEvent, 0)
 	writer.mu.Unlock()
 
-	// Evaluate the doLog=false flag multiple times and assert absence at the
-	// synchronous enqueue seam, rather than through a finite sleep-based
-	// observation window that a delayed flush worker could pass vacuously.
 	for i := range 5 {
 		evalCtx := of.NewEvaluationContext(fmt.Sprintf("user-%d", i), map[string]any{})
 		_, err := client.BooleanValue(ctx, "no-log-flag", false, evalCtx)
@@ -1743,8 +1678,6 @@ func TestEndToEnd_ExposureDoLogFalse(t *testing.T) {
 		t.Errorf("expected no buffered events for doLog=false, got %d", len(buf))
 	}
 
-	// Positive control: the default-DoLog flag must still buffer and flush,
-	// establishing that the transport and hook path work at all.
 	evalCtx := of.NewEvaluationContext("control-user", map[string]any{})
 	_, err = client.BooleanValue(ctx, "logged-flag", false, evalCtx)
 	if err != nil {
@@ -1813,13 +1746,11 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 	client := of.NewClient("test-app-attrs")
 	ctx := context.Background()
 
-	// Clear buffer
 	writer := getExposureWriter(provider)
 	writer.mu.Lock()
 	writer.buffer = make([]exposureEvent, 0)
 	writer.mu.Unlock()
 
-	// Evaluate with complex attributes including nested structures
 	evalCtx := of.NewEvaluationContext("test-user", map[string]any{
 		"country":   "US",
 		"age":       30,
@@ -1836,9 +1767,6 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Wait for the flush to reach the fake agent. Polling rather than sleeping a
-	// fixed interval: the flush is asynchronous, so a loaded CI runner can take
-	// longer than any interval short enough to keep the test fast.
 	require.Eventually(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1856,10 +1784,8 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 	exposure := payload.Exposures[0]
 	attrs := exposure.Subject.Attributes
 
-	// Log all attributes for debugging
 	t.Logf("Received attributes: %+v", attrs)
 
-	// Verify primitive attributes are included
 	if country, ok := attrs["country"]; !ok || country != "US" {
 		t.Errorf("expected country 'US', got %v", country)
 	}
@@ -1872,7 +1798,6 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 		t.Errorf("expected isPremium true, got %v", isPremium)
 	}
 
-	// Verify flattened nested attributes
 	if plan, ok := attrs["subscription.plan"]; !ok || plan != "pro" {
 		t.Errorf("expected subscription.plan 'pro', got %v", plan)
 	}
@@ -1881,7 +1806,6 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 		t.Errorf("expected subscription.level 5, got %v", level)
 	}
 
-	// Verify flattened array attributes
 	if tag0, ok := attrs["tags.0"]; ok {
 		if tag0 != "early-adopter" {
 			t.Errorf("expected tags.0 'early-adopter', got %v", tag0)
@@ -1904,11 +1828,6 @@ func TestEndToEnd_ExposureContextAttributes(t *testing.T) {
 // exercise the payload the client actually sent, not the agent's handling of
 // an error response).
 func TestEndToEnd_ExposureAgentSide(t *testing.T) {
-	// Send each decoded payload (or decode error) to the test goroutine over a
-	// channel, rather than asserting inside the handler goroutine: require's
-	// FailNow only stops the calling goroutine via runtime.Goexit, so a
-	// failure there would not reliably fail the test, and the test could
-	// return before the handler even runs.
 	payloads := make(chan exposurePayload, 1)
 	decodeErrs := make(chan error, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1921,10 +1840,6 @@ func TestEndToEnd_ExposureAgentSide(t *testing.T) {
 		}
 		payloads <- payload
 	}))
-	// The provider's own shutdown flush must reach this server, so close it
-	// only after the provider (registered via t.Cleanup below) has stopped:
-	// t.Cleanup runs in LIFO order, so registering this Close first runs it
-	// last.
 	t.Cleanup(server.Close)
 
 	t.Setenv("DD_TRACE_AGENT_URL", server.URL)
@@ -1948,13 +1863,11 @@ func TestEndToEnd_ExposureAgentSide(t *testing.T) {
 	client := of.NewClient("test-app-failure")
 	ctx := context.Background()
 
-	// Clear buffer
 	writer := getExposureWriter(provider)
 	writer.mu.Lock()
 	writer.buffer = make([]exposureEvent, 0)
 	writer.mu.Unlock()
 
-	// Evaluate flag - should not fail even if agent is unavailable
 	evalCtx := of.NewEvaluationContext("user-1", map[string]any{
 		"country": "US",
 	})
@@ -1968,10 +1881,6 @@ func TestEndToEnd_ExposureAgentSide(t *testing.T) {
 		t.Error("expected feature to be enabled despite agent failure")
 	}
 
-	// Wait for the handler to receive and decode a payload, rather than
-	// sleeping a fixed interval and never checking whether it did: the flush
-	// is asynchronous, so a loaded CI runner can take longer than any
-	// interval short enough to keep the test fast.
 	var payload exposurePayload
 	select {
 	case payload = <-payloads:
@@ -1981,7 +1890,6 @@ func TestEndToEnd_ExposureAgentSide(t *testing.T) {
 		t.Fatal("timed out waiting for an exposure payload")
 	}
 
-	// Verify that the payload has the expected structure.
 	require.NotEmpty(t, payload.Exposures)
 	for _, exp := range payload.Exposures {
 		require.NotEmpty(t, exp.Flag.Key)
@@ -2083,8 +1991,6 @@ func TestEndToEnd_AllThreeFixes(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("vip user matches id rule via targeting key fallback", func(t *testing.T) {
-		// Targeting key "vip-user-1" matches the regex "vip-.*"
-		// Uses Fix #3: targeting key used as "id" when no explicit id attribute
 		evalCtx := of.NewEvaluationContext("vip-user-1", map[string]any{})
 
 		value, err := client.StringValue(ctx, "complex-flag", "default", evalCtx)
@@ -2098,9 +2004,6 @@ func TestEndToEnd_AllThreeFixes(t *testing.T) {
 	})
 
 	t.Run("regular user falls into sharded allocation with empty rules", func(t *testing.T) {
-		// User "regular-user-1" doesn't match vip rule, falls to second allocation
-		// Uses Fix #1: empty rules match everyone
-		// Uses Fix #2: shard calculation with dash separator
 		evalCtx := of.NewEvaluationContext("regular-user-1", map[string]any{})
 
 		value, err := client.StringValue(ctx, "complex-flag", "default", evalCtx)
@@ -2108,8 +2011,6 @@ func TestEndToEnd_AllThreeFixes(t *testing.T) {
 			t.Fatalf("unexpected error: %v", err)
 		}
 
-		// The actual value depends on the shard calculation
-		// Just verify it's one of the expected values from the second allocation
 		if value != "premium" && value != "basic" {
 			t.Errorf("expected 'premium' or 'basic', got %q", value)
 		}

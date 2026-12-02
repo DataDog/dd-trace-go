@@ -33,11 +33,6 @@ func (h *flagEvalLoggingHook) Finally(
 	details of.InterfaceEvaluationDetails,
 	_ of.HookHints,
 ) {
-	// Do NOT gate buffering on the evaluation context. In real servers ctx is
-	// frequently the request context, which may already be cancelled by the time
-	// Finally runs — and record() is a non-blocking in-memory add with no network
-	// call. Gating on ctx.Done() would silently drop legitimate evaluation counts
-	// for cancelled-request evals.
 	if h.writer == nil {
 		return
 	}

@@ -275,32 +275,23 @@ func TestLRUCache_Eviction(t *testing.T) {
 	cache := newExposureLRUCache(capacity)
 	value := exposureCacheValue{allocationKey: "alloc", variant: "variant"}
 
-	// Fill cache to capacity: user-0, user-1, user-2
-	// Order after: user-2 (front), user-1, user-0 (back/oldest)
 	for i := range capacity {
 		key := exposureCacheKey{flagKey: "flag", targetingKey: fmt.Sprintf("user-%d", i)}
 		cache.add(key, value)
 	}
 
-	// Add one more to trigger eviction of oldest (user-0)
-	// Order after: user-new (front), user-2, user-1 (back/oldest)
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-new"}, value)
 
-	// Re-adding evicted entry should return true (it's new again)
-	// This also triggers eviction of user-1 (now oldest)
-	// Order after: user-0 (front), user-new, user-2 (back/oldest)
 	result := cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-0"}, value)
 	if !result {
 		t.Error("re-adding evicted entry should return true")
 	}
 
-	// user-2 should still be in cache (wasn't evicted)
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-2"}, value)
 	if result {
 		t.Error("user-2 should still be cached, add should return false")
 	}
 
-	// user-1 was evicted when user-0 was re-added
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	if !result {
 		t.Error("user-1 should have been evicted")
@@ -312,33 +303,24 @@ func TestLRUCache_LRUOrdering(t *testing.T) {
 	cache := newExposureLRUCache(capacity)
 	value := exposureCacheValue{allocationKey: "alloc", variant: "variant"}
 
-	// Add entries: user-0, user-1, user-2
-	// LRU order (back=least recent): user-0, user-1, user-2
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-0"}, value)
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-2"}, value)
 
-	// Access user-0 again (moves it to most recently used)
-	// LRU order: user-1 (least recent), user-2, user-0 (most recent)
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-0"}, value)
 
-	// Add new entry - should evict user-1 (least recently used)
-	// LRU order: user-2, user-0, user-new (most recent)
 	cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-new"}, value)
 
-	// user-0 should still be cached (was recently accessed)
 	result := cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-0"}, value)
 	if result {
 		t.Error("user-0 should still be cached after recent access")
 	}
 
-	// user-2 should still be cached (check BEFORE user-1 to avoid eviction)
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-2"}, value)
 	if result {
 		t.Error("user-2 should still be cached")
 	}
 
-	// user-1 should have been evicted (was least recently used)
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	if !result {
 		t.Error("user-1 should have been evicted")
@@ -348,25 +330,21 @@ func TestLRUCache_LRUOrdering(t *testing.T) {
 func TestLRUCache_EmptyStrings(t *testing.T) {
 	cache := newExposureLRUCache(100)
 
-	// Empty flag key
 	result := cache.add(exposureCacheKey{flagKey: "", targetingKey: "user"}, exposureCacheValue{allocationKey: "alloc", variant: "variant"})
 	if !result {
 		t.Error("empty flag key should still be added")
 	}
 
-	// Empty subject
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: ""}, exposureCacheValue{allocationKey: "alloc", variant: "variant"})
 	if !result {
 		t.Error("empty subject should still be added")
 	}
 
-	// All empty
 	result = cache.add(exposureCacheKey{flagKey: "", targetingKey: ""}, exposureCacheValue{allocationKey: "", variant: ""})
 	if !result {
 		t.Error("all empty strings should still be added")
 	}
 
-	// Duplicate of all empty should return false
 	result = cache.add(exposureCacheKey{flagKey: "", targetingKey: ""}, exposureCacheValue{allocationKey: "", variant: ""})
 	if result {
 		t.Error("duplicate empty entry should return false")
@@ -391,31 +369,26 @@ func TestLRUCache_SingleCapacity(t *testing.T) {
 	cache := newExposureLRUCache(1)
 	value := exposureCacheValue{allocationKey: "alloc", variant: "variant"}
 
-	// First add
 	result := cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	if !result {
 		t.Error("first add should return true")
 	}
 
-	// Duplicate should return false
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	if result {
 		t.Error("duplicate should return false")
 	}
 
-	// New entry evicts the old one
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-2"}, value)
 	if !result {
 		t.Error("new entry should return true")
 	}
 
-	// Old entry was evicted, re-adding returns true
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-1"}, value)
 	if !result {
 		t.Error("evicted entry re-added should return true")
 	}
 
-	// user-2 was evicted when user-1 was re-added
 	result = cache.add(exposureCacheKey{flagKey: "flag", targetingKey: "user-2"}, value)
 	if !result {
 		t.Error("user-2 should have been evicted")
@@ -423,7 +396,6 @@ func TestLRUCache_SingleCapacity(t *testing.T) {
 }
 
 func TestExposureWriter_ConcurrentAppend(t *testing.T) {
-	// Create a writer with a mock/nil HTTP client (we only care about the cache behavior)
 	writer := &exposureWriter{
 		datadogLoggingEnabled: true,
 		buffer:                make([]exposureEvent, 0, 256),
@@ -436,7 +408,6 @@ func TestExposureWriter_ConcurrentAppend(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(numGoroutines)
 
-	// Concurrent appends simulating multiple goroutines evaluating flags
 	for g := range numGoroutines {
 		go func(goroutineID int) {
 			defer wg.Done()
@@ -455,22 +426,10 @@ func TestExposureWriter_ConcurrentAppend(t *testing.T) {
 
 	wg.Wait()
 
-	// Verify no panic occurred and buffer has events
 	if len(writer.buffer) == 0 {
 		t.Error("expected some events in buffer after concurrent appends")
 	}
 
-	// The dedup cache key is (flag, subject) only; allocation is part of the
-	// cached value, so an allocation change on an existing key is a real
-	// change, not a duplicate. With allocation varying by goroutineID%3, a
-	// legal interleaving can make every append to a given (flag, subject) key
-	// observe a different allocation than the previous one — for example,
-	// goroutines completing in round-robin order by ID. Deduplication then
-	// correctly keeps every one of those changes, so the buffer can be as
-	// large as numGoroutines*opsPerGoroutine; it can never exceed that, since
-	// each append contributes at most one buffered event.
-	// TestExposureWriter_ConcurrentAppend_Deduplication below is the test that
-	// pins strict deduplication, using identical events from every goroutine.
 	totalOps := numGoroutines * opsPerGoroutine
 	if len(writer.buffer) > totalOps {
 		t.Errorf("got %d events, expected at most %d", len(writer.buffer), totalOps)
@@ -713,8 +672,6 @@ func TestExposureHook_Finally(t *testing.T) {
 }
 
 func TestExposureHook_Finally_EmptyTargetingKeyWithAttributes(t *testing.T) {
-	// This test specifically verifies that exposures with empty targeting keys
-	// but with attributes are correctly logged (server-side evaluations)
 	writer := &exposureWriter{
 		datadogLoggingEnabled: true,
 		buffer:                make([]exposureEvent, 0, 256),
@@ -722,7 +679,6 @@ func TestExposureHook_Finally_EmptyTargetingKeyWithAttributes(t *testing.T) {
 	}
 	hook := newExposureHook(writer)
 
-	// Server-side evaluation: no user, but has org context
 	evalCtx := of.NewEvaluationContext("", map[string]any{
 		"org_id":  12345,
 		"service": "backend-service",
@@ -760,17 +716,14 @@ func TestExposureHook_Finally_EmptyTargetingKeyWithAttributes(t *testing.T) {
 
 	event := writer.buffer[0]
 
-	// Subject ID should be empty
 	if event.Subject.ID != "" {
 		t.Errorf("expected empty subject ID, got %q", event.Subject.ID)
 	}
 
-	// Attributes should be populated
 	if event.Subject.Attributes == nil {
 		t.Error("expected subject attributes to be populated")
 	}
 
-	// Check that org_id is in attributes
 	if orgID, ok := event.Subject.Attributes["org_id"]; !ok {
 		t.Error("expected org_id in subject attributes")
 	} else if orgID != int64(12345) && orgID != 12345 {

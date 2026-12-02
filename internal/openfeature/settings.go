@@ -117,15 +117,10 @@ type sourceInputs struct {
 // delivery Source. legacyDecided reports whether the deprecated
 // DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED key was the deciding input.
 func resolveSource(in sourceInputs) (source Source, legacyDecided bool) {
-	// 1. The stable kill switch wins over everything.
 	if in.enabledSet && !in.enabled {
 		return SourceDisabled, false
 	}
 
-	// 2 & 3. An explicit, non-blank source value is authoritative. Any value
-	// that isn't one of the recognized ones fails closed rather than falling
-	// back to the default, since silently defaulting a typo would start
-	// billed polling.
 	if in.sourceSet {
 		if s := strings.ToLower(strings.TrimSpace(in.source)); s != "" {
 			switch s {
@@ -136,22 +131,16 @@ func resolveSource(in sourceInputs) (source Source, legacyDecided bool) {
 			case "offline":
 				return SourceDisabled, false
 			default:
-				// Failing closed without a diagnostic would make the feature go
-				// dark with nothing pointing at the typo, so warn as the other
-				// tracers do. The raw value is logged, not the normalized one,
-				// so the customer sees what they actually set.
 				log.Warn("openfeature: unsupported Feature Flagging configuration source %q; provider disabled", in.source) //errtrack:ignore invalid user configuration
 				return SourceDisabled, false
 			}
 		}
 	}
 
-	// 4. Explicitly enabling must not imply the historical remote_config source.
 	if in.enabledSet {
 		return SourceAgentless, false
 	}
 
-	// 5. Grandfather legacy adopters who opted in when RCM was the only source.
 	if in.legacyEnabledSet {
 		if in.legacyEnabled {
 			return SourceRemoteConfig, true
@@ -159,6 +148,5 @@ func resolveSource(in sourceInputs) (source Source, legacyDecided bool) {
 		return SourceDisabled, true
 	}
 
-	// 6. Nothing set.
 	return SourceAgentless, false
 }

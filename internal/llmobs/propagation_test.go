@@ -56,8 +56,6 @@ func TestIsCanonicalTraceID(t *testing.T) {
 }
 
 func TestDistributedContextDoesNotWaitForTheSpanLock(t *testing.T) {
-	// Finish holds mu across a blocking send to the LLMObs writer, and every
-	// injection reads the distributed context, so reading it must not take mu.
 	s := &Span{spanID: "1", llmTraceID: "abc"}
 	sessionID := "s"
 	s.wireSessionID.Store(&sessionID)

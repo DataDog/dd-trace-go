@@ -254,11 +254,8 @@ func WAFTimeoutFromEnv() (timeout time.Duration) {
 		return
 	}
 
-	// Check if the value ends with a letter, which means the user has
-	// specified their own time duration unit(s) such as 1s200ms.
-	// Otherwise, default to microseconds.
 	if lastRune, _ := utf8.DecodeLastRuneInString(value); !unicode.IsLetter(lastRune) {
-		value += "us" // Add the default microsecond time-duration suffix
+		value += "us"
 	}
 
 	parsed, err := time.ParseDuration(value)

@@ -142,23 +142,16 @@ func (rs *RequestState) CloseBeforeResponse() {
 		defer rs.Mu.Unlock()
 	}
 
-	// We are closing the request context without having seen the response yet, make sure to finalize the span in a way that don't create the response span tags
-	// but that still add appsec data if any
 	op, ok := dyngo.FindOperation[httpsec.HandlerOperation](rs.Context)
 	if ok {
-		// There is no in-flight message left to carry a block response, so any
-		// action Finish produces here is reported as a failed block.
 		op.Finish(httpsec.HandlerOperationRes{})
 	}
 
-	// We have to manually finish the span to workaround the default behaviour of gather data from the http.ResponseWriter which would make span inaccurate in this case
 	span, ok := rs.Span()
 	if ok {
 		span.Finish()
 	}
 
-	// CloseBeforeResponse deliberately skips deferred response analysis. Mark
-	// it finalized so a later Close cannot run afterHandle after metric submission.
 	rs.responseFinalized = true
 	if rs.State.Ongoing() {
 		rs.State = MessageTypeFinished

@@ -18,7 +18,7 @@ import (
 // ProviderReady for Init's nil return and only then starts reading
 // EventChannel, so a self-queued ProviderReady would fire handlers twice.
 func TestSetProviderAndWait_EmitsProviderReadyExactlyOnce(t *testing.T) {
-	openfeature.Shutdown() // drop providers and handlers left by other tests
+	openfeature.Shutdown()
 	t.Cleanup(openfeature.Shutdown)
 
 	p := newDatadogProvider(ProviderConfig{})
@@ -33,8 +33,6 @@ func TestSetProviderAndWait_EmitsProviderReadyExactlyOnce(t *testing.T) {
 		t.Fatalf("failed to set provider: %v", err)
 	}
 
-	// Handlers run on the SDK's listener goroutine, so wait long enough for a
-	// second call to show up rather than sampling immediately.
 	time.Sleep(200 * time.Millisecond)
 	if got := ready.Load(); got != 1 {
 		t.Errorf("expected exactly one ProviderReady, got %d", got)
@@ -88,7 +86,7 @@ func TestUpdateConfiguration_FirstReadyIsLeftToInit(t *testing.T) {
 func TestUpdateConfiguration_NilEmitsProviderStale(t *testing.T) {
 	p := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, p)
-	p.updateConfiguration(createTestConfig()) // first ready: left to Init, emits nothing
+	p.updateConfiguration(createTestConfig())
 
 	p.updateConfiguration(nil)
 	event := drainEvent(t, p.EventChannel())
@@ -96,15 +94,12 @@ func TestUpdateConfiguration_NilEmitsProviderStale(t *testing.T) {
 		t.Errorf("expected ProviderStale on a nil configuration, got %v", event.EventType)
 	}
 
-	// Recovering from stale must re-fire ProviderReady, not ProviderConfigChange:
-	// the SDK's status only transitions back to ready on ProviderReady.
 	p.updateConfiguration(createTestConfig())
 	event = drainEvent(t, p.EventChannel())
 	if event.EventType != openfeature.ProviderReady {
 		t.Errorf("expected ProviderReady after recovering from a nil configuration, got %v", event.EventType)
 	}
 
-	// A further, later configuration while already ready is a plain change.
 	p.updateConfiguration(createTestConfig())
 	event = drainEvent(t, p.EventChannel())
 	if event.EventType != openfeature.ProviderConfigChange {
@@ -117,21 +112,15 @@ func TestUpdateConfiguration_ProviderReadySurvivesFullBuffer(t *testing.T) {
 	cleanupProvider(t, p)
 	config := createTestConfig()
 
-	// Reach ready, drop to stale, then recover: that recovery is the first
-	// ProviderReady on the channel, since the first transition is Init's.
 	p.updateConfiguration(config)
 	p.updateConfiguration(nil)
-	drainEvent(t, p.EventChannel()) // ProviderStale
-	p.updateConfiguration(config)   // ProviderReady, left unread
+	drainEvent(t, p.EventChannel())
+	p.updateConfiguration(config)
 
-	// Fill the rest of the buffer with coalescing ProviderConfigChange events,
-	// then overflow it by one so a slot must be drained.
 	for range eventChannelBufferSize {
 		p.updateConfiguration(config)
 	}
 
-	// ProviderReady must still be found somewhere in the channel, even though
-	// far more events were emitted than the buffer can hold.
 	foundReady := false
 	drained := 0
 	for {
@@ -156,14 +145,10 @@ func TestUpdateConfiguration_ProviderStaleSurvivesFullBuffer(t *testing.T) {
 	cleanupProvider(t, p)
 	config := createTestConfig()
 
-	p.updateConfiguration(config) // first ready: left to Init, emits nothing
+	p.updateConfiguration(config)
 
-	// Fire ProviderStale, filling one slot; leave it unread.
 	p.updateConfiguration(nil)
 
-	// Fill the rest of the buffer with coalescing ProviderConfigChange events,
-	// then overflow it by one so a slot must be drained. ProviderConfigChange
-	// must never evict the still-unread ProviderStale to make room for itself.
 	for range eventChannelBufferSize {
 		p.updateConfiguration(config)
 	}

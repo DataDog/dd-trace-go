@@ -57,12 +57,10 @@ func redirectParamsFromMap(params map[string]any) (redirectActionParams, error) 
 }
 
 func newRedirectRequestAction(status int, loc string, securityResponseID string) *BlockHTTP {
-	// Default to 303 if status is out of redirection codes bounds
 	if status < http.StatusMultipleChoices || status >= http.StatusBadRequest {
 		status = http.StatusSeeOther
 	}
 
-	// If location is not set we fall back on a default block action
 	if loc == "" {
 		return &BlockHTTP{Handler: newBlockHandler(http.StatusForbidden, "auto", securityResponseID)}
 	}

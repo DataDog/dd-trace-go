@@ -295,26 +295,19 @@ func newDatadogProviderWithSourceAndEVP(
 		telemetryOptOutEnabled = *config.EnableEvaluationTelemetryOptOutParameter
 	}
 
-	// Create exposure writer
 	writer := newExposureWriterWithEVP(config, evp)
 	if !writer.datadogLoggingEnabled {
 		log.Info("openfeature: Datadog exposure delivery is disabled; customer exposure hooks and deduplication remain active")
 	}
 
-	// Create exposure hook
 	exposureLoggingHook := newExposureHook(writer)
 
-	// Create flag evaluation metrics (noop if DD_METRICS_OTEL_ENABLED != true)
 	metrics, err := newFlagEvalMetrics()
 	if err != nil {
 		handleFlagEvalMetricsCreationError(err)
 	}
 	evalMetricsHook := newFlagEvalMetricsHook(metrics)
 
-	// Conditionally construct the EVP flagevaluation writer + hook.
-	// Gated by DD_FLAGGING_EVALUATION_COUNTS_ENABLED (default true).
-	// When false, both fields are left nil and the EVP path is disabled.
-	// The OTel hook (flagEvalHook above) is registered unconditionally.
 	var evalWriter *flagEvalLoggingWriter
 	var evalLoggingHook *flagEvalLoggingHook
 	if internal.BoolEnv(flagEvalCountsEnabledEnvVar, true) {
@@ -344,7 +337,6 @@ func newDatadogProviderWithSourceAndEVP(
 		hooks = append(hooks, withEvaluationTelemetryOptOut(spanEnrichmentHook, telemetryOptOutEnabled))
 	}
 	// The tracer may enable debug logging after the provider is constructed.
-	// The hook checks the current level before formatting evaluation details.
 	rawDataWarned := new(atomic.Bool)
 	hooks = append(hooks, newDebugLoggingHook(rawDataWarned))
 
@@ -432,26 +424,14 @@ func (p *DatadogProvider) setConfiguration(config *universalFlagsConfiguration) 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.shutdownCalled {
-		// A poll or RC callback already in flight must not resurrect
-		// configuration after Shutdown.
 		return readinessUnchanged
 	}
 	p.configuration = config
-	// Wake every waiter blocked on the current generation, then start a fresh
-	// one for the next update: a closed channel cannot be reused as a signal.
-	// configChange is nil on a DatadogProvider built as a bare struct literal
-	// (several tests do this to exercise evaluate directly), which never
-	// waits on it through InitWithContext; guard the close so that remains
-	// safe rather than requiring every such test to also initialize it.
 	if p.configChange != nil {
 		close(p.configChange)
 	}
 	p.configChange = make(chan struct{})
 	if config != nil && !p.writersStarted {
-		// Start periodic flushing on the first real configuration, regardless of
-		// whether InitWithContext is still waiting or already gave up on its
-		// deadline — otherwise a late configuration would leave these writers
-		// never started for the rest of the process.
 		if p.exposureWriter != nil {
 			p.exposureWriter.start()
 		}
@@ -488,9 +468,6 @@ func (p *DatadogProvider) Init(evaluationContext openfeature.EvaluationContext) 
 // error.
 // +checklocks:p.mu
 func (p *DatadogProvider) waitForConfigurationUpdate(ctx context.Context) error {
-	// Read the current generation while still holding p.mu, so this can never
-	// wait on a channel that a concurrent updateConfiguration already closed
-	// and replaced.
 	generation := p.configChange
 	p.mu.Unlock()
 	defer p.mu.Lock()
@@ -508,8 +485,6 @@ func (p *DatadogProvider) waitForConfigurationUpdate(ctx context.Context) error 
 // to cancel the initialization process if needed. A context without a
 // deadline gets DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS.
 func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.EvaluationContext) (err error) {
-	// The SDK's SetProviderAndWait calls this directly with context.Background(),
-	// never Init, so the timeout has to be applied here or it waits forever.
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, internalconfig.Get().FlaggingProviderInitTimeout())
@@ -534,10 +509,6 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 	defer p.mu.Unlock()
 
 	if p.deliveryErr != nil {
-		// Permanent: no delivery source could be started, so waiting out the
-		// timeout would only delay startup for configuration that can never arrive.
-		// Safe to surface: newAgentlessSource's errors never contain the
-		// configured endpoint or credentials.
 		return &openfeature.ProviderInitError{
 			ErrorCode: openfeature.ProviderNotReadyCode,
 			Message:   "no feature-flag delivery source could be started: " + p.deliveryErr.Error(),
@@ -546,14 +517,6 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 
 	for p.configuration == nil {
 		if p.shutdownCalled {
-			// Shutdown ran while Init was waiting: configuration will never
-			// arrive. Return an error rather than nil — nil would tell the
-			// OpenFeature SDK initialization succeeded and move it to
-			// ReadyState, even though the provider just tore itself down.
-			// Unlike the cancel and timeout branches below, this one leaves
-			// initialReadyHandoffComplete unset: updateConfiguration returns
-			// early once shutdownCalled is true, so no later configuration can
-			// reach emitFirstOrChangeEvent and the flag would have no effect.
 			return &openfeature.ProviderInitError{
 				ErrorCode: openfeature.ProviderFatalCode,
 				Message:   "provider was shut down before configuration arrived",
@@ -561,17 +524,12 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 		}
 		if err := p.waitForConfigurationUpdate(ctx); err != nil {
 			if errors.Is(err, context.Canceled) {
-				// The caller explicitly asked to stop waiting, unlike a deadline
-				// which may come from the configured fallback below.
 				p.initialReadyHandoffComplete = true
 				return &openfeature.ProviderInitError{
 					ErrorCode: openfeature.ProviderNotReadyCode,
 					Message:   "initialization was canceled before configuration arrived",
 				}
 			}
-			// Delivery remains active after a timeout. Mark the initial SDK
-			// handoff complete so a later configuration emits ProviderReady and
-			// recovers the SDK from this not-ready initialization result.
 			p.initialReadyHandoffComplete = true
 			log.Warn("openfeature: init did not receive configuration before its deadline; the provider will become ready once configuration arrives") //errtrack:ignore remote configuration timeout
 			return &openfeature.ProviderInitError{
@@ -596,16 +554,8 @@ func (p *DatadogProvider) Shutdown() {
 // This method respects context cancellation and timeouts, allowing users
 // to control how long the shutdown process should take.
 func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
-	// Claim shutdown and copy out the components to tear down while still
-	// holding the lock, then Broadcast so a parked Init wakes up instead of
-	// waiting out its timeout. The teardown itself must run without the
-	// lock held: agentless.Stop joins the poll goroutine, which itself calls
-	// updateConfiguration and takes p.mu, so holding the lock across it
-	// would deadlock.
 	p.mu.Lock()
 	if p.shutdownCalled {
-		// Teardown below is idempotent today; returning early keeps that from
-		// depending on every future step guarding itself.
 		p.mu.Unlock()
 		return nil
 	}
@@ -615,30 +565,22 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 	source := p.source
 	agentless := p.agentless
 	p.configuration = nil
-	// Wake any Init parked on the current generation so it observes
-	// shutdownCalled instead of waiting out its timeout.
 	if p.configChange != nil {
 		close(p.configChange)
 	}
 	p.configChange = make(chan struct{})
 	p.mu.Unlock()
-	// Logged after p.mu is released: an application logger may evaluate a
-	// flag, which needs p.mu.
 	logOnboarding("provider shutting down")
 
 	done := make(chan error, 1)
 	go func() {
 		defer close(teardownDone)
 		var err error
-		// An agentless provider never registered an RC capability, so it
-		// must not unregister one.
 		if source == internalffe.SourceRemoteConfig {
 			err = stopRemoteConfig()
 		}
 		if agentless != nil {
 			if stopErr := agentless.Stop(ctx); stopErr != nil {
-				// The outer select can still report success on this path, so
-				// without this a truncated teardown would be invisible.
 				containLoggerPanic(func() {
 					log.Warn("openfeature: agentless poller did not stop before the shutdown context expired: %v", stopErr.Error()) //errtrack:ignore caller shutdown deadline
 				})
@@ -648,7 +590,6 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 		}
 
 		p.mu.Lock()
-		// Stop the exposure writer
 		var flushed int
 		var flushErr, metricsErr error
 		hasExposureWriter := p.exposureWriter != nil
@@ -656,18 +597,14 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 			flushed, flushErr = p.exposureWriter.flush()
 			p.exposureWriter.stop()
 		}
-		// Stop the EVP flag evaluation writer (nil when killswitch disabled).
 		if p.flagEvalLoggingWriter != nil {
 			p.flagEvalLoggingWriter.stop()
 		}
-		// Shut down flag evaluation metrics
 		if p.flagEvalMetricsHook != nil && p.flagEvalMetricsHook.metrics != nil {
 			metricsErr = p.flagEvalMetricsHook.metrics.shutdown(ctx)
 		}
 		p.mu.Unlock()
 
-		// Logged after p.mu is released, and even if the outer select already
-		// gave up on ctx, since this goroutine still finishes the final flush.
 		if hasExposureWriter {
 			switch {
 			case flushErr != nil:
@@ -688,7 +625,6 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 		done <- err
 	}()
 
-	// Wait for completion or context cancellation
 	select {
 	case <-ctx.Done():
 		logOnboarding("provider shutdown did not finish before the context expired: %s", ctx.Err().Error())
@@ -888,12 +824,6 @@ func (p *DatadogProvider) ObjectEvaluation(
 
 // Hooks returns hooks for one evaluation.
 func (p *DatadogProvider) Hooks() []openfeature.Hook {
-	// TODO(open-feature/go-sdk#623): Return the shared hooks when go.mod requires
-	// the fixed release and the After/Error bridge can be removed.
-	// Direct OpenFeature clients call Hooks once per evaluation. Composed providers
-	// are guarded in the hook because they can retain this instance. See go-sdk#623.
-	// The slice copy and bridge add two allocations with the default four hooks.
-	// BenchmarkExposureHooks measures this cost until the bridge can be removed.
 	hooks := slices.Clone(p.hooks)
 	for i, hook := range hooks {
 		if exposure, ok := hook.(*exposureHook); ok {
@@ -910,14 +840,9 @@ func (p *DatadogProvider) evaluate(
 	defaultValue any,
 	flatCtx openfeature.FlattenedContext,
 ) (res evaluationResult) {
-	// Capture the evaluation time once, at evaluation entry. It is used for allocation
-	// time-window checks and EVP first/last evaluation bounds.
 	evalNow := time.Now()
 	logOnboarding("evaluating flag %q", flagKey)
 
-	// Consent for this evaluation, stamped onto res.Metadata by the defer below. Stays false
-	// on paths with no configuration (cancelled context, provider not ready) — an evaluation
-	// with no environment behind it withholds consent.
 	var observeFullEvaluationData bool
 	var environmentIDMetadata, environmentNameMetadata any = "", ""
 	defer func() {
@@ -930,7 +855,6 @@ func (p *DatadogProvider) evaluate(
 		res.Metadata[metadataEnvironmentNameKey] = environmentNameMetadata
 	}()
 
-	// Check if context was cancelled before starting evaluation
 	select {
 	case <-ctx.Done():
 		return evaluationResult{
@@ -943,7 +867,6 @@ func (p *DatadogProvider) evaluate(
 
 	config := p.getConfiguration()
 
-	// Check if configuration is loaded
 	if config == nil {
 		return evaluationResult{
 			Value:  defaultValue,
@@ -952,9 +875,6 @@ func (p *DatadogProvider) evaluate(
 		}
 	}
 
-	// Snapshot the configuration metadata before evaluating. Buffered events retain this
-	// identity through configuration replacement or an environment rename. No configuration
-	// was evaluated on the early returns above, so those events carry no identity.
 	observeFullEvaluationData = config.ObserveFullEvaluationData
 	environmentIDMetadata, environmentNameMetadata = config.environmentMetadata()
 
@@ -963,7 +883,6 @@ func (p *DatadogProvider) evaluate(
 		return evaluationResult{Value: defaultValue, Reason: openfeature.ErrorReason, Error: err}
 	}
 
-	// Evaluate the flag, sharing the eval-time captured at entry.
 	return evaluateConfiguredFlag(config, flagKey, defaultValue, flatCtx, evalNow, exclusion)
 }
 

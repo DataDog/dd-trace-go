@@ -62,18 +62,13 @@ func (t *table) FindEntry(key uint64) (*entry, bool) {
 	for {
 		entry := &t.entries[idx]
 		if curKey := entry.Key.Load(); curKey == 0 || curKey == key {
-			// This is either the entry we're looking for, or an empty slot we can
-			// claim for this key.
 			return entry, curKey == key
 		}
 		idx = (idx + 1) % capacity
 		if idx == origIdx {
-			// We are back at the original index, meaning the map is full.
 			break
 		}
 	}
-	// We have gone full circle without finding a blank slot, so we give up and
-	// return our last resort slot that is reserved for this situation.
 	return &t.entries[capacity], true
 }
 
@@ -169,13 +164,10 @@ func (e copiableEntry) Compare(other copiableEntry) int {
 	tst := e.Data.SampleTime()
 	ost := other.Data.SampleTime()
 	if tst < ost {
-		// Receiver was sampled more recently (sorts higher)
 		return 1
 	}
 	if tst > ost {
-		// Receiver was sampled less recently (sorts lower)
 		return -1
 	}
-	// Both have the same sample time, so we consider them equal.
 	return 0
 }

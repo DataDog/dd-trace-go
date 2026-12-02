@@ -293,7 +293,6 @@ func (l *LLMObs) Run() {
 	l.mu.Unlock()
 
 	go func() {
-		// this goroutine should be the only one writing to the internal buffers
 		defer close(l.stoppedCh)
 
 		ticker := time.NewTicker(l.flushInterval)
@@ -311,9 +310,6 @@ func (l *LLMObs) Run() {
 				l.bufSpanEventsSize += evSize
 
 			case evalMetric := <-l.evalMetricsCh:
-				// +1 accounts for the "," array separator that joins this metric to the others in
-				// the request body; combined with evalMetricsEnvelopeSize it makes the buffered size
-				// reflect the actual serialized PushMetricsRequest body rather than the bare metric.
 				mSize := jsonSize(evalMetric) + 1
 				if l.bufEvalMetricsSize+mSize+evalMetricsEnvelopeSize > SizeLimitEVPEvent {
 					log.Debug("llmobs: eval metrics buffer size limit reached, flushing before adding new metric")
@@ -331,8 +327,6 @@ func (l *LLMObs) Run() {
 
 			case done := <-l.flushSyncCh:
 				log.Debug("llmobs: synchronous flush signal")
-				// wg tracks only async batchSend goroutines (not this main loop),
-				// so Wait() here cannot deadlock.
 				l.wg.Wait()
 				params := l.clearBuffersNonLocked()
 				l.batchSend(params)
@@ -407,16 +401,13 @@ func (l *LLMObs) Stop() {
 	l.running = false
 	l.mu.Unlock()
 
-	// Stop the sender/flush loop
 	select {
 	case <-l.stopCh:
 	default:
 		close(l.stopCh)
 	}
 
-	// Wait for the main loop to exit (it does a final synchronous flush before returning).
 	<-l.stoppedCh
-	// Wait for any async batchSend goroutines that were in flight when the loop stopped.
 	l.wg.Wait()
 }
 
@@ -691,22 +682,15 @@ func PublicResourceBaseURL() string {
 func newLLMObsTraceID() string {
 	var b [16]byte
 
-	// High 32 bits: Unix seconds
 	secs := uint32(time.Now().Unix())
 	binary.BigEndian.PutUint32(b[0:4], secs)
 
-	// Middle 32 bits: zero
-	// (already zeroed by array initialization)
-
-	// Low 64 bits: random
 	if _, err := rand.Read(b[8:16]); err != nil {
 		panic(err)
 	}
 
-	// Turn into a big.Int
 	x := new(big.Int).SetBytes(b[:])
 
-	// 32-byte hex string
 	return fmt.Sprintf("%032x", x)
 }
 

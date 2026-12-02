@@ -421,10 +421,6 @@ func WithHTTPClient(client *http.Client) Option {
 // WithUDS configures the HTTP client to dial the Datadog Agent via the specified Unix Domain Socket path.
 func WithUDS(socketPath string) Option {
 	return func(c *config) {
-		// The HTTP client needs a valid URL. The host portion of the
-		// url in particular can't just be the socket path, or else that
-		// will be interpreted as part of the request path and the
-		// request will fail.
 		u := internal.UnixDataSocketURL(socketPath)
 		u.Path = "/profiling/v1/input"
 		c.agentURL = u.String()

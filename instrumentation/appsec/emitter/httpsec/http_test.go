@@ -335,8 +335,6 @@ func TestFinishConsumesUnappliedBlock(t *testing.T) {
 		t.Fatal("block action was not tracked")
 	}
 
-	// Finish reports the block as failed, which consumes its handler so no later
-	// caller can apply it after the request telemetry was submitted.
 	op.Finish(HandlerOperationRes{})
 	if action := block.Load(); action == nil || action.Handler != nil {
 		t.Fatal("unapplied block action was not consumed")

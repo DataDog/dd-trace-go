@@ -40,14 +40,8 @@ func TestLRU(t *testing.T) {
 
 			require.True(t, subject.Hit(0))
 
-			// Keys are slotted via [% capacity], so if we don't properly encode
-			// 0-values, the new slot will inherit the previously set sample time, and
-			// the assertion will fail as a result.
 			zeroSlot := uint64(capacity)
 			if zeroSlot == subject.zeroKey {
-				// There is a very small chance that the zero key has been set to
-				// [capacity], in which case we'll just double it to escape the
-				// collision and get a fresh new hit.
 				zeroSlot *= 2
 			}
 			require.True(t, subject.Hit(zeroSlot))
@@ -80,12 +74,10 @@ func TestLRU(t *testing.T) {
 			startBarrier.Done()
 			finishBarrier.Wait()
 
-			// Wait for an in-progress rebuild to finish...
 			for subject.rebuilding.Load() {
 				runtime.Gosched()
 			}
 
-			// Check the final table has a reasonable content...
 			table := subject.table.Load()
 			count := 0
 			for i := range table.entries {
@@ -93,12 +85,9 @@ func TestLRU(t *testing.T) {
 				if entry.Key.Load() == 0 {
 					continue
 				}
-				// Since we ran through the keys sequentially, we should not have kept any
-				// of the first [config.MaxItemCount] keys in any case.
 				require.Less(t, uint64(config.MaxItemCount), entry.Key.Load())
 				count++
 			}
-			// We should not have more than [maxItemCount] items left in the map...
 			require.LessOrEqual(t, count, config.MaxItemCount)
 		})
 	})

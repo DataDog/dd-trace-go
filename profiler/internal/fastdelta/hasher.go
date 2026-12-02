@@ -53,14 +53,12 @@ func (h *Hasher) Sample(s *pproflite.Sample) (Hash, error) {
 		h.alg.Write(h.scratch[:8])
 	}
 
-	// Memory profiles current have exactly one label ("bytes"), so there is no
-	// need to sort. This saves ~0.5% of CPU time in our benchmarks.
 	if len(h.labelHashes) > 1 {
-		sort.Sort(&h.labelHashes) // passing &dc.hashes vs dc.hashes avoids an alloc here
+		sort.Sort(&h.labelHashes)
 	}
 
 	for _, sub := range h.labelHashes {
-		copy(h.scratchHash[:], sub[:]) // avoid sub escape to heap
+		copy(h.scratchHash[:], sub[:])
 		h.alg.Write(h.scratchHash[:])
 	}
 	h.alg.Sum(h.scratchHash[:0])

@@ -233,10 +233,6 @@ func (op *ContextOperation) AbsorbDerivatives(derivatives map[string]any) {
 	}
 
 	for k, v := range derivatives {
-		// First-write-wins, intentionally: ephemeral subcontexts (e.g. per-hop downstream
-		// evaluation of a redirect chain) don't share the WAF's in-context attribute dedup, so
-		// without this guard the last hop would overwrite the first. Keeping the first value makes
-		// appsec.api.redirection.move_target reflect the FIRST redirect hop, not the last.
 		if _, ok := op.derivatives[k]; ok {
 			continue
 		}
@@ -250,8 +246,6 @@ func (op *ContextOperation) Derivatives() map[string]any {
 	defer op.mu.Unlock()
 	derivatives := maps.Clone(op.derivatives)
 	if op.requestBlocked {
-		// Blocking responses contain a fixed SDK payload, not application data.
-		// Filter at read time because a block can happen after schema collection.
 		maps.DeleteFunc(derivatives, func(key string, _ any) bool {
 			return strings.HasPrefix(key, responseSchemaDerivativePrefix)
 		})

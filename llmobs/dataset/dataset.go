@@ -171,12 +171,10 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		opt(cfg)
 	}
 
-	// Validate required fields
 	if ll.Config.AgentlessEnabled && ll.Config.TracerConfig.APPKey == "" {
 		return nil, errRequiresAppKey
 	}
 
-	// Determine project name: option takes precedence over global config
 	projectName := cfg.projectName
 	if projectName == "" {
 		projectName = ll.Config.ProjectName
@@ -185,13 +183,11 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		return nil, errRequiresProjectName
 	}
 
-	// Get or create project
 	project, err := ll.Transport.GetOrCreateProject(ctx, projectName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get or create project: %w", err)
 	}
 
-	// 1) Create dataset
 	resp, err := ll.Transport.CreateDataset(ctx, name, cfg.description, project.ID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create dataset: %w", err)
@@ -203,19 +199,17 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		version:     resp.CurrentVersion,
 	}
 
-	// 2) Open CSV with a large buffer so big fields are supported
 	f, err := os.Open(csvPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open csv: %w", err)
 	}
 	defer f.Close()
 
-	br := bufio.NewReaderSize(f, experimentCSVFieldMaxSize+64*1024) // a bit over 10MB
+	br := bufio.NewReaderSize(f, experimentCSVFieldMaxSize+64*1024)
 	r := csv.NewReader(br)
 	r.Comma = cfg.csvDelimiter
-	r.FieldsPerRecord = -1 // allow variable columns; we enforce via header checks
+	r.FieldsPerRecord = -1
 
-	// 3) Read header
 	header, err := r.Read()
 	if err == io.EOF || (err == nil && len(header) == 0) {
 		return nil, errors.New("CSV file appears to be empty or header is missing")
@@ -229,7 +223,6 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		headerIndex[h] = i
 	}
 
-	// 4) Validate required columns exist
 	missing := func(required []string) []string {
 		var m []string
 		for _, col := range required {
@@ -250,7 +243,6 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		return nil, fmt.Errorf("metadata columns not found in CSV header: %v", bad)
 	}
 
-	// 5) Stream rows and append
 	for {
 		record, err := r.Read()
 		if err == io.EOF {
@@ -282,7 +274,6 @@ func CreateFromCSV(ctx context.Context, name, csvPath string, inputCols []string
 		})
 	}
 
-	// 6) Push if any rows were added
 	if len(ds.records) > 0 {
 		if err := ds.Push(ctx); err != nil {
 			return ds, fmt.Errorf("failed to push dataset records: %w", err)
@@ -304,12 +295,10 @@ func Pull(ctx context.Context, name string, opts ...PullOption) (*Dataset, error
 		opt(cfg)
 	}
 
-	// Validate required fields
 	if ll.Config.AgentlessEnabled && ll.Config.TracerConfig.APPKey == "" {
 		return nil, errRequiresAppKey
 	}
 
-	// Determine project name: option takes precedence over global config
 	projectName := cfg.projectName
 	if projectName == "" {
 		projectName = ll.Config.ProjectName
@@ -318,7 +307,6 @@ func Pull(ctx context.Context, name string, opts ...PullOption) (*Dataset, error
 		return nil, errRequiresProjectName
 	}
 
-	// Get or create project
 	project, err := ll.Transport.GetOrCreateProject(ctx, projectName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get or create project: %w", err)
@@ -347,9 +335,6 @@ func Pull(ctx context.Context, name string, opts ...PullOption) (*Dataset, error
 	if missingRecordID {
 		log.Error("llmobs: backend returned dataset records without IDs; discarding malformed records") //errtrack:ignore caller request path; malformed records are logged locally only
 	}
-	// When pulling a specific historical version, report that version so that
-	// experiment.Run registers the run against the correct dataset snapshot
-	// rather than the latest current_version returned by GetDatasetByName.
 	dsVersion := dsResp.CurrentVersion
 	if cfg.version != nil {
 		dsVersion = *cfg.version
@@ -387,8 +372,6 @@ func (d *Dataset) Append(records ...Record) {
 	d.initialize()
 
 	for _, rec := range records {
-		// The id tracks the record locally before the push, and Push sends it as
-		// the record's id, so it stays valid afterwards.
 		id := uuid.New().String()
 		rec.id = id
 
@@ -491,10 +474,6 @@ func (d *Dataset) Push(ctx context.Context) error {
 		return err
 	}
 
-	// Build slices for inserts, updates, and deletes from the pending maps.
-	// Inserts carry the id Append already minted, and the backend persists it.
-	// That is what makes the response uninteresting: nothing has to be matched
-	// back to what was sent.
 	insert := make([]transport.DatasetRecordCreate, 0, len(d.appendRecords))
 	for id, rec := range d.appendRecords {
 		insert = append(insert, transport.DatasetRecordCreate{
@@ -518,10 +497,6 @@ func (d *Dataset) Push(ctx context.Context) error {
 		del = append(del, id)
 	}
 
-	// When the delta exceeds the threshold, chunk inserts across multiple batch_update
-	// requests instead of falling back to bulk CSV upload. Bulk upload is a single large
-	// multipart request that is rejected by the Datadog Agent EVP proxy with
-	// "read limit reached" (502) on large payloads.
 	if deltaSize > batchUpdateThreshold && len(insert) > 0 {
 		log.Debug("llmobs: dataset delta is %d bytes, chunking inserts across multiple batch_update calls", deltaSize)
 
@@ -536,7 +511,6 @@ func (d *Dataset) Push(ctx context.Context) error {
 
 			log.Debug("llmobs: uploading dataset chunk %d/%d (%d records)", chunkNum, numBatches, len(chunkInsert))
 
-			// Attach updates and deletes to the last chunk only.
 			var chunkUpdate []transport.DatasetRecordUpdate
 			var chunkDel []string
 			if end == len(insert) {
@@ -565,7 +539,6 @@ func (d *Dataset) Push(ctx context.Context) error {
 		return nil
 	}
 
-	// Small delta: a single batch_update request is sufficient.
 	log.Debug("llmobs: dataset delta is %d bytes, using batch update", deltaSize)
 
 	newVersion, err := ll.Transport.BatchUpdateDataset(ctx, d.id, insert, update, del)
@@ -573,7 +546,6 @@ func (d *Dataset) Push(ctx context.Context) error {
 		return fmt.Errorf("failed to batch update dataset: %w", err)
 	}
 
-	// A batch containing only deletions comes back without a version.
 	if newVersion > 0 {
 		d.version = newVersion
 	} else {

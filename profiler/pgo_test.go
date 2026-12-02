@@ -49,15 +49,6 @@ func (pgoTestHelper) cpuProfile(t *testing.T) []byte {
 // mainSource returns the source code for a main package that prints the result
 // of calling pgoTag.
 func (pgoTestHelper) mainSource(t *testing.T) string {
-	// The code below extracts the source of the pgoTag function from the source
-	// of this package and uses it to generate a main package that prints the
-	// result of calling it. This is a bit hacky, but I think it strives a
-	// reasonable balance compared to the alternatives I see:
-	//
-	// a) Not having a test: I considered this, but I want to test this since
-	//    the "-pgo" debug info is not officially documented right now.
-	// b) Full integration test importing dd-trace-go from main.go: This seemed
-	//    like it would be a lot more code and complexity.
 
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "pgo.go", nil, 0)
@@ -93,19 +84,16 @@ func main() {
 // goRun runs the given source code with the given CPU profile, if any, and
 // returns the trimmed output.
 func (pgoTestHelper) goRun(t *testing.T, src string, cpuProfile []byte) string {
-	// write main.go and default.pgo
 	tmpDir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "main.go"), []byte(src), 0644))
 	if cpuProfile != nil {
 		require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "default.pgo"), cpuProfile, 0644))
 	}
 
-	// go mod init
 	goMod := exec.Command("go", "mod", "init", "pgo_tag")
 	goMod.Dir = tmpDir
 	require.NoError(t, goMod.Run())
 
-	// go run
 	var out bytes.Buffer
 	cmd := exec.Command("go", "run", ".")
 	cmd.Stdout = &out

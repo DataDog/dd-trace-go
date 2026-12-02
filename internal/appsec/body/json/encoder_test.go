@@ -91,7 +91,7 @@ func TestJSONEncode_SimpleTypes(t *testing.T) {
 		{
 			name:                "null",
 			jsonInput:           `null`,
-			expectEncodingError: true, // The null value in the root of the json will result in a Nil WAF Object
+			expectEncodingError: true,
 		},
 		{
 			name:         "boolean true",
@@ -145,28 +145,28 @@ func TestJSONEncode_SimpleTypes(t *testing.T) {
 		},
 		{
 			name:         "float scientific",
-			jsonInput:    `1.23e4`, // 12300
+			jsonInput:    `1.23e4`,
 			expectOutput: float64(12300),
 		},
 		{
 			name:         "large integer (fits int64)",
-			jsonInput:    `9223372036854775807`, // MaxInt64
+			jsonInput:    `9223372036854775807`,
 			expectOutput: int64(9223372036854775807),
 		},
 		{
 			name:         "very large integer (becomes float64)",
-			jsonInput:    `9223372036854775808`, // MaxInt64 + 1
+			jsonInput:    `9223372036854775808`,
 			expectOutput: float64(9223372036854775808),
 		},
 		{
 			name:         "very large negative integer (becomes float64)",
-			jsonInput:    `-9223372036854775809`, // MinInt64 - 1
+			jsonInput:    `-9223372036854775809`,
 			expectOutput: float64(-9223372036854775809),
 		},
 		{
 			name:         "number too large for float64 (becomes string)",
-			jsonInput:    `1e400`, // Too large for float64
-			expectOutput: "1e400", // Expected to be stored as string
+			jsonInput:    `1e400`,
+			expectOutput: "1e400",
 		},
 	}
 
@@ -536,12 +536,10 @@ func TestJSONEncode_MalformedInput(t *testing.T) {
 			tc.notTruncatedTestCase.encoderSetup = tc.encoderSetup
 			tc.notTruncatedTestCase.jsonInput = tc.jsonInput
 
-			// Test with truncation
 			t.Run("truncated", func(t *testing.T) {
 				verifyTestCases(t, &pinner, tc.truncatedTestCase, true, true)
 			})
 
-			// Test without truncation
 			t.Run("not truncated", func(t *testing.T) {
 				verifyTestCases(t, &pinner, tc.notTruncatedTestCase, false, true)
 			})
@@ -609,17 +607,13 @@ func TestJSONEncode_TruncatedInvalidStructure(t *testing.T) {
 		}
 	})
 
-	// Using the current `jsoniter` library, when a provided json is malformed on the last character,
-	// it's difficult to know if the error is due to an EOF or by the fact that the json is malformed (while being initially truncated).
-	// In this case, we won't errors out but return the partially parsed object as is.
-
 	inputsThatShouldErrorButPass := map[string]any{
-		`{"k": 1    ,}`: map[string]any{"k": int64(1)}, // '}' unexpected, should have saw a '"' for string key
-		`{"k": 1, "v}`:  map[string]any{"k": int64(1)}, // '}' unexpected, should have saw a '"' for end of string key
-		`{"a}`:          map[string]any{},              // No key because the value is not parsed completely
-		`{"t"}`:         map[string]any{},              // No key because the ':' is not found
-		`{"k"`:          map[string]any{},              // No key because the ':' is not found
-		`[1"`:           []any{int64(1)},               // '1' parsed then iter over, '"' is found and was expecting a comma or a closing bracket
+		`{"k": 1    ,}`: map[string]any{"k": int64(1)},
+		`{"k": 1, "v}`:  map[string]any{"k": int64(1)},
+		`{"a}`:          map[string]any{},
+		`{"t"}`:         map[string]any{},
+		`{"k"`:          map[string]any{},
+		`[1"`:           []any{int64(1)},
 	}
 
 	t.Run("truncated invalid structure that should error but pass", func(t *testing.T) {

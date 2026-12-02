@@ -150,10 +150,7 @@ func TestLimiter(t *testing.T) {
 				defer goleak.VerifyNone(t)
 
 				var startBarrier, stopBarrier sync.WaitGroup
-				// Create a start barrier to synchronize every goroutine's launch and
-				// increase the chances of parallel accesses
 				startBarrier.Add(1)
-				// Create a stopBarrier to signal when all user goroutines are done.
 				var skipped, kept atomic.Uint64
 				l := NewTokenTicker(0, 100)
 
@@ -172,8 +169,8 @@ func TestLimiter(t *testing.T) {
 				}
 
 				start := time.Now()
-				startBarrier.Done() // Unblock the user goroutines
-				stopBarrier.Wait()  // Wait for the user goroutines to be done
+				startBarrier.Done()
+				stopBarrier.Wait()
 				duration := time.Since(start).Seconds()
 				maxExpectedKept := uint64(math.Ceil(duration) * 100)
 
@@ -226,10 +223,7 @@ func BenchmarkLimiter(b *testing.B) {
 
 			for b.Loop() {
 				var startBarrier, stopBarrier sync.WaitGroup
-				// Create a start barrier to synchronize every goroutine's launch and
-				// increase the chances of parallel accesses
 				startBarrier.Add(1)
-				// Create a stopBarrier to signal when all user goroutines are done.
 
 				for range nbUsers {
 					stopBarrier.Go(func() {
@@ -245,8 +239,8 @@ func BenchmarkLimiter(b *testing.B) {
 					})
 				}
 
-				startBarrier.Done() // Unblock the user goroutines
-				stopBarrier.Wait()  // Wait for the user goroutines to be done
+				startBarrier.Done()
+				stopBarrier.Wait()
 			}
 
 			assert.NotEqual(b, 0, kept.Load(), "expected to have accepted at least 1")

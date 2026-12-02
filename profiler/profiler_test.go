@@ -95,8 +95,6 @@ func TestStart(t *testing.T) {
 		defer Stop()
 
 		mu.Lock()
-		// if DD_PROFILING_ENABLED is false, the profiler should not be started even if Start() is called
-		// So we should not have an activeProfiler
 		assert.Nil(t, activeProfiler)
 		mu.Unlock()
 	})
@@ -122,8 +120,6 @@ func TestStart(t *testing.T) {
 		defer Stop()
 		assert.Nil(t, err)
 		assert.Equal(t, activeProfiler.cfg.agentURL, activeProfiler.cfg.targetURL)
-		// The package should log a warning that using an API has no
-		// effect unless uploading directly to Datadog (i.e. agentless)
 		assert.LessOrEqual(t, 1, len(rl.Logs()))
 		assert.Contains(t, strings.Join(rl.Logs(), " "), "DD_API_KEY")
 	})
@@ -138,8 +134,6 @@ func TestStart(t *testing.T) {
 		defer Stop()
 		assert.Nil(t, err)
 		assert.Equal(t, activeProfiler.cfg.apiURL, activeProfiler.cfg.targetURL)
-		// The package should log a warning that agentless upload is not
-		// officially supported, so prefer not to use it
 		assert.LessOrEqual(t, 1, len(rl.Logs()))
 		assert.Contains(t, strings.Join(rl.Logs(), " "), "Agentless")
 	})
@@ -244,19 +238,9 @@ func TestStopLatency(t *testing.T) {
 	)
 
 	<-received
-	// received indicates that an upload has started, and due to waiting on
-	// stop the upload won't actually complete. So we know calling Stop()
-	// should interrupt the upload. Ideally profiling is also currently
-	// running, though that is harder to detect and guarantee.
 	start := time.Now()
 	Stop()
 
-	// CPU profiling can take up to 200ms to stop. This is because the inner
-	// loop of CPU profiling has an uninterruptible 100ms sleep. Each
-	// iteration reads available profile samples, so it can take two
-	// iterations to stop: one to read the remaining samples, and a second
-	// to detect that there are no more samples and exit. We give extra time
-	// on top of that to account for CI slowness.
 	elapsed := time.Since(start)
 	if elapsed > 500*time.Millisecond {
 		t.Errorf("profiler took %v to stop", elapsed)
@@ -440,21 +424,13 @@ func doOneShortProfileUpload(t *testing.T, opts ...Option) profileMeta {
 }
 
 func TestAllUploaded(t *testing.T) {
-	// This is a kind of end-to-end test that runs the real profiles (i.e.
-	// not mocking/replacing any internal functions) and verifies that the
-	// profiles are at least uploaded.
-	//
-	// TODO: Further check that the uploaded profiles are all valid
 
 	customLabelKeys := make([]string, 0, 50)
 	for i := range 50 {
 		customLabelKeys = append(customLabelKeys, strconv.Itoa(i))
 	}
 
-	t.Setenv("DD_PROFILING_EXECUTION_TRACE_PERIOD", "10ms") // match profile period
-	// The channel is buffered with 2 entries so we can check that the
-	// second batch of profiles is correct in case the profiler gets in a
-	// bad state after the first round of profiling.
+	t.Setenv("DD_PROFILING_EXECUTION_TRACE_PERIOD", "10ms")
 	profiles := startTestProfiler(t, 2,
 		WithProfileTypes(
 			BlockProfile,
@@ -520,11 +496,6 @@ func TestCorrectTags(t *testing.T) {
 		"runtime-id:" + globalconfig.RuntimeID(),
 	}
 	for range 20 {
-		// We check the tags we get several times to try to have a
-		// better chance of catching a bug where the some of the tags
-		// are clobbered due to a bug caused by the same
-		// profiler-internal tag slice being appended to from different
-		// goroutines concurrently.
 		p := profiles.ReceiveProfile(t)
 		for _, tag := range expected {
 			require.Contains(t, p.tags, tag)
@@ -535,9 +506,6 @@ func TestCorrectTags(t *testing.T) {
 func TestImmediateProfile(t *testing.T) {
 	backend := startTestProfiler(t, 1, WithProfileTypes(HeapProfile), WithPeriod(3*time.Second))
 
-	// Wait a little less than 2 profile periods. We should start profiling
-	// immediately. If it takes significantly longer than 1 profile period to get
-	// a profile, consider the test failed
 	timeout := time.After(5 * time.Second)
 	select {
 	case <-timeout:
@@ -565,9 +533,6 @@ func TestEnabledFalse(t *testing.T) {
 func TestCPUProfileAppsecEnabled(t *testing.T) {
 	originalAppSecEnabled := appsecEnabled
 	t.Cleanup(func() { appsecEnabled = originalAppSecEnabled })
-	// This is here so pprofile can parse the profile. We could also
-	// decompress it ourselves from zstd first and then give the data to
-	// pprofile.
 	t.Setenv("DD_PROFILING_DEBUG_COMPRESSION_SETTINGS", "gzip")
 
 	for _, enabled := range []bool{false, true} {
@@ -590,13 +555,6 @@ func TestCPUProfileAppsecEnabled(t *testing.T) {
 }
 
 func TestExecutionTraceCPUProfileRate(t *testing.T) {
-	// cpuProfileRate is picked randomly so we can check for it in the trace
-	// data to reduce the chance that it occurs in the trace data for some other
-	// reason. In theory we could use the entire int64 space, but when we do
-	// this the runtime can crash with the error shown below.
-	//
-	// runtime: kevent on fd 3 failed with 60
-	// fatal error: runtime: netpoll failed
 	cpuProfileRate := int(9999 + rand.Int63n(9999))
 
 	t.Setenv("DD_PROFILING_DEBUG_COMPRESSION_SETTINGS", "legacy")
@@ -621,15 +579,6 @@ func assertContainsCPUProfileRateLog(t *testing.T, traceData []byte, cpuProfileR
 func TestExecutionTraceMisconfiguration(t *testing.T) {
 	rl := new(log.RecordLogger)
 	defer log.UseLogger(rl)()
-	// Test the profiler with an execution trace period of 0.
-	// This is considered misconfiguration and tracing shouldn't be enabled.
-	//
-	// This test is partly defensive in nature: when doing randomized traces,
-	// recording with probability (period / execution trace period),
-	// depending on how it's implemented we may divide by 0. The Go
-	// spec says that implementations _will_ panic for integer division by
-	// 0, and _may_ choose to panic for floating point division by 0.
-	// See go.dev/ref/spec#Arithmetic_operators, and go.dev/issue/43577
 	t.Setenv("DD_PROFILING_EXECUTION_TRACE_ENABLED", "true")
 	t.Setenv("DD_PROFILING_EXECUTION_TRACE_PERIOD", "0ms")
 	profile := doOneShortProfileUpload(t,
@@ -677,10 +626,6 @@ func TestExecutionTraceRandom(t *testing.T) {
 			time.Duration(traceDurationMs)*time.Millisecond,
 			count,
 		)
-		// We're simulating Bernoulli trials with the given rate, which
-		// should follow a binomial distribution. Assert that we're
-		// within the given number of standard deviations of the
-		// expected mean
 		stdDev := math.Sqrt(count * rate * (1 - rate))
 		mean := count * rate
 		lower, upper := int(mean-tolerance*stdDev), int(mean+tolerance*stdDev)
@@ -699,12 +644,6 @@ func TestExecutionTraceRandom(t *testing.T) {
 	for _, rate := range sampleRates {
 		name := fmt.Sprintf("rate-%f", rate)
 		t.Run(name, func(t *testing.T) {
-			// We should be within 2 standard deviations ~95% of the time
-			// with a correct implementation. If we do this four times, then
-			// we have a ~99.999% chance of succeeding with a correct
-			// implementation. We keep a reasonably tight tolerance
-			// to ensure that an incorrect implementation is more likely
-			// to fail each time
 			for range 4 {
 				if doTrial(t, rate, 2.0) {
 					return
@@ -720,10 +659,8 @@ func TestEndpointCounts(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		name := fmt.Sprintf("enabled=%v", enabled)
 		t.Run(name, func(t *testing.T) {
-			// Configure endpoint counting
 			t.Setenv(traceprof.EndpointCountEnvVar, strconv.FormatBool(enabled))
 
-			// Start the tracer (before profiler to avoid race in case of slow tracer start)
 			tracer.Start()
 			defer tracer.Stop()
 
@@ -731,7 +668,6 @@ func TestEndpointCounts(t *testing.T) {
 				WithProfileTypes(CPUProfile),
 				WithPeriod(100*time.Millisecond),
 			)
-			// Create spans until the first profile is finished
 			var m profileMeta
 			for m.attachments == nil {
 				select {
@@ -745,7 +681,6 @@ func TestEndpointCounts(t *testing.T) {
 				}
 			}
 
-			// Check that the first uploaded profile matches our expectations
 			if enabled {
 				require.Equal(t, 1, len(m.event.EndpointCounts))
 				require.Greater(t, m.event.EndpointCounts["/foo/bar"], uint64(0))
@@ -931,11 +866,9 @@ func TestMetricsProfileStopEarlyNoLog(t *testing.T) {
 	rl := new(log.RecordLogger)
 	defer log.UseLogger(rl)()
 	startTestProfiler(t, 1, WithPeriod(2*time.Second), WithProfileTypes(MetricsProfile))
-	// Stop the profiler immediately
 	Stop()
 	log.Flush()
 	for _, msg := range rl.Logs() {
-		// We should not see any error about stopping the metrics profile short
 		if strings.Contains(msg, "ERROR:") {
 			t.Errorf("unexpected error log: %s", msg)
 		}
@@ -974,9 +907,6 @@ func testHeapProfileCompression(t *testing.T, delta bool) {
 		t.Fatalf("decompressing the heap profile failed: %s", err)
 	}
 	t.Logf("%x", decompressed[:16])
-	// We assume the profile is gzip compressed. The pprof pacakge
-	// can parse gzip-compressed profiles (it checks for the magic number).
-	// So we should be able to parse the original data
 	if _, err := pprofile.ParseData(data); err != nil {
 		t.Fatalf("parsing profile data failed: %s", err)
 	}

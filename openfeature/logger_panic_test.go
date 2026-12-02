@@ -191,16 +191,11 @@ func shutdownAndWait(tb testing.TB, p *DatadogProvider) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = p.ShutdownWithContext(ctx)
-	// The teardown can finish before the goroutines it stops have exited: a
-	// periodic exposure send may still be in flight, and the poll loop may
-	// outlive an expired Stop. Join each of them.
 	p.mu.Lock()
 	waits := map[string]<-chan struct{}{"teardown": p.teardownDone}
 	if p.exposureWriter != nil {
 		waits["exposure writer"] = p.exposureWriter.workerDone
 	}
-	// Gate on ticker, not workerDone: the flag evaluation writer creates
-	// workerDone at construction, so a nil check cannot detect "never started".
 	if p.flagEvalLoggingWriter != nil && p.flagEvalLoggingWriter.ticker != nil {
 		waits["flag evaluation writer"] = p.flagEvalLoggingWriter.workerDone
 	}
@@ -210,8 +205,6 @@ func shutdownAndWait(tb testing.TB, p *DatadogProvider) {
 	p.mu.Unlock()
 	for name, done := range waits {
 		if done == nil {
-			// Never started, or a test marked the provider shut down
-			// without running the teardown.
 			continue
 		}
 		select {
@@ -302,9 +295,6 @@ func providerGoroutines() []string {
 // list for every goroutine the test binary's dependencies run.
 func requireNoStrayProviderGoroutines(tb testing.TB) {
 	tb.Helper()
-	// cleanupProvider joins every goroutine through the channel it closes on
-	// exit, so a goroutine can still be returning right after the join. A
-	// short grace covers that; a leaked goroutine never exits.
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for {
 		found := providerGoroutines()
@@ -382,8 +372,6 @@ func TestMalformedSplitFeatureDecode_ContainsLoggerPanics(t *testing.T) {
 	})
 
 	t.Run("remote config", func(t *testing.T) {
-		// Built before the panicking logger is installed: construction logs a
-		// span-enrichment debug line on this goroutine.
 		p := newDatadogProvider(ProviderConfig{})
 		cleanupProvider(t, p)
 		withPanickingLogger(t, log.LevelDebug)
@@ -407,9 +395,6 @@ func TestMalformedSplitFeatureDecode_ContainsLoggerPanics(t *testing.T) {
 func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 	t.Setenv(flagEvalCountsEnabledEnvVar, "true")
 
-	// blockingServer answers every request only after release is called, so
-	// a goroutine waiting on its response stays live. entered receives once
-	// a request arrives.
 	blockingServer := func(t *testing.T) (srv *httptest.Server, entered <-chan struct{}, release func()) {
 		t.Helper()
 		in := make(chan struct{}, 1)
@@ -450,9 +435,7 @@ func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 
 	covered := make([]string, 0, len(strayProviderGoroutines))
 	for _, tc := range []struct {
-		kind string
-		// start starts only goroutines of kind, held live until stop
-		// returns, and stop joins them.
+		kind  string
 		start func(t *testing.T) (stop func())
 	}{
 		{
@@ -479,13 +462,10 @@ func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 			kind: "(*DatadogProvider).ShutdownWithContext.func1",
 			start: func(t *testing.T) func() {
 				srv, entered, release := blockingServer(t)
-				// No configuration is applied, so the writers never start;
-				// the teardown's final exposure flush is the only send, and
-				// it holds the teardown goroutine blocked in the handler.
 				p := newDatadogProviderWithSourceAndEVP(hourly, internalffe.SourceAgentless,
 					testAgentlessEVPClient(t, nil, srv, "test-api-key"))
 				cleanupProvider(t, p)
-				t.Cleanup(release) // runs before cleanupProvider joins the blocked teardown
+				t.Cleanup(release)
 				p.exposureWriter.append(exposureEvent{Flag: exposureFlag{Key: "bool-flag"}, Subject: exposureSubject{ID: "user-1"}})
 				ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 				defer cancel()
@@ -529,6 +509,5 @@ func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 		})
 	}
 
-	// Every matcher has a subtest above.
 	assert.ElementsMatch(t, strayProviderGoroutines, covered, "add a subtest for every strayProviderGoroutines entry")
 }

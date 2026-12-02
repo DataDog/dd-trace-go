@@ -62,7 +62,7 @@ func TestTryRegisterAgentless_AfterShutdownRegistersNothing(t *testing.T) {
 
 func TestStartWithAgentless_ShutdownMidPoll(t *testing.T) {
 	backend := newFakeUFCBackend(t)
-	backend.setResponses("delayed_valid") // 150ms handler sleep
+	backend.setResponses("delayed_valid")
 
 	settings := internalffe.Settings{
 		AgentlessBaseURL: backend.server.URL,
@@ -74,16 +74,11 @@ func TestStartWithAgentless_ShutdownMidPoll(t *testing.T) {
 	require.NoError(t, err)
 	cleanupProvider(t, p)
 
-	// start launches the poll in the background and returns immediately, so
-	// wait for the backend to actually receive the request before shutting
-	// down — otherwise this could pass trivially without exercising a
-	// shutdown-mid-poll race at all.
 	require.Eventually(t, func() bool {
 		requests, _, _, _ := backend.status()
 		return requests >= 1
 	}, 2*time.Second, time.Millisecond)
 
-	// Shut down while the first poll is still in flight.
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -92,8 +87,6 @@ func TestStartWithAgentless_ShutdownMidPoll(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Nil(t, p.getConfiguration())
-	// Bounded well under the 5s request timeout rather than near the ~150ms it
-	// actually takes, so a loaded runner's scheduling latency can't fail this.
 	assert.Less(t, elapsed, 3*time.Second, "Shutdown must not wait out the full request timeout")
 }
 
@@ -226,12 +219,8 @@ func TestInitWithContext_UndeadlinedContextHonorsInitTimeout(t *testing.T) {
 	if assert.ErrorAs(t, err, &initErr) {
 		assert.Equal(t, openfeature.ProviderNotReadyCode, initErr.ErrorCode)
 	}
-	// Guard both sides of the configured timeout: returning immediately and
-	// silently substituting the much longer default must both fail this test.
 	assert.GreaterOrEqual(t, elapsed, 100*time.Millisecond,
 		"initialization must wait for the configured timeout before reporting not ready")
-	// A small multiple of the configured 200ms, so a hard-coded longer timeout
-	// (the 10s default included) still fails this.
 	assert.Less(t, elapsed, 2*time.Second,
 		"an undeadlined context must be bounded by the configured init timeout, not a fixed one")
 }

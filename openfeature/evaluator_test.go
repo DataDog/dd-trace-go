@@ -215,20 +215,17 @@ func TestEvaluateShard(t *testing.T) {
 }
 
 func TestComputeShardIndex(t *testing.T) {
-	// Test consistency: same input should always produce same output
 	key1 := computeShardIndex("salt1", "user-123", 8192)
 	key2 := computeShardIndex("salt1", "user-123", 8192)
 	if key1 != key2 {
 		t.Errorf("shard index should be consistent: %d != %d", key1, key2)
 	}
 
-	// Test different inputs produce different outputs
 	key3 := computeShardIndex("salt2", "user-123", 8192)
 	if key1 == key3 {
 		t.Logf("warning: different salts produced same shard (possible but unlikely)")
 	}
 
-	// Test that output is within bounds
 	if key1 < 0 || key1 >= 8192 {
 		t.Errorf("shard index out of bounds: %d", key1)
 	}

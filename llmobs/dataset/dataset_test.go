@@ -117,9 +117,6 @@ func TestDatasetCreation(t *testing.T) {
 		t.Setenv("DD_API_KEY", testAPIKey)
 		t.Setenv("DD_APP_KEY", "")
 
-		// Use agentless mode to trigger app key requirement.
-		// Note: coll.TracerOption() forces AgentlessEnabled=false, so we
-		// intentionally skip it here to allow true agentless mode validation.
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
 		_, err = tracertest.Start(t, agent,
@@ -145,7 +142,6 @@ func TestDatasetCreation(t *testing.T) {
 			records,
 		)
 
-		// Should fail - datasets require DD_APP_KEY in agentless mode
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "an app key must be provided")
 	})
@@ -207,7 +203,6 @@ func TestDatasetCRUDOperations(t *testing.T) {
 	t.Run("append-records", func(t *testing.T) {
 		testTracer(t)
 
-		// Create initial dataset
 		initialRecords := []Record{
 			{
 				Input:          map[string]any{"question": "What is 2+2?"},
@@ -219,7 +214,6 @@ func TestDatasetCRUDOperations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, ds.Len())
 
-		// Append new records
 		ds.Append(Record{
 			Input:          map[string]any{"question": "What is 3+3?"},
 			ExpectedOutput: "6",
@@ -229,17 +223,14 @@ func TestDatasetCRUDOperations(t *testing.T) {
 			ExpectedOutput: "8",
 		})
 
-		// Push changes
 		err = ds.Push(context.Background())
 		require.NoError(t, err)
 
-		// Verify length increased
 		assert.Equal(t, 3, ds.Len())
 	})
 	t.Run("update-records", func(t *testing.T) {
 		testTracer(t)
 
-		// Create dataset with records
 		records := []Record{
 			{
 				Input:          map[string]any{"question": "Original question"},
@@ -251,25 +242,20 @@ func TestDatasetCRUDOperations(t *testing.T) {
 		ds, err := Create(context.Background(), "test-dataset", records)
 		require.NoError(t, err)
 
-		// Update the record at index 0
 		ds.Update(0, RecordUpdate{
 			Input:          map[string]any{"question": "Updated question"},
 			ExpectedOutput: "Updated answer",
 			Metadata:       map[string]any{"version": "v2"},
 		})
 
-		// Push changes
 		err = ds.Push(context.Background())
 		require.NoError(t, err)
 
-		// Verify record was updated (we can't directly verify the content
-		// since the mock doesn't return updated data, but we can verify no errors)
 		assert.Equal(t, 1, ds.Len())
 	})
 	t.Run("delete-records", func(t *testing.T) {
 		testTracer(t)
 
-		// Create dataset with multiple records
 		records := []Record{
 			{
 				Input:          map[string]any{"question": "Keep this"},
@@ -285,27 +271,22 @@ func TestDatasetCRUDOperations(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 2, ds.Len())
 
-		// Delete the record at index 1
 		ds.Delete(1)
 
-		// Push changes
 		err = ds.Push(context.Background())
 		require.NoError(t, err)
 
-		// After deleting 1 record from 2, we should have 1 record left
 		assert.Equal(t, 1, ds.Len())
 	})
 	t.Run("push-without-id-fails", func(t *testing.T) {
 		testTracer(t)
 
-		// Create a dataset manually without going through Create()
 		ds := &Dataset{}
 		ds.Append(Record{
 			Input:          map[string]any{"test": "data"},
 			ExpectedOutput: "result",
 		})
 
-		// Push should fail because dataset has no ID
 		err := ds.Push(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "dataset has no ID")
@@ -313,7 +294,6 @@ func TestDatasetCRUDOperations(t *testing.T) {
 	t.Run("bulk-upload-for-large-datasets", func(t *testing.T) {
 		testTracer(t)
 
-		// Create initial dataset with one record
 		initialRecords := []Record{
 			{
 				Input:          map[string]any{"small": "data"},
@@ -324,11 +304,8 @@ func TestDatasetCRUDOperations(t *testing.T) {
 		ds, err := Create(context.Background(), "test-dataset", initialRecords)
 		require.NoError(t, err)
 
-		// Create a large string that will push us over the 5MB threshold
-		// We need > 5MB of data. Each record with this data will be ~1.5MB when JSON-encoded
-		largeString := strings.Repeat("x", 1500000) // ~1.5MB
+		largeString := strings.Repeat("x", 1500000)
 
-		// Append 4 large records to exceed the 5MB threshold
 		for i := range 4 {
 			ds.Append(Record{
 				Input: map[string]any{
@@ -340,12 +317,10 @@ func TestDatasetCRUDOperations(t *testing.T) {
 			})
 		}
 
-		// Push should use bulk upload because the delta exceeds 5MB
 		err = ds.Push(context.Background())
 		require.NoError(t, err)
 
-		// Verify all records are present
-		assert.Equal(t, 5, ds.Len()) // 1 initial + 4 appended
+		assert.Equal(t, 5, ds.Len())
 	})
 }
 
@@ -353,7 +328,6 @@ func TestDatasetCSVImport(t *testing.T) {
 	t.Run("successful-csv-import", func(t *testing.T) {
 		testTracer(t)
 
-		// Create a temporary CSV file
 		csvContent := `question,answer,category
 What is the capital of France?,Paris,geography
 What is 2+2?,4,math
@@ -362,12 +336,11 @@ What is the largest planet?,Jupiter,astronomy`
 		csvFile := createTempCSV(t, csvContent)
 		defer os.Remove(csvFile)
 
-		// Import from CSV
 		ds, err := CreateFromCSV(
 			context.Background(),
 			"csv-dataset",
 			csvFile,
-			[]string{"question"}, // input columns
+			[]string{"question"},
 			WithDescription("Dataset imported from CSV"),
 			WithCSVExpectedOutputColumns([]string{"answer"}),
 			WithCSVMetadataColumns([]string{"category"}),
@@ -378,7 +351,6 @@ What is the largest planet?,Jupiter,astronomy`
 		assert.Equal(t, "csv-dataset", ds.Name())
 		assert.Equal(t, 3, ds.Len())
 
-		// Verify records were imported correctly
 		rec, ok := ds.Record(0)
 		require.True(t, ok)
 
@@ -547,9 +519,6 @@ func TestDatasetPull(t *testing.T) {
 		t.Setenv("DD_API_KEY", testAPIKey)
 		t.Setenv("DD_APP_KEY", "")
 
-		// Use agentless mode to trigger app key requirement.
-		// Note: coll.TracerOption() forces AgentlessEnabled=false, so we
-		// intentionally skip it here to allow true agentless mode validation.
 		agent, err := tracertest.StartAgent(t)
 		require.NoError(t, err)
 		_, err = tracertest.Start(t, agent,
@@ -564,7 +533,6 @@ func TestDatasetPull(t *testing.T) {
 
 		_, err = Pull(context.Background(), "existing-dataset")
 
-		// Should fail - datasets require DD_APP_KEY in agentless mode
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "an app key must be provided")
 	})
@@ -620,13 +588,10 @@ func TestDatasetPull(t *testing.T) {
 			}
 		})
 		coll.HandleFunc("/api/v2/llm-obs/v1/", func(w http.ResponseWriter, r *http.Request) {
-			// Records are fetched from the v2 endpoint, which returns a flat
-			// record shape (no "attributes" wrapper) and no per-record version.
 			if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/records") {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			// Return a record with string input (not a map) - this simulates a dataset created externally
 			rawJSON := `{
 				"data": [
 					{
@@ -706,13 +671,10 @@ func TestDatasetPull(t *testing.T) {
 			}
 		})
 		coll.HandleFunc("/api/v2/llm-obs/v1/", func(w http.ResponseWriter, r *http.Request) {
-			// Records are fetched from the v2 endpoint, which returns a flat
-			// record shape (no "attributes" wrapper) and no per-record version.
 			if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/records") {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			// Return a record with string metadata (not a map) - this simulates a dataset created externally
 			rawJSON := `{
 				"data": [
 					{
@@ -800,19 +762,15 @@ func TestDatasetPull(t *testing.T) {
 			}
 		})
 		coll.HandleFunc("/api/v2/llm-obs/v1/", func(w http.ResponseWriter, r *http.Request) {
-			// Records are fetched from the v2 endpoint, which returns a flat
-			// record shape (no "attributes" wrapper) and no per-record version.
 			if r.Method != http.MethodGet || !strings.Contains(r.URL.Path, "/records") {
 				w.WriteHeader(http.StatusNotFound)
 				return
 			}
-			// Simulate 3 pages of results
 			requestCount++
 			var rawJSON string
 
 			switch requestCount {
 			case 1:
-				// First page - has cursor for next page
 				rawJSON = `{
 					"data": [
 						{
@@ -831,7 +789,6 @@ func TestDatasetPull(t *testing.T) {
 					}
 				}`
 			case 2:
-				// Second page - has cursor for next page
 				rawJSON = `{
 					"data": [
 						{
@@ -845,7 +802,6 @@ func TestDatasetPull(t *testing.T) {
 					}
 				}`
 			default:
-				// Third page - no cursor (last page)
 				rawJSON = `{
 					"data": [
 						{
@@ -993,9 +949,6 @@ func TestPull_MissingBackendRecordIDs_LogsLocallyWithoutReporting(t *testing.T) 
 			return
 		}
 
-		// The literal response verifies that malformed backend records are
-		// dropped at ingress. Both empty IDs must result in one local log and
-		// neither record may reach the Dataset.
 		const recordsResponse = `{
 			"data": [
 				{"id": "record-1", "type": "dataset_records", "attributes": {"input": "valid"}},
@@ -1435,11 +1388,9 @@ func handleMockProjectCreate(w http.ResponseWriter, _ *http.Request) {
 }
 
 func handleMockDatasetCreate(w http.ResponseWriter, r *http.Request, state *mockDatasetState) {
-	// Parse the request body to get the dataset name
 	body, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(bytes.NewReader(body)) // Reset body for potential re-reading
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
-	// The actual request structure matches CreateDatasetRequest
 	var createReq llmobstransport.CreateDatasetRequest
 	if err := json.Unmarshal(body, &createReq); err != nil {
 		w.Header().Set("Content-Type", "application/json")
@@ -1451,7 +1402,6 @@ func handleMockDatasetCreate(w http.ResponseWriter, r *http.Request, state *mock
 	name := createReq.Data.Attributes.Name
 	description := createReq.Data.Attributes.Description
 
-	// Check if dataset already exists
 	if _, exists := state.getDataset(name); exists {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
@@ -1459,7 +1409,6 @@ func handleMockDatasetCreate(w http.ResponseWriter, r *http.Request, state *mock
 		return
 	}
 
-	// Create the dataset
 	dataset := &llmobstransport.DatasetView{
 		ID:             "test-dataset-id",
 		Name:           name,
@@ -1482,16 +1431,13 @@ func handleMockDatasetCreate(w http.ResponseWriter, r *http.Request, state *mock
 }
 
 func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDatasetState) {
-	// Parse query parameters to determine if this is a specific dataset request
 	name := r.URL.Query().Get("filter[name]")
 
 	if name != "" {
-		// Check if dataset exists in our state
 		dataset, exists := state.getDataset(name)
 
 		var response llmobstransport.GetDatasetResponse
 		if exists && name != "nonexistent-dataset" {
-			// Return the dataset if it exists
 			response = llmobstransport.GetDatasetResponse{
 				Data: []llmobstransport.ResponseData[llmobstransport.DatasetView]{
 					{
@@ -1502,7 +1448,6 @@ func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDat
 				},
 			}
 		} else if name == "existing-dataset" {
-			// Special case for pull tests - simulate an existing dataset
 			response = llmobstransport.GetDatasetResponse{
 				Data: []llmobstransport.ResponseData[llmobstransport.DatasetView]{
 					{
@@ -1518,7 +1463,6 @@ func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDat
 				},
 			}
 		} else {
-			// Return empty list if dataset doesn't exist (not a 404)
 			response = llmobstransport.GetDatasetResponse{
 				Data: []llmobstransport.ResponseData[llmobstransport.DatasetView]{},
 			}
@@ -1531,7 +1475,6 @@ func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDat
 		return
 	}
 
-	// Check if this is a request for dataset records
 	if strings.Contains(r.URL.Path, "/records") {
 		recordsResponse := llmobstransport.GetDatasetRecordsResponse{
 			Data: []llmobstransport.ResponseData[llmobstransport.DatasetRecordView]{
@@ -1564,7 +1507,6 @@ func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDat
 		return
 	}
 
-	// Return mock dataset
 	datasetResponse := llmobstransport.GetDatasetResponse{
 		Data: []llmobstransport.ResponseData[llmobstransport.DatasetView]{
 			{
@@ -1587,9 +1529,8 @@ func handleMockDatasetGet(w http.ResponseWriter, r *http.Request, state *mockDat
 }
 
 func handleMockDatasetBatchUpdate(w http.ResponseWriter, r *http.Request) {
-	// Parse the request body to understand what operations are being performed
 	body, _ := io.ReadAll(r.Body)
-	r.Body = io.NopCloser(bytes.NewReader(body)) // Reset body for potential re-reading
+	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	var batchReq llmobstransport.BatchUpdateDatasetRequest
 	if err := json.Unmarshal(body, &batchReq); err != nil {
@@ -1601,13 +1542,11 @@ func handleMockDatasetBatchUpdate(w http.ResponseWriter, r *http.Request) {
 
 	attrs := batchReq.Data.Attributes
 
-	// Create response data for updated records first, then inserted records
 	var response llmobstransport.BatchUpdateDatasetResponse
 
-	// Add updated records (these keep their existing IDs)
 	for _, updateRec := range attrs.UpdateRecords {
 		response.Data = append(response.Data, llmobstransport.ResponseData[llmobstransport.DatasetRecordView]{
-			ID:   updateRec.ID, // Keep the existing ID for updates
+			ID:   updateRec.ID,
 			Type: "dataset_records",
 			Attributes: llmobstransport.DatasetRecordView{
 				ID:             updateRec.ID,
@@ -1618,8 +1557,6 @@ func handleMockDatasetBatchUpdate(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Inserted records keep the id the client supplied, which is what the
-	// backend does with it.
 	for _, insertRec := range attrs.InsertRecords {
 		response.Data = append(response.Data, llmobstransport.ResponseData[llmobstransport.DatasetRecordView]{
 			ID:   insertRec.ID,
@@ -1633,9 +1570,6 @@ func handleMockDatasetBatchUpdate(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Deletions come back as entries too, carrying the new version. Emitting
-	// them is what makes this mock able to reproduce a response longer than
-	// insert+update.
 	for _, deletedID := range attrs.DeleteRecords {
 		response.Data = append(response.Data, llmobstransport.ResponseData[llmobstransport.DatasetRecordView]{
 			ID:   deletedID,
@@ -1654,8 +1588,6 @@ func handleMockDatasetBatchUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleMockDatasetBulkUpload(w http.ResponseWriter, r *http.Request) {
-	// For bulk upload, we just need to verify the multipart form is valid
-	// and return a success response. The actual CSV parsing is done on the backend.
 	contentType := r.Header.Get("Content-Type")
 	if !strings.HasPrefix(contentType, "multipart/form-data") {
 		w.Header().Set("Content-Type", "application/json")
@@ -1664,7 +1596,6 @@ func handleMockDatasetBulkUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Read and verify the body exists (we don't parse CSV in tests)
 	body, _ := io.ReadAll(r.Body)
 	if len(body) == 0 {
 		w.Header().Set("Content-Type", "application/json")
@@ -1673,7 +1604,6 @@ func handleMockDatasetBulkUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Return success response
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status": "success"}`))

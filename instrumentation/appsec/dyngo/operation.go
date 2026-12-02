@@ -218,10 +218,10 @@ func RegisterOperation(ctx context.Context, op Operation) context.Context {
 // The operation is then disabled and its listeners removed.
 func FinishOperation[O Operation, E ResultOf[O]](op O, results E) {
 	o := op.unwrap()
-	defer o.disable() // This will need the RLock below to be released...
+	defer o.disable()
 
 	o.mu.RLock()
-	defer o.mu.RUnlock() // Deferred and stacked on top of the previously deferred call to o.disable()
+	defer o.mu.RUnlock()
 
 	if o.disabled {
 		return
@@ -295,9 +295,6 @@ func EmitData[T any](op Operation, data T) {
 	if o.disabled {
 		return
 	}
-	// Bubble up the data to the stack of operations. Contrary to events,
-	// we also send the data to ourselves since SDK operations are leaf operations
-	// that both emit and listen for data (errors).
 	for current := op; current != nil; current = current.Parent() {
 		emitData(&current.unwrap().dataBroadcaster, data)
 	}

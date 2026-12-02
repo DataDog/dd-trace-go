@@ -396,8 +396,6 @@ func applyBlockAction(op *HandlerOperation, action *actions.BlockHTTP, w http.Re
 
 	if responseStarted(w) {
 		op.reportBlockFailure(action)
-		// The response can no longer be replaced, but the protected handler
-		// must still be interrupted to prevent application side effects.
 		for _, f := range onBlock {
 			f()
 		}

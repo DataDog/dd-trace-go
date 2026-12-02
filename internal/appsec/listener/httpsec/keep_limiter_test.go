@@ -251,22 +251,17 @@ func TestKeepLimiter(t *testing.T) {
 	again := map[string][]string{"x-keep-limiter": {"again"}}
 
 	for _, tc := range []struct {
-		name  string
-		setup keepLimiterSetup
-		// noWarmUp skips the warm-up request, so the tested request is the first request of the WAF feature.
-		noWarmUp bool
-		// baseline sends a clean request first, and checks that the trace is not kept.
-		baseline bool
-		// schemaKeep selects the tested request for the API Security schema extraction.
+		name       string
+		setup      keepLimiterSetup
+		noWarmUp   bool
+		baseline   bool
 		schemaKeep bool
 		deny       bool
 		request    keepLimiterRequest
 
 		wantPriority      float64
 		wantDecisionMaker string
-		// wantRules are the IDs of the rules in _dd.appsec.json. Empty means that the span has no event.
-		wantRules []string
-		// wantCalls is the number of limiter calls of the tested request.
+		wantRules         []string
 		wantCalls         int64
 		wantRateLimited   bool
 		wantRuleTriggered bool
@@ -277,7 +272,7 @@ func TestKeepLimiter(t *testing.T) {
 			deny:              true,
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/event"},
 			wantPriority:      2,
-			wantDecisionMaker: "-3", // the sampler keeps the trace, not the limiter
+			wantDecisionMaker: "-3",
 			wantRules:         []string{ruleKeepEvent},
 			wantCalls:         1,
 			wantRateLimited:   true,
@@ -289,7 +284,7 @@ func TestKeepLimiter(t *testing.T) {
 			deny:              true,
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/event"},
 			wantPriority:      -1,
-			wantRules:         []string{ruleKeepEvent}, // a denial does not remove the events
+			wantRules:         []string{ruleKeepEvent},
 			wantCalls:         1,
 			wantRateLimited:   true,
 			wantRuleTriggered: true,
@@ -310,7 +305,7 @@ func TestKeepLimiter(t *testing.T) {
 			deny:              true,
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/noevent"},
 			wantPriority:      2,
-			wantDecisionMaker: "-3", // not -5: the limiter denied the keep
+			wantDecisionMaker: "-3",
 			wantCalls:         1,
 			wantRateLimited:   true,
 		},
@@ -321,7 +316,7 @@ func TestKeepLimiter(t *testing.T) {
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/nokeep"},
 			wantPriority:      -1,
 			wantRules:         []string{ruleNoKeepEvent},
-			wantCalls:         0, // a result without keep does not use a token
+			wantCalls:         0,
 			wantRuleTriggered: true,
 		},
 		{
@@ -337,7 +332,6 @@ func TestKeepLimiter(t *testing.T) {
 			wantRuleTriggered: true,
 		},
 		{
-			// The first request of a WAF feature gets the rules keep, whatever the limiter returns.
 			name:              "apm-dropped/first-request/keep-event/denied",
 			setup:             keepLimiterSetup{sampleRate: "0"},
 			noWarmUp:          true,
@@ -351,7 +345,6 @@ func TestKeepLimiter(t *testing.T) {
 			wantRuleTriggered: true,
 		},
 		{
-			// The API Security schema keep is not a WAF keep: the limiter does not see it.
 			name:              "standalone/schema-keep/keep-event/denied",
 			setup:             keepLimiterSetup{standalone: true, apiSec: true},
 			baseline:          true,
@@ -366,8 +359,6 @@ func TestKeepLimiter(t *testing.T) {
 			wantRuleTriggered: true,
 		},
 		{
-			// After the first admission, the request calls the limiter no more. The second keep
-			// run sets ManualKeep again, and it puts back the keep that the user code dropped.
 			name:              "apm-dropped/keep-again-after-manual-drop",
 			setup:             keepLimiterSetup{sampleRate: "0"},
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/event", manualDrop: true, responseHeaders: again},
@@ -378,7 +369,6 @@ func TestKeepLimiter(t *testing.T) {
 			wantRuleTriggered: true,
 		},
 		{
-			// Control for the case above: the manual drop works when there is no second keep.
 			name:              "apm-sampled/manual-drop/no-second-keep",
 			setup:             keepLimiterSetup{sampleRate: "1"},
 			request:           keepLimiterRequest{userAgent: "KeepLimiter/event", manualDrop: true},

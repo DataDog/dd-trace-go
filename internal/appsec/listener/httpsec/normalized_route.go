@@ -44,11 +44,8 @@ type routePart struct {
 func normalizeRoute(framework string, matched httpsec.MatchedRoute) (string, bool) {
 	route, params, path := matched.Route, matched.Params, matched.Path
 	var (
-		parts []routePart
-		ok    bool
-		// escapes reports that the framework matches a %XX in a route as an
-		// escaped byte. Otherwise % is static text, as when the setting that
-		// decides it cannot be read.
+		parts   []routePart
+		ok      bool
 		escapes bool
 	)
 	switch framework {
@@ -62,7 +59,6 @@ func normalizeRoute(framework string, matched httpsec.MatchedRoute) (string, boo
 		}
 	case "github.com/go-chi/chi", "github.com/go-chi/chi/v5":
 		parts, ok = parseBraceRoute(route, params, true)
-		// chi matches URL.RawPath when net/http sets it, otherwise URL.Path.
 		escapes = hasRawPath(path)
 	case "github.com/gin-gonic/gin":
 		parts, ok = parseColonRoute(route, params, true)
@@ -70,9 +66,6 @@ func normalizeRoute(framework string, matched httpsec.MatchedRoute) (string, boo
 		parts, ok = parseColonRoute(route, params, false)
 		escapes = hasRawPath(path)
 	case "github.com/labstack/echo/v5":
-		// echo v5 matches URL.RawPath when net/http sets it, as v4, but
-		// RouterConfig.UseEscapedPathForMatching makes it match URL.Path (v5.4.1).
-		// The integration cannot read that setting: % is static text.
 		parts, ok = parseColonRoute(route, params, false)
 	case "github.com/gofiber/fiber/v2":
 		if matched.OptionalTrailingSlash {
@@ -83,13 +76,8 @@ func normalizeRoute(framework string, matched httpsec.MatchedRoute) (string, boo
 		if ok {
 			parts = appendFiberRemainder(parts, text, path)
 		}
-		// fiber matches the path as the client sent it, still escaped, unless
-		// UnescapePath is set.
 		escapes = !matched.LiteralPercent
 	default:
-		// Other integrations report a route that is not the router's own
-		// (httprouter and httptreemux rebuild it from the request path), or
-		// a grammar that is not supported yet.
 		return "", false
 	}
 	if !ok {
@@ -188,8 +176,6 @@ func hasServeMuxRemainder(pattern string, path string) bool {
 		}
 		path = path[i+1:]
 	}
-	// ServeMux matches the unescaped segments of the escaped path: %2F is a "/".
-	// CONNECT requests are not cleaned.
 	if unescaped, err := url.PathUnescape(path); err == nil {
 		path = unescaped
 	}
@@ -490,7 +476,6 @@ func parseFiberRoute(route string, params map[string]string) ([]routePart, strin
 		switch c {
 		case '\\':
 			if i+1 < len(route) && route[i+1] == '\\' {
-				// fiber reads an escaped "\" otherwise.
 				return nil, "", false
 			}
 			if i+1 < len(route) {
@@ -523,10 +508,8 @@ func parseFiberRoute(route string, params map[string]string) ([]routePart, strin
 			}
 			if _, bound := params[name]; params != nil && !bound {
 				if len(params) > 0 {
-					// fiber reads this parameter otherwise.
 					return nil, "", false
 				}
-				// A prefix that fiber does not parse (Static) binds nothing.
 				matchStatic(c)
 				continue
 			}
@@ -537,7 +520,6 @@ func parseFiberRoute(route string, params map[string]string) ([]routePart, strin
 				}
 				end = i + 1 + close + 1
 				if end < len(route) && strings.IndexByte("/-.:?\\", route[end]) < 0 {
-					// fiber reads the text after the constraint otherwise.
 					return nil, "", false
 				}
 			}
@@ -548,8 +530,6 @@ func parseFiberRoute(route string, params map[string]string) ([]routePart, strin
 			slash := optional && optionalSlashAllowed() && endsSegment(route, end)
 			absent := optional && !hasValue(params, name)
 			if repeated[name] {
-				// fiber binds one value per name: the value of a repeated name
-				// is unknown.
 				absent, unknownValue = optional, true
 			}
 			repeated[name] = true

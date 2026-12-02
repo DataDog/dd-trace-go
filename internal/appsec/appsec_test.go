@@ -113,19 +113,16 @@ func TestAppsecEnabledTelemetry(t *testing.T) {
 // expected and should not be treated as an unexpected error.
 func TestNoAppsecErrorWhenRCDisabled(t *testing.T) {
 	t.Setenv("DD_REMOTE_CONFIGURATION_ENABLED", "false")
-	// Ensure DD_APPSEC_ENABLED is not set (RCStandby mode)
 	t.Setenv(config.EnvEnabled, "")
 	os.Unsetenv(config.EnvEnabled)
 
 	var logger log.RecordLogger
 	defer log.UseLogger(&logger)()
 
-	// Provide a non-nil RC config, as the tracer always does
 	rcCfg := remoteconfig.DefaultClientConfig()
 	appsec.Start(config.WithRCConfig(rcCfg))
 	defer appsec.Stop()
 
-	// Flush the error log aggregator to force any pending errors to be recorded.
 	log.Flush()
 
 	for _, entry := range logger.Logs() {
