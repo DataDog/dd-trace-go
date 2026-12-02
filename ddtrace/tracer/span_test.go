@@ -2206,3 +2206,142 @@ func TestSpanFinishedTracingDisabled(t *testing.T) {
 	s.Finish()
 	assert.True(t, spanFinished(s))
 }
+
+func TestSetTagsInitParity(t *testing.T) {
+	strVal := "from-ptr"
+	testCases := []struct {
+		name string
+		tags map[string]any
+	}{
+		{
+			name: "empty",
+			tags: nil,
+		},
+		{
+			name: "common strings and numbers",
+			tags: map[string]any{
+				ext.SpanName:     "custom.op",
+				ext.ResourceName: "GET /items",
+				ext.SpanType:     "web",
+				ext.Component:    "net/http",
+				ext.Environment:  "staging",
+				ext.Version:      "1.2.3",
+				ext.PeerService:  "orders-db",
+				"http.method":    "GET",
+				"http.status":    200,
+				"latency.ms":     12.5,
+			},
+		},
+		{
+			name: "service name precedence over KeyServiceSource override",
+			tags: map[string]any{
+				ext.KeyServiceSource: sharedinternal.ServiceOverride{Name: "inferred-svc", Source: "db"},
+				ext.ServiceName:      "explicit-svc",
+				"extra":              "val",
+			},
+		},
+		{
+			name: "KeyServiceSource override without ServiceName",
+			tags: map[string]any{
+				ext.KeyServiceSource: sharedinternal.ServiceOverride{Name: "inferred-svc", Source: "db"},
+				"extra":              "val",
+			},
+		},
+		{
+			name: "KeyServiceSource non-override with ServiceName",
+			tags: map[string]any{
+				ext.KeyServiceSource: "custom-src",
+				ext.ServiceName:      "explicit-svc",
+			},
+		},
+		{
+			name: "fallback types and special keys",
+			tags: map[string]any{
+				ext.Error:                   errors.New("boom"),
+				ext.ManualKeep:              float64(samplernames.AppSec),
+				"_sampling_priority_v1shim": 2,
+				"flag":                      true,
+				"ptr":                       &strVal,
+				"raw":                       []byte("bytes"),
+				"big_int":                   int64(1 << 54),
+				"list":                      []string{"a", "b"},
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			want := newBasicSpan("initial.op")
+			got := newBasicSpan("initial.op")
+			want.noDebugStack = true
+			got.noDebugStack = true
+
+			want.setTags(tc.tags)
+			got.setTagsInit(tc.tags)
+			// Production StartSpan syncs the full snapshot after init mutations.
+			got.context.setSpanSnapshot(got.spanSnapshot())
+
+			assert.Equal(t, want.name, got.name)
+			assert.Equal(t, want.service, got.service)
+			assert.Equal(t, want.serviceSource, got.serviceSource)
+			assert.Equal(t, want.resource, got.resource)
+			assert.Equal(t, want.spanType, got.spanType)
+			assert.Equal(t, want.integration, got.integration)
+			assert.Equal(t, want.error, got.error)
+			assert.Equal(t, want.meta.Map(true), got.meta.Map(true))
+			assert.Equal(t, want.metrics, got.metrics)
+			assert.Equal(t, want.context.getSpanSnapshot(), got.context.getSpanSnapshot())
+
+			wantPrio, wantOK := want.context.SamplingPriority()
+			gotPrio, gotOK := got.context.SamplingPriority()
+			assert.Equal(t, wantOK, gotOK)
+			assert.Equal(t, wantPrio, gotPrio)
+		})
+	}
+}
+
+func TestStartSpanSnapshotAndGlobalTagsInit(t *testing.T) {
+	tr, _, _, stop, err := startTestTracer(t,
+		WithService("svc"),
+		WithEnv("prod"),
+		WithServiceVersion("2.0"),
+		WithGlobalTag("g1", "v1"),
+		WithGlobalTag("g2", 42),
+		WithGlobalTag("g3", "v3"),
+	)
+	require.NoError(t, err)
+	defer stop()
+
+	root := tr.StartSpan("root.op",
+		Tag("t1", "a"),
+		Tag("t2", "b"),
+		Tag("t3", "c"),
+		Tag(ext.PeerService, "root-peer"),
+	)
+	snap := root.context.getSpanSnapshot()
+	assert.Equal(t, "svc", snap.service)
+	assert.Equal(t, "prod", snap.env)
+	assert.Equal(t, "2.0", snap.version)
+	assert.Equal(t, "root-peer", snap.peerService)
+	g1, ok := root.meta.Get("g1")
+	assert.True(t, ok)
+	assert.Equal(t, "v1", g1)
+	assert.Equal(t, float64(42), root.metrics["g2"])
+
+	child := tr.StartSpan("child.op",
+		ChildOf(root.Context()),
+		Tag("c1", "1"),
+		Tag("c2", "2"),
+		Tag("c3", "3"),
+		Tag("c4", "4"),
+		Tag("c5", "5"),
+		Tag(ext.PeerService, "child-peer"),
+	)
+	childSnap := child.context.getSpanSnapshot()
+	assert.Equal(t, "svc", childSnap.service)
+	assert.Equal(t, "prod", childSnap.env)
+	assert.Equal(t, "2.0", childSnap.version)
+	assert.Equal(t, "child-peer", childSnap.peerService)
+	child.Finish()
+	root.Finish()
+}

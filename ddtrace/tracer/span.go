@@ -498,6 +498,61 @@ func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	return true
 }
 
+// setTagsInit sets multiple tags during single-threaded span initialization
+// (before the span is published). Common string and numeric tags bypass s.mu
+// and SpanContext.mu (startSpan syncs the full SpanContext snapshot before
+// returning); complex types fall back to s.mu + setTagLocked.
+// +checklocksignore — Initialization time, span not yet shared.
+func (s *Span) setTagsInit(tags map[string]any) {
+	if len(tags) == 0 {
+		return
+	}
+	// An explicit ext.ServiceName wins over a ServiceOverride under
+	// ext.KeyServiceSource, so the result does not depend on map order (#5807).
+	_, hasService := tags[ext.ServiceName]
+	for k, v := range tags {
+		if k == ext.ServiceName {
+			continue
+		}
+		if hasService && k == ext.KeyServiceSource {
+			if _, ok := v.(sharedinternal.ServiceOverride); ok {
+				continue
+			}
+		}
+		s.setTagInit(k, v)
+	}
+	if service, ok := tags[ext.ServiceName]; ok {
+		s.setTagInit(ext.ServiceName, service)
+	}
+}
+
+// +checklocksignore — Initialization time, span not yet shared.
+func (s *Span) setTagInit(key string, value any) {
+	if key != ext.Error && key != ext.ErrorNoStackTrace && key != ext.KeyServiceSource {
+		switch v := value.(type) {
+		case string:
+			if key == ext.Component {
+				s.integration = v
+			}
+			s.setMetaInit(key, v)
+			return
+		case float64:
+			if key != ext.ManualKeep && key != "_sampling_priority_v1shim" {
+				s.setMetricInit(key, v)
+				return
+			}
+		case int:
+			if key != ext.ManualKeep && key != "_sampling_priority_v1shim" {
+				s.setMetricInit(key, float64(v))
+				return
+			}
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setTagLocked(key, value)
+}
+
 // setTags sets multiple tags on the span during initialization. It acquires
 // the span lock internally and returns early without locking if tags is empty.
 func (s *Span) setTags(tags map[string]any) {
