@@ -108,6 +108,58 @@ func TestSyncProducerSendMessages(t *testing.T) {
 	}
 }
 
+// partialFailureProducer is a sarama.SyncProducer whose SendMessages fails
+// only for the messages in failed, as sarama does: it returns
+// sarama.ProducerErrors that lists just those messages.
+type partialFailureProducer struct {
+	sarama.SyncProducer
+	failed map[*sarama.ProducerMessage]error
+}
+
+func (p *partialFailureProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
+	var perrs sarama.ProducerErrors
+	for i, msg := range msgs {
+		if err, ok := p.failed[msg]; ok {
+			perrs = append(perrs, &sarama.ProducerError{Msg: msg, Err: err})
+			continue
+		}
+		msg.Offset = int64(i)
+	}
+	if len(perrs) > 0 {
+		return perrs
+	}
+	return nil
+}
+
+func TestSyncProducerSendMessagesPartialFailure(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	ok1 := &sarama.ProducerMessage{Topic: "ok-topic", Value: sarama.StringEncoder("ok 1")}
+	bad := &sarama.ProducerMessage{Topic: "bad-topic", Value: sarama.StringEncoder("bad")}
+	ok2 := &sarama.ProducerMessage{Topic: "ok-topic", Value: sarama.StringEncoder("ok 2")}
+	inner := &partialFailureProducer{failed: map[*sarama.ProducerMessage]error{bad: sarama.ErrMessageSizeTooLarge}}
+
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	producer := WrapSyncProducer(cfg, inner)
+	err := producer.SendMessages([]*sarama.ProducerMessage{ok1, bad, ok2})
+	require.Error(t, err)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	for _, s := range spans {
+		switch s.Tag(ext.ResourceName) {
+		case "Produce Topic ok-topic":
+			assert.Nil(t, s.Tag(ext.ErrorMsg), "a message that was sent must not be marked as failed")
+		case "Produce Topic bad-topic":
+			assert.Equal(t, sarama.ErrMessageSizeTooLarge.Error(), s.Tag(ext.ErrorMsg))
+		default:
+			t.Fatalf("unexpected span %v", s.Tag(ext.ResourceName))
+		}
+	}
+}
+
 func TestSyncProducerWithCustomSpanOptions(t *testing.T) {
 	cfg := newIntegrationTestConfig(t)
 	topic := topicName(t)

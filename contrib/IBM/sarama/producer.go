@@ -7,6 +7,7 @@ package sarama
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 
@@ -57,16 +58,47 @@ func (p *syncProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
 		spans[i] = startProducerSpan(p.cfg, p.spanCfg, p.version, msg)
 	}
 	err := p.SyncProducer.SendMessages(msgs)
+	errs := messageErrors(msgs, err)
 	for i, span := range spans {
-		finishProducerSpan(span, msgs[i].Partition, msgs[i].Offset, err)
+		finishProducerSpan(span, msgs[i].Partition, msgs[i].Offset, errs[i])
 	}
-	if err == nil && p.cfg.dataStreamsEnabled {
-		// we only track Kafka lag if messages have been sent successfully. Otherwise, we have no way to know to which partition data was sent to.
-		for _, msg := range msgs {
-			tracer.TrackKafkaProduceOffsetWithCluster(p.cfg.ClusterID(), msg.Topic, msg.Partition, msg.Offset)
+	if p.cfg.dataStreamsEnabled {
+		// we only track Kafka lag for the messages that were sent successfully. Otherwise, we have no way to know to which partition data was sent to.
+		for i, msg := range msgs {
+			if errs[i] == nil {
+				tracer.TrackKafkaProduceOffsetWithCluster(p.cfg.ClusterID(), msg.Topic, msg.Partition, msg.Offset)
+			}
 		}
 	}
 	return err
+}
+
+// messageErrors returns the error of each message in msgs, given the error
+// that SendMessages returned for the whole batch. Sarama reports a partial
+// failure as sarama.ProducerErrors that lists only the messages that failed,
+// so the other messages of the batch have no error.
+func messageErrors(msgs []*sarama.ProducerMessage, err error) []error {
+	errs := make([]error, len(msgs))
+	if err == nil {
+		return errs
+	}
+	var perrs sarama.ProducerErrors
+	if !errors.As(err, &perrs) || len(perrs) == 0 {
+		for i := range errs {
+			errs[i] = err
+		}
+		return errs
+	}
+	failed := make(map[*sarama.ProducerMessage]error, len(perrs))
+	for _, pe := range perrs {
+		if pe != nil {
+			failed[pe.Msg] = pe.Err
+		}
+	}
+	for i, msg := range msgs {
+		errs[i] = failed[msg]
+	}
+	return errs
 }
 
 // Close shuts down the producer and cancels any in-flight async jobs.
