@@ -163,6 +163,12 @@ type Client struct {
 	// pollNow requests an out-of-cycle poll. Buffered(1): coalesced, non-blocking.
 	pollNow chan struct{}
 
+	// requestProducts holds the products listed in the poll being made, and
+	// polledProducts those listed in the last poll the agent answered. Both
+	// are only used by updateState, under the client lock.
+	requestProducts []string
+	polledProducts  map[string]struct{}
+
 	// When acquiring several locks and using defer to release them, make sure to acquire the locks in the following order:
 	callbacks       []Callback
 	_callbacksMu    sync.RWMutex
@@ -410,6 +416,7 @@ func (c *Client) updateState() {
 	}
 
 	if body := string(respBody); body == `{}` || body == `null` {
+		c.setPolledProducts()
 		return
 	}
 
@@ -424,10 +431,24 @@ func (c *Client) updateState() {
 	// empty targets must not cause the targets version to reset.
 	if len(update.Targets) == 0 {
 		log.Debug("remoteconfig: skipping update with no TUF metadata (empty targets)")
+		c.setPolledProducts()
 		return
 	}
 
 	c.lastError = c.applyUpdate(&update)
+	if c.lastError == nil {
+		c.setPolledProducts()
+	}
+}
+
+// setPolledProducts records that the agent answered a poll listing
+// c.requestProducts.
+func (c *Client) setPolledProducts() {
+	polled := make(map[string]struct{}, len(c.requestProducts))
+	for _, p := range c.requestProducts {
+		polled[p] = struct{}{}
+	}
+	c.polledProducts = polled
 }
 
 // requestPoll asks the loop to poll now. Non-blocking, no locks (safe under the client's locks).
@@ -874,6 +895,21 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 		c.lastConfigStates = pbConfigState
 	}
 
+	// The agent sends nothing while targets_version is the latest one, even if
+	// the request lists a product that was not in the earlier requests. A
+	// product subscribed after a poll was answered would then get no configs
+	// until the targets change for another reason, so ask for all the targets
+	// again in that case, as on the first poll.
+	products := c.allProducts()
+	targetsVersion := uint64(state.TargetsVersion)
+	for _, p := range products {
+		if _, ok := c.polledProducts[p]; !ok {
+			targetsVersion = 0
+			break
+		}
+	}
+	c.requestProducts = products
+
 	capa := c.allCapabilities()
 	var tags []string
 	for k, v := range internal.GetGitMetadataTags() {
@@ -883,13 +919,13 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 		Client: &clientData{
 			State: &clientState{
 				RootVersion:    uint64(state.RootsVersion),
-				TargetsVersion: uint64(state.TargetsVersion),
+				TargetsVersion: targetsVersion,
 				ConfigStates:   pbConfigState,
 				HasError:       hasError,
 				Error:          errMsg,
 			},
 			ID:       c.clientID,
-			Products: c.allProducts(),
+			Products: products,
 			IsTracer: true,
 			ClientTracer: &clientTracer{
 				RuntimeID:     c.RuntimeID,

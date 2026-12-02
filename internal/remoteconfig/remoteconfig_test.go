@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -957,4 +958,99 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("RegisterProduct blocked on clientMux")
 	}
+}
+
+// TestSubscribeAfterAnsweredPoll checks that a product subscribed after the
+// agent answered a poll still gets its configs when the targets don't change.
+// The fake agent below answers like the real one: it sends nothing when the
+// client's targets_version is the latest one.
+func TestSubscribeAfterAnsweredPoll(t *testing.T) {
+	const targetsVersion = 7
+	files := map[string][]byte{
+		"datadog/2/APM_TRACING/apm/config": []byte(`apm`),
+		"datadog/2/FFE_FLAGS/flags/config": []byte(`flags`),
+	}
+	var targets strings.Builder
+	for path, raw := range files {
+		if targets.Len() > 0 {
+			targets.WriteString(",")
+		}
+		fmt.Fprintf(&targets, `%q:{"custom":{"v":1},"hashes":{"sha256":"%x"},"length":%d}`, path, sha256.Sum256(raw), len(raw))
+	}
+	signedTargets := fmt.Sprintf(`{"signed":{"_type":"targets","custom":{"opaque_backend_state":"test"},"expires":"2099-01-01T00:00:00Z","spec_version":"1.0.0","targets":{%s},"version":%d}}`, targets.String(), targetsVersion)
+
+	var requestedVersions []uint64
+	cfg := DefaultClientConfig()
+	cfg.ServiceName = "test"
+	cfg.AgentURL = "http://agent.test"
+	cfg.HTTP = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req clientGetConfigsRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			r.Body.Close()
+			requestedVersions = append(requestedVersions, req.Client.State.TargetsVersion)
+			body := []byte("{}")
+			if req.Client.State.TargetsVersion != targetsVersion {
+				cached := map[string]bool{}
+				for _, f := range req.CachedTargetFiles {
+					cached[f.Path] = true
+				}
+				resp := clientGetConfigsResponse{Targets: []byte(signedTargets)}
+				for path, raw := range files {
+					p, _ := ParsePath(path)
+					if !slices.Contains(req.Client.Products, p.Product) {
+						continue
+					}
+					resp.ClientConfigs = append(resp.ClientConfigs, path)
+					if !cached[path] {
+						resp.TargetFiles = append(resp.TargetFiles, &file{Path: path, Raw: raw})
+					}
+				}
+				var err error
+				if body, err = json.Marshal(resp); err != nil {
+					return nil, err
+				}
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+		}),
+	}
+	client, err := newClient(cfg)
+	require.NoError(t, err)
+	clientSingleton.Store(client)
+	defer clientSingleton.Store(nil)
+	poll := func() {
+		client.Lock()
+		defer client.Unlock()
+		client.updateState()
+		require.NoError(t, client.lastError)
+	}
+	subscribe := func(product string) *int {
+		updates := new(int)
+		_, err := Subscribe(product, func(u ProductUpdate) map[string]state.ApplyStatus {
+			statuses := map[string]state.ApplyStatus{}
+			for path := range u {
+				*updates++
+				statuses[path] = state.ApplyStatus{State: state.ApplyStateAcknowledged}
+			}
+			return statuses
+		})
+		require.NoError(t, err)
+		return updates
+	}
+
+	apmUpdates := subscribe(state.ProductAPMTracing)
+	poll()
+	require.Equal(t, 1, *apmUpdates)
+
+	ffeUpdates := subscribe("FFE_FLAGS")
+	poll()
+	require.Equal(t, 1, *ffeUpdates, "FFE_FLAGS config not received after a later Subscribe")
+	require.Equal(t, 1, *apmUpdates)
+
+	// Once every product has been listed in an answered poll, the client
+	// reports its targets version again.
+	poll()
+	require.Equal(t, []uint64{0, 0, targetsVersion}, requestedVersions)
 }
