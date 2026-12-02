@@ -44,8 +44,6 @@ func (r *Resolver) Match(value string) (*Ownership, bool) {
 		return nil, false
 	}
 	value = normalizePath(value)
-	// Reject traversal before Clean can hide it: such a path leaves the
-	// directory whose CODEOWNERS file was selected.
 	for segment := range strings.SplitSeq(value, "/") {
 		if segment == ".." {
 			return nil, false

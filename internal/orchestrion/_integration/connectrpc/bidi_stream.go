@@ -61,11 +61,9 @@ func (tc *TestCaseBidiStream) Run(ctx context.Context, t *testing.T) {
 
 func (tc *TestCaseBidiStream) ExpectedTraces() trace.Traces {
 	return trace.Traces{
-		// Send x2, then Receive x3 (two responses and the EOF).
 		tc.clientCallSpan(bidiStreamRPC, 5,
 			tc.httpClientSpan(bidiStreamRPC,
 				tc.httpServerSpan(bidiStreamRPC,
-					// Receive x3 (two requests and the EOF), then Send x2.
 					serverCallSpan(bidiStreamRPC, 5),
 				),
 			),

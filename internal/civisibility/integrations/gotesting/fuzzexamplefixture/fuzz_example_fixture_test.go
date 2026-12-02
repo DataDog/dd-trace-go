@@ -83,12 +83,9 @@ func TestFuzzAndExampleFixture(t *testing.T) {
 	} else {
 		t.Logf("using the exported orchestrion binary %s", orchestrionPath)
 	}
-	// Reuse the runner's build cache; fixtureEnv isolates CI Visibility state.
 	goCache := goEnv(t, "GOCACHE")
 	goModCache := goEnv(t, "GOMODCACHE")
 	for _, mode := range fixtureModes(goCommand) {
-		// Compile each mode once. Re-running go test for every scenario repeats
-		// Orchestrion weaving and can exhaust the package timeout on Windows.
 		binaryName := "fuzzexample-" + mode + ".test"
 		if runtime.GOOS == "windows" {
 			binaryName += ".exe"
@@ -96,8 +93,6 @@ func TestFuzzAndExampleFixture(t *testing.T) {
 		binaryPath := filepath.Join(t.TempDir(), binaryName)
 		buildDir, buildExec, buildArgs := fixtureBuildCommand(goCommand, orchestrionPath, mode, binaryPath)
 		if mode == "orchestrion" && orchestrionPath == "" {
-			// go mod download is a no-op when the module cache is warm, so it
-			// only costs time when the module cache is cold.
 			runFixtureCommand(t, fixtureModuleDownloadTimeout, buildDir, fixtureEnv(t, mode, "build", goCache, goModCache), goCommand, "mod", "download")
 		}
 		runFixtureCommand(t, fixtureBuildTimeout, buildDir, fixtureEnv(t, mode, "build", goCache, goModCache), buildExec, buildArgs...)
@@ -360,9 +355,6 @@ func fixtureEnv(t *testing.T, mode, scenario, goCache, goModCache string) []stri
 		"DD_APPSEC_ENABLED=false",
 		"DD_APPSEC_SCA_ENABLED=false",
 		"DD_INSTRUMENTATION_TELEMETRY_ENABLED=false",
-		// The fixture process and every grandchild it spawns bootstrap CI
-		// Visibility; none of the scenarios assert git tags, so skip repository
-		// git work (including shallow-clone network fetches) entirely.
 		bazel.GitCLIDisabledEnv+"=true",
 		"XDG_CACHE_HOME="+filepath.Join(tempRoot, "xdg"),
 		"GOCACHE="+goCache,
@@ -370,8 +362,6 @@ func fixtureEnv(t *testing.T, mode, scenario, goCache, goModCache string) []stri
 		"GOWORK=off",
 		"GOFLAGS=",
 	)
-	// Go command wrappers such as gotip locate their SDK under the real HOME.
-	// Only the test binary needs an isolated home for CI Visibility state.
 	if scenario != "build" {
 		env = append(env, "HOME="+filepath.Join(tempRoot, "home"))
 	}

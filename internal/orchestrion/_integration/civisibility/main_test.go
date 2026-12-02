@@ -23,37 +23,27 @@ import (
 var ciVisibilityPayloads mockPayloads
 
 func TestMain(m *testing.M) {
-	// check if orchestrion is enabled
 	if !built.WithOrchestrion {
 		panic("Orchestrion is not enabled, please run this test with orchestrion")
 	}
 
-	// let's enable CI Visibility mode
 	server := enableCiVisibilityEndpointMock()
 	defer server.Close()
 
-	// because CI Visibility mode is enabled all tests are going to be instrumented
-	// we have a few tests to check the different test statuses (including failures)
-	// that's why we don't use the exit code from the tests, but we check the events.
 	m.Run()
 
-	// let's check the events inside the CiVisibility payloads
 	events := ciVisibilityPayloads.GetEvents()
 
-	// session event
 	events.
 		CheckEventsByType("test_session_end", 1)
 
-	// module event
 	events.
 		CheckEventsByType("test_module_end", 1).
 		CheckEventsByResourceName("github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/civisibility", 1)
 
-	// test suite event
 	events.CheckEventsByType("test_suite_end", 1).
 		CheckEventsByResourceName("testing_test.go", 1)
 
-	// test events
 	testEvents := events.CheckEventsByType("test", 14)
 	normalTests := testEvents.
 		CheckEventsByResourceName("testing_test.go.TestNormal", 1).
@@ -106,7 +96,6 @@ func TestMain(m *testing.M) {
 		CheckEventsByResourceName("testing_test.go.TestWithParallelSubTests/Sub3", 1).
 		CheckEventsByTagAndValue("test.status", "pass", 1)
 
-	// remaining must be 0
 	testEvents.
 		Except(
 			normalTests,
@@ -125,7 +114,6 @@ func TestMain(m *testing.M) {
 			testWithParallelSubtestsChild3).
 		HasCount(0)
 
-	// All previous checks will cause panic if they fail so we can safely exit with 0 here
 	os.Exit(0)
 }
 
@@ -138,11 +126,6 @@ func enableCiVisibilityEndpointMock() *httptest.Server {
 
 		fmt.Printf("mockapi: test cycle payload received.\n")
 
-		// first we need to read the body
-		// then we need to gunzip the body
-		// then we need to convert the body from msgpack to json
-		// then we need to parse the json
-
 		gzipReader, err := gzip.NewReader(r.Body)
 		if err != nil {
 			log.Println(err)
@@ -151,7 +134,6 @@ func enableCiVisibilityEndpointMock() *httptest.Server {
 		}
 		defer gzipReader.Close()
 
-		// Convert the message pack to json
 		var jsonBuf bytes.Buffer
 		_, err = msgp.CopyToJSON(&jsonBuf, gzipReader)
 		if err != nil {

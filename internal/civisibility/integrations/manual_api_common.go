@@ -60,29 +60,22 @@ func (c *ciVisibilityCommon) SetError(options ...ErrorOption) {
 		o(defaults)
 	}
 
-	// if there is an error, set the span with the error
 	if defaults.err != nil {
 		c.span.SetTag(ext.Error, defaults.err)
 		setCIVisibilitySpanTag(c.span, ext.ErrorMsg, defaults.err.Error())
 		return
 	}
 
-	// if there is no error, set the span with error the error info
-
-	// set the span with error:1
 	setCIVisibilitySpanTag(c.span, ext.Error, true)
 
-	// set the error type
 	if defaults.errType != "" {
 		setCIVisibilitySpanTag(c.span, ext.ErrorType, defaults.errType)
 	}
 
-	// set the error message
 	if defaults.message != "" {
 		setCIVisibilitySpanTag(c.span, ext.ErrorMsg, defaults.message)
 	}
 
-	// set the error stacktrace
 	if defaults.callstack != "" {
 		setCIVisibilitySpanTag(c.span, ext.ErrorStack, defaults.callstack)
 	}
@@ -95,18 +88,15 @@ func (c *ciVisibilityCommon) SetTag(key string, value any) {
 
 // GetTag retrieves a tag from the event.
 func (c *ciVisibilityCommon) GetTag(key string) (any, bool) {
-	// Check if the span is nil
 	if c.span == nil {
 		return nil, false
 	}
 
-	// Check if the key is a meta key
 	metaVal, ok := getMeta(c.span, key)
 	if ok {
 		return metaVal, true
 	}
 
-	// Check if the key is a metric key
 	metricVal, ok := getMetric(c.span, key)
 	return metricVal, ok
 }

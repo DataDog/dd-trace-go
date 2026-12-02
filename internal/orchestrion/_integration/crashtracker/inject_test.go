@@ -39,14 +39,6 @@ func TestCrashtrackerMainInjection(t *testing.T) {
 	injectedBinary := filepath.Join(tmp, "victim-orchestrion")
 	plainBinary := filepath.Join(tmp, "victim-plain")
 	if runtime.GOOS == "windows" {
-		// go build -o <path> never appends .exe on its own, even on Windows
-		// (golang/go#59790, closed as intentional: an explicit -o name is
-		// treated as final). exec.Command on an absolute path without a
-		// recognised extension resolves it via PATHEXT-style probing
-		// (os/exec's lookExtensions) and stores any failure as cmd.Err,
-		// silently short-circuiting Start/CombinedOutput with no process
-		// ever launched -- which is exactly the empty-output, full-timeout
-		// failure this test hit on Windows CI before this fix.
 		injectedBinary += ".exe"
 		plainBinary += ".exe"
 	}
@@ -74,22 +66,9 @@ func TestCrashtrackerMainInjection(t *testing.T) {
 	case body := <-received:
 		assertInjectedCrashReport(t, body)
 	case <-time.After(15 * time.Second):
-		// Include the victim's own output: this timeout has been observed on
-		// Windows CI with no other diagnostic (the plain-panic path through
-		// crashtracker.Start() called directly, not via injection, is
-		// otherwise known to work there), and discarding stdout/stderr left
-		// no way to tell whether the injected Start() call ran at all, ran
-		// and failed to start the application child, or started it and the
-		// supervisor failed to upload.
 		t.Fatalf("timed out waiting for crash report from orchestrion-built victim\nvictim output:\n%s", injectedOut)
 	}
 
-	// Consume a possible second report from the orchestrion-built victim. The
-	// buffer above is sized 2 so a second report (e.g. a retried upload)
-	// cannot block the handler, but that same slack would let it survive into
-	// the plain-victim check below and fail it with the wrong cause: "posted
-	// a report without injection" when the report actually leaked from the
-	// injected run above.
 	select {
 	case <-received:
 	default:
@@ -100,11 +79,6 @@ func TestCrashtrackerMainInjection(t *testing.T) {
 	case body := <-received:
 		t.Fatalf("plain victim posted crash report without orchestrion injection: %s", body)
 	case <-time.After(3 * time.Second):
-		// The plain victim is built with GOFLAGS="" specifically so it carries
-		// no orchestrion instrumentation at all (buildVictim), so it has no
-		// code path that could ever produce a report no matter how long this
-		// waits -- unlike the positive assertion's 15s, this window isn't
-		// racing a slow-but-real upload, just bounding the test's own runtime.
 	}
 }
 
@@ -122,14 +96,6 @@ func TestCrashtrackerIsFirstMainStatement(t *testing.T) {
 	}
 	moduleRoot := integrationModuleRoot(t)
 
-	// -a forces toolexec to run even if a cached compiled artifact already
-	// satisfies the build, which would otherwise skip weaving and leave
-	// nothing under -work's directory to inspect. That forced full rebuild is
-	// genuinely slow, and this package's other tests build and run
-	// concurrently with ~20 sibling integration packages under -shuffle=on,
-	// so 5 minutes (versus the 2 minutes buildVictim uses for its own,
-	// cache-eligible builds) leaves real headroom on a loaded CI runner --
-	// this test previously timed out on Windows at 2 minutes.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	cmd := orchestrionCommand(ctx, "go", "build", "-a", "-work", "-o", filepath.Join(t.TempDir(), "victim-order"), victimImportPath)
@@ -246,16 +212,6 @@ func buildVictim(t *testing.T, moduleRoot, output, importPath string, instrument
 		cmd = orchestrionCommand(ctx, "go", "build", "-o", output, importPath)
 	} else {
 		cmd = exec.CommandContext(ctx, "go", "build", "-o", output, importPath)
-		// This build must never be orchestrion-instrumented -- that is the
-		// whole point of the negative assertion in TestCrashtrackerMainInjection.
-		// DRIVER and TOOLEXEC CI modes activate orchestrion via an explicit
-		// wrapper command or -toolexec flag that this separate `go build`
-		// invocation never sees, but GOFLAGS mode (.github/workflows/orchestrion.yml)
-		// activates it by exporting GOFLAGS="... -toolexec=orchestrion toolexec"
-		// into the whole shell session, which this process inherits via
-		// os.Environ() like any other GOFLAGS content. Overriding it to empty
-		// here, rather than only for that one mode, keeps this build's "plain"
-		// guarantee unconditional.
 		cmd.Env = append(os.Environ(), "GOFLAGS=")
 	}
 	cmd.Dir = moduleRoot
@@ -300,28 +256,13 @@ func runVictim(t *testing.T, binary, agentURL string) []byte {
 		"DD_TRACE_ENABLED=false",
 		"DD_INSTRUMENTATION_TELEMETRY_ENABLED=false",
 		"DD_REMOTE_CONFIGURATION_ENABLED=false",
-		// Lets the profiler's injected func init() actually call Start, so the
-		// victim's own ordering check (globalconfig/traceprof, victim/main.go)
-		// has something real to observe instead of trivially seeing "not
-		// started" for a profiler that was never going to start either way.
 		"DD_PROFILING_ENABLED=true",
-		// Without an explicit service, tracer.Start() (ddtrace/tracer/option.go)
-		// deliberately skips globalconfig.SetServiceName so contribs keep
-		// computing their own default -- meaning globalconfig.ServiceName()
-		// would read empty even on a fully successful, correctly-ordered
-		// Start(), and the victim's ordering check would misread that as
-		// "tracer hasn't run yet". An explicit service routes through the
-		// branch that does set it.
 		"DD_SERVICE=crashtracker-ordering-proof",
 	)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("run victim %q: timeout", binary)
 	}
-	// A non-zero exit from the victim's own panic is expected; a *exec.Error
-	// (failed to even start, e.g. cmd.Err from a failed Windows extension
-	// lookup) is not, and CombinedOutput would otherwise return it silently
-	// alongside empty output.
 	if execErr, ok := errors.AsType[*exec.Error](err); ok {
 		t.Fatalf("run victim %q: %v", binary, execErr)
 	}
@@ -379,10 +320,6 @@ func assertInjectedCrashReport(t *testing.T, body []byte) {
 	if !strings.Contains(msg, "orchestrion injection victim crash") {
 		t.Errorf("error.message = %q, want injection victim crash", msg)
 	}
-	// The tracer and profiler aspects inject func init() calls, which the Go
-	// runtime guarantees complete before main() runs -- these confirm that
-	// guarantee actually held for this build, rather than assuming it (see
-	// victim/main.go for how the victim itself observes this).
 	if !strings.Contains(msg, "tracer_started=true") {
 		t.Errorf("error.message = %q, want tracer_started=true: the injected tracer.Start() should have run before crashtracker.Start()", msg)
 	}

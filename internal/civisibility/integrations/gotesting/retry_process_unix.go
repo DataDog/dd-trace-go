@@ -70,8 +70,6 @@ func setProcessGroupForCommand(cmd *exec.Cmd) error {
 	if cmd == nil {
 		return errProcessRetryProcessNotStarted
 	}
-	// Process groups contain ordinary descendants. A descendant that creates a
-	// new session is deliberately outside that containment contract.
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}

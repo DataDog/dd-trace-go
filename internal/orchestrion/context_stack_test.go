@@ -19,17 +19,13 @@ type stackTestKey struct{}
 func TestPopNilsBackingArrayElement(t *testing.T) {
 	var s contextStack
 
-	// Push two values so popping one keeps the map entry alive (len > 0).
-	// This lets us inspect the backing array for the cleared slot.
 	s.Push(stackTestKey{}, "filler", nil, nil)
-	large := make([]byte, 1<<20) // 1 MiB
+	large := make([]byte, 1<<20)
 	s.Push(stackTestKey{}, large, nil, nil)
 
 	popped := s.Pop(stackTestKey{})
 	require.NotNil(t, popped)
 
-	// The map entry still exists (one element remains). Check that the
-	// backing array slot at index 1 was cleared so GC can collect it.
 	stack := s.stacks[stackTestKey{}]
 	require.Len(t, stack, 1, "one element should remain")
 	rawSlice := stack[:cap(stack)]
@@ -71,8 +67,6 @@ func TestPushReclaimsFinishedTopEntry(t *testing.T) {
 	s.Push(stackTestKey{}, first, first.done, nil)
 	require.Equal(t, 1, s.Depth(), "first push lands")
 
-	// Finish the top entry, as a cross-goroutine span finish would. The next push
-	// must drop it instead of stacking on top, keeping depth at 1.
 	first.finish()
 	second := newScope(2)
 	s.Push(stackTestKey{}, second, second.done, nil)
@@ -84,8 +78,6 @@ func TestPushReclaimsFinishedTopEntry(t *testing.T) {
 func TestPushDrainsMultipleFinishedEntries(t *testing.T) {
 	var s contextStack
 
-	// Several entries pile up while live (pushed on this goroutine, e.g. via
-	// ContextWithSpan), building real depth.
 	entries := make([]*scope, 5)
 	for i := range entries {
 		entries[i] = newScope(i)
@@ -93,12 +85,10 @@ func TestPushDrainsMultipleFinishedEntries(t *testing.T) {
 	}
 	require.Equal(t, 5, s.Depth(), "five live entries pushed")
 
-	// They all get finished elsewhere (no matching pop ran on this goroutine).
 	for _, e := range entries {
 		e.finish()
 	}
 
-	// The next push must drain ALL trailing finished entries, not just the top.
 	live := newScope(99)
 	s.Push(stackTestKey{}, live, live.done, nil)
 
@@ -123,22 +113,17 @@ func TestPushKeepsLiveEntries(t *testing.T) {
 func TestPushDoesNotReclaimBuriedEntryUnderLiveTop(t *testing.T) {
 	var s contextStack
 
-	// Build [buried, liveTop] with both live, so neither is dropped at push.
 	buried := newScope(1)
 	s.Push(stackTestKey{}, buried, buried.done, nil)
 	liveTop := newScope(2)
 	s.Push(stackTestKey{}, liveTop, liveTop.done, nil)
 	require.Equal(t, 2, s.Depth())
 
-	// buried finishes, but liveTop (still live) sits above it.
 	buried.finish()
 
 	next := newScope(3)
 	s.Push(stackTestKey{}, next, next.done, nil)
 
-	// The drain stops at liveTop (still live), so buried is preserved.
-	// This is the invariant that protects legitimate nesting: a finished
-	// entry beneath a live scope is never dropped.
 	assert.Equal(t, 3, s.Depth(), "drain stops at the first live entry from the top; buried stays")
 }
 
@@ -222,7 +207,6 @@ func TestPeekSkipsFinishedEntries(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var s contextStack
 
-			// Push every entry live so the stack actually reaches len(finished).
 			entries := make([]*scope, len(tt.finished))
 			for i := range entries {
 				entries[i] = newScope(i)
@@ -230,8 +214,6 @@ func TestPeekSkipsFinishedEntries(t *testing.T) {
 			}
 			require.Equal(t, len(tt.finished), s.Depth(), "stack must reach the intended depth")
 
-			// Now finish the ones the case marks — as a cross-goroutine finish
-			// would, where the matching pop never ran on this goroutine.
 			for i, fin := range tt.finished {
 				if fin {
 					entries[i].finish()
@@ -420,11 +402,8 @@ func BenchmarkPeekSkipReclaimed(b *testing.B) {
 			k := stackTestKey{}
 			var s contextStack
 
-			// A live entry at the bottom is what Peek must find.
 			bottom := newScope(-1)
 			s.Push(k, bottom, bottom.done, nil)
-			// Pushed live so the stack reaches depth N, then finished —
-			// pushing them done would let Push drain each one immediately.
 			entries := make([]*scope, stale)
 			for i := range entries {
 				entries[i] = newScope(i)
@@ -467,14 +446,13 @@ func BenchmarkPushDrainReclaimed(b *testing.B) {
 				entries := make([]*scope, stale)
 				for i := range entries {
 					entries[i] = newScope(i)
-					s.Push(k, entries[i], entries[i].done, nil) // pushed live so the stack reaches depth N
+					s.Push(k, entries[i], entries[i].done, nil)
 				}
 				for _, e := range entries {
-					e.finish() // now finished cross-goroutine (pop never ran here)
+					e.finish()
 				}
 				b.StartTimer()
 
-				// This single Push must drain all `stale` finished entries.
 				last := newScope(stale)
 				s.Push(k, last, last.done, nil)
 			}
@@ -512,15 +490,15 @@ func TestPopEntryLeavesAPositionalPopIntact(t *testing.T) {
 	var s contextStack
 	k := stackTestKey{}
 
-	a := newScope(1) // an unrelated marker nobody here will pop
+	a := newScope(1)
 	s.Push(k, a, a.done, nil)
-	b := newScope(2) // the scope-exact override
+	b := newScope(2)
 	tokenB := s.Push(k, b, b.done, nil)
-	c := newScope(3) // owns a positional pop
+	c := newScope(3)
 	s.Push(k, c, c.done, nil)
 
 	require.True(t, s.PopEntry(k, tokenB))
-	s.Pop(k) // C's positional exit, running after its neighbour closed
+	s.Pop(k)
 
 	assert.Equal(t, 1, s.Depth(), "C's pop must take C, not reach past it")
 	assert.Same(t, a, s.Peek(k), "the unrelated marker below must survive")

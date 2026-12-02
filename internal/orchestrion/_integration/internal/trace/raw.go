@@ -28,7 +28,6 @@ func ParseRaw(data []byte, traces *[]*Trace) error {
 		return err
 	}
 
-	// First pass: make the spans ID-addressable
 	spans := make(map[ID]*RawSpan)
 	for _, rawSpans := range rawSpanGroups {
 		for _, span := range rawSpans {
@@ -39,16 +38,13 @@ func ParseRaw(data []byte, traces *[]*Trace) error {
 		}
 	}
 
-	// Second pass: build up parent-child relationships
 	roots := make([]*Trace, 0, len(spans))
 	for _, span := range spans {
 		if span.ParentID == 0 {
-			// This is a root span
 			roots = append(roots, &span.Trace)
 			continue
 		}
 
-		// This is a child span
 		parent, found := spans[span.ParentID]
 		if !found {
 			return fmt.Errorf("span %d has unknown parent %d", span.SpanID, span.ParentID)
@@ -56,7 +52,6 @@ func ParseRaw(data []byte, traces *[]*Trace) error {
 		parent.Children = append(parent.Children, &span.Trace)
 	}
 
-	// We're done here!
 	*traces = roots
 	return nil
 }

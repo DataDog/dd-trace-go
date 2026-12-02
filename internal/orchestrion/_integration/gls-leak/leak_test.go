@@ -47,12 +47,6 @@ func TestGLSNoHeapLeak(t *testing.T) {
 		t.Skip("the GLS only exists in woven builds")
 	}
 
-	// WithSpanPool(false) is explicit rather than assumed. This test finishes the
-	// span before handing it to the worker, which is a deliberate use-after-Finish
-	// that the pool would legitimately recycle. Now that the Orchestrion gate is
-	// gone, an inherited DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would turn
-	// pooling on here and make this exercise that unsupported path instead of the
-	// non-pooled reclaim it is written for.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -89,15 +83,6 @@ func TestGLSNoHeapLeakWithSpanPool(t *testing.T) {
 
 	r := glsleak.MeasureLeakLiveInject(200_000)
 
-	// Depth first: it is the assertion that actually fails when reclaim breaks.
-	// The worker is kept alive across the measurement precisely so this can be
-	// read, because orchestrion clears a goroutine's GLS in runtime.goexit1 and
-	// an exited worker always measures clean.
-	//
-	// The retained-object bound below is kept, but on its own it does not catch
-	// the pooled regression: recycled spans mean thousands of stale entries point
-	// at a handful of objects, so objects/record stays near zero while the leak is
-	// linear in entries and bytes.
 	require.LessOrEqualf(t, r.Depth, glsleak.MaxRetainedEntries,
 		"worker still holds %d GLS entries after %d records (want <= %d) — the cell-based "+
 			"reclaim regressed, or the span pool recycled a span and stranded its entry",

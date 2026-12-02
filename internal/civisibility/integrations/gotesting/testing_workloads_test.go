@@ -83,7 +83,6 @@ func TestFuzzAndExampleDescriptorsReserveWorkloadCounters(t *testing.T) {
 }
 
 func TestInstrumentedAllWorkloads(t *testing.T) {
-	// flag.Set marks a flag as set for good, so use a scratch command line.
 	commandLine := flag.CommandLine
 	t.Cleanup(func() { flag.CommandLine = commandLine })
 	flag.CommandLine = flag.NewFlagSet(commandLine.Name(), flag.ContinueOnError)
@@ -98,8 +97,6 @@ func TestInstrumentedAllWorkloads(t *testing.T) {
 	claim := &testingMInstrumentationClaim{testDescriptors: &tests, fuzzDescriptors: &fuzzTargets, exampleDescriptors: &examples}
 	require.True(t, claim.instrumentedAllWorkloads())
 
-	// Benchmarks selected outside os.Args run unwrapped, even if the flag is
-	// cleared again before M.Run returns.
 	require.NoError(t, flag.Set("test.bench", "BenchmarkSelected"))
 	require.False(t, claim.instrumentedAllWorkloads())
 	require.NoError(t, flag.Set("test.bench", ""))
@@ -107,7 +104,6 @@ func TestInstrumentedAllWorkloads(t *testing.T) {
 	claim.benchmarkDescriptors = &benchmarks
 	require.True(t, claim.instrumentedAllWorkloads())
 
-	// Examples run natively when they cannot be wrapped, as on js and wasip1.
 	claim.exampleDescriptors = nil
 	require.False(t, claim.instrumentedAllWorkloads())
 }

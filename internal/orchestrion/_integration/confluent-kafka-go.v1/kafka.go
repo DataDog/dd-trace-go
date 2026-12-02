@@ -45,10 +45,6 @@ func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
 func (tc *TestCase) Run(ctx context.Context, t *testing.T) {
 	tc.produceMessage(t)
 	tc.consumeMessage(ctx, t)
-	// The previous steps leave a produce span active in the goroutine-local
-	// context Orchestrion keeps, which would become the parent of the spans
-	// of this step. Run it as a subtest, in a new goroutine, so its spans
-	// start their own trace.
 	t.Run("cluster-id", func(t *testing.T) {
 		tc.produceAndConsumeWithClusterID(ctx, t)
 	})

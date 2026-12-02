@@ -950,9 +950,6 @@ func TestProcessRetryBurstMetricsDistinguishParentPIDReuseAcrossPackages(t *test
 func TestProcessRetryBurstMetricsCountReusedChildPIDsAsNewProcesses(t *testing.T) {
 	start := time.Unix(100, 0)
 	collector := newProcessRetryBurstCollector(processRetryBurstScenario{efd: true, retries: 2, packages: 2})
-	// A sequential retry child can reuse the PID of the child that exited
-	// before it, because Windows hands out recently freed PIDs first. The
-	// metrics must count the reused PID as a new process.
 	collector.events = []processRetryBurstRecordedEvent{
 		{processRetryBurstEvent: processRetryBurstEvent{Package: "pkg00", Kind: "parent_start", PID: 1}, received: start.Add(time.Millisecond)},
 		{processRetryBurstEvent: processRetryBurstEvent{Package: "pkg01", Kind: "parent_start", PID: 9}, received: start.Add(2 * time.Millisecond)},

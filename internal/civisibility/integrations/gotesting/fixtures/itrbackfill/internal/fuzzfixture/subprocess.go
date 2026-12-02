@@ -325,7 +325,6 @@ func printedDuration(t *testing.T, output, name string) string {
 		t.Fatalf("missing Go duration for %s: %s", name, output)
 	}
 	// On Windows, testing and the parallel-wait offset use different clocks.
-	// Normalize negative zero at Go's printed precision, but retain nonzero values.
 	if match[1] == "-0.00" {
 		return "0.00"
 	}
@@ -395,10 +394,6 @@ func runFixtureChild(binary string, childEnv []string, args ...string) ([]byte, 
 	}
 	defer os.RemoveAll(cacheRoot)
 	cmd := exec.CommandContext(ctx, binary, args...)
-	// Distinct mock backends can reuse an address. Their settings must not
-	// survive in a shared read cache and change a later child's directives.
-	// Children also skip the Git CLI: their short test timeouts must not be
-	// spent on repository git work such as shallow-clone fetches.
 	cmd.Env = append(slices.Clone(childEnv),
 		bazel.GitCLIDisabledEnv+"=true",
 		"HOME="+filepath.Join(cacheRoot, "home"),
@@ -422,8 +417,6 @@ func runChildCommand(ctx context.Context, cmd *exec.Cmd) error {
 	cmd.WaitDelay = 5 * time.Second
 	err := cmd.Run()
 	if ctx.Err() != nil {
-		// A killed process can have the expected failure exit code on Windows;
-		// cancellation must never count as a successful lifecycle assertion.
 		return fmt.Errorf("fixture command %q: %w (process error: %v)", cmd.Args, ctx.Err(), err)
 	}
 	return err

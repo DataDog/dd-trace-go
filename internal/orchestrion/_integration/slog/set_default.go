@@ -104,9 +104,6 @@ func (*TestCaseDefaultHandler) Run(_ context.Context, t *testing.T) {
 			select {
 			case <-done:
 			case <-time.After(5 * time.Second):
-				// The blocked goroutine holds the mutex of the log package, so any
-				// later log call blocks too, deferred and cleanup functions
-				// included. Only exiting stops the test binary.
 				fmt.Fprintln(os.Stderr, "log.Print blocked: the log package output went back to the default handler")
 				os.Exit(1)
 			}

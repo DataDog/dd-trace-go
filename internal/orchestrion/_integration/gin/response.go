@@ -108,7 +108,6 @@ func (tc *TestCaseResponse) Run(_ context.Context, t *testing.T) {
 
 func (tc *TestCaseResponse) ExpectedTraces() trace.Traces {
 	return trace.Traces{
-		// The JSON endpoint
 		{
 			Tags: map[string]any{
 				"name":     "http.request",
@@ -130,11 +129,9 @@ func (tc *TestCaseResponse) ExpectedTraces() trace.Traces {
 						"type":     "web",
 					},
 					Meta: map[string]string{
-						"http.url":  "http://" + tc.Server.Addr + "/json",
-						"component": "net/http",
-						"span.kind": "server",
-						// Verify we collected the schemas (proving the WAF has seen them)
-						//TODO: "_dd.appsec.s.req.body": `[{"hello":[8]}]`,
+						"http.url":              "http://" + tc.Server.Addr + "/json",
+						"component":             "net/http",
+						"span.kind":             "server",
 						"_dd.appsec.s.res.body": `[{"hello":[8]}]`,
 					},
 					Children: trace.Traces{
@@ -155,7 +152,6 @@ func (tc *TestCaseResponse) ExpectedTraces() trace.Traces {
 				},
 			},
 		},
-		// The XML endpoint
 		{
 			Tags: map[string]any{
 				"name":     "http.request",
@@ -177,11 +173,9 @@ func (tc *TestCaseResponse) ExpectedTraces() trace.Traces {
 						"type":     "web",
 					},
 					Meta: map[string]string{
-						"http.url":  "http://" + tc.Server.Addr + "/xml",
-						"component": "net/http",
-						"span.kind": "server",
-						// Verify we collected the schemas (proving the WAF has seen them)
-						//TODO: "_dd.appsec.s.req.body": `[{"hello":[8]}]`,
+						"http.url":              "http://" + tc.Server.Addr + "/xml",
+						"component":             "net/http",
+						"span.kind":             "server",
 						"_dd.appsec.s.res.body": `[{"Payload":[{"hello":[8]}]}]`,
 					},
 					Children: trace.Traces{

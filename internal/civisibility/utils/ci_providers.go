@@ -63,12 +63,10 @@ type diagJobData struct {
 // to reading the job ID from GitHub Actions diagnostics files.
 // Only returns valid numeric job IDs; non-numeric values are treated as not found.
 func getGithubActionsJobID() string {
-	// Priority 1: Environment variable (only if numeric)
 	if jobID := strings.TrimSpace(env.Get(githubJobCheckRunIDEnv)); jobID != "" && isNumericJobID(jobID) {
 		return jobID
 	}
 
-	// Priority 2: Diagnostics files (can be disabled in tests)
 	if githubActionsDiagnosticsEnabled {
 		if jobID, ok := tryExtractJobIDFromDiag(getGithubActionsDiagDirs()); ok {
 			return jobID
@@ -129,12 +127,10 @@ func deduplicatePaths(paths []string) []string {
 // It scans Worker_*.log files in the diagnostics directories, sorted by modification time (newest first).
 func tryExtractJobIDFromDiag(diagDirs []string) (string, bool) {
 	for _, diagDir := range diagDirs {
-		// Check if directory exists
 		if info, err := os.Stat(diagDir); err != nil || !info.IsDir() {
 			continue
 		}
 
-		// Find Worker_*.log files
 		files, err := filepath.Glob(filepath.Join(diagDir, "Worker_*.log"))
 		if err != nil {
 			log.Debug("civisibility: error globbing worker logs in %s: %s", diagDir, err.Error())
@@ -145,7 +141,6 @@ func tryExtractJobIDFromDiag(diagDirs []string) (string, bool) {
 			continue
 		}
 
-		// Sort by modification time (newest first)
 		sort.Slice(files, func(i, j int) bool {
 			iInfo, _ := os.Stat(files[i])
 			jInfo, _ := os.Stat(files[j])
@@ -155,7 +150,6 @@ func tryExtractJobIDFromDiag(diagDirs []string) (string, bool) {
 			return iInfo.ModTime().After(jInfo.ModTime())
 		})
 
-		// Try to extract job ID from each file
 		for _, file := range files {
 			if jobID, ok := tryExtractJobIDFromFile(file); ok {
 				return jobID, true
@@ -169,7 +163,6 @@ func tryExtractJobIDFromDiag(diagDirs []string) (string, bool) {
 // tryExtractJobIDFromFile attempts to extract the job ID from a single Worker log file.
 // It first tries JSON parsing, then falls back to regex extraction.
 func tryExtractJobIDFromFile(path string) (string, bool) {
-	// Check file size before reading
 	info, err := os.Stat(path)
 	if err != nil {
 		log.Debug("civisibility: error stating file %s: %s", path, err.Error())
@@ -180,20 +173,17 @@ func tryExtractJobIDFromFile(path string) (string, bool) {
 		return "", false
 	}
 
-	// Read file content
 	content, err := os.ReadFile(path)
 	if err != nil {
 		log.Debug("civisibility: error reading file %s: %s", path, err.Error())
 		return "", false
 	}
 
-	// Try JSON parsing first
 	if jobID, ok := tryExtractJobIDFromJSON(content); ok {
 		log.Debug("civisibility: extracted github actions job id via JSON: %s from %s", jobID, path)
 		return jobID, true
 	}
 
-	// Fall back to regex extraction
 	if jobID, ok := tryExtractJobIDFromRegex(content); ok {
 		log.Debug("civisibility: extracted github actions job id via regex: %s from %s", jobID, path)
 		return jobID, true
@@ -305,18 +295,14 @@ func getProviderTags() map[string]string {
 		tags = provider()
 	}
 
-	// replace with user specific tags
 	replaceWithUserSpecificTags(tags)
 
-	// Normalize tags
 	normalizeTags(tags)
 
-	// Expand ~
 	if tag, ok := tags[constants.CIWorkspacePath]; ok && tag != "" {
 		tags[constants.CIWorkspacePath] = ExpandPath(tag)
 	}
 
-	// remove empty values
 	for tag, value := range tags {
 		if value == "" {
 			delete(tags, tag)

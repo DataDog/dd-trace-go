@@ -35,8 +35,6 @@ func (*TestCaseStatusPrecedence) Run(ctx context.Context, t *testing.T) {
 	b1.SetStatus(otelcodes.Ok, "")
 	b2 := oteltrace.SpanFromContext(ctx)
 	b2.SetStatus(otelcodes.Error, "boom")
-	// The mock agent merges no top-level error field into its tag view, so the
-	// error state is asserted here instead of in ExpectedTraces.
 	asMap := span.AsMap()
 	require.Equal(t, int32(0), asMap[ext.MapSpanError], "Ok must win over a later Error")
 	require.NotContains(t, asMap, ext.ErrorMsg, "Ok must remove the message of a later Error")

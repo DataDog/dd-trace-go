@@ -145,12 +145,10 @@ func (ctx *scenarioContext) setSubDirective(subName string, dir directive) {
 // ensureSuite creates suite entries in the mock payload when missing so directives can be attached.
 func (ctx *scenarioContext) ensureSuite() {
 	module := ctx.data.Modules[moduleUnderTest]
-	// Avoid nil maps so later writes succeed.
 	if module.Suites == nil {
 		module.Suites = make(map[string]net.TestManagementTestsResponseDataTests)
 	}
 	suite := module.Suites[suiteUnderTest]
-	// Guarantee there is at least an empty tests map for the suite.
 	if suite.Tests == nil {
 		suite.Tests = make(map[string]net.TestManagementTestsResponseDataTestProperties)
 	}
@@ -322,12 +320,10 @@ func subAttemptFixParallelScenario() *matrixScenario {
 			assertTagNotTrue(parentSpans[0], constants.TestIsAttempToFix, "sub attempt-to-fix parallel parent tag")
 
 			checkParallelChild := func(child string) {
-				// Focus validations on a single subtest resource at a time.
 				resource := fmt.Sprintf("%s/%s", parentResource, child)
 				childSpans := spansByResource(testSpans, resource)
 				requireSpanCount(childSpans, 1, child+" attempt-to-fix parallel span count")
 				for idx, span := range childSpans {
-					// Confirm each execution is correctly tagged as part of the attempt-to-fix flow.
 					assertTagEquals(span, constants.TestIsAttempToFix, "true", fmt.Sprintf("%s attempt-to-fix parallel tag span %d", child, idx))
 				}
 				final := childSpans[len(childSpans)-1]
@@ -673,11 +669,9 @@ func parentAndSubAttemptFixScenario() *matrixScenario {
 func filterTestSpans(spans []*mocktracer.Span) []*mocktracer.Span {
 	var out []*mocktracer.Span
 	for _, span := range spans {
-		// Ignore placeholders without data.
 		if span == nil {
 			continue
 		}
-		// Only keep spans that represent tests, not suites or infrastructure.
 		if tag := span.Tag(ext.SpanType); tag == constants.SpanTypeTest {
 			out = append(out, span)
 		}
@@ -689,11 +683,9 @@ func filterTestSpans(spans []*mocktracer.Span) []*mocktracer.Span {
 func spansByResource(spans []*mocktracer.Span, resource string) []*mocktracer.Span {
 	var out []*mocktracer.Span
 	for _, span := range spans {
-		// Skip nil entries that cannot hold tags.
 		if span == nil {
 			continue
 		}
-		// Collect spans that target the requested resource name.
 		if value, ok := span.Tag(ext.ResourceName).(string); ok && value == resource {
 			out = append(out, span)
 		}
@@ -764,7 +756,6 @@ func matrixScenarioNames() []string {
 // running the go test harness, and validating the resulting spans.
 func runMatrixScenario(m *testing.M, scenario string) int {
 	sc, ok := scenarioByName[scenario]
-	// Abort quickly when the requested scenario does not exist.
 	if !ok {
 		fmt.Printf("unknown subtest matrix scenario: %s\n", scenario)
 		return 1
@@ -800,17 +791,12 @@ func runMatrixScenario(m *testing.M, scenario string) int {
 
 	tracer := integrations.InitializeCIVisibilityMock()
 
-	// Verify that CI Visibility initialised correctly and the management directives for
-	// this scenario were fetched before tests run.  Returning scenarioInitFailureExitCode
-	// lets the parent process retry the subprocess on transient network failures; returning
-	// a distinct non-zero code for genuine mismatches prevents masking real bugs as retries.
 	if initErr := verifyScenarioInit(scenario, ctx); initErr != nil {
 		fmt.Printf("subtest matrix: scenario %s init check failed: %v\n", scenario, initErr)
 		return scenarioInitFailureExitCode
 	}
 
 	exitCode := gotesting.RunM(m)
-	// When the run fails, dump span resources for easier diagnosis.
 	if exitCode != 0 {
 		finished := tracer.FinishedSpans()
 		dumpScenarioSpans(scenario, fmt.Sprintf("exit code %d", exitCode), finished)
@@ -1000,10 +986,8 @@ func startSubtestServer(cfg subtestServerConfig) (*httptest.Server, func()) {
 	}
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Route each request to a stub mirroring the Datadog backend endpoints.
 		switch r.URL.Path {
 		case "/api/v2/libraries/tests/services/setting":
-			// Provide the library settings response required to enable management.
 			debugMatrixf("subtest server: settings request")
 			defer r.Body.Close()
 			w.Header().Set("Content-Type", "application/json")
@@ -1031,7 +1015,6 @@ func startSubtestServer(cfg subtestServerConfig) (*httptest.Server, func()) {
 				panic(err)
 			}
 		case "/api/v2/test/libraries/test-management/tests":
-			// Serve the management payload that drives scenario directives.
 			debugMatrixf("subtest server: test-management request")
 			defer r.Body.Close()
 			w.Header().Set("Content-Type", "application/json")
@@ -1052,17 +1035,12 @@ func startSubtestServer(cfg subtestServerConfig) (*httptest.Server, func()) {
 				panic(err)
 			}
 		case "/api/v2/ci/libraries/tests":
-			// Return an empty known-tests payload to satisfy the client.
 			debugMatrixf("subtest server: known-tests request")
 			defer r.Body.Close()
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.Write([]byte(`{"data":{"attributes":{"tests":{}}}}`))
 		case "/api/v2/git/repository/search_commits":
-			// Stub git search commits used during CI Visibility bootstrap.
-			// Content-Type must be set so the client can unmarshal the response;
-			// omitting it causes an "unsupported format 'unknown'" error in the background
-			// git-metadata upload goroutine that pollutes logs and can delay init.
 			debugMatrixf("subtest server: search-commits request")
 			defer r.Body.Close()
 			_, _ = io.Copy(io.Discard, r.Body)
@@ -1071,13 +1049,11 @@ func startSubtestServer(cfg subtestServerConfig) (*httptest.Server, func()) {
 			w.Write([]byte(`{"data":[]}`))
 
 		case "/api/v2/git/repository/packfile":
-			// Accept packfile uploads even though the sandbox blocks writes.
 			debugMatrixf("subtest server: packfile request")
 			defer r.Body.Close()
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusAccepted)
 		case "/api/v2/logs":
-			// Consume CI Visibility logs (ignored during tests) to prevent backpressure.
 			debugMatrixf("subtest server: logs intake request")
 			defer r.Body.Close()
 			var reader io.Reader = r.Body

@@ -95,8 +95,6 @@ func TestGLSActivateFinishResetConcurrentRaces(t *testing.T) {
 			defer wg.Done()
 			<-start
 			GLSActivate(nil, key("race"), "v", &pop, &done)
-			// Read this goroutine's own stack: MockGLSPerGoroutine gives the
-			// activation a private one, and the entry was pushed here.
 			if s := getDDContextStack(); s != nil {
 				for _, e := range s.stacks[key("race")] {
 					if e.done == nil {

@@ -225,7 +225,6 @@ func coverageModeSupportsITRBackfill() bool {
 }
 
 func runFlakyTestRetriesTests(m *testing.M) {
-	// mock the settings api to enable automatic test retries
 	server := setUpHTTPServer(true, true, false, &net.KnownTestsResponseData{
 		Tests: net.KnownTestsResponseDataModules{
 			"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting": net.KnownTestsResponseDataSuites{
@@ -245,38 +244,19 @@ func runFlakyTestRetriesTests(m *testing.M) {
 		nil)
 	defer server.Close()
 
-	// set a custom retry count
 	os.Setenv(constants.CIVisibilityFlakyRetryCountEnvironmentVariable, "10")
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests, we are expecting some tests to fail and check the assertion later
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// 1 session span
-	// 1 module span
-	// 4 suite span (testing_test.go, testify_test.go, testify_test.go/MySuite and reflections_test.go)
-	// 5 tests from reflections_test.go
-	// 1 TestMyTest01
-	// 1 TestMyTest02 + 2 subtests
-	// 1 Test_Foo + 3 subtests
-	// 1 TestSkip
-	// 1 TestRetryWithPanic + 3 retry tests from testing_test.go
-	// 1 TestRetryWithFail + 3 retry tests from testing_test.go
-	// 1 TestNormalPassingAfterRetryAlwaysFail
-	// 1 TestEarlyFlakeDetection
-	// 3 tests from testify_test.go and testify_test.go/MySuite
-
-	// check spans by resource name
 	checkSpansByResourceName(finishedSpans, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting", 1)
 	checkSpansByResourceName(finishedSpans, "reflections_test.go", 1)
 	checkSpansByResourceName(finishedSpans, "testify_test.go", 1)
@@ -318,56 +298,37 @@ func runFlakyTestRetriesTests(m *testing.M) {
 	testifySub01 := checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite", 1)[0]
 	checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite/sub01", 1)
 
-	// check that testify span has the correct source file
 	if !strings.HasSuffix(testifySub01.Tag("test.source.file").(string), "/testify_test.go") {
 		panic("source file should be testify_test.go, got " + testifySub01.Tag("test.source.file").(string))
 	}
 
-	// check spans by tag
 	checkSpansByTagName(finishedSpans, constants.TestIsRetry, 6)
 	trrSpan := checkSpansByTagName(finishedSpans, constants.TestRetryReason, 6)[0]
 	if trrSpan.Tag(constants.TestRetryReason) != "auto_test_retry" {
 		panic(fmt.Sprintf("expected retry reason to be %s, got %s", "auto_test_retry", trrSpan.Tag(constants.TestRetryReason)))
 	}
 
-	// check the test is new tag
 	checkSpansByTagName(finishedSpans, constants.TestIsNew, 26)
 
-	// check test.final_status - should only be on final execution spans
-	// Coverage notes:
-	// - Pass case: tests that eventually pass after retries (TestRetryWithPanic, TestRetryWithFail)
-	// - Skip case: single-execution skips (TestSkip) and disabled/quarantined tests (see TestManagementTests)
-	// - Fail case: would require a test that always fails without being disabled/quarantined.
-	//   The fail logic is covered by calculateFinalStatus() unit tests (anyFailed=true, anyPassed=false => fail).
-	// - Slow EFD (>=5m) + flaky fallthrough: impractical to test due to 5-minute test duration requirement.
-	//   The logic is covered directly by TestProcessRetryAdjustedRetryCount.
-	//
-	// TestRetryWithPanic has 4 executions (1 original + 3 retries), passes on 4th -> final_status=pass on last execution only
 	testRetryWithPanicSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithPanic", 4)
 	checkSpansByTagValue(testRetryWithPanicSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestRetryWithFail has 4 executions, passes on 4th -> final_status=pass on last execution only
 	testRetryWithFailSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithFail", 4)
 	checkSpansByTagValue(testRetryWithFailSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestMyTest01 is a single execution pass -> final_status=pass
 	testMyTest01Spans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestMyTest01", 1)
 	checkSpansByTagValue(testMyTest01Spans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestSkip is a single execution skip -> final_status=skip
 	testSkipSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestSkip", 1)
 	checkSpansByTagValue(testSkipSpans, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// TestNormalPassingAfterRetryAlwaysFail is a single execution pass -> final_status=pass
 	testNormalPassingSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestNormalPassingAfterRetryAlwaysFail", 1)
 	checkSpansByTagValue(testNormalPassingSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// check if suite has both test code owners and source file tags
 	suiteSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSuite)
 	checkSpansByTagName(suiteSpans, constants.TestCodeOwners, 4)
 	checkSpansByTagName(suiteSpans, constants.TestSourceFile, 4)
 
-	// check spans by type
 	checkSpansByType(finishedSpans,
 		32,
 		1,
@@ -376,10 +337,8 @@ func runFlakyTestRetriesTests(m *testing.M) {
 		31,
 		0)
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
-	// check logs
 	checkLogs()
 
 	os.Exit(0)
@@ -426,7 +385,6 @@ func runDynamicFlakyTestRetriesTests(m *testing.M) {
 // synthetic tests run unwrapped, and TestRetryWithPanic crashes this subprocess — which the parent
 // TestMain observes as a non-zero exit code.
 func runFlakyTestRetriesWithTransientSettingsFailureTests(m *testing.M) {
-	// Backend mock identical to the standard flaky-test-retries scenario.
 	backend := setUpHTTPServer(true, true, false, &net.KnownTestsResponseData{
 		Tests: net.KnownTestsResponseDataModules{
 			"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting": net.KnownTestsResponseDataSuites{
@@ -452,8 +410,6 @@ func runFlakyTestRetriesWithTransientSettingsFailureTests(m *testing.M) {
 	}
 	proxy := httputil.NewSingleHostReverseProxy(backendURL)
 
-	// Fail the first settings request with an undecodable gzip body, then proxy everything
-	// (including the retry) to the real backend.
 	var settingsFailed atomic.Bool
 	faulty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v2/libraries/tests/services/setting" && settingsFailed.CompareAndSwap(false, true) {
@@ -468,34 +424,25 @@ func runFlakyTestRetriesWithTransientSettingsFailureTests(m *testing.M) {
 	}))
 	defer faulty.Close()
 
-	// Point the tracer at the fault-injecting proxy instead of the backend.
 	os.Setenv(constants.CIVisibilityAgentlessURLEnvironmentVariable, faulty.URL)
 
-	// set a custom retry count
 	os.Setenv(constants.CIVisibilityFlakyRetryCountEnvironmentVariable, "10")
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests; the suite must not crash even though the settings fetch failed once
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// the transient failure must actually have been exercised
 	if !settingsFailed.Load() {
 		panic("expected the settings endpoint to have been called at least once")
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// The settings fetch was retried, so the flaky-retry wrapper owns the synthetic tests: they
-	// panic/fail on the first executions and pass after the auto retries, producing 4 executions
-	// each. This proves the wrapper was reliably installed despite the transient failure.
 	checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithPanic", 4)
 	checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithFail", 4)
 	checkSpansByTagName(finishedSpans, constants.TestIsRetry, 6)
@@ -624,7 +571,6 @@ func TestProcessRetryBenchmarkModeRunsSelectedBenchmark(t *testing.T) {
 }
 
 func runEarlyFlakyTestDetectionTests(m *testing.M) {
-	// mock the settings api to enable automatic test retries
 	server := setUpHTTPServer(false, true, true, &net.KnownTestsResponseData{
 		Tests: net.KnownTestsResponseDataModules{
 			"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting": net.KnownTestsResponseDataSuites{
@@ -644,36 +590,17 @@ func runEarlyFlakyTestDetectionTests(m *testing.M) {
 		nil)
 	defer server.Close()
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests, we are expecting some tests to fail and check the assertion later
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// 1 session span
-	// 1 module span
-	// 4 suite span (testing_test.go, testify_test.go, testify_test.go/MySuite and reflections_test.go)
-	// 5 tests from reflections_test.go
-	// 11 TestMyTest01
-	// 11 TestMyTest02 + 22 subtests
-	// 11 Test_Foo + 33 subtests
-	// 1 TestSkip
-	// 11 TestRetryWithPanic
-	// 11 TestRetryWithFail
-	// 11 TestNormalPassingAfterRetryAlwaysFail
-	// 11 TestEarlyFlakeDetection
-	// 22 normal spans from testing_test.go
-	// 33 tests from testify_test.go and testify_test.go/MySuite
-
-	// check spans by resource name
 	checkSpansByResourceName(finishedSpans, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting", 1)
 	checkSpansByResourceName(finishedSpans, "reflections_test.go", 1)
 	checkSpansByResourceName(finishedSpans, "testify_test.go", 1)
@@ -696,12 +623,10 @@ func runEarlyFlakyTestDetectionTests(m *testing.M) {
 	testifySub01 := checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite", 11)[0]
 	checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite/sub01", 11)
 
-	// check that testify span has the correct source file
 	if !strings.HasSuffix(testifySub01.Tag("test.source.file").(string), "/testify_test.go") {
 		panic("source file should be testify_test.go, got " + testifySub01.Tag("test.source.file").(string))
 	}
 
-	// check spans by tag
 	checkSpansByTagName(finishedSpans, constants.TestIsNew, 210)
 	checkSpansByTagName(finishedSpans, constants.TestIsRetry, 190)
 	trrSpan := checkSpansByTagName(finishedSpans, constants.TestRetryReason, 190)[0]
@@ -709,13 +634,9 @@ func runEarlyFlakyTestDetectionTests(m *testing.M) {
 		panic(fmt.Sprintf("expected retry reason to be %s, got %s", "early_flake_detection", trrSpan.Tag(constants.TestRetryReason)))
 	}
 
-	// check test.final_status - most EFD tests run 11 executions (1 original + 10 retries), final_status only on the last
-	// Clean skips are terminal and report final_status on their single execution.
-	// TestMyTest01 passes all 11 times -> final_status=pass (only on last execution)
 	efdTestMyTest01Spans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestMyTest01", 11)
 	checkSpansByTagValue(efdTestMyTest01Spans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestSkip clean-skips once and does not schedule EFD retries -> final_status=skip
 	efdTestSkipSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestSkip", 1)
 	checkSpansByTagValue(efdTestSkipSpans, constants.TestStatus, constants.TestStatusSkip, 1)
 	checkSpansByTagValue(efdTestSkipSpans, constants.TestFinalStatus, constants.TestStatusSkip, 1)
@@ -723,24 +644,19 @@ func runEarlyFlakyTestDetectionTests(m *testing.M) {
 	checkSpansByTagName(efdTestSkipSpans, constants.TestIsRetry, 0)
 	checkSpansByTagValue(efdTestSkipSpans, constants.TestSkipReason, "Nothing to do here, skipping!", 1)
 
-	// TestRetryWithPanic fails first 3 times, passes 4-11 -> anyPassed=true -> final_status=pass (only on last execution)
 	efdTestRetryWithPanicSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithPanic", 11)
 	checkSpansByTagValue(efdTestRetryWithPanicSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestRetryWithFail fails first 3 times, passes 4-11 -> anyPassed=true -> final_status=pass (only on last execution)
 	efdTestRetryWithFailSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithFail", 11)
 	checkSpansByTagValue(efdTestRetryWithFailSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// TestNormalPassingAfterRetryAlwaysFail passes all 11 times -> final_status=pass (only on last execution)
 	efdTestNormalPassingSpans := checkSpansByResourceName(finishedSpans, "testing_test.go.TestNormalPassingAfterRetryAlwaysFail", 11)
 	checkSpansByTagValue(efdTestNormalPassingSpans, constants.TestFinalStatus, constants.TestStatusPass, 1)
 
-	// check if suite has both test code owners and source file tags
 	suiteSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSuite)
 	checkSpansByTagName(suiteSpans, constants.TestCodeOwners, 4)
 	checkSpansByTagName(suiteSpans, constants.TestSourceFile, 4)
 
-	// check spans by type
 	checkSpansByType(finishedSpans,
 		152,
 		1,
@@ -749,17 +665,14 @@ func runEarlyFlakyTestDetectionTests(m *testing.M) {
 		215,
 		0)
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
-	// check logs
 	checkLogs()
 
 	os.Exit(0)
 }
 
 func runParallelEarlyFlakyTestDetectionTests(m *testing.M) {
-	// mock the settings api to enable automatic test retries
 	server := setUpHTTPServer(false, true, true, &net.KnownTestsResponseData{
 		Tests: net.KnownTestsResponseDataModules{
 			"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting": net.KnownTestsResponseDataSuites{
@@ -779,41 +692,20 @@ func runParallelEarlyFlakyTestDetectionTests(m *testing.M) {
 		nil)
 	defer server.Close()
 
-	// set a custom retry count
 	os.Setenv(constants.CIVisibilityInternalParallelEarlyFlakeDetectionEnabled, "true")
 	parallelEfd = true
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests, we are expecting some tests to fail and check the assertion later
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// 1 session span
-	// 1 module span
-	// 4 suite span (testing_test.go, testify_test.go, testify_test.go/MySuite and reflections_test.go)
-	// 5 tests from reflections_test.go
-	// 1 TestMyTest01
-	// 1 TestMyTest02 + 22 subtests
-	// 1 Test_Foo + 33 subtests
-	// 1 TestSkip
-	// 1 TestRetryWithPanic
-	// 1 TestRetryWithFail
-	// 1 TestNormalPassingAfterRetryAlwaysFail
-	// 11 TestEarlyFlakeDetection
-	// 2 normal spans from testing_test.go
-	// 1 clean skipped test from testify_test.go
-	// 2 normal spans from testify_test.go and testify_test.go/MySuite
-
-	// check spans by resource name
 	checkSpansByResourceName(finishedSpans, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting", 1)
 	checkSpansByResourceName(finishedSpans, "reflections_test.go", 1)
 	checkSpansByResourceName(finishedSpans, "testify_test.go", 1)
@@ -829,7 +721,6 @@ func runParallelEarlyFlakyTestDetectionTests(m *testing.M) {
 	checkSpansByResourceName(finishedSpans, "testing_test.go.TestEarlyFlakeDetection", 11)
 	checkSpansByResourceName(finishedSpans, "testify_test.go.TestTestifyLikeTest", 1)
 
-	// check spans by tag
 	checkSpansByTagName(finishedSpans, constants.TestIsNew, 178)
 	checkSpansByTagName(finishedSpans, constants.TestIsRetry, 160)
 	trrSpan := checkSpansByTagName(finishedSpans, constants.TestRetryReason, 160)[0]
@@ -837,9 +728,6 @@ func runParallelEarlyFlakyTestDetectionTests(m *testing.M) {
 		panic(fmt.Sprintf("expected retry reason to be %s, got %s", "early_flake_detection", trrSpan.Tag(constants.TestRetryReason)))
 	}
 
-	// check test.final_status - parallel EFD still skips final_status for fanned-out
-	// EFD attempts. A clean skip stops before fan-out, so it keeps final_status=skip.
-	// The 5 known tests from reflections_test.go (single execution, no EFD) have final_status=pass.
 	checkSpansByTagName(finishedSpans, constants.TestFinalStatus, 7)
 	checkSpansByTagValue(finishedSpans, constants.TestFinalStatus, constants.TestStatusPass, 5)
 	checkSpansByTagValue(finishedSpans, constants.TestFinalStatus, constants.TestStatusSkip, 2)
@@ -856,17 +744,14 @@ func runParallelEarlyFlakyTestDetectionTests(m *testing.M) {
 	checkSpansByTagName(parallelEFDTestifySkipSpans, constants.TestIsRetry, 0)
 	checkSpansByTagName(parallelEFDTestifySkipSpans, constants.TestSkipReason, 0)
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
-	// check logs
 	checkLogs()
 
 	os.Exit(0)
 }
 
 func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedTests bool) {
-	// mock the settings api to enable automatic test retries
 	server := setUpHTTPServer(true, true, true, &net.KnownTestsResponseData{
 		Tests: net.KnownTestsResponseDataModules{
 			"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting": net.KnownTestsResponseDataSuites{
@@ -904,19 +789,12 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 		nil)
 	defer server.Close()
 
-	// set a custom retry count
 	os.Setenv(constants.CIVisibilityFlakyRetryCountEnvironmentVariable, "10")
 
-	// set impacted tests variables
 	if impactedTests {
-		// set the commit sha to a known value to always have the same git diff
 		base := "b97e7cbb464aef26da8cb5c07a225f7a144f26a4"
 		head := "3808532bc719ca418b938afb680246109768f343"
-		// 3808532bc719ca418b938afb680246109768f343 (feat) internal/civisibility: impacted tests (#3389)
-		// ...
-		// b97e7cbb464aef26da8cb5c07a225f7a144f26a4 v2.0.0 (#2427)
 
-		// let's make sure we have both shas available
 		_ = exec.Command("git", "fetch", "origin", base).Run()
 		_ = exec.Command("git", "fetch", "origin", head).Run()
 
@@ -924,37 +802,17 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 		utils.AddCITags(constants.GitHeadCommit, head)
 	}
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests, we are expecting some tests to fail and check the assertion later
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// 1 session span
-	// 1 module span
-	// 4 suite span (testing_test.go, testify_test.go, testify_test.go/MySuite and reflections_test.go)
-	// 5 tests from reflections_test.go
-	// 1 TestMyTest01
-	// 1 TestMyTest02 + 2 subtests
-	// 1 Test_Foo + 3 subtests
-	// 1 TestWithExternalCalls + 2 subtests
-	// 1 TestSkip
-	// 1 TestRetryWithPanic + 3 retry tests from testing_test.go
-	// 1 TestRetryWithFail + 3 retry tests from testing_test.go
-	// 1 TestNormalPassingAfterRetryAlwaysFail
-	// 1 TestEarlyFlakeDetection + 10 EFD retries
-	// 2 normal spans from testing_test.go
-	// 3 tests from testify_test.go and testify_test.go/MySuite
-
-	// check spans by resource name
 	checkSpansByResourceName(finishedSpans, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting", 1)
 	checkSpansByResourceName(finishedSpans, "reflections_test.go", 1)
 	checkSpansByResourceName(finishedSpans, "testify_test.go", 1)
@@ -965,7 +823,6 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 	checkSpansByResourceName(finishedSpans, "testing_test.go.TestMyTest02/sub01", 1)
 	checkSpansByResourceName(finishedSpans, "testing_test.go.TestMyTest02/sub01/sub03", 1)
 	if impactedTests {
-		// impacteds tests will trigger EFD retries (if the test is not quarantined nor disabled)
 		checkSpansByResourceName(finishedSpans, "testing_test.go.Test_Foo", 11)
 		checkSpansByResourceName(finishedSpans, "testing_test.go.Test_Foo/yellow_should_return_color", 11)
 		checkSpansByResourceName(finishedSpans, "testing_test.go.Test_Foo/banana_should_return_fruit", 11)
@@ -989,27 +846,21 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 	testifySub01 := checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite", 1)[0]
 	checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite/sub01", 1)
 
-	// check that testify span has the correct source file
 	if !strings.HasSuffix(testifySub01.Tag("test.source.file").(string), "/testify_test.go") {
 		panic("source file should be testify_test.go, got " + testifySub01.Tag("test.source.file").(string))
 	}
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
-	// check spans by tag
 	checkSpansByTagName(finishedSpans, constants.TestIsNew, 55)
 
-	// check if suite has both test code owners and source file tags
 	suiteSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSuite)
 	checkSpansByTagName(suiteSpans, constants.TestCodeOwners, 4)
 	checkSpansByTagName(suiteSpans, constants.TestSourceFile, 4)
 
-	// Impacted tests
 	if impactedTests {
 		checkSpansByTagName(finishedSpans, constants.TestIsRetry, 96)
 
-		// check spans by type
 		checkSpansByType(finishedSpans,
 			97,
 			1,
@@ -1022,7 +873,6 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 	} else {
 		checkSpansByTagName(finishedSpans, constants.TestIsRetry, 56)
 
-		// check spans by type
 		checkSpansByType(finishedSpans,
 			38,
 			1,
@@ -1034,14 +884,12 @@ func runFlakyTestRetriesWithEarlyFlakyTestDetectionTests(m *testing.M, impactedT
 		checkSpansByTagName(finishedSpans, constants.TestIsModified, 0)
 	}
 
-	// check logs
 	checkLogs()
 
 	os.Exit(0)
 }
 
 func runIntelligentTestRunnerTests(m *testing.M) {
-	// mock the settings api to enable automatic test retries
 	server := setUpHTTPServer(true, true, false, nil, true, []net.SkippableResponseDataAttributes{
 		{
 			Suite: "testing_test.go",
@@ -1077,17 +925,14 @@ func runIntelligentTestRunnerTests(m *testing.M) {
 		nil)
 	defer server.Close()
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	// execute the tests, we are expecting some tests to fail and check the assertion later
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. All tests should pass (failed ones should be skipped by ITR).")
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
@@ -1096,22 +941,6 @@ func runIntelligentTestRunnerTests(m *testing.M) {
 		os.Exit(0)
 	}
 
-	// 1 session span
-	// 1 module span
-	// 4 suite span (testing_test.go, testify_test.go, testify_test.go/MySuite and reflections_test.go)
-	// 5 tests from reflections_test.go
-	// 1 TestMyTest01
-	// 1 TestMyTest02
-	// 1 Test_Foo
-	// 1 TestSkip
-	// 1 TestRetryWithPanic
-	// 1 TestRetryWithFail
-	// 1 TestRetryAlwaysFail
-	// 1 TestNormalPassingAfterRetryAlwaysFail
-	// 1 TestEarlyFlakeDetection
-	// 3 tests from testify_test.go and testify_test.go/MySuite
-
-	// check spans by resource name
 	checkSpansByResourceName(finishedSpans, "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting", 1)
 	checkSpansByResourceName(finishedSpans, "reflections_test.go", 1)
 	checkSpansByResourceName(finishedSpans, "testify_test.go", 1)
@@ -1139,19 +968,16 @@ func runIntelligentTestRunnerTests(m *testing.M) {
 	testifySub01 := checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite", 1)[0]
 	checkSpansByResourceName(finishedSpans, "testify_test.go/MySuite.TestTestifyLikeTest/TestMySuite/sub01", 1)
 
-	// check that testify span has the correct source file
 	if !strings.HasSuffix(testifySub01.Tag("test.source.file").(string), "/testify_test.go") {
 		panic("source file should be testify_test.go, got " + testifySub01.Tag("test.source.file").(string))
 	}
 
 	checkIntelligentTestRunnerSkipTags(finishedSpans)
 
-	// check if suite has both test code owners and source file tags
 	suiteSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSuite)
 	checkSpansByTagName(suiteSpans, constants.TestCodeOwners, 4)
 	checkSpansByTagName(suiteSpans, constants.TestSourceFile, 4)
 
-	// check spans by type
 	checkSpansByType(finishedSpans,
 		17,
 		1,
@@ -1160,7 +986,6 @@ func runIntelligentTestRunnerTests(m *testing.M) {
 		20,
 		0)
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
 	sessionSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSession)
@@ -1311,7 +1136,6 @@ func checkIntelligentTestRunnerSkipTags(finishedSpans []*mocktracer.Span) {
 }
 
 func runTestManagementTests(m *testing.M) {
-	// mock the settings api to enable quarantine and disable tests
 	server := setUpHTTPServer(false, false, false, nil, false, nil, true,
 		&net.TestManagementTestsResponseDataModules{
 			Modules: map[string]net.TestManagementTestsResponseDataSuites{
@@ -1362,104 +1186,87 @@ func runTestManagementTests(m *testing.M) {
 
 	defer server.Close()
 
-	// set a custom retry count
 	os.Setenv(constants.CIVisibilityTestManagementAttemptToFixRetriesEnvironmentVariable, "10")
 
-	// initialize the mock tracer for doing assertions on the finished spans
 	currentM = m
 	mTracer = integrations.InitializeCIVisibilityMock()
 
-	testRetryWithPanicRunNumber.Store(-10) // this makes TestRetryWithPanic to always fail (required by this test)
+	testRetryWithPanicRunNumber.Store(-10)
 	exitCode := RunM(m)
 	if exitCode != 0 {
 		panic("expected the exit code to be 0. Got exit code: " + strconv.Itoa(exitCode))
 	}
 
-	// get all finished spans
 	finishedSpans := mTracer.FinishedSpans()
 	showResourcesNameFromSpans(finishedSpans)
 
-	// Disabled test with an attempt to fix with 10 executions
 	testGetInternalTestArray := checkSpansByResourceName(finishedSpans, "reflections_test.go.TestGetInternalTestArray", 10)
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsDisabled, "true", 10)               // Disabled
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsAttempToFix, "true", 10)            // Is an attempt to fix
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsRetry, "true", 9)                   // 9 retries
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestRetryReason, "attempt_to_fix", 9)     // 9 retries with the attempt to fix reason
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestAttemptToFixPassed, "true", 1)        // Attempt to fix passed (reported in the latest retry)
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestAttemptToFixPassed, "false", 0)       // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestHasFailedAllRetries, "true", 0)       // All retries failed = false (reported in the latest retry)
-	checkSpansByTagValue(testGetInternalTestArray, constants.TestStatus, constants.TestStatusPass, 10) // All tests passed
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsDisabled, "true", 10)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsAttempToFix, "true", 10)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestIsRetry, "true", 9)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestRetryReason, "attempt_to_fix", 9)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestAttemptToFixPassed, "true", 1)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestAttemptToFixPassed, "false", 0)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestHasFailedAllRetries, "true", 0)
+	checkSpansByTagValue(testGetInternalTestArray, constants.TestStatus, constants.TestStatusPass, 10)
 
-	// Quaratined test with an attempt to fix with 10 executions
 	testGetFieldPointerFrom := checkSpansByResourceName(finishedSpans, "reflections_test.go.TestGetFieldPointerFrom", 10)
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsQuarantined, "true", 10)            // Quarantined
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsAttempToFix, "true", 10)            // Is an attempt to fix
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsRetry, "true", 9)                   // 9 retries
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestRetryReason, "attempt_to_fix", 9)     // 9 retries with the attempt to fix reason
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestAttemptToFixPassed, "true", 1)        // Attempt to fix passed (reported in the latest retry)
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestAttemptToFixPassed, "false", 0)       // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestHasFailedAllRetries, "true", 0)       // All retries failed = false (reported in the latest retry)
-	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestStatus, constants.TestStatusPass, 10) // All tests passed
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsQuarantined, "true", 10)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsAttempToFix, "true", 10)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestIsRetry, "true", 9)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestRetryReason, "attempt_to_fix", 9)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestAttemptToFixPassed, "true", 1)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestAttemptToFixPassed, "false", 0)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestHasFailedAllRetries, "true", 0)
+	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestStatus, constants.TestStatusPass, 10)
 
-	// Disabled test without an attempt to fix (it just skipped and reported as skipped)
 	testMyTest01 := checkSpansByResourceName(finishedSpans, "testing_test.go.TestMyTest01", 1)
-	checkSpansByTagValue(testMyTest01, constants.TestIsDisabled, "true", 1)               // Disabled
-	checkSpansByTagValue(testMyTest01, constants.TestIsAttempToFix, "true", 0)            // Is not an attempt to fix
-	checkSpansByTagValue(testMyTest01, constants.TestIsRetry, "true", 0)                  // 0 retries
-	checkSpansByTagValue(testMyTest01, constants.TestRetryReason, "attempt_to_fix", 0)    // 0 retries with the attempt to fix reason
-	checkSpansByTagValue(testMyTest01, constants.TestHasFailedAllRetries, "true", 0)      // All retries failed (reported in the latest retry)
-	checkSpansByTagValue(testMyTest01, constants.TestAttemptToFixPassed, "true", 0)       // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testMyTest01, constants.TestAttemptToFixPassed, "false", 0)      // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testMyTest01, constants.TestStatus, constants.TestStatusSkip, 1) // Because is not an attempt to fix we just skip it
+	checkSpansByTagValue(testMyTest01, constants.TestIsDisabled, "true", 1)
+	checkSpansByTagValue(testMyTest01, constants.TestIsAttempToFix, "true", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestIsRetry, "true", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestRetryReason, "attempt_to_fix", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestHasFailedAllRetries, "true", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestAttemptToFixPassed, "true", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestAttemptToFixPassed, "false", 0)
+	checkSpansByTagValue(testMyTest01, constants.TestStatus, constants.TestStatusSkip, 1)
 	checkSpansByTagValue(testMyTest01, constants.TestSkipReason, constants.TestDisabledSkipReason, 1)
 
-	// Quarantined test without an attempt to fix (it executed but reported as skipped)
 	testRetryWithFail := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithFail", 1)
-	checkSpansByTagValue(testRetryWithFail, constants.TestIsQuarantined, "true", 1)            // Quarantined
-	checkSpansByTagValue(testRetryWithFail, constants.TestIsAttempToFix, "true", 0)            // Is not an attempt to fix
-	checkSpansByTagValue(testRetryWithFail, constants.TestIsRetry, "true", 0)                  // 0 retries
-	checkSpansByTagValue(testRetryWithFail, constants.TestRetryReason, "attempt_to_fix", 0)    // 0 retries with the attempt to fix reason
-	checkSpansByTagValue(testRetryWithFail, constants.TestHasFailedAllRetries, "true", 0)      // All retries failed (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithFail, constants.TestAttemptToFixPassed, "true", 0)       // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithFail, constants.TestAttemptToFixPassed, "false", 0)      // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithFail, constants.TestStatus, constants.TestStatusFail, 1) // Because is not an attempt to fix we execute it but don't report the status
+	checkSpansByTagValue(testRetryWithFail, constants.TestIsQuarantined, "true", 1)
+	checkSpansByTagValue(testRetryWithFail, constants.TestIsAttempToFix, "true", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestIsRetry, "true", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestRetryReason, "attempt_to_fix", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestHasFailedAllRetries, "true", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestAttemptToFixPassed, "true", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestAttemptToFixPassed, "false", 0)
+	checkSpansByTagValue(testRetryWithFail, constants.TestStatus, constants.TestStatusFail, 1)
 
-	// Disabled test with an attempt to fix with 10 executions
 	testRetryWithPanic := checkSpansByResourceName(finishedSpans, "testing_test.go.TestRetryWithPanic", 10)
-	checkSpansByTagValue(testRetryWithPanic, constants.TestIsDisabled, "true", 10)               // Disabled
-	checkSpansByTagValue(testRetryWithPanic, constants.TestIsAttempToFix, "true", 10)            // Is an attempt to fix
-	checkSpansByTagValue(testRetryWithPanic, constants.TestIsRetry, "true", 9)                   // 9 retries
-	checkSpansByTagValue(testRetryWithPanic, constants.TestRetryReason, "attempt_to_fix", 9)     // 9 retries with the attempt to fix reason
-	checkSpansByTagValue(testRetryWithPanic, constants.TestHasFailedAllRetries, "true", 1)       // All retries failed (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithPanic, constants.TestAttemptToFixPassed, "true", 0)        // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithPanic, constants.TestAttemptToFixPassed, "false", 1)       // Attempt to fix passed false (reported in the latest retry)
-	checkSpansByTagValue(testRetryWithPanic, constants.TestStatus, constants.TestStatusFail, 10) // All tests passed
+	checkSpansByTagValue(testRetryWithPanic, constants.TestIsDisabled, "true", 10)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestIsAttempToFix, "true", 10)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestIsRetry, "true", 9)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestRetryReason, "attempt_to_fix", 9)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestHasFailedAllRetries, "true", 1)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestAttemptToFixPassed, "true", 0)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestAttemptToFixPassed, "false", 1)
+	checkSpansByTagValue(testRetryWithPanic, constants.TestStatus, constants.TestStatusFail, 10)
 
-	// check test.final_status - only on final execution span for tests with retries
-	// Disabled with ATF (testGetInternalTestArray): isDisabled=true -> final_status=skip on last execution
 	checkSpansByTagValue(testGetInternalTestArray, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// Quarantined with ATF (testGetFieldPointerFrom): isQuarantined=true -> final_status=skip on last execution
 	checkSpansByTagValue(testGetFieldPointerFrom, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// Disabled without ATF (testMyTest01): isDisabled=true -> final_status=skip (set before close)
 	checkSpansByTagValue(testMyTest01, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// Quarantined without ATF (testRetryWithFail): isQuarantined=true -> final_status=skip on final execution
 	checkSpansByTagValue(testRetryWithFail, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// Disabled with ATF all fail (testRetryWithPanic): isDisabled=true -> final_status=skip on last execution
 	checkSpansByTagValue(testRetryWithPanic, constants.TestFinalStatus, constants.TestStatusSkip, 1)
 
-	// check capabilities tags
 	checkCapabilitiesTags(finishedSpans)
 
-	// check if suite has both test code owners and source file tags
 	suiteSpans := getSpansWithType(finishedSpans, constants.SpanTypeTestSuite)
 	checkSpansByTagName(suiteSpans, constants.TestCodeOwners, 4)
 	checkSpansByTagName(suiteSpans, constants.TestSourceFile, 4)
 
-	// check logs
 	checkLogs()
 
 	os.Exit(0)
@@ -1765,8 +1572,6 @@ func setUpHTTPServer(
 }
 
 func isolateReadCacheForMockServer() {
-	// httptest ports can be reused between scenario subprocesses, so keep mock
-	// CI Visibility responses out of the shared short-lived read cache.
 	cacheRoot, err := os.MkdirTemp("", "dd-trace-go-civisibility-read-cache-*")
 	if err != nil {
 		log.Debug("unable to isolate CI Visibility read cache for mock server: %s", err.Error())

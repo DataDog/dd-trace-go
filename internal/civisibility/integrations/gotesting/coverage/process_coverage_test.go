@@ -162,10 +162,10 @@ func TestProcessCoverageProfilePauseExcludesSuspendedCoverage(t *testing.T) {
 	t.Cleanup(func() { mode, tearDown = oldMode, oldTearDown })
 	mode = "count"
 	counts := [][3]int{
-		{0, 0, 0}, // first segment starts
-		{1, 0, 0}, // first segment finishes
-		{1, 1, 0}, // ancestor work runs while the isolated root is paused
-		{1, 1, 1}, // resumed segment finishes
+		{0, 0, 0},
+		{1, 0, 0},
+		{1, 1, 0},
+		{1, 1, 1},
 	}
 	var snapshots int
 	tearDown = func(path, _ string) (string, error) {
@@ -249,10 +249,10 @@ func TestProcessTestCoveragePauseExcludesSuspendedCoverage(t *testing.T) {
 	t.Cleanup(func() { mode, tearDown = oldMode, oldTearDown })
 	mode = "count"
 	counts := [][3]int{
-		{0, 0, 0}, // first segment starts
-		{1, 0, 0}, // first segment finishes
-		{1, 1, 0}, // another test runs while this collector is paused
-		{1, 1, 1}, // resumed segment finishes
+		{0, 0, 0},
+		{1, 0, 0},
+		{1, 1, 0},
+		{1, 1, 1},
 	}
 	var snapshots int
 	tearDown = func(path, _ string) (string, error) {

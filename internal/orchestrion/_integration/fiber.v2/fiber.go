@@ -53,8 +53,6 @@ func (tc *TestCase) ExpectedTraces() trace.Traces {
 	httpURL := "http://" + tc.addr + "/ping"
 	return trace.Traces{
 		{
-			// NB: Top-level span is from the HTTP Client, which is library-side instrumented.
-			// The net/http server-side span does not appear here because fiber uses fasthttp internally instead of net/http.
 			Tags: map[string]any{
 				"name":     "http.request",
 				"resource": "GET /ping",
@@ -68,10 +66,6 @@ func (tc *TestCase) ExpectedTraces() trace.Traces {
 			},
 			Children: trace.Traces{
 				{
-					// Single Fiber server span. The intermediate valyala/fasthttp span is
-					// suppressed by the gofiber orchestrion.yml aspect, which marks
-					// app.Server().DD_Instrumented at construction so the FastHTTP Serve
-					// aspect skips wrapping Fiber's internal fasthttp server.
 					Tags: map[string]any{
 						"name":     "http.request",
 						"resource": "GET /ping",

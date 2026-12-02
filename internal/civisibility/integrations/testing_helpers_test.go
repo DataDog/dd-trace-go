@@ -24,8 +24,6 @@ func resetCIVisibilityStateForTesting() {
 		additionalFeaturesInitializationMu.Unlock()
 	}()
 
-	// Payload-file tests can start a telemetry client that writes files
-	// asynchronously, so stop it before temporary output directories are cleaned.
 	internaltelemetry.StopApp()
 
 	settingsInitializationOnce = sync.Once{}
@@ -50,10 +48,6 @@ func resetCIVisibilityStateForTesting() {
 
 	repositoryUploadHooksMu.Lock()
 	uploadRepositoryChangesFunc = nil
-	// Return "no commits" so the upload goroutine spawned by ensureSettingsInitialization
-	// exits immediately without reading ciVisibilityClient, preventing a data race with the
-	// next reset call that sets ciVisibilityClient = nil.
-	// Tests that need real commit data override getSearchCommitsFunc themselves.
 	getSearchCommitsFunc = func() (*searchCommitsResponse, error) {
 		return newSearchCommitsResponse(nil, nil, false), nil
 	}

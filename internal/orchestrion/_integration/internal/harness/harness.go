@@ -65,8 +65,6 @@ type TestCaseExpectedSpanCount interface {
 
 func Run(t *testing.T, tc TestCase) {
 	t.Helper()
-	// Both tools weave the same instrumentation, so either one satisfies these
-	// shared suites.
 	require.True(t, built.WithOrchestrion || otelc.Enabled(),
 		"this test suite must be run with either orchestrion or otelc enabled")
 
@@ -77,9 +75,7 @@ func Run(t *testing.T, tc TestCase) {
 		defer cancel()
 	}
 
-	// Increase WAF timeout to avoid flakiness on slow CI hosts.
 	t.Setenv("DD_APPSEC_WAF_TIMEOUT", "1s")
-	// Neutralize API Security sampling to prevent test flakiness.
 	t.Setenv("DD_API_SECURITY_SAMPLE_DELAY", "0")
 
 	if pb, ok := tc.(TestCasePreBootstrap); ok {
@@ -89,7 +85,6 @@ func Run(t *testing.T, tc TestCase) {
 		}
 	}
 
-	// Bootstrap the inspectable tracer and its mock agent.
 	tr, agent, err := tracertest.Bootstrap(t,
 		tracer.WithSampler(tracer.NewAllSampler()),
 		tracer.WithLogStartup(false),

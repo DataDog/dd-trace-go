@@ -50,11 +50,6 @@ type TestCase struct {
 }
 
 func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
-	// Capacity 1: this scenario's single panic produces exactly one report.
-	// A second report (e.g. a retried upload after a slow-but-successful
-	// send) would be dropped by the handler's non-blocking select below
-	// rather than queued, which is fine only as long as that one-report
-	// assumption holds.
 	tc.received = make(chan []byte, 1)
 	tc.mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isCrashtrackerRequest(r) {

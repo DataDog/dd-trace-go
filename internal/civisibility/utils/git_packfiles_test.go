@@ -84,8 +84,6 @@ func TestRemovePackFilesRemovesTemporaryDirectory(t *testing.T) {
 
 func TestPackFilesFallBackToObjectsDirectory(t *testing.T) {
 	repo := usePackFilesGitFixture(t)
-	// The temporary directory cannot be created, as when git cannot move its
-	// pack there from another device.
 	useTempDir(t, filepath.Join(t.TempDir(), "missing"))
 
 	files := CreatePackFiles(GetLastLocalGitCommitShas(), nil)

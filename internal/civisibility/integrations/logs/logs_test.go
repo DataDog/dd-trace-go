@@ -158,12 +158,10 @@ func TestLogsPayloadResetAndRead(t *testing.T) {
 		p.push(&logEntry{Message: "msg" + strconv.Itoa(i)})
 	}
 
-	// Read entire payload once.
 	first, err := io.ReadAll(p)
 	assert.NoError(t, err)
 	assert.NotEmpty(t, first)
 
-	// Reset and read again – bytes should match the first read.
 	p.reset()
 	second, err := io.ReadAll(p)
 	assert.NoError(t, err)

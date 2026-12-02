@@ -116,10 +116,6 @@ func (o *Ownership) Tag() string {
 // string if none fits. CI Visibility cuts longer tag values, which would leave
 // the array unterminated.
 func encodeTag(owners []string) string {
-	// Almost every list fits and is encoded at once. Escaping only lengthens
-	// the array, so a list too long even unescaped, counted with an early
-	// stop, goes straight to the owner-by-owner encoding: a huge list is never
-	// encoded whole only to be cut.
 	unescaped := len("[")
 	for _, owner := range owners {
 		unescaped += utf8.RuneCountInString(owner) + len(`"",`)
@@ -138,7 +134,7 @@ func encodeTag(owners []string) string {
 		data, _ := json.Marshal(owner)
 		size := utf8.RuneCount(data)
 		if tag.Len() > 0 {
-			size++ // separator
+			size++
 		}
 		if length+size > MaximumTagLength {
 			break

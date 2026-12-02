@@ -29,9 +29,6 @@ func TestGLSActive(t *testing.T) {
 	assert.True(t, Enabled(), "Enabled must report orchestrion specifically")
 
 	enabled = false
-	// Comparing against otelc.Enabled() rather than asserting false keeps this
-	// true under both `go test` (otelc absent, gate closed) and `otelc go test`
-	// (otelc present, gate open).
 	assert.Equal(t, otelc.Enabled(), glsActive(),
 		"with orchestrion off, glsActive must follow otelc alone")
 	assert.False(t, Enabled(), "Enabled must not be affected by otelc")

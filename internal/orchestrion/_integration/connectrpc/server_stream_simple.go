@@ -42,11 +42,9 @@ func (tc *TestCaseServerStreamSimple) Run(ctx context.Context, t *testing.T) {
 
 func (tc *TestCaseServerStreamSimple) ExpectedTraces() trace.Traces {
 	return trace.Traces{
-		// The request Send, then Receive x3 (two responses and the EOF).
 		tc.clientCallSpan(serverStreamRPC, 4,
 			tc.httpClientSpan(serverStreamRPC,
 				tc.httpServerSpan(serverStreamRPC,
-					// Receive x2 (the request and the EOF), then Send x2.
 					serverCallSpan(serverStreamRPC, 4),
 				),
 			),

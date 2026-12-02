@@ -123,11 +123,11 @@ func (p *coveragePayload) updateHeader() {
 		p.header[7] = msgpackArrayFix + byte(n)
 		p.off = 7
 	case n <= 1<<16-1:
-		binary.BigEndian.PutUint64(p.header, n) // writes 2 bytes
+		binary.BigEndian.PutUint64(p.header, n)
 		p.header[5] = msgpackArray16
 		p.off = 5
-	default: // n <= 1<<32-1
-		binary.BigEndian.PutUint64(p.header, n) // writes 4 bytes
+	default:
+		binary.BigEndian.PutUint64(p.header, n)
 		p.header[3] = msgpackArray32
 		p.off = 3
 	}
@@ -165,19 +165,16 @@ func (p *coveragePayload) getBuffer() (*bytes.Buffer, error) {
 	startTime := time.Now()
 	log.Debug("coveragePayload: .getBuffer (count: %d)", p.itemCount())
 
-	// Create a buffer to read the current payload
 	payloadBuf := new(bytes.Buffer)
 	if _, err := payloadBuf.ReadFrom(p); err != nil {
 		return nil, err
 	}
 
-	// Create the final coverage payload
 	finalPayload := &ciTestCovPayload{
 		Version:   2,
 		Coverages: payloadBuf.Bytes(),
 	}
 
-	// Create a new buffer to encode the coverage payload in MessagePack format
 	encodedBuf := new(bytes.Buffer)
 	if err := msgp.Encode(encodedBuf, finalPayload); err != nil {
 		return nil, err

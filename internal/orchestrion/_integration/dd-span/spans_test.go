@@ -179,9 +179,7 @@ func TestContextAndRequestArguments(t *testing.T) {
 	})
 
 	requireOperations(t, spans, "test.root", "test.other", "spanWithContextAndRequest", "spanWithRenamedContext")
-	// The context argument wins over the request.
 	requireParent(t, spans, "spanWithContextAndRequest", "test.root")
-	// The request is still updated with the new span.
 	requireParent(t, spans, "spanWithRenamedContext", "spanWithContextAndRequest")
 }
 
@@ -306,10 +304,8 @@ func TestFunctionLiteralContext(t *testing.T) {
 	})
 
 	requireOperations(t, spans, "test.root", "test.other", "context", "test.inner", "spanWithRenamedContext", "error")
-	// The parent comes from the argument, not from the active span.
 	requireParent(t, spans, "context", "test.root")
 	requireParent(t, spans, "test.inner", "context")
-	// The literal's body sees a context that carries the new span.
 	requireParent(t, spans, "spanWithRenamedContext", "context")
 	requireParent(t, spans, "error", "test.other")
 	assert.EqualValues(t, 1, spans["error"].Error)

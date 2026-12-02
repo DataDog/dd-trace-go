@@ -43,14 +43,10 @@ func (*TestCaseSpanPool) Run(ctx context.Context, t *testing.T) {
 	control.Finish()
 	borrowed.Finish()
 
-	// The flush handler processes the chunk, so the flush waits for the release.
 	tracer.Flush()
 
-	// The control span proves that the pool is on and that the release ran for this chunk.
 	require.Empty(t, control.AsMap()[ext.SpanName], "the span pool did not release the control span")
 
-	// releaseSpans clears a span before it returns the span to the pool. A pinned span keeps its
-	// name, so this check does not depend on which span the pool gives back.
 	require.Equal(t, "dd.borrowed", borrowed.AsMap()[ext.SpanName], "the span pool released a borrowed span")
 
 	view.SetAttributes(attribute.String("late.write", "leak"))

@@ -292,8 +292,6 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 		return instrumentProcessRetryChild(m, cfg)
 	}
 	if testingFuzzWorkerActive() {
-		// The coordinator owns the native fuzz event. Mutation workers must run
-		// the standard library workload without creating their own CI session.
 		return true, identityTestingMFinalizer
 	}
 	claim, disposition := claimTestingMInstrumentation(m)
@@ -304,7 +302,6 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 		return retiredTestingMDisposition(claim)
 	}
 
-	// Check if CI Visibility was disabled using the kill switch before trying to initialize it
 	atomic.StoreInt32(&ciVisibilityEnabledValue, -1)
 	if !isCiVisibilityEnabled() || !testing.Testing() {
 		retireTestingMInstrumentation(m, claim)
@@ -317,11 +314,9 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 
 	log.Debug("instrumentTestingM: initializing CI Visibility for testing.M")
 
-	// Initialize CI Visibility
 	integrations.EnsureCiVisibilityInitialization()
 	wrapperOpts.retryAttemptObserveOutput = logs.IsEnabled()
 
-	// Create a new test session for CI visibility.
 	session = integrations.CreateTestSession(integrations.WithTestSessionFramework(testFramework, runtime.Version()))
 	if targets := getInternalFuzzTargetArray(m); targets != nil && len(*targets) > 0 {
 		claim.fuzzEvents = &fuzzEventQueue{}
@@ -357,28 +352,19 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 	wrapperOpts.efdFaultySessionGuard = newEarlyFlakeDetectionFaultySession(settings, knownTests)
 	if settings != nil {
 		if settings.CodeCoverage {
-			// Initialize the runtime coverage if enabled.
 			coverage.InitializeCoverage(m, true)
 			coverageInitialized = true
 		}
 		if settings.TestManagement.Enabled && internal.BoolEnv(constants.CIVisibilityTestManagementEnabledEnvironmentVariable, true) {
-			// Set the test management tag if enabled.
 			session.SetTag(constants.TestManagementEnabled, "true")
 		}
 	}
 
-	// Check if the coverage was enabled by not initialized
 	if !coverageInitialized && testing.CoverMode() != "" {
 		coverage.InitializeCoverage(m, false)
 	}
 	if processModeEnabled && quarantinedRaceProcessSupported() &&
 		settings != nil && settings.TestManagement.Enabled && internal.BoolEnv(constants.CIVisibilityTestManagementEnabledEnvironmentVariable, true) {
-		// This context is deliberately narrower than the general retry backend:
-		// only explicitly opted-in quarantined tests in race binaries move their
-		// first execution out of process. The parent remains the sole owner of CI
-		// Visibility events and retries; children execute one selected subtree.
-		// Keep the context when process setup failed so an eligible test fails
-		// closed instead of silently running its body in the parent.
 		wrapperOpts.quarantinedRaceProcess = newQuarantinedRaceProcessContext(
 			wrapperOpts.processRetryLaunchTemplate,
 			wrapperOpts.mRunEpoch,
@@ -389,14 +375,11 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 
 	ddm := (*M)(m)
 
-	// Instrument the internal tests for CI visibility.
 	ddm.instrumentInternalTests(getInternalTestArray(m), wrapperOpts, claim)
 	ddm.instrumentInternalFuzzTargets(getInternalFuzzTargetArray(m), claim)
 	ddm.instrumentInternalExamples(getInternalExampleArray(m), claim)
 
-	// Instrument the internal benchmarks for CI visibility.
 	for _, v := range os.Args {
-		// check if benchmarking is enabled to instrument
 		if strings.Contains(v, "-bench") || strings.Contains(v, "test.bench") {
 			ddm.instrumentInternalBenchmarks(getInternalBenchmarkArray(m), claim)
 			break
@@ -438,14 +421,10 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 			closeOptions = append(closeOptions, integrations.WithTestSessionSkipIfEmpty())
 		}
 
-		// Check for code coverage if enabled.
 		if testing.CoverMode() != "" {
 			isolatedCoverageMerged, err := coverage.FinalizeProcessCoverageProfiles()
 			cov, corrected, publishCoverage := 0.0, false, true
 			if err != nil {
-				// A child profile that cannot be merged makes the parent report
-				// incomplete. Treat it as infrastructure failure, never as a
-				// quarantined test outcome.
 				log.Error("civisibility.cov: failed to merge isolated process coverage: %s", err.Error()) //errtrack:ignore failure is surfaced through the test process exit
 				exitCode = processRetryFailureExitCode
 			} else {
@@ -462,11 +441,9 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 				return exitCode
 			}
 			if isolatedCoverageMerged || !corrected {
-				// let's try first with our coverage package
 				cov = coverage.GetCoverage()
 			}
 			if cov == 0 {
-				// if not we try we the default testing package
 				cov = testing.Coverage()
 			}
 
@@ -474,11 +451,9 @@ func instrumentTestingMWithOptions(m *testing.M, wrapperOpts additionalFeatureWr
 			session.SetTag(constants.CodeCoveragePercentageOfTotalLines, coveragePercentage)
 		}
 
-		// Close the session and return the exit code.
 		session.Close(exitCode, closeOptions...)
 		coverage.CleanupRuntimeCoverageSnapshot()
 
-		// Finalize CI Visibility
 		integrations.ExitCiVisibility()
 		if deferredTerminalPanic != nil {
 			panic(deferredTerminalPanic)
@@ -583,23 +558,17 @@ func uploadFinalCoverageReport(settings *net.SettingsResponseData) {
 func (ddm *M) Run() (exitCode int) {
 	m := (*testing.M)(ddm)
 	if isTestingBuiltWithOrchestrion() {
-		// The woven testing.M.Run entry owns both parent instrumentation and the
-		// process-child admission gate. Claiming here as well would give one
-		// native invocation two competing owners.
 		return m.Run()
 	}
 	if isProcessRetryChild() {
 		return runProcessRetryChild(m)
 	}
 
-	// Instrument testing.M
 	proceed, exitFn := instrumentTestingMWithOptions(m, processRetryDeferredWrapperOptions())
 	if !proceed {
 		return exitFn(processRetryFailureExitCode)
 	}
 
-	// Finalization also restores the native workload descriptors if M.Run
-	// unwinds through a panic instead of returning normally.
 	defer func() {
 		if panicData := recover(); panicData != nil {
 			_ = exitFn(testingMAbnormalExitCode)
@@ -650,11 +619,9 @@ func (ddm *M) instrumentInternalTests(internalTests *[]testing.InternalTest, wra
 		claim.testDescriptors = internalTests
 	}
 
-	// Get the settings response for this session
 	settings := integrations.GetSettings()
 	itrState := newITRState(settings)
 
-	// Extract info from internal tests
 	testInfos = make([]*testingTInfo, len(*internalTests))
 	for idx, test := range *internalTests {
 		moduleName, suiteName := utils.GetModuleAndSuiteName(reflect.Indirect(reflect.ValueOf(test.F)).Pointer())
@@ -669,17 +636,14 @@ func (ddm *M) instrumentInternalTests(internalTests *[]testing.InternalTest, wra
 			},
 		}
 
-		// Increment the test count in the module.
 		addModulesCounters(moduleName, 1)
 
-		// Increment the test count in the suite.
 		addSuitesCounters(suiteName, 1)
 
 		testInfos[idx] = testInfo
 	}
 	itrState.validateCoverageBackfillScope(testInfos)
 
-	// Check if the test is going to be skipped by ITR
 	if settings != nil && settings.ItrEnabled {
 		coverageEnabled := coverage.CanCollectPerTestCoverage()
 		session.SetTag(constants.CodeCoverageEnabled, strconv.FormatBool(coverageEnabled))
@@ -690,14 +654,12 @@ func (ddm *M) instrumentInternalTests(internalTests *[]testing.InternalTest, wra
 		if itrState.testsSkippingEnabled() {
 			session.SetTag(constants.ITRTestsSkippingType, "test")
 
-			// Check if the test is going to be skipped by ITR
 			if itrState.hasSkippableTests() {
 				session.SetTag(constants.ITRTestsSkipped, "false")
 			}
 		}
 	}
 
-	// Create new instrumented internal tests
 	newTestArray := make([]testing.InternalTest, len(*internalTests))
 	for idx, testInfo := range testInfos {
 		instrumented := ddm.executeInternalTest(testInfo, wrapperOpts)
@@ -720,60 +682,46 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 	originalFunc := runtime.FuncForPC(reflect.Indirect(reflect.ValueOf(testInfo.originalFunc)).Pointer())
 	testInfo.commonInfo.sourceFunc = originalFunc
 
-	// Get the settings response for this session
 	settings := integrations.GetSettings()
 	coverageEnabled := coverage.CanCollectPerTestCoverage()
 	testIsNew := true
 
-	// Check if the test is known
 	if settings.KnownTestsEnabled {
 		testIsKnown, testKnownDataOk := isKnownTest(&testInfo.commonInfo)
 		testIsNew = testKnownDataOk && !testIsKnown
 	} else {
-		// We don't mark any test as new if the feature is disabled
 		testIsNew = false
 	}
 
-	// Instrument the test function
 	instrumentedFunc := func(t *testing.T) {
-		// Set this func as a helper func of t
 		t.Helper()
 
-		// Get the metadata regarding the execution (in case is already created from the additional features)
 		execMeta := getTestMetadata(t)
 		if execMeta == nil {
-			// in case there's no additional features then we create the metadata for this execution and defer the disposal
 			execMeta = createTestMetadata(t, nil)
 			defer deleteTestMetadata(t)
 		}
 		execMeta.identity = testInfo.identity
 		execMeta.quarantinedRaceProcess = wrapperOpts.quarantinedRaceProcess
 
-		// Create or retrieve the module, suite, and test for CI visibility.
 		module := session.GetOrCreateModule(testInfo.moduleName)
 		suite := module.GetOrCreateSuite(testInfo.suiteName)
 		test := suite.CreateTest(testInfo.testName)
 		test.SetTestFunc(originalFunc)
 
-		// If the execution is for a new test we tag the test event as new
 		execMeta.isANewTest = execMeta.isANewTest || testIsNew
 
-		// Set some required tags from the execution metadata
 		cancelExecution := setTestTagsFromExecutionMetadata(test, execMeta)
 		if cancelExecution {
 			if !execMeta.hasAdditionalFeatureWrapper {
-				// Disabled fast-path executions close their test event before the normal defer is registered.
 				checkModuleAndSuite(module, suite)
 			}
 			return
 		}
 
-		// Check if the test needs to be skipped by ITR after all execution
-		// metadata has been attached, but before coverage and user code run.
 		itrDecision := currentITRState().decisionFor(testInfo, execMeta, test.Context().Value(constants.TestUnskippable) == true)
 		if itrDecision.skip {
 			test.SetTag(constants.TestSkippedByITR, "true")
-			// ITR skip is always a final execution, set the final status
 			test.SetTag(constants.TestFinalStatus, constants.TestStatusSkip)
 			test.Close(integrations.ResultStatusSkip, integrations.WithTestSkipReason(constants.SkippedByITRReason))
 			telemetry.ITRSkipped(telemetry.TestEventType)
@@ -792,11 +740,9 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 			telemetry.ITRForcedRun(telemetry.TestEventType)
 		}
 
-		// Check if the coverage is enabled
 		var tCoverage coverage.TestCoverage
 		var tParentOldBarrier chan bool
 		if shouldCollectExecutionCoverage(coverageEnabled, execMeta) && coverage.CanCollect() {
-			// set the test coverage collector
 			testFile, _ := originalFunc.FileLine(originalFunc.Entry())
 			tCoverage = coverage.NewTestCoverage(
 				session.SessionID(),
@@ -805,7 +751,6 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 				test.TestID(),
 				testFile)
 
-			// now we need to disable parallelism for the test in order to collect the test coverage
 			tParent := getTestParentPrivateFields(t)
 			if tParent != nil && tParent.barrier != nil {
 				tParentOldBarrier = *tParent.barrier
@@ -813,7 +758,6 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 			}
 		}
 
-		// Initialize the chatty printer if not already done.
 		instrumentChattyPrinter(t)
 
 		startTime := time.Now()
@@ -880,22 +824,17 @@ func (ddm *M) executeInternalTest(testInfo *testingTInfo, wrapperOpts additional
 		}()
 
 		if tCoverage != nil {
-			// Collect coverage before test execution so we can register a baseline.
 			tCoverage.CollectCoverageBeforeTestExecution()
 		}
 
-		// A masking capability fallback still runs the instrumentation shell so
-		// the event is emitted, but it must not admit the irreversible user body.
 		if !execMeta.suppressUserTestBody {
 			testInfo.originalFunc(t)
 		}
 		bodyReturned = true
 	}
 
-	// Register the instrumented func as an internal instrumented func (to avoid double instrumentation)
 	setInstrumentationMetadata(runtime.FuncForPC(reflect.Indirect(reflect.ValueOf(instrumentedFunc)).Pointer()), &instrumentationMetadata{IsInternal: true})
 
-	// Get the additional feature wrapper
 	return applyAdditionalFeaturesToTestFunc(instrumentedFunc, &testInfo.commonInfo, nil, wrapperOpts)
 }
 
@@ -1043,7 +982,6 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 
 	instrumentedInternalFunc := func(b *testing.B) {
 
-		// decrement level
 		pBench := getBenchmarkPrivateFields(b)
 		if pBench != nil {
 			pBench.AddLevel(-1)
@@ -1055,17 +993,13 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 		test := suite.CreateTest(benchmarkInfo.testName, integrations.WithTestStartTime(startTime))
 		test.SetTestFunc(originalFunc)
 
-		// If the execution is for a new test we tag the test event as new
 		if testIsNew {
-			// Set the is new test tag
 			test.SetTag(constants.TestIsNew, "true")
 		}
 
-		// Run the original benchmark function.
 		var iPfOfB *benchmarkPrivateFields
 		var recoverFunc *func(r any)
 		instrumentedFunc := func(b *testing.B) {
-			// Stop the timer to perform initialization and replacements.
 			b.StopTimer()
 
 			defer func() {
@@ -1079,33 +1013,26 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 				}
 			}()
 
-			// Enable allocation reporting.
 			b.ReportAllocs()
 
-			// Retrieve the private fields of the inner testing.B.
 			iPfOfB = getBenchmarkPrivateFields(b)
 			if iPfOfB == nil {
 				panic("failed to get private fields of the inner testing.B")
 			}
 
-			// Replace the benchmark function with the original one (this must be executed only once - the first iteration[b.run1]).
 			if iPfOfB.benchFunc == nil {
 				panic("failed to get the original benchmark function")
 			}
 			*iPfOfB.benchFunc = benchmarkInfo.originalFunc
 
-			// Get the metadata regarding the execution (in case is already created from the additional features)
 			execMeta := getTestMetadata(b)
 			if execMeta == nil {
-				// in case there's no additional features then we create the metadata for this execution and defer the disposal
 				execMeta = createTestMetadata(b, nil)
 				defer deleteTestMetadata(b)
 			}
 
-			// Sets the CI Visibility test
 			execMeta.test = test
 
-			// Restart the timer and execute the original benchmark function.
 			b.ResetTimer()
 			b.StartTimer()
 			benchmarkInfo.originalFunc(b)
@@ -1117,7 +1044,6 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 		endTime := time.Now()
 		results := iPfOfB.result
 
-		// Set benchmark data for CI visibility.
 		test.SetBenchmarkData("duration", map[string]any{
 			"run":  results.N,
 			"mean": results.NsPerOp(),
@@ -1143,7 +1069,6 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 			test.SetBenchmarkData("extra", mapConverted)
 		}
 
-		// Define a function to handle panic during benchmark finalization.
 		panicFunc := func(r any) {
 			test.SetError(integrations.WithErrorInfo("panic", fmt.Sprint(r), utils.GetStacktrace(1)))
 			suite.SetTag(ext.Error, true)
@@ -1154,7 +1079,6 @@ func (ddm *M) executeInternalBenchmark(benchmarkInfo *testingBInfo) func(*testin
 		}
 		recoverFunc = &panicFunc
 
-		// Normal finalization: determine the benchmark result based on its state.
 		if iPfOfB.B.Failed() {
 			test.SetTag(ext.Error, true)
 			suite.SetTag(ext.Error, true)
@@ -1280,57 +1204,42 @@ func setTestTagsFromExecutionMetadata(test integrations.Test, execMeta *testExec
 func setTestTagsFromExecutionMetadataNoClose(test integrations.Test, execMeta *testExecutionMetadata) (cancelExecution bool) {
 	settings := integrations.GetSettings()
 
-	// Set the Test Optimization test to the execution metadata
 	execMeta.test = test
 	if execMeta.identity != nil && len(execMeta.identity.Segments) > 1 {
 		log.Debug("setTestTagsFromExecutionMetadata assigned test for %s", execMeta.identity.FullName)
 	}
 
-	// If the execution is for a new test we tag the test event as new
 	if execMeta.isANewTest {
-		// Set the is new test tag
 		test.SetTag(constants.TestIsNew, "true")
 	}
 
-	// If the execution is for a modified test
 	execMeta.isAModifiedTest = execMeta.isAModifiedTest || (settings.ImpactedTestsEnabled && test.Context().Value(constants.TestIsModified) == true)
 
-	// If the execution is a retry we tag the test event
 	if execMeta.isARetry {
-		// Set the retry tag
 		test.SetTag(constants.TestIsRetry, "true")
 
-		// let's set the retry reason
 		if execMeta.isAttemptToFix {
-			// Set attempt_to_fix as the retry reason
 			test.SetTag(constants.TestRetryReason, constants.AttemptToFixRetryReason)
 		} else if usesEfdRetrySemantics(execMeta) {
-			// Set early_flake_detection as the retry reason
 			test.SetTag(constants.TestRetryReason, constants.EarlyFlakeDetectionRetryReason)
 		} else if execMeta.isFlakyTestRetriesEnabled {
-			// Set auto_test_retry as the retry reason
 			test.SetTag(constants.TestRetryReason, constants.AutoTestRetriesRetryReason)
 		} else {
-			// Set the unknown reason
 			test.SetTag(constants.TestRetryReason, constants.ExternalRetryReason)
 		}
 	}
 
-	// If the test is an attempt to fix we tag the test event
 	if execMeta.isAttemptToFix {
 		test.SetTag(constants.TestIsAttempToFix, "true")
 	}
 
-	// If the test is quarantined we tag the test event
 	if execMeta.isQuarantined {
 		test.SetTag(constants.TestIsQuarantined, "true")
 	}
 
-	// If the test is disabled we tag the test event
 	if execMeta.isDisabled {
 		test.SetTag(constants.TestIsDisabled, "true")
 		if !execMeta.isAttemptToFix {
-			// Disabled test without ATF is always a final execution, set the final status
 			test.SetTag(constants.TestFinalStatus, constants.TestStatusSkip)
 			return true
 		}
@@ -1342,11 +1251,9 @@ func setTestTagsFromExecutionMetadataNoClose(test integrations.Test, execMeta *t
 // instrumentChattyPrinter initializes the chatty printer for verbose output if logging is enabled.
 func instrumentChattyPrinter(t *testing.T) {
 	if !logs.IsEnabled() {
-		// If the logs integration is not enabled, we don't need to instrument the chatty printer.
 		return
 	}
 
-	// Initialize the chatty printer if not already done.
 	chattyPrinterOnce.Do(func() {
 		chatty = getTestChattyPrinter(t)
 		// If the chatty printer is enabled, we wrap the writer to capture output.
@@ -1358,12 +1265,9 @@ func instrumentChattyPrinter(t *testing.T) {
 
 // collectAndWriteLogs collects logs from the chatty printer and the test output, and writes them to the test.
 func collectAndWriteLogs(t *testing.T, test integrations.Test, attemptOutput []byte) {
-	// Ensure any buffered partial line (Go 1.25+) is flushed before extracting the test output.
-	// This is a no-op on Go versions that don't have the output writer partial buffer.
 	flushOutputWriterPartial(t)
 
 	if !logs.IsEnabled() {
-		// If the logs integration is not enabled, we don't need to collect or write logs.
 		return
 	}
 
@@ -1376,7 +1280,6 @@ func collectAndWriteLogs(t *testing.T, test integrations.Test, attemptOutput []b
 					test.Log(sc.Text(), "")
 				}
 
-				// if the chatty printer has output, we skip the test output extraction
 				return
 			}
 		}

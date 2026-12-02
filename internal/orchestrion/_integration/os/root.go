@@ -113,8 +113,6 @@ func (*TestCaseRoot) ExpectedSpanCount() int {
 }
 
 func (tc *TestCaseRoot) handleRoot(w http.ResponseWriter, r *http.Request) {
-	// Without the check, the root rejects the absolute path with an error that
-	// is not a security error.
 	fp, err := tc.root.Open("/etc/passwd")
 
 	assert.ErrorIs(tc.T, err, &events.BlockingSecurityEvent{})

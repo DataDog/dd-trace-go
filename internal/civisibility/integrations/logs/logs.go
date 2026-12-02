@@ -83,10 +83,6 @@ func Initialize(serviceName string) {
 	}
 
 	servName = serviceName
-	// Nothing fills hostname.Get's cache before CI Visibility starts, so here it
-	// would return "" and start cloud-metadata and hostname -f probes in a
-	// goroutine whose result nothing reads. The OS hostname is the value used
-	// after that empty result, without the probes.
 	host, _ = os.Hostname()
 	logsWriterInstance = newLogsWriter()
 }

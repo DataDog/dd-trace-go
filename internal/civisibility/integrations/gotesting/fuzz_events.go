@@ -45,8 +45,6 @@ func (q *fuzzEventQueue) add(event fuzzTestEvent) *fuzzTestEvent {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.finished {
-		// A fatal close may overlap a seed completing. Preserve its captured
-		// outcome rather than adding references to an already drained queue.
 		event.finish(q.nativeFinished)
 		tracer.Flush()
 		if event.closeContainers {
@@ -91,14 +89,10 @@ func (q *fuzzEventQueue) drain(nativeFinished bool) {
 	q.nativeFinished = nativeFinished
 	for i := range q.events {
 		q.events[i].finish(nativeFinished)
-		// CI Flush drains the tracer's accepted chunks before returning. Keep
-		// each burst below its 1,000-entry shared queue; no sleeps or worker
-		// scheduling assumptions are needed for a large deferred corpus.
 		if (i+1)%256 == 0 || i == len(q.events)-1 {
 			tracer.Flush()
 		}
 	}
-	// Close containers only after every queued test event has been emitted.
 	for i := range q.events {
 		if q.events[i].closeContainers {
 			checkModuleAndSuite(q.events[i].module, q.events[i].suite)
@@ -157,19 +151,12 @@ func nativeDuration(native testing.TB, nativeFinished bool) (time.Duration, bool
 func (e *fuzzTestEvent) finish(nativeFinished bool) {
 	failed, skipped, duration, durationRead := e.nativeResult(nativeFinished)
 	failed = failed || e.failed
-	// A managed pass/failure is changed to native skip by design. That skip
-	// must not replace the raw event status captured before masking.
 	skipped = e.skipped || skipped && !e.metadata.isQuarantined && !e.metadata.isDisabled
 	finishTime := e.finishTime
 	if finishTime.IsZero() {
-		// A seed panic aborts its root before the root wrapper can complete.
 		finishTime = time.Now()
 	}
 	if durationRead {
-		// The parallel-wait compensation can leave a non-positive native
-		// duration when the wait clock and the native accumulator skew. Go
-		// prints such a result as ±0.00s, so report the zero length instead of
-		// the captured finish time, which still spans the parallel-seed wait.
 		if duration < 0 {
 			duration = 0
 		}

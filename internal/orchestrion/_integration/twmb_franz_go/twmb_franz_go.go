@@ -69,9 +69,6 @@ func (tc *TestCase) produce(ctx context.Context, t *testing.T) {
 }
 
 func (tc *TestCase) consume(_ context.Context, t *testing.T) {
-	// Use a fresh context to avoid inheriting the parent span from produce;
-	// instead the consume span should be a child of the produce span via
-	// header propagation.
 	ctx := context.Background()
 
 	client, err := kgo.NewClient(

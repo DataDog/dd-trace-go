@@ -52,12 +52,9 @@ func (tc *TestCaseClientStreamSimple) Run(ctx context.Context, t *testing.T) {
 
 func (tc *TestCaseClientStreamSimple) ExpectedTraces() trace.Traces {
 	return trace.Traces{
-		// Send x2, then CloseAndReceive's Receive x2 (the response and the EOF). The header-flushing
-		// Send(nil) made by CallClientStreamSimple sends no message and gets no span.
 		tc.clientCallSpan(clientStreamRPC, 4,
 			tc.httpClientSpan(clientStreamRPC,
 				tc.httpServerSpan(clientStreamRPC,
-					// Receive x3 (two requests and the EOF), then the response Send.
 					serverCallSpan(clientStreamRPC, 4),
 				),
 			),

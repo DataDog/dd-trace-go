@@ -344,8 +344,6 @@ func instrumentTestingTFuncWithSourceOptions(
 					execMeta.retryAttemptFinalizer = func(result retryAttemptResult) {
 						terminal := bodyTerminal
 						terminalStack := bodyStack
-						// Fuzz telemetry keeps the original body panic when cleanup
-						// also panics. Other retry attempts retain native precedence.
 						if execMeta.fuzzEvents == nil || bodyTerminal == nil {
 							if result.panicData != nil {
 								terminal = result.panicData
@@ -358,8 +356,6 @@ func instrumentTestingTFuncWithSourceOptions(
 						}
 						logFreshRetryAttemptState("finalize_orchestrion", currentT, result)
 						if execMeta.fuzzEvents != nil && terminal != nil {
-							// The fresh runner has already finalized this T's outcome.
-							// Preserve panic telemetry without calling Fail after done.
 							execMeta.panicData = terminal
 							execMeta.panicStacktrace = terminalStack
 							terminal = nil
@@ -466,12 +462,10 @@ func instrumentSetErrorInfo(tb testing.TB, errType string, errMessage string, sk
 		return
 	}
 
-	// Check if CI Visibility was disabled using the kill switch before
 	if !isCiVisibilityEnabled() {
 		return
 	}
 
-	// Get the CI Visibility span and check if we can set the error type, message and stack
 	ciTestItem := getTestMetadata(tb)
 	if ciTestItem != nil && ciTestItem.test != nil && ciTestItem.error.CompareAndSwap(0, 1) {
 		stack := utils.GetStacktrace(2 + skip)
@@ -483,8 +477,6 @@ func instrumentSetErrorInfo(tb testing.TB, errType string, errMessage string, sk
 		log.Debug("instrumentSetErrorInfo: setting error info [name: %q, type: %q, message: %q]", ciTestItem.test.Name(), errType, errMessage)
 		ciTestItem.test.SetError(integrations.WithErrorInfo(errType, errMessage, stack))
 
-		// Ensure to close the test with error before CI visibility exits. In CI visibility mode, we try to never lose data.
-		// If the test gets closed sooner (perhaps with another status), then this will be a noop call
 		integrations.PushCiVisibilityCloseAction(func() {
 			ciTestItem.test.Close(integrations.ResultStatusFail)
 		})
@@ -508,22 +500,17 @@ func instrumentCloseAndSkip(tb testing.TB, skipReason string) {
 		return
 	}
 
-	// Check if CI Visibility was disabled using the kill switch before
 	if !isCiVisibilityEnabled() {
 		return
 	}
 
-	// Get the CI Visibility span and check if we can mark it as skipped and close it
 	ciTestItem := getTestMetadata(tb)
 	if ciTestItem != nil && ciTestItem.test != nil && ciTestItem.skipped.CompareAndSwap(0, 1) {
 		log.Debug("instrumentCloseAndSkip: skipping test [name: %q, reason: %q]", ciTestItem.test.Name(), skipReason)
-		// Retry wrappers and deferred fuzz events observe cleanup before closing.
 		if ciTestItem.hasAdditionalFeatureWrapper || ciTestItem.fuzzEvents != nil {
 			ciTestItem.skipReason = skipReason
 			return
 		}
-		// For single-execution tests (no wrapper), this is the final execution.
-		// Set test.final_status before closing.
 		ciTestItem.test.SetTag(constants.TestFinalStatus, constants.TestStatusSkip)
 		ciTestItem.test.Close(integrations.ResultStatusSkip, integrations.WithTestSkipReason(skipReason))
 	}
@@ -542,24 +529,19 @@ func instrumentSkipNow(tb testing.TB) {
 		return
 	}
 
-	// Check if CI Visibility was disabled using the kill switch before
 	if !isCiVisibilityEnabled() {
 		return
 	}
 
-	// Get the CI Visibility span and check if we can mark it as skipped and close it
 	ciTestItem := getTestMetadata(tb)
 	if ciTestItem != nil && ciTestItem.test != nil && ciTestItem.skipped.CompareAndSwap(0, 1) {
 		if formatted := ciTestItem.processRetrySkipReason.Load(); formatted != nil {
 			ciTestItem.skipReason = *formatted
 		}
 		log.Debug("instrumentSkipNow: skipping test [name: %q, reason: %q]", ciTestItem.test.Name(), ciTestItem.skipReason)
-		// Retry wrappers and deferred fuzz events observe cleanup before closing.
 		if ciTestItem.hasAdditionalFeatureWrapper || ciTestItem.fuzzEvents != nil {
 			return
 		}
-		// For single-execution tests (no wrapper), this is the final execution.
-		// Set test.final_status before closing.
 		ciTestItem.test.SetTag(constants.TestFinalStatus, constants.TestStatusSkip)
 		if ciTestItem.skipReason != "" {
 			ciTestItem.test.Close(integrations.ResultStatusSkip, integrations.WithTestSkipReason(ciTestItem.skipReason))
@@ -600,22 +582,11 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 	}
 
 	instrumentedFunc := func(b *testing.B) {
-		// The sub-benchmark implementation relies on creating a dummy sub benchmark (called [DD:TestVisibility]) with
-		// a Run over the original sub benchmark function to get the child results without interfering measurements
-		// By doing this the name of the sub-benchmark are changed
-		// from:
-		// 		benchmark/child
-		// to:
-		//		benchmark/[DD:TestVisibility]/child
-		// We use regex and decrement the depth level of the benchmark to restore the original name
 
-		// Increment the test count in the module.
 		addModulesCounters(moduleName, 1)
 
-		// Increment the test count in the suite.
 		addSuitesCounters(suiteName, 1)
 
-		// Decrement level.
 		bpf := getBenchmarkPrivateFields(b)
 		if bpf == nil {
 			panic("error getting private fields of the benchmark")
@@ -628,16 +599,13 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 		test := suite.CreateTest(fmt.Sprintf("%s/%s", pb.Name(), name), integrations.WithTestStartTime(startTime))
 		test.SetTestFunc(originalFunc)
 
-		// Restore the original name without the sub-benchmark auto name.
 		if bpf.name != nil {
 			*bpf.name = subBenchmarkAutoNameRegex.ReplaceAllString(*bpf.name, "")
 		}
 
-		// Run original benchmark.
 		var iPfOfB *benchmarkPrivateFields
 		var recoverFunc *func(r any)
 		instrumentedFunc := func(b *testing.B) {
-			// Stop the timer to do the initialization and replacements.
 			b.StopTimer()
 
 			defer func() {
@@ -650,34 +618,27 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 				}
 			}()
 
-			// First time we get the private fields of the inner testing.B.
 			iPfOfB = getBenchmarkPrivateFields(b)
 			if iPfOfB == nil {
 				panic("error getting private fields of the benchmark")
 			}
 
-			// Replace this function with the original one (executed only once - the first iteration[b.run1]).
 			if iPfOfB.benchFunc == nil {
 				panic("error getting the benchmark function")
 			}
 			*iPfOfB.benchFunc = f
 
-			// Get the metadata regarding the execution (in case is already created from the additional features)
 			execMeta := getTestMetadata(b)
 			if execMeta == nil {
-				// in case there's no additional features then we create the metadata for this execution and defer the disposal
 				execMeta = createTestMetadata(b, nil)
 				defer deleteTestMetadata(b)
 			}
 
-			// Set the CI visibility test.
 			execMeta.test = test
 
-			// Enable the timer again.
 			b.ResetTimer()
 			b.StartTimer()
 
-			// Execute original func
 			f(b)
 		}
 
@@ -687,7 +648,6 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 		endTime := time.Now()
 		results := iPfOfB.result
 
-		// Set benchmark data for CI visibility.
 		test.SetBenchmarkData("duration", map[string]any{
 			"run":  results.N,
 			"mean": results.NsPerOp(),
@@ -713,7 +673,6 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 			test.SetBenchmarkData("extra", mapConverted)
 		}
 
-		// Define a function to handle panic during benchmark finalization.
 		panicFunc := func(r any) {
 			test.SetError(integrations.WithErrorInfo("panic", fmt.Sprint(r), utils.GetStacktrace(1)))
 			suite.SetTag(ext.Error, true)
@@ -724,7 +683,6 @@ func instrumentTestingBFunc(pb *testing.B, name string, f func(*testing.B)) (str
 		}
 		recoverFunc = &panicFunc
 
-		// Normal finalization: determine the benchmark result based on its state.
 		if iPfOfB.B.Failed() {
 			test.SetTag(ext.Error, true)
 			suite.SetTag(ext.Error, true)
@@ -757,8 +715,6 @@ func instrumentTestifySuiteRun(t *testing.T, suite any) {
 		if execMeta == nil || execMeta.quarantinedRaceChild == nil {
 			return
 		}
-		// The isolated subtree still needs the real Testify method for source,
-		// CODEOWNERS, impacted-test, and ITR metadata; it creates no child span.
 	}
 
 	log.Debug("instrumentTestifySuiteRun: instrumenting testify suite run")

@@ -145,8 +145,6 @@ func (tc *TestCaseRouterParallel) Run(_ context.Context, t *testing.T) {
 }
 
 func (tc *TestCaseRouterParallel) ExpectedTraces() trace.Traces {
-	// We expect exactly numRequests traces, all for the same endpoint
-	// Each concurrent request should produce its own trace
 	const numRequests = 10
 	traces := make(trace.Traces, numRequests)
 	for i := range numRequests {

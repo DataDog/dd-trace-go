@@ -128,17 +128,14 @@ func TestCoveragePayloadEnvelope(t *testing.T) {
 	encodedBuf, err := p.getBuffer()
 	assert.NoError(err)
 
-	// Convert the message pack to json
 	jsonBuf := new(bytes.Buffer)
 	_, err = msgp.CopyToJSON(jsonBuf, encodedBuf)
 	assert.NoError(err)
 
-	// Decode the json payload
 	var testCyclePayload ciTestCovPayload
 	err = json.Unmarshal(jsonBuf.Bytes(), &testCyclePayload)
 	assert.NoError(err)
 
-	// Now let's assert the decoded envelope metadata
 	assert.Equal(testCyclePayload.Version, int32(2))
 	assert.Empty(testCyclePayload.Coverages)
 }

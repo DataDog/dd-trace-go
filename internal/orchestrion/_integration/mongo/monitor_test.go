@@ -41,10 +41,8 @@ func TestMonitorSpanCount(t *testing.T) {
 	_, uri := containers.StartMongoDBTestContainer(t)
 
 	for _, tc := range []struct {
-		name string
-		opts func(user *event.CommandMonitor) []*options.ClientOptions
-		// spans is the number of traced inserts, and userEvents the number of
-		// inserts the application's own monitor saw.
+		name              string
+		opts              func(user *event.CommandMonitor) []*options.ClientOptions
 		spans, userEvents int
 	}{
 		{
@@ -55,7 +53,6 @@ func TestMonitorSpanCount(t *testing.T) {
 			spans: 1,
 		},
 		{
-			// The application's monitor replaces the injected one.
 			name: "contrib monitor",
 			opts: func(*event.CommandMonitor) []*options.ClientOptions {
 				return []*options.ClientOptions{options.Client().ApplyURI(uri).SetMonitor(mongotrace.NewMonitor())}
@@ -70,7 +67,6 @@ func TestMonitorSpanCount(t *testing.T) {
 			userEvents: 1,
 		},
 		{
-			// The last options with a monitor win when they are merged.
 			name: "merged",
 			opts: func(*event.CommandMonitor) []*options.ClientOptions {
 				return []*options.ClientOptions{options.Client().ApplyURI(uri), options.Client().SetAppName("merged")}
@@ -78,8 +74,6 @@ func TestMonitorSpanCount(t *testing.T) {
 			spans: 1,
 		},
 		{
-			// FIXME: the later options.Client() carries the contrib's monitor, so the
-			// user monitor is lost. Orchestrion behaves the same.
 			name: "merged after user monitor",
 			opts: func(user *event.CommandMonitor) []*options.ClientOptions {
 				return []*options.ClientOptions{options.Client().ApplyURI(uri).SetMonitor(user), options.Client().SetAppName("merged")}
@@ -94,8 +88,6 @@ func TestMonitorSpanCount(t *testing.T) {
 			userEvents: 1,
 		},
 		{
-			// No options.Client() call site, so no monitor. The driver's own
-			// Client() call in MergeClientOptions is not instrumented either.
 			name: "literal",
 			opts: func(*event.CommandMonitor) []*options.ClientOptions {
 				return []*options.ClientOptions{(&options.ClientOptions{}).ApplyURI(uri), {}}
