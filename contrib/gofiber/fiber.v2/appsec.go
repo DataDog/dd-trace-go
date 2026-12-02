@@ -165,6 +165,9 @@ func reportRoute(ctx context.Context, c *fiber.Ctx, request *appsecRequest, err 
 		return
 	}
 	params := c.AllParams()
+	for key, value := range params {
+		params[key] = strings.Clone(value)
+	}
 	if route != request.route && !request.blocked.Load() {
 		if blockErr := httpsec.RouteMatched(ctx, route.Path, params); blockErr != nil {
 			instr.Logger().Debug("gofiber/fiber.v2: request blocked on route parameters: %s", blockErr.Error())
