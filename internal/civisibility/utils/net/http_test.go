@@ -525,19 +525,17 @@ func TestRateLimitHandlingWithRetries(t *testing.T) {
 
 	handler := NewRequestHandlerWithClient(createNewHTTPClient())
 	config := RequestConfig{
-		Method:     "GET", // No body needed for GET
+		Method:     "GET",
 		URL:        server.URL,
-		Compressed: true, // Enable gzip compression for GET
+		Compressed: true,
 		MaxRetries: 1,
-		Backoff:    1 * time.Second, // Exponential backoff fallback
+		Backoff:    1 * time.Second,
 	}
 
 	start := time.Now()
 	response, err := handler.SendRequest(config)
 	elapsed := time.Since(start)
 
-	// Since the rate limit is set to reset after 2 seconds, and we retry twice,
-	// the minimum elapsed time should be at least 4 seconds (2s for each retry).
 	assert.Error(t, err)
 	assert.Nil(t, response)
 	assert.True(t, elapsed >= 4*time.Second, "Expected at least 4 seconds due to rate limit retry delay")
@@ -581,7 +579,6 @@ func TestCreateMultipartFormDataWithUnsupportedContentType(t *testing.T) {
 
 func TestRateLimitHandlingWithoutResetHeader(t *testing.T) {
 	t.Parallel()
-	// Mock server without 'x-ratelimit-reset' header
 	mockRateLimitHandlerWithoutHeader := func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "Too Many Requests", HTTPStatusTooManyRequests)
 	}
@@ -591,7 +588,7 @@ func TestRateLimitHandlingWithoutResetHeader(t *testing.T) {
 
 	handler := NewRequestHandlerWithClient(createNewHTTPClient())
 	config := RequestConfig{
-		Method:     "GET", // No body needed for GET
+		Method:     "GET",
 		URL:        server.URL,
 		Compressed: false,
 		MaxRetries: 1,
@@ -602,7 +599,6 @@ func TestRateLimitHandlingWithoutResetHeader(t *testing.T) {
 	response, err := handler.SendRequest(config)
 	elapsed := time.Since(start)
 
-	// With exponential backoff fallback, the minimum elapsed time should be at least 3 seconds (1s + 2s)
 	assert.Error(t, err)
 	assert.Nil(t, response)
 	assert.True(t, elapsed >= 3*time.Second, "Expected at least 3 seconds due to exponential backoff delay")
@@ -776,7 +772,6 @@ func TestSendRequestWithTimeout(t *testing.T) {
 
 func TestSendRequestWithMaxRetriesExceeded(t *testing.T) {
 	t.Parallel()
-	// Mock server that always returns a 500 error
 	mockAlwaysFailHandler := func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 	}
@@ -789,7 +784,7 @@ func TestSendRequestWithMaxRetriesExceeded(t *testing.T) {
 		Method:     "GET",
 		URL:        server.URL,
 		Compressed: false,
-		MaxRetries: 1, // Only retry twice
+		MaxRetries: 1,
 		Backoff:    500 * time.Millisecond,
 	}
 
@@ -797,7 +792,6 @@ func TestSendRequestWithMaxRetriesExceeded(t *testing.T) {
 	response, err := handler.SendRequest(config)
 	elapsed := time.Since(start)
 
-	// Ensure retries were attempted
 	assert.Error(t, err)
 	assert.Nil(t, response)
 	assert.True(t, elapsed >= 1*time.Second, "Expected at least 1 second due to retry delay")
@@ -852,12 +846,12 @@ func TestSendRequestWithUnsupportedFormat(t *testing.T) {
 		Method:     "POST",
 		URL:        "http://example.com",
 		Body:       map[string]any{"key": "value"},
-		Format:     "unsupported_format", // Unsupported format
+		Format:     "unsupported_format",
 		Compressed: false,
 	}
 
 	response, err := handler.SendRequest(config)
-	assert.Error(t, err) // Unsupported format error
+	assert.Error(t, err)
 	assert.Nil(t, response)
 }
 
@@ -985,7 +979,6 @@ func TestSendRequestWithUnsupportedResponseFormat(t *testing.T) {
 func TestSendRequestExpectJSONResponseRetriesOnUnknownFormat(t *testing.T) {
 	t.Parallel()
 
-	// Count how many times the server is called.
 	calls := 0
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls++
@@ -997,13 +990,11 @@ func TestSendRequestExpectJSONResponseRetriesOnUnknownFormat(t *testing.T) {
 
 	handler := NewRequestHandlerWithClient(createNewHTTPClient())
 
-	// With ExpectJSONResponse: true — should exhaust retries and return an error.
-	// The loop runs attempt 0..MaxRetries inclusive, so MaxRetries=2 → 3 total calls.
 	config := RequestConfig{
 		Method:             "GET",
 		URL:                ts.URL,
 		MaxRetries:         2,
-		Backoff:            1, // minimal backoff for tests
+		Backoff:            1,
 		ExpectJSONResponse: true,
 	}
 	resp, err := handler.SendRequest(config)
@@ -1012,7 +1003,6 @@ func TestSendRequestExpectJSONResponseRetriesOnUnknownFormat(t *testing.T) {
 	assert.Equal(t, "max retries exceeded", err.Error())
 	assert.Equal(t, 3, calls, "expected MaxRetries+1 total calls")
 
-	// With ExpectJSONResponse: false (default) — should return the response as-is, no retry.
 	calls = 0
 	config2 := RequestConfig{
 		Method:             "GET",

@@ -217,9 +217,6 @@ func completeFuzzTargetLifecycle(f *testing.F, bodyReturned bool, bodyTerminal a
 	terminal := bodyTerminal
 	terminalStack := ""
 	if cleanup.goexit {
-		// Goexit from native cleanup suppresses an in-flight body panic, even
-		// when Fatal has already marked the test failed. Telemetry keeps the
-		// original panic, but the process must retain native testing's exit code.
 		terminal = nil
 	}
 	if terminal != nil {
@@ -231,8 +228,6 @@ func completeFuzzTargetLifecycle(f *testing.F, bodyReturned bool, bodyTerminal a
 		terminal = cleanup.panicData
 		terminalStack = cleanup.panicStacktrace
 	} else if !bodyReturned && !f.Failed() && !f.Skipped() {
-		// Goexit in a cleanup does not undo a completed body. Only Goexit
-		// from the body itself is an unexpected native termination.
 		terminal = errTestingDidNotReturn
 		terminalStack = utils.GetStacktrace(1)
 	}
@@ -250,14 +245,8 @@ func completeFuzzTargetLifecycle(f *testing.F, bodyReturned bool, bodyTerminal a
 func completeFuzzParallelSeeds(f *testing.F) {
 	fields := getTestPrivateFields((*testing.T)(unsafe.Pointer(f)))
 	state := getFuzzTestState(f)
-	// Unlike tRunner, fRunner releases its slot without reacquiring it.
 	wait := completeParallelSubtestsWithState(fields, state, false, false)
 	if wait > 0 {
-		// On Windows, time.Since reads the interrupt-time clock, which can lead
-		// the performance counter behind fRunner's accumulator by one interrupt
-		// period. Cap the subtraction at the native elapsed time, or the skew
-		// drives the duration below zero and Go prints -0.00s while the payload
-		// reports the full wall time.
 		wait = capFuzzParallelSeedsWait(f, wait)
 	}
 	if wait == 0 {
@@ -268,10 +257,6 @@ func completeFuzzParallelSeeds(f *testing.F) {
 		log.Debug("gotesting: testing.F duration field unreadable; parallel seed wait cannot be excluded")
 		return
 	}
-	// fRunner will add elapsed time after this wrapper returns. Offset that
-	// accumulator by the wait we already drained, preserving its native result
-	// (including cleanup time) on all platforms without changing start's layout.
-	// Children have completed and fRunner resumes on this same goroutine.
 	fields.mu.Lock()
 	*(*time.Duration)(duration) -= wait
 	fields.mu.Unlock()

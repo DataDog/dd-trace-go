@@ -39,8 +39,6 @@ func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
 	ln := net.FreeListener(t)
 	tc.Addr = ln.Addr().String()
 
-	// Note: fasthttp.Server.Serve returns nil on graceful shutdown,
-	// not http.ErrServerClosed like net/http does.
 	go func() { _ = tc.Server.Serve(ln) }()
 	t.Cleanup(func() {
 		// Using a new 10s-timeout context, as we may be running cleanup after the original context expired.

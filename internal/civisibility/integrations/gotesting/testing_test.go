@@ -27,7 +27,7 @@ func TestMyTest01(t *testing.T) {
 }
 
 // TestMyTest02 demonstrates instrumentation of subtests.
-func TestMyTest02(gt *testing.T) {
+func TestMyTest02(gt *testing.T) { //nolint:maxcomments // line numbers pinned by TestImpactedTests
 	assertTest(gt)
 
 	// To instrument subTests we just need to cast
@@ -177,12 +177,7 @@ func TestEarlyFlakeDetection(t *testing.T) {
 
 // BenchmarkFirst demonstrates benchmark instrumentation with sub-benchmarks.
 func BenchmarkFirst(gb *testing.B) {
-
-	// Same happens with sub benchmarks
-	// we just need to cast testing.B to gotesting.B
-	// using: newB := (*gotesting.B)(b)
 	b := (*B)(gb)
-	// or
 	b = GetBenchmark(gb)
 
 	var mapArray []map[string]string

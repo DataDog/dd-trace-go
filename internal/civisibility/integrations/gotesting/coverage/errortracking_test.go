@@ -30,8 +30,6 @@ func TestCoverageSerializationErrorsReportAtFlushBoundary(t *testing.T) {
 	client.Flush()
 	require.Empty(t, rt.LogMessages(), "Error Tracking must wait for a payload boundary")
 
-	// There is no successful payload to upload, but the pending error still
-	// needs to be reported at the explicit flush boundary.
 	writer.flush()
 	client.Flush()
 
@@ -39,8 +37,6 @@ func TestCoverageSerializationErrorsReportAtFlushBoundary(t *testing.T) {
 	require.Len(t, logs, 1)
 	assertCoverageSerializationError(t, logs[0].Message, logs[0].Level, logs[0].Count, logs[0].StackTrace)
 
-	// Taking and clearing the pending error prevents an empty follow-up flush
-	// from sending another report for the same payload window.
 	writer.flush()
 	client.Flush()
 	require.Len(t, rt.LogMessages(), 1)

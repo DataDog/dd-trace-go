@@ -192,67 +192,20 @@ func GLSActivate(ctxp *context.Context, key, val any, pop *GLSPopperCell, done *
 	var cell *atomic.Bool
 	if done != nil {
 		if existing := done.ptr.Load(); existing != nil {
-			// Reuse the span's cell: one cell per lifecycle, shared by every
-			// activation.
-			//
-			// Allocating a fresh cell here and marking the old one done would be
-			// wrong. A still-live span propagated to a second goroutine activates
-			// again before Finish, and marking the previous cell would make a live
-			// entry drain-eligible: the first goroutine's next Push drops it, so
-			// after a child scope closes the GLS no longer restores the unfinished
-			// parent and the child's successor reparents. That is what silently
-			// moved kafka.consume off its produce parent.
-			//
-			// A cell that already reads true is likewise reused rather than
-			// replaced: Finish ran before this activation (the cross-goroutine
-			// order), so the entry should be drain-eligible the moment it lands.
-			// A fresh false cell would never be marked and would leak one entry
-			// per record.
 			cell = existing
 		} else {
-			// First activation of this lifecycle — including the first after the
-			// pool recycled the span, since GLSReset left this nil. CompareAndSwap
-			// so two concurrent first activations converge on one cell; otherwise
-			// each pushes an entry with its own, and Finish marks only one of them.
 			fresh := new(atomic.Bool)
 			if done.ptr.CompareAndSwap(nil, fresh) {
 				cell = fresh
 			} else if existing := done.ptr.Load(); existing != nil {
-				// Lost the race; adopt the cell that won, exactly as the reuse
-				// branch above would have.
 				cell = existing
 			} else {
-				// Non-nil at the CompareAndSwap and nil at the load, so a GLSReset
-				// ran between them. GLSReset is woven into Span.clear, which the
-				// pool reaches only after Finish, so the lifecycle this activation
-				// was for has both ended and been recycled: the scope this entry
-				// would represent is over before the entry exists.
-				//
-				// So it must be dead on arrival, and the shared already-done cell
-				// says exactly that. The two alternatives are both wrong in the same
-				// direction. Installing fresh would succeed now that the field is
-				// nil again, but Finish has already returned and nothing is left to
-				// mark it, leaving a permanently live entry — and taking nil is no
-				// better, since a nil cell is never drained and never skipped
-				// either. Both surface a recycled span as the parent of unrelated
-				// work, which is the merge this whole line of work exists to stop.
-				//
-				// The sentinel is deliberately not installed. done.ptr belongs to
-				// whatever lifecycle the recycled span is serving now, and writing
-				// a done cell into it would mark that live scope finished.
 				cell = doneSentinel
 			}
 		}
 	}
 	token := getDDContextStack().Push(key, val, cell, pop)
 	if pop != nil && pop.ptr.Load() == nil {
-		// Capture the popper only on the first activation (first-wins) so
-		// re-activating the same span/operation does not overwrite the popper
-		// its matching GLSDeactivate will run. The pre-check skips the
-		// GLSPopFunc closure allocation when the field is already set (common
-		// on re-activation). CompareAndSwap keeps this race-free when two
-		// goroutines activate concurrently: only one CAS wins; the other's
-		// closure is discarded, preserving first-wins semantics.
 		pop.ptr.CompareAndSwap(nil, &glsExit{pop: GLSPopFunc(key, token), token: token})
 	}
 }
@@ -282,10 +235,6 @@ func GLSDeactivate(done *GLSDoneCell, pop *GLSPopperCell) {
 			cell.Store(true)
 		} else {
 			if !done.ptr.CompareAndSwap(nil, doneSentinel) {
-				// A concurrent GLSActivate installed its cell first; mark that one
-				// instead. The failed CAS only proves the field was non-nil at that
-				// instant, so this load is checked: a GLSReset racing in between
-				// leaves nothing to mark, and dereferencing it would panic.
 				if cell := done.ptr.Load(); cell != nil {
 					cell.Store(true)
 				}
@@ -295,8 +244,6 @@ func GLSDeactivate(done *GLSDoneCell, pop *GLSPopperCell) {
 	if pop == nil {
 		return
 	}
-	// Atomically read and clear the popper so a repeated or concurrent finish
-	// invokes it at most once.
 	if e := pop.ptr.Swap(nil); e != nil {
 		e.pop()
 	}
@@ -390,10 +337,6 @@ func (g *glsContext) Value(key any) any {
 		return g.Context.Value(key)
 	}
 
-	// Check the explicit context chain first: an explicitly propagated value
-	// takes priority over goroutine-local storage (GLS). GLS serves as a
-	// fallback for when no value is present in the context chain, enabling
-	// implicit span propagation through un-instrumented call sites.
 	if val := g.Context.Value(key); val != nil {
 		return val
 	}

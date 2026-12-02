@@ -151,9 +151,6 @@ func (ddm *M) executeInternalExample(info *testingExampleInfo) func() {
 			}
 			replayed := captured
 			if maskedByTestManagement && isolatedResult != nil {
-				// The native event keeps the real output and outcome. The standard
-				// example runner receives the declared output so quarantine does
-				// not fail the package.
 				replayed = info.output
 			}
 			_, _ = io.WriteString(stdout, replayed)
@@ -170,8 +167,6 @@ func (ddm *M) executeInternalExample(info *testingExampleInfo) func() {
 				panic(panicData)
 			}
 			if !finished {
-				// recover returns nil for panic(nil) when GODEBUG=panicnil=1 and
-				// for runtime.Goexit. Preserve testing's terminal behavior in both cases.
 				panic(errTestingDidNotReturn)
 			}
 		}()

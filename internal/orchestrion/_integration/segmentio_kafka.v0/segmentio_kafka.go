@@ -101,8 +101,6 @@ func (tc *TestCase) produce(ctx context.Context, t *testing.T) {
 func (tc *TestCase) consume(_ context.Context, t *testing.T) {
 	ctx := context.Background() // Diregard local trace context as it'd override the propagated one
 
-	// We consume from separate goroutines to blur out the goroutine local storage's context weaving, more accurately
-	// simulating "real-world" usage of the Kafka client.
 	var wg sync.WaitGroup
 
 	wg.Go(func() {

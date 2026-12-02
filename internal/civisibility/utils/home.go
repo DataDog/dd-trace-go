@@ -65,11 +65,9 @@ func getHomeDir() (homeDir string) {
 
 	if runtime.GOOS == "windows" {
 		if home := env.Get("HOME"); home != "" {
-			// First prefer the HOME environment variable
 			return home
 		}
 		if userProfile := env.Get("USERPROFILE"); userProfile != "" {
-			// Prefer the USERPROFILE environment variable
 			return userProfile
 		}
 
@@ -80,18 +78,15 @@ func getHomeDir() (homeDir string) {
 
 	homeEnv := "HOME"
 	if runtime.GOOS == "plan9" {
-		// On plan9, environment variables are lowercase.
 		homeEnv = "home"
 	}
 
 	if home := env.Get(homeEnv); home != "" {
-		// Prefer the HOME environment variable
 		return home
 	}
 
 	var stdout bytes.Buffer
 	if runtime.GOOS == "darwin" {
-		// On macOS, use dscl to read the NFSHomeDirectory
 		cmd := exec.Command("sh", "-c", `dscl -q . -read /Users/"$(whoami)" NFSHomeDirectory | sed 's/^[^ ]*: //'`)
 		cmd.Stdout = &stdout
 		if err := cmd.Run(); err == nil {
@@ -101,12 +96,10 @@ func getHomeDir() (homeDir string) {
 			}
 		}
 	} else {
-		// On other Unix-like systems, use getent to read the passwd entry for the current user
 		cmd := exec.Command("getent", "passwd", strconv.Itoa(os.Getuid()))
 		cmd.Stdout = &stdout
 		if err := cmd.Run(); err == nil {
 			if passwd := strings.TrimSpace(stdout.String()); passwd != "" {
-				// The passwd entry is in the format: username:password:uid:gid:gecos:home:shell
 				passwdParts := strings.SplitN(passwd, ":", 7)
 				if len(passwdParts) > 5 {
 					return passwdParts[5]
@@ -115,7 +108,6 @@ func getHomeDir() (homeDir string) {
 		}
 	}
 
-	// If all else fails, use the shell to determine the home directory
 	stdout.Reset()
 	cmd := exec.Command("sh", "-c", "cd && pwd")
 	cmd.Stdout = &stdout

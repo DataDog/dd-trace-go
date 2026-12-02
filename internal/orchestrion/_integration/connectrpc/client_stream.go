@@ -51,11 +51,9 @@ func (tc *TestCaseClientStream) Run(ctx context.Context, t *testing.T) {
 
 func (tc *TestCaseClientStream) ExpectedTraces() trace.Traces {
 	return trace.Traces{
-		// Send x2, then CloseAndReceive's Receive x2 (the response and the EOF).
 		tc.clientCallSpan(clientStreamRPC, 4,
 			tc.httpClientSpan(clientStreamRPC,
 				tc.httpServerSpan(clientStreamRPC,
-					// Receive x3 (two requests and the EOF), then the response Send.
 					serverCallSpan(clientStreamRPC, 4),
 				),
 			),

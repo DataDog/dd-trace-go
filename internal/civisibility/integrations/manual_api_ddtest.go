@@ -231,8 +231,6 @@ func (t *tslvTest) SetTestFunc(fn *runtime.Func) {
 		return
 	}
 
-	// Resolve immutable function metadata once. Go -trimpath can return a logical
-	// module path while source parsing still needs a local file path.
 	functionMetadata := loadSourceFunctionMetadata(fn)
 	runtimePath := functionMetadata.runtimePath
 	runtimeStartLine := functionMetadata.runtimeStartLine
@@ -251,21 +249,17 @@ func (t *tslvTest) SetTestFunc(fn *runtime.Func) {
 			fn.Name(), sourcePath.FilesystemPath, runtimePath, file, runtimeStartLine, metadata.parseErr.Error())
 	}
 	if metadata.parseOK {
-		// let's check if the suite was marked as unskippable before
 		isUnskippable, hasUnskippableValue := t.suite.getContextValue(constants.TestUnskippable).(bool)
 		if !hasUnskippableValue {
 			isUnskippable = metadata.suiteUnskippable
 			t.suite.setContextValue(constants.TestUnskippable, isUnskippable)
 		}
 
-		// get the function name without the package name
 		fullName := functionMetadata.fullName
 		name := functionMetadata.shortName
 		log.Debug("civisibility: scanning AST for test source range [function:%s short_name:%s file:%s runtime_file:%s relative_file:%s runtime_start_line:%d]",
 			fullName, name, sourcePath.FilesystemPath, runtimePath, file, runtimeStartLine)
 
-		// Resolve the source range from cached metadata but keep the existing declaration/literal
-		// matching rules and the same debug logs the tests already assert.
 		resolution := functionMetadata.resolution
 		startLine := resolution.startLine
 		endLine := resolution.endLine
@@ -286,9 +280,6 @@ func (t *tslvTest) SetTestFunc(fn *runtime.Func) {
 			isUnskippable = true
 		}
 
-		// Only publish the AST-derived range when it is complete. Otherwise keep the runtime start
-		// line that was already tagged above; this does not clear any previous end-line tag if the
-		// same test object is reused.
 		if endLine >= startLine {
 			t.SetTag(constants.TestSourceStartLine, startLine)
 			t.SetTag(constants.TestSourceEndLine, endLine)
@@ -299,14 +290,12 @@ func (t *tslvTest) SetTestFunc(fn *runtime.Func) {
 				fullName, file, startLine, endLine)
 		}
 
-		// if the function is marked as unskippable, set the appropriate tag
 		if isUnskippable {
 			t.SetTag(constants.TestUnskippable, "true")
 			telemetry.ITRUnskippable(telemetry.TestEventType)
 			t.setContextValue(constants.TestUnskippable, true)
 		}
 
-		// if impacted tests analyzer was loaded, we run it
 		if analyzer := GetImpactedTestsAnalyzer(); analyzer != nil {
 			if analyzer.IsImpacted(t.Name(), file, startLine, endLine) {
 				t.SetTag(constants.TestIsModified, "true")
@@ -316,7 +305,6 @@ func (t *tslvTest) SetTestFunc(fn *runtime.Func) {
 		}
 	}
 
-	// get the codeowner of the function
 	if codeOwner, found := loadSourceFunctionCodeOwner(functionMetadata); found {
 		t.SetTag(constants.TestCodeOwners, codeOwner)
 		t.suite.SetTag(constants.TestCodeOwners, codeOwner)
@@ -373,13 +361,11 @@ func init() {
 		finishedTestsMutex.Lock()
 		defer finishedTestsMutex.Unlock()
 		if len(finishedTests) > 0 {
-			// Create a slice with the tests
 			tests := make([]any, len(finishedTests))
 			for i, test := range finishedTests {
 				tests[i] = test.tslvTest
 			}
 
-			// Close all tests that were delayed in a defer function to ensure they are closed even if the hook panics.
 			defer func() {
 				// Close all tests that were delayed.
 				log.Debug("Closing delayed tests")
@@ -391,14 +377,12 @@ func init() {
 				finishedTests = nil
 			}()
 
-			// If we have a global test event finish hook, we call it here.
 			if globalEventFinishHook != nil {
 				log.Debug("Calling global tests event finish hook")
 				globalEventFinishHook(tests)
 			}
 		}
 
-		// Reset the global hooks to avoid memory leaks.
 		globalTestEventStartHook = nil
 		globalEventFinishHook = nil
 	})

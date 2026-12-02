@@ -35,9 +35,6 @@ func (tc *TestCaseServeTwice) Setup(_ context.Context, t *testing.T) {
 		assert.NoError(t, srv.ShutdownWithContext(ctx))
 	})
 
-	// The second Serve call starts only after the first one serves requests,
-	// so the first call has already wrapped the handler. The fasthttp client
-	// is not traced, so this request adds only a server span.
 	require.Eventually(t, func() bool {
 		status, _, err := fasthttp.Get(nil, "http://"+first.Addr().String()+"/ping")
 		return err == nil && status == http.StatusOK

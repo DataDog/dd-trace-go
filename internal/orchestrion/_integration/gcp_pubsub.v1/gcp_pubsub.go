@@ -86,12 +86,8 @@ func (tc *TestCase) publishMessage(ctx context.Context, t *testing.T) {
 }
 
 func (tc *TestCase) receiveMessage(ctx context.Context, t *testing.T) {
-	// We use a cancellable context so we can stop listening for more messages as
-	// soon as we have processed one. The [pubsub.Subscription.Receive] method
-	// keeps listening until a non-retryable error occurs, or the context gets
-	// cancelled... This would effectively block the test forever!
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel() // In case the message never arrives...
+	defer cancel()
 
 	sub := tc.client.Subscription(testSubscription)
 	err := sub.Receive(ctx, func(_ context.Context, message *pubsub.Message) {
@@ -103,7 +99,6 @@ func (tc *TestCase) receiveMessage(ctx context.Context, t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Ensure the context is not done yet...
 	require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 }
 

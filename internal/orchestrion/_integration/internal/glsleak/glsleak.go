@@ -148,26 +148,18 @@ func MeasureLeakLiveInject(n int) Result {
 	}
 	base := context.Background()
 
-	// The worker has to outlive the measurement, which is why it is started once
-	// here rather than per run. Orchestrion weaves `getg().__dd_gls_v2 = nil`
-	// into runtime.goexit1, so a worker that has already returned has no GLS
-	// stack left to look at: every entry it accumulated becomes unreachable the
-	// moment it exits, and the retained-heap delta reads ~0 however broken
-	// reclaim is. Parking it on the channel until after ReadMemStats is what
-	// gives this gate teeth — an earlier version waited for the worker first and
-	// passed with reclaim entirely disabled.
 	spanCh := make(chan *tracer.Span)
 	pushedCh := make(chan struct{})
 	depthCh := make(chan int)
 	var wg sync.WaitGroup
-	wg.Go(func() { // worker: pushes the live span onto its own GLS stack
+	wg.Go(func() {
 		for s := range spanCh {
-			if s == nil { // depth probe: report this goroutine's own GLS depth
+			if s == nil {
 				depthCh <- orchestrion.GLSStackDepth()
 				continue
 			}
 			_ = tracer.ContextWithSpan(base, s)
-			pushedCh <- struct{}{} // done reading s; the owner may finish it
+			pushedCh <- struct{}{}
 		}
 	})
 
@@ -180,7 +172,7 @@ func MeasureLeakLiveInject(n int) Result {
 		}
 	}
 
-	inject() // warm up so first-run/lazy allocations don't count toward the delta
+	inject()
 
 	runtime.GC()
 	var before runtime.MemStats
@@ -188,18 +180,12 @@ func MeasureLeakLiveInject(n int) Result {
 
 	inject()
 
-	tracer.Flush() // drop buffered spans so only a GLS leak can retain them
+	tracer.Flush()
 	runtime.GC()
 	runtime.GC()
 	var after runtime.MemStats
-	runtime.ReadMemStats(&after) // worker still parked on spanCh, its GLS intact
+	runtime.ReadMemStats(&after)
 
-	// Ask the worker for its own stack depth before letting it exit. This is the
-	// assertion with no measurement noise in it: retained bytes and objects are
-	// both indirect, and under pooling they are especially weak, because stale
-	// entries sit inline in one geometrically grown slice and point at a small
-	// set of recycled spans — so object count barely moves while the real leak is
-	// linear. Depth counts the entries themselves.
 	spanCh <- nil
 	depth := <-depthCh
 

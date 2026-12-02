@@ -64,7 +64,7 @@ func TestGetFieldPointerFromValue(t *testing.T) {
 		privateField: "secret",
 	}
 
-	value := reflect.ValueOf(&s).Elem() // Get the value of s
+	value := reflect.ValueOf(&s).Elem()
 	ptr, err := getFieldPointerFromValue(value, "privateField")
 	if err != nil {
 		t.Fatalf("getFieldPointerFromValue failed: %v", err)
@@ -73,13 +73,11 @@ func TestGetFieldPointerFromValue(t *testing.T) {
 		t.Fatal("getFieldPointerFromValue returned nil pointer")
 	}
 
-	// Convert the unsafe pointer to a *string
 	strPtr := (*string)(ptr)
 	if *strPtr != "secret" {
 		t.Errorf("Expected 'secret', got '%s'", *strPtr)
 	}
 
-	// Modify the value via the pointer
 	*strPtr = "modified"
 	if s.privateField != "modified" {
 		t.Errorf("Expected 'modified', got '%s'", s.privateField)

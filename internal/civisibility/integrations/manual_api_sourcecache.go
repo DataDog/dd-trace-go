@@ -319,9 +319,6 @@ func resolveSourceLocation(metadata sourceFileMetadata, shortName string, runtim
 	functions := metadata.namedFunctions[shortName]
 
 	if matchedDeclaration, ok := findLineConfirmedDeclaration(functions, runtimeStartLine); ok {
-		// Entry PCs may point at any surviving instruction, including the
-		// closing brace of an optimized-away body. The matched declaration
-		// owns the source range; the runtime line only identifies it.
 		resolution.startLine = matchedDeclaration.declStartLine
 		resolution.endLine = matchedDeclaration.endLine
 		resolution.functionUnskippable = matchedDeclaration.testUnskippable
@@ -343,8 +340,6 @@ func resolveSourceLocation(metadata sourceFileMetadata, shortName string, runtim
 	}
 
 	if len(functions) > 0 {
-		// Preserve the original fallback for non-generated names: if no declaration contains the
-		// runtime line, use the first declaration in source order rather than switching to literals.
 		matchedDeclaration := functions[0]
 		resolution.endLine = matchedDeclaration.endLine
 		resolution.functionUnskippable = matchedDeclaration.testUnskippable
@@ -352,8 +347,6 @@ func resolveSourceLocation(metadata sourceFileMetadata, shortName string, runtim
 		return resolution
 	}
 
-	// Preserve the old "first literal within one line" heuristic because runtime line numbers for
-	// literals point at the first instruction rather than the literal declaration itself.
 	matchedLiteral, inspectedLiteralCount, ok := findMatchingFunctionLiteral(metadata.functionLiterals, runtimeStartLine)
 	resolution.inspectedLiteralCount = inspectedLiteralCount
 	if ok {

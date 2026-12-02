@@ -99,18 +99,15 @@ var (
 func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client {
 	ciTags := utils.GetCITags()
 
-	// get the environment
 	environment := env.Get("DD_ENV")
 	if environment == "" {
 		environment = "none"
 	}
 
-	// get the service name
 	if serviceName == "" {
 		serviceName = env.Get("DD_SERVICE")
 		if serviceName == "" {
 			if repoURL, ok := ciTags[constants.GitRepositoryURL]; ok {
-				// regex to sanitize the repository url to be used as a service name
 				repoRegex := regexp.MustCompile(`(?m)/([a-zA-Z0-9\-_.]*)$`)
 				matches := repoRegex.FindStringSubmatch(repoURL)
 				if len(matches) > 1 {
@@ -121,7 +118,6 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 		}
 	}
 
-	// get all custom configuration (test.configuration.*)
 	var customConfiguration map[string]string
 	if v := env.Get("DD_TAGS"); v != "" {
 		prefix := "test.configuration."
@@ -136,7 +132,6 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 		}
 	}
 
-	// create default http headers and get base url
 	defaultHeaders := map[string]string{}
 	var baseURL string
 	var requestHandler *RequestHandler
@@ -145,7 +140,6 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 
 	agentlessEnabled := internal.BoolEnv(constants.CIVisibilityAgentlessEnabledEnvironmentVariable, false)
 	if agentlessEnabled {
-		// Agentless mode is enabled.
 		apiKeyValue = env.Get(constants.APIKeyEnvironmentVariable)
 		if apiKeyValue == "" {
 			log.Error("An API key is required for agentless mode. Use the DD_API_KEY env variable to set it") //errtrack:ignore missing user configuration
@@ -154,29 +148,24 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 
 		defaultHeaders["dd-api-key"] = apiKeyValue
 
-		// Check for a custom agentless URL.
 		agentlessURL := env.Get(constants.CIVisibilityAgentlessURLEnvironmentVariable)
 
 		if agentlessURL == "" {
-			// Use the standard agentless URL format.
 			site := "datadoghq.com"
 			if v := env.Get("DD_SITE"); v != "" {
 				site = v
 			}
 			baseURL = fmt.Sprintf("https://%s.%s", subdomain, site)
 		} else {
-			// Use the custom agentless URL.
 			baseURL = agentlessURL
 		}
 
 		requestHandler = NewRequestHandler()
 	} else {
-		// Use agent mode with the EVP proxy.
 		defaultHeaders["X-Datadog-EVP-Subdomain"] = subdomain
 
 		agentURL = internal.AgentURLFromEnv()
 		if agentURL.Scheme == "unix" {
-			// If we're connecting over UDS we can just rely on the agent to provide the hostname
 			log.Debug("connecting to agent over unix, do not set hostname on any traces")
 			requestHandler = NewRequestHandlerWithClient(internal.UDSClient(agentURL.Path, 10*time.Second))
 			agentURL = internal.UnixDataSocketURL(agentURL.Path)
@@ -187,7 +176,6 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 		baseURL = agentURL.String()
 	}
 
-	// create random id (the backend associate all transactions with the client request)
 	id := strconv.FormatUint(rand.Uint64()&math.MaxInt64, 10)
 	defaultHeaders["trace_id"] = id
 	defaultHeaders["parent_id"] = id
@@ -223,14 +211,11 @@ func NewClientWithServiceNameAndSubdomain(serviceName, subdomain string) Client 
 		})
 	}
 
-	// we try to get the branch name
 	bName := ciTags[constants.GitBranch]
 	if bName == "" {
-		// if not we try to use the tag (checkout over a tag)
 		bName = ciTags[constants.GitTag]
 	}
 	if bName == "" {
-		// if is still empty we assume the customer just used a detached HEAD
 		bName = "auto:git-detached-head"
 	}
 

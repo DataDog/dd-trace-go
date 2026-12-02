@@ -65,9 +65,6 @@ func TestGLSPopFunc(t *testing.T) {
 		token := getDDContextStack().Push(key("k"), "v", nil, nil)
 		popFn := GLSPopFunc(key("k"), token)
 
-		// Simulate a different goroutine by swapping the GLS to a new stack.
-		// In production, each goroutine has its own contextStack pointer in
-		// runtime.g, so getDDContextStack() returns different pointers.
 		originalStack := getDDGLS()
 		var differentStack contextStack
 		setDDGLS(&differentStack)
@@ -75,7 +72,6 @@ func TestGLSPopFunc(t *testing.T) {
 
 		popFn()
 
-		// Restore the original stack and verify the value was NOT popped.
 		setDDGLS(originalStack)
 		require.Equal(t, "v", getDDContextStack().Peek(key("k")),
 			"value should not be popped when called from different goroutine")
@@ -121,13 +117,6 @@ func TestGLSActivate(t *testing.T) {
 			"the first popper must be retained across re-activation")
 	})
 
-	// A live span re-activated on a second goroutine must keep the cell it already
-	// has, and that cell must stay false. Allocating a fresh one and marking the
-	// old one done would be the tempting way to keep depth at 1, and it is wrong:
-	// the previous entry is still LIVE, so marking it makes the first goroutine's
-	// next Push drop it, and once a child scope closes the GLS no longer restores
-	// the unfinished parent. That is what moved kafka.consume off its produce
-	// parent in the twmb_franz_go integration test.
 	t.Run("re-activation of a live span shares its cell and marks nothing", func(t *testing.T) {
 		t.Cleanup(MockGLS())
 
@@ -152,11 +141,6 @@ func TestGLSActivate(t *testing.T) {
 			"finishing once must retire every entry the span pushed")
 	})
 
-	// The cross-goroutine order: the owner finished the span before the worker put
-	// it into a context. GLSDeactivate left a pre-marked cell, and reusing it is
-	// what makes the entry drain-eligible the moment it lands. A fresh false cell
-	// would never be marked — one leaked entry per record, which is the shape of
-	// the original report.
 	t.Run("activation after finish reuses the marked cell", func(t *testing.T) {
 		t.Cleanup(MockGLS())
 
@@ -178,10 +162,6 @@ func TestGLSActivate(t *testing.T) {
 		require.Equal(t, "v2", getDDContextStack().Peek(key("k")))
 	})
 
-	// After the pool recycles a span, GLSReset has left done nil, so the next
-	// activation allocates a fresh cell. Without that, the span would inherit the
-	// previous lifecycle's marked cell and its new entry would be drained
-	// immediately — a live scope treated as finished.
 	t.Run("activation after reset allocates a fresh live cell", func(t *testing.T) {
 		t.Cleanup(MockGLS())
 
@@ -224,12 +204,12 @@ func TestGLSActivate(t *testing.T) {
 
 	t.Run("disabled orchestrion is a no-op", func(t *testing.T) {
 		t.Cleanup(MockGLS())
-		enabled = false // exercise the !Enabled() early return
+		enabled = false
 
 		ctx := context.Background()
 		var pop GLSPopperCell
 		var done GLSDoneCell
-		GLSActivate(&ctx, key("k"), "v", &pop, &done) // must not panic
+		GLSActivate(&ctx, key("k"), "v", &pop, &done)
 		require.Nil(t, pop.ptr.Load(), "no popper captured when disabled")
 		require.Nil(t, done.ptr.Load(), "no cell allocated when disabled")
 		require.Equal(t, context.Background(), ctx, "ctx unchanged when disabled")
@@ -284,11 +264,6 @@ func TestGLSActivateConcurrentFirstActivation(t *testing.T) {
 }
 
 func TestGLSReset(t *testing.T) {
-	// The cell must survive the reset. This is the whole reason the span holds a
-	// pointer to it rather than the bit itself: clear() runs while stack entries
-	// from the finished lifecycle are still around, and they need to keep seeing
-	// the finish. Storing false here — which is what the flag-on-the-span design
-	// did — is the ABA that made the span pool unsafe under orchestrion.
 	t.Run("drops the span's reference without disturbing the cell", func(t *testing.T) {
 		var done GLSDoneCell
 		cell := new(atomic.Bool)
@@ -336,10 +311,6 @@ func TestGLSDeactivate(t *testing.T) {
 		require.True(t, cell.Load(), "a repeated finish leaves the cell marked")
 	})
 
-	// Finish before the span ever reaches a context: there is no cell yet, so one
-	// is created already marked. The activation that follows reuses it (see
-	// TestGLSActivate) and its entry is drain-eligible on arrival, which is what
-	// bounds the stack in the cross-goroutine pattern from orchestrion#782.
 	t.Run("creates a marked cell when finish precedes activation", func(t *testing.T) {
 		var done GLSDoneCell // nil: no prior GLSActivate
 		var pop GLSPopperCell
@@ -394,14 +365,11 @@ func TestGLSPopFuncCrossGoroutine(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	t.Cleanup(MockGLSPerGoroutine())
 
-	// Push a value and capture the pop function on the main goroutine.
 	_, popFn := CtxWithScopedValue(context.Background(), key("k"), "main-val")
 
 	require.Equal(t, "main-val", getDDContextStack().Peek(key("k")),
 		"main goroutine should see its pushed value")
 
-	// Call popFn from a spawned goroutine — it should be a no-op because
-	// the spawned goroutine has a different contextStack pointer.
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		popFn()
@@ -411,13 +379,11 @@ func TestGLSPopFuncCrossGoroutine(t *testing.T) {
 	})
 	wg.Wait()
 
-	// Back on the main goroutine, the value should NOT have been popped.
 	require.Equal(t, "main-val", getDDContextStack().Peek(key("k")),
 		"main goroutine value must survive cross-goroutine pop attempt")
 	require.Equal(t, 1, GLSStackDepth(),
 		"main goroutine GLS depth should still be 1")
 
-	// Clean up: pop on the correct goroutine.
 	GLSPopValue(key("k"))
 }
 
@@ -590,10 +556,10 @@ func TestGLSActivateAfterResetGetsItsOwnLiveCell(t *testing.T) {
 	t.Cleanup(MockGLS())
 
 	var done GLSDoneCell
-	GLSDeactivate(&done, nil) // finished before ever being activated
+	GLSDeactivate(&done, nil)
 	require.Same(t, doneSentinel, done.ptr.Load(), "expected the shared already-done cell")
 
-	GLSReset(&done, nil) // the pool recycles the span
+	GLSReset(&done, nil)
 	GLSActivate(nil, key("recycled"), "v", nil, &done)
 
 	cell := done.ptr.Load()
@@ -622,17 +588,12 @@ func TestGLSReactivationAfterSweepStrandsACellessEntry(t *testing.T) {
 	GLSActivate(nil, k, "B", &popB, nil)
 	require.Equal(t, 2, GLSStackDepth())
 
-	// A exits while B is still live: the non-LIFO case PopScope exists for. It
-	// removes A and sweeps B along with it.
 	GLSDeactivate(nil, &popA)
 	require.Equal(t, 0, GLSStackDepth(), "A's scope exit removes A and what was opened inside it")
 
-	// B is activated again on the same goroutine. first-wins keeps the popper
-	// captured the first time, which names the token just swept away.
 	GLSActivate(nil, k, "B", &popB, nil)
 	require.Equal(t, 1, GLSStackDepth())
 
-	// B finishes. Its exit targets the stale token and matches nothing.
 	GLSDeactivate(nil, &popB)
 
 	assert.Equal(t, 0, GLSStackDepth(),
@@ -654,15 +615,15 @@ func TestGLSSweepKeepsASurvivingEntrysExit(t *testing.T) {
 	k := key("celless")
 
 	var popA, popB GLSPopperCell
-	GLSActivate(nil, k, "B", &popB, nil) // lower B: popB's exit names this token
+	GLSActivate(nil, k, "B", &popB, nil)
 	GLSActivate(nil, k, "A", &popA, nil)
-	GLSActivate(nil, k, "B", &popB, nil) // upper B: first-wins keeps the lower token
+	GLSActivate(nil, k, "B", &popB, nil)
 	require.Equal(t, 3, GLSStackDepth())
 
-	GLSDeactivate(nil, &popA) // sweeps A and the upper B; the lower B survives
+	GLSDeactivate(nil, &popA)
 	require.Equal(t, 1, GLSStackDepth(), "A's scope exit removes A and what was opened inside it")
 
-	GLSDeactivate(nil, &popB) // must still close the surviving lower B
+	GLSDeactivate(nil, &popB)
 	assert.Equal(t, 0, GLSStackDepth(),
 		"the lower B outlived its own exit: sweeping the upper B cleared the cell whose exit "+
 			"named the lower one, so B's finish removed nothing")

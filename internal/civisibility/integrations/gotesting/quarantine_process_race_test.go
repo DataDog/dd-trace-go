@@ -53,8 +53,6 @@ func quarantinedRaceIsolationFixtureSelected() bool {
 }
 
 func runQuarantinedRaceIsolationFixture(m *testing.M) {
-	// A process child must enter the existing no-op CI Visibility bootstrap
-	// directly. It never creates a session, fetches settings, or starts retries.
 	if isProcessRetryChild() {
 		os.Exit(RunM(m))
 	}
@@ -341,11 +339,6 @@ func runQuarantinedRaceIsolationFixture(m *testing.M) {
 	case "parallel-wait-duration":
 		root := checkSpansByResourceName(spans, suite+".TestQuarantinedRaceParallelWaitDurationFixture/root", 1)
 		checkSpansByResourceName(spans, suite+".TestQuarantinedRaceParallelWaitDurationFixture/root/slow", 1)
-		// The parallel child's body only runs after the root's body returns, so
-		// a root duration that excludes the wait ends before the child does.
-		// Comparing durations instead depends on the root's own coverage
-		// snapshots being cheaper than the child's work, which fails under the
-		// gotip gVisor sandbox.
 		childFinished, err := strconv.ParseInt(readPID("parallel-wait-duration-child-finished"), 10, 64)
 		if err != nil {
 			panic(err)
@@ -807,8 +800,6 @@ func TestQuarantinedRaceNestedAggregateCoverageEndToEnd(t *testing.T) {
 	controlCount := processCoverageCountForFunctionBody(t, controlPath, "quarantine_process.go", "processRetryCommonInfoFromSubtreeResult")
 	serialCount := processCoverageCountForFunctionBody(t, profilePath, "quarantine_process.go", "processRetryCommonInfoFromSubtreeResult")
 	require.Equal(t, controlCount+1, serialCount)
-	// The nested subprocesses share Go's outer coverage directory, so compare
-	// successive profiles to assert that each scenario merges the marker once.
 	parallelPath := filepath.Join(t.TempDir(), "parallel.out")
 	runQuarantinedRaceEndToEnd(t, "nested-aggregate-parallel-coverage", "^TestQuarantinedRaceAggregateCoverageFixture$", "-test.coverprofile="+parallelPath)
 	require.Equal(t, serialCount+1, processCoverageCountForFunctionBody(t, parallelPath, "quarantine_process.go", "processRetryCommonInfoFromSubtreeResult"))

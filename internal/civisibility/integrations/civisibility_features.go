@@ -129,7 +129,6 @@ func ensureSettingsInitialization(serviceName string) {
 		log.Debug("civisibility: initializing settings")
 		defer log.Debug("civisibility: settings initialization complete")
 
-		// Create the CI Visibility client
 		ciVisibilityClient = newCIVisibilityClientWithServiceNameFunc(serviceName)
 		if ciVisibilityClient == nil {
 			log.Error("civisibility: error getting the ci visibility http client") //errtrack:ignore invalid user network configuration
@@ -145,7 +144,6 @@ func ensureSettingsInitialization(serviceName string) {
 		if uploadEnabled {
 			repositoryUpload := snapshotRepositoryUploadHooks()
 
-			// upload the repository changes
 			go func() {
 				defer func() {
 					close(uploadChannel)
@@ -166,7 +164,6 @@ func ensureSettingsInitialization(serviceName string) {
 			}
 		}
 
-		//Wait for the upload with timeout func
 		waitUpload := func(timeout time.Duration) bool {
 			select {
 			case <-uploadChannel:
@@ -177,19 +174,15 @@ func ensureSettingsInitialization(serviceName string) {
 				return false
 			}
 		}
-		// returns a closure suitable for PushCiVisibilityCloseAction that will wait
-		// for the upload to complete (or time out) using the given timeout.
 		waitUploadFactory := func(timeout time.Duration) func() {
 			return func() { waitUpload(timeout) }
 		}
 
-		// Get the CI Visibility settings payload for this test session
 		ciSettings, err := ciVisibilityClient.GetSettings()
 		if err != nil || ciSettings == nil {
 			logSettingsFetchError(err)
 			if uploadEnabled {
 				log.Debug("civisibility: no need to wait for the git upload to finish")
-				// Enqueue a close action to wait for the upload to finish before finishing the process
 				PushCiVisibilityCloseAction(waitUploadFactory(time.Minute))
 			} else {
 				log.Debug("civisibility: no upload wait required")
@@ -197,7 +190,6 @@ func ensureSettingsInitialization(serviceName string) {
 			return
 		}
 
-		// check if we need to wait for the upload to finish and repeat the settings request or we can just continue
 		if uploadEnabled && ciSettings.RequireGit {
 			log.Debug("civisibility: waiting for the git upload to finish and repeating the settings request")
 			if !waitUpload(1 * time.Minute) {
@@ -222,25 +214,21 @@ func ensureSettingsInitialization(serviceName string) {
 
 		applyFlakyRetryEnabledEnvironmentOverride(ciSettings)
 
-		// check if impacted tests is disabled by env-vars
 		if ciSettings.ImpactedTestsEnabled && !internal.BoolEnv(constants.CIVisibilityImpactedTestsDetectionEnabled, true) {
 			log.Warn("civisibility: impacted tests was disabled by the environment variable") //errtrack:ignore expected user configuration override
 			ciSettings.ImpactedTestsEnabled = false
 		}
 
-		// check if code coverage report upload is disabled by env-vars
 		if ciSettings.CoverageReportUploadEnabled && !internal.BoolEnv(constants.CIVisibilityCodeCoverageReportUploadEnabledEnvironmentVariable, true) {
 			log.Warn("civisibility: code coverage report upload was disabled by the environment variable") //errtrack:ignore expected user configuration override
 			ciSettings.CoverageReportUploadEnabled = false
 		}
 
-		// check if test management is disabled by env-vars
 		if ciSettings.TestManagement.Enabled && !internal.BoolEnv(constants.CIVisibilityTestManagementEnabledEnvironmentVariable, true) {
 			log.Warn("civisibility: test management was disabled by the environment variable") //errtrack:ignore expected user configuration override
 			ciSettings.TestManagement.Enabled = false
 		}
 
-		// overwrite the test management attempt to fix retries with the env var if set
 		testManagementAttemptToFixRetriesEnv := internal.IntEnv(constants.CIVisibilityTestManagementAttemptToFixRetriesEnvironmentVariable, -1)
 		if testManagementAttemptToFixRetriesEnv != -1 {
 			ciSettings.TestManagement.AttemptToFixRetries = testManagementAttemptToFixRetriesEnv
@@ -253,34 +241,29 @@ func ensureSettingsInitialization(serviceName string) {
 			ciSettings.TestsSkipping = false
 		}
 
-		// payload-file mode must avoid impacted-tests git workflows.
 		if testOptimizationMode.PayloadFilesEnabled {
 			log.Debug("civisibility: impacted tests disabled in payload-file mode")
 			ciSettings.ImpactedTestsEnabled = false
 		}
 
-		// determine if subtest-specific features are enabled via environment variables
 		subtestFeaturesEnabled := internal.BoolEnv(constants.CIVisibilitySubtestFeaturesEnabled, true)
 		if !subtestFeaturesEnabled {
 			log.Debug("civisibility: subtest test management features disabled by environment variable")
 		}
 		ciSettings.SubtestFeaturesEnabled = subtestFeaturesEnabled
 
-		// check if we need to wait for the upload to finish before continuing
 		if uploadEnabled {
 			if ciSettings.ImpactedTestsEnabled {
 				log.Debug("civisibility: impacted tests is enabled we need to wait for the upload to finish (for the unshallow process)")
 				waitUpload(30 * time.Second)
 			} else {
 				log.Debug("civisibility: no need to wait for the git upload to finish")
-				// Enqueue a close action to wait for the upload to finish before finishing the process
 				PushCiVisibilityCloseAction(waitUploadFactory(time.Minute))
 			}
 		} else {
 			log.Debug("civisibility: no upload wait required")
 		}
 
-		// set the ciVisibilitySettings with the settings from the backend
 		ciVisibilitySettings = *ciSettings
 	})
 }
@@ -394,15 +377,12 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		log.Debug("civisibility: initializing additional features")
 		defer log.Debug("civisibility: additional features initialization complete")
 
-		// get a copy of the settings instance
 		currentSettings := *GetSettings()
 
-		// if there's no ciVisibilityClient then we don't need to do anything
 		if ciVisibilityClient == nil {
 			return
 		}
 
-		// map to store the additional tags we want to add (Capabilities and CorrelationId)
 		additionalTags := make(map[string]string)
 		defer func() {
 			if len(additionalTags) > 0 {
@@ -411,7 +391,6 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			}
 		}()
 
-		// set the default values for the additional tags
 		additionalTags[constants.LibraryCapabilitiesEarlyFlakeDetection] = "1"
 		additionalTags[constants.LibraryCapabilitiesAutoTestRetries] = "1"
 		additionalTags[constants.LibraryCapabilitiesCoverageReportUpload] = "1"
@@ -420,16 +399,13 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		additionalTags[constants.LibraryCapabilitiesTestManagementDisable] = "1"
 		additionalTags[constants.LibraryCapabilitiesTestManagementAttemptToFix] = "5"
 
-		// mutex to protect the additional tags map
 		var aTagsMutex sync.Mutex
-		// function to set additional tags locking with the mutex
 		setAdditionalTags := func(key string, value string) {
 			aTagsMutex.Lock()
 			defer aTagsMutex.Unlock()
 			additionalTags[key] = value
 		}
 
-		// if flaky test retries is enabled then let's load the flaky retries settings
 		if currentSettings.FlakyTestRetriesEnabled {
 			totalRetriesCount := (int64)(internal.IntEnv(constants.CIVisibilityTotalFlakyRetryCountEnvironmentVariable, DefaultFlakyTotalRetryCount))
 			retryCount := (int64)(internal.IntEnv(constants.CIVisibilityFlakyRetryCountEnvironmentVariable, DefaultFlakyRetryCount))
@@ -442,10 +418,8 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			log.Debug("civisibility: automatic test retries enabled [retryCount: %d, totalRetryCount: %d]", retryCount, totalRetriesCount)
 		}
 
-		// wait group to wait for all the additional features to be loaded
 		var wg sync.WaitGroup
 
-		// if early flake detection is enabled then we run the known tests request
 		if currentSettings.KnownTestsEnabled {
 			wg.Go(func() {
 				ciEfdData, err := ciVisibilityClient.GetKnownTests()
@@ -458,7 +432,6 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			})
 		}
 
-		// if ITR is enabled then we do the skippable tests request
 		if currentSettings.TestsSkipping {
 			wg.Go(func() {
 				// get the skippable tests
@@ -474,7 +447,6 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			})
 		}
 
-		// if test management is enabled then we do the test management request
 		if currentSettings.TestManagement.Enabled {
 			wg.Go(func() {
 				testManagementTests, err := ciVisibilityClient.GetTestManagementTests()
@@ -487,7 +459,6 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			})
 		}
 
-		// if wheter the settings response or the env var is true we load the impacted tests analyzer
 		if currentSettings.ImpactedTestsEnabled {
 			wg.Go(func() {
 				iTests, err := impactedtests.NewImpactedTestAnalyzer()
@@ -500,7 +471,6 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 			})
 		}
 
-		// wait for all the additional features to be loaded
 		wg.Wait()
 	})
 	additionalFeaturesInitialized.Store(true)
@@ -604,60 +574,45 @@ func uploadRepositoryChanges() (bytes int64, err error) {
 
 // uploadRepositoryChangesWithHooks runs the default git upload flow against a stable hook snapshot.
 func uploadRepositoryChangesWithHooks(hooks repositoryUploadHooks) (bytes int64, err error) {
-	// get the search commits response
 	initialCommitData, err := hooks.getSearchCommits()
 	if err != nil {
 		return 0, fmt.Errorf("civisibility: error getting the search commits response: %s", err)
 	}
 
-	// let's check if we could retrieve commit data
 	if !initialCommitData.IsOk {
 		return 0, nil
 	}
 
-	// if there are no commits then we don't need to do anything
 	if !initialCommitData.hasCommits() {
 		log.Debug("civisibility: no commits found")
 		return 0, nil
 	}
 
-	// Calculate the initial missing commits once and reuse the same ordered list if
-	// the repository cannot be unshallowed. missingCommits walks the local and
-	// remote commit lists, so calling it twice here would repeat identical work.
 	initialMissingCommits := initialCommitData.missingCommits()
 
-	// If there are not missing commits (backend has the total number of local commits already), then we are good to go
-	// with it, we don't need to check if we need to unshallow or anything and just go with that.
 	if len(initialMissingCommits) == 0 {
 		log.Debug("civisibility: initial commit data has everything already, we don't need to upload anything")
 		return 0, nil
 	}
 
-	// there's some missing commits on the backend, first we need to check if we need to unshallow before sending anything...
 	hasBeenUnshallowed, err := hooks.unshallowGitRepository()
 	if err != nil || !hasBeenUnshallowed {
 		if err != nil {
 			log.Warn("%s", err.Error()) //errtrack:ignore repository command failure
 		}
-		// if unshallowing the repository failed or if there's nothing to unshallow then we try to upload the packfiles from
-		// the initial commit data
 
-		// send the pack file with the missing commits
 		return hooks.sendObjectsPackFile(initialCommitData.LocalCommits[0], initialMissingCommits, initialCommitData.RemoteCommits)
 	}
 
-	// after unshallowing the repository we need to get the search commits to calculate the missing commits again
 	commitsData, err := hooks.getSearchCommits()
 	if err != nil {
 		return 0, fmt.Errorf("civisibility: error getting the search commits response: %s", err)
 	}
 
-	// let's check if we could retrieve commit data
 	if !commitsData.IsOk {
 		return 0, nil
 	}
 
-	// send the pack file with the missing commits
 	return hooks.sendObjectsPackFile(commitsData.LocalCommits[0], commitsData.missingCommits(), commitsData.RemoteCommits)
 }
 
@@ -702,19 +657,15 @@ func (r *searchCommitsResponse) missingCommits() []string {
 
 // sendObjectsPackFile uploads one packfile chunk for the requested commit graph slice and reports the number of bytes sent.
 func sendObjectsPackFile(commitSha string, commitsToInclude []string, commitsToExclude []string) (bytes int64, err error) {
-	// get the pack files to send
 	packFiles := utils.CreatePackFiles(commitsToInclude, commitsToExclude)
 	if len(packFiles) == 0 {
 		log.Debug("civisibility: no pack files to send")
 		return 0, nil
 	}
 
-	// send the pack files
 	log.Debug("civisibility: sending pack file with missing commits. files: %v", packFiles) //nolint:gocritic // File list logging for debugging
 
-	// best effort to remove the pack files and their temporary directory after sending them
 	defer utils.RemovePackFiles(packFiles)
 
-	// send the pack files
 	return ciVisibilityClient.SendPackFiles(commitSha, packFiles)
 }

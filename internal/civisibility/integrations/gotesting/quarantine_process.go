@@ -328,9 +328,6 @@ func buildDeferredQuarantinedRaceSubtreeConfig(
 	if err != nil || !cfg.hasQuarantinedDescendant() {
 		return nil, err
 	}
-	// The deferred process already is the enclosing Attempt-to-Fix execution.
-	// Capture its quarantined descendants in that process instead of launching
-	// nested children, then let the original parent publish their events.
 	cfg.OwnsAttemptToFix = false
 	cfg.AncestorAttemptToFix = true
 	cfg.AncestorAttemptIndex = 0
@@ -934,14 +931,9 @@ func runQuarantinedRaceChildSubtest(t *testing.T, original func(*testing.T), par
 	}
 	execMeta.processRetryParallelPause = func() func() {
 		parallel = true
-		// Clear any managed failure propagated before t.Parallel releases the
-		// parent. A failure added by the selected root after that release can then
-		// be identified before its parallel descendants resume.
 		failureSnapshot.restoreAncestors(state)
 		activeDuration += time.Since(activeStart)
 		activeStart = time.Time{}
-		// A nested selected root releases its discovery ancestor in Parallel.
-		// Exclude that ancestor's work from this root's aggregate profile.
 		var resumeAggregate func()
 		if name == state.cfg.SelectedRoot && state.pauseAggregate != nil {
 			resumeAggregate = state.pauseAggregate()
@@ -981,19 +973,12 @@ func runQuarantinedRaceChildSubtest(t *testing.T, original func(*testing.T), par
 			})
 		}
 
-		// Drain queued parallel descendants before user cleanups so the selected
-		// root includes their failures and coverage. Native testing excludes this
-		// scheduler wait from the parent's duration, but cleanup remains active time.
 		cleanup := &testCleanupResult{}
 		if !activeStart.IsZero() {
 			activeDuration += time.Since(activeStart)
 			activeStart = time.Time{}
 		}
 		if !maskedByManagedDescendant && t.Failed() {
-			// Serial and concurrently started t.Run calls have returned before
-			// their parent body returns. Parallel managed descendants restored
-			// their propagated bits before releasing it, so a remaining failure
-			// belongs to this unmanaged branch.
 			state.markUnmaskedFailure(moduleName, suiteName, name)
 		}
 		completeParallelSubtests(t, getTestPrivateFields(t), true)
@@ -1008,8 +993,6 @@ func runQuarantinedRaceChildSubtest(t *testing.T, original func(*testing.T), par
 				Message: truncateProcessRetryErrorMessage(toString(cleanup.panicData)),
 				Stack:   truncateProcessRetryErrorStack(cleanup.panicStacktrace),
 			})
-			// The parent replays this recorded panic. Re-panicking here would let
-			// testing terminate the child before it can write the subtree result.
 		}
 		state.finishAggregateCoverage(name)
 		files := collector.Finish()
@@ -1073,24 +1056,16 @@ func runQuarantinedRaceChildSubtest(t *testing.T, original func(*testing.T), par
 			result.Status = processRetryStatusPass
 		}
 		if state.append(result) {
-			// A managed sibling may concurrently restore its own propagated failure.
-			// Reapply this independently owned failure in either completion order.
 			t.Fail()
 		}
 		failureSnapshot.restore(state)
 		if unexpected && fields != nil && fields.mu != nil && fields.finished != nil {
-			// runtime.Goexit bypasses the normal return to testing.tRunner. The
-			// subtree result is committed, so consume that terminal before the
-			// native runner can turn it into a process-ending panic.
 			fields.mu.Lock()
 			*fields.finished = true
 			fields.mu.Unlock()
 		}
 		deleteTestMetadata(t)
 
-		// Body panics are valid test results in this child protocol. They were
-		// recorded above and t.Fail propagated them to the selected root; re-panic
-		// would let testing terminate the process before it can write the result.
 	}()
 
 	if directive.Disabled && !directive.AttemptToFix {
@@ -1113,15 +1088,10 @@ func runQuarantinedRaceChildSubtest(t *testing.T, original func(*testing.T), par
 
 func processRetrySubtreeRaceDetected(fields *commonPrivateFields, initialBaseline, current int64) bool {
 	if fields != nil && fields.raceErrorLogged != nil && fields.raceErrorLogged.Load() {
-		// Parallel checks and records races before replacing lastRaceErrors with
-		// its post-resume baseline. Keep that already-attributed race.
 		return true
 	}
 	baseline := initialBaseline
 	if fields != nil && fields.lastRaceErrors != nil {
-		// testing advances this baseline on the reporting test and its ancestors;
-		// Parallel also resets it after resume. In both cases, only newer races
-		// belong to this test unless raceErrorLogged already records its own race.
 		baseline = fields.lastRaceErrors.Load()
 	}
 	return current > baseline
@@ -1585,10 +1555,6 @@ func finalizeQuarantinedRaceInvocation(cfg *processRetrySubtreeConfig, attempt p
 	}
 	if topLevelName, _ := topLevelTestName(cfg.SelectedRoot); cfg.SelectedRoot != topLevelName &&
 		attempt.Result.Panic && attempt.ExitStatusObserved && attempt.ExitCode != processRetryControlledPanicExitCode {
-		// A nested selected root commits its panic or bare Goexit in the subtree
-		// protocol, while its top-level discovery carrier does not use the
-		// controlled terminal exit code. Normalize that expected carrier exit to
-		// the status required by effectiveProcessRetryStatus.
 		attempt.ExitCode = processRetryControlledPanicExitCode
 	}
 	if attempt.Cleanup != nil {
@@ -1693,8 +1659,6 @@ func replayQuarantinedRaceResults(
 	appendEvent := func(invocation quarantinedRaceInvocation, result processRetrySubtreeResult, resolved processRetryResolvedDirective) {
 		attemptOwner := resolved.attemptOwner
 		if result.TestName == attemptOwner && attemptOwner != invocation.cfg.SelectedRoot {
-			// A descendant-owned family starts fresh each time its enclosing
-			// selected root discovers it.
 			generations[attemptOwner]++
 		}
 		inherited := invocation.cfg.AncestorAttemptToFix && result.AttemptToFix && attemptOwner == ""
@@ -1755,9 +1719,6 @@ func (s *quarantinedRaceReplayState) deferInherited(testInfo *commonInfo, proces
 	if s.pending == nil {
 		s.pending = make(map[quarantinedRaceReplayIdentity]quarantinedRacePendingReplay)
 	}
-	// Deferred ancestor attempts arrive one at a time. Publish the previous
-	// occurrence as non-final and retain only the newest one until group finish
-	// proves the family's actual last occurrence, including disappearance.
 	key := quarantinedRaceReplayIdentityFor(testInfo, event.result)
 	prior := retryOutcomeAccumulator{}
 	if pending, ok := s.pending[key]; ok {
@@ -1850,10 +1811,6 @@ func replayQuarantinedRaceEvent(
 	moduleName, suiteName := identityKey.moduleName, identityKey.suiteName
 	identity := newTestIdentity(moduleName, suiteName, result.TestName)
 	if _, ok := counted[identityKey]; !ok {
-		// The parent already counted a top-level test before entering its
-		// wrapper. Subtests bypass the normal runSubtest path, so only they
-		// need a matching increment; every unique event still needs one
-		// matching checkModuleAndSuite call after replay.
 		if len(identity.Segments) > 1 {
 			addModulesCounters(moduleName, 1)
 			addSuitesCounters(suiteName, 1)
@@ -1866,8 +1823,6 @@ func replayQuarantinedRaceEvent(
 		attemptIndex = invocation.cfg.AncestorAttemptIndex
 	}
 	if attemptOwner != "" && attemptOwner != invocation.cfg.SelectedRoot {
-		// A descendant that cleared an inherited directive and started its own
-		// family is on its first execution in this enclosing invocation.
 		attemptIndex = 0
 	}
 	execMeta := &testExecutionMetadata{

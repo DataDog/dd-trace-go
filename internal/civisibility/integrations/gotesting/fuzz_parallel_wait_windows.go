@@ -54,9 +54,6 @@ func capFuzzParallelSeedsWait(f *testing.F, wait time.Duration) time.Duration {
 	if now < startedCounter {
 		return wait
 	}
-	// Match the conversion that testing applies to highPrecisionTime. Match
-	// its truncation too, so the cap compares against exactly what fRunner
-	// adds.
 	hi, lo := bits.Mul64(uint64(now-startedCounter), uint64(time.Second)/uint64(time.Nanosecond))
 	elapsed, _ := bits.Div64(hi, lo, uint64(frequency))
 	if nativeElapsed := time.Duration(elapsed); wait > nativeElapsed {

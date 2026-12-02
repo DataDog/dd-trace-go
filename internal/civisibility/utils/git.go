@@ -328,45 +328,38 @@ func getLocalGitData() (localGitData, error) {
 		return gitData, errors.New("git executable not found")
 	}
 
-	// Extract the absolute path to the Git directory
 	log.Debug("civisibility.git: getting the absolute path to the Git directory")
 	out, err := execGitString(telemetry.GetWorkingDirectoryCommandType, "rev-parse", "--show-toplevel")
 	if err == nil {
 		gitData.SourceRoot = out
 	}
 
-	// Extract the repository URL
 	log.Debug("civisibility.git: getting the repository URL")
 	out, err = execGitString(telemetry.GetRepositoryCommandsType, "ls-remote", "--get-url")
 	if err == nil {
 		gitData.RepositoryURL = filterSensitiveInfo(out)
 	}
 
-	// Extract the current branch name
 	log.Debug("civisibility.git: getting the current branch name")
 	out, err = execGitString(telemetry.GetBranchCommandsType, "rev-parse", "--abbrev-ref", "HEAD")
 	if err == nil {
 		gitData.Branch = out
 	}
 
-	// Get commit details from the latest commit using git log (git log -1 --pretty='%H","%aI","%an","%ae","%cI","%cn","%ce","%B')
 	log.Debug("civisibility.git: getting the latest commit details")
 	out, err = execGitString(telemetry.GetGitCommitInfoCommandType, "log", "-1", "--pretty=%H\",\"%at\",\"%an\",\"%ae\",\"%ct\",\"%cn\",\"%ce\",\"%B")
 	if err != nil {
 		return gitData, err
 	}
 
-	// Split the output into individual components
 	outArray := strings.Split(out, "\",\"")
 	if len(outArray) < 8 {
 		return gitData, errors.New("git log failed")
 	}
 
-	// Parse author and committer dates from Unix timestamp
 	authorUnixDate, _ := strconv.ParseInt(outArray[1], 10, 64)
 	committerUnixDate, _ := strconv.ParseInt(outArray[4], 10, 64)
 
-	// Populate the localGitData struct with the parsed information
 	gitData.CommitSha = outArray[0]
 	gitData.AuthorDate = time.Unix(authorUnixDate, 0)
 	gitData.AuthorName = outArray[2]
@@ -382,16 +375,13 @@ func getLocalGitData() (localGitData, error) {
 func fetchCommitData(commitSha string) (localCommitData, error) {
 	commitData := localCommitData{}
 
-	// let's do a first check to see if the repository is a shallow clone
 	log.Debug("civisibility.fetchCommitData: checking if the repository is a shallow clone")
 	isAShallowClone, err := isAShallowCloneRepository()
 	if err != nil {
 		return commitData, fmt.Errorf("civisibility.fetchCommitData: error checking if the repository is a shallow clone: %s", err)
 	}
 
-	// if the git repo is a shallow clone, we try to fecth the commit sha data
 	if isAShallowClone {
-		// let's check the git version >= 2.27.0 (git --version) to see if we can unshallow the repository
 		log.Debug("civisibility.fetchCommitData: checking the git version")
 		major, minor, patch, err := getGitVersion()
 		if err != nil {
@@ -403,19 +393,15 @@ func fetchCommitData(commitSha string) (localCommitData, error) {
 			return commitData, nil
 		}
 
-		// let's get the remote name
 		remoteName, err := getRemoteName()
 		if err != nil {
 			return commitData, fmt.Errorf("civisibility.fetchCommitData: error getting the remote name: %s\n%s", err, remoteName)
 		}
 		if remoteName == "" {
-			// if the origin name is empty, we fallback to "origin"
 			remoteName = "origin"
 		}
 		log.Debug("civisibility.fetchCommitData: remote name: %s", remoteName)
 
-		// let's fetch the missing commits and trees from a commit sha
-		// git fetch --update-shallow --filter="blob:none" --recurse-submodules=no --no-write-fetch-head <remoteName> <commitSha>
 		log.Debug("civisibility.fetchCommitData: fetching the missing commits and trees from the last month")
 		if fetchOutput, fetchErr := execGitString(
 			telemetry.FetchCommandType,
@@ -430,24 +416,20 @@ func fetchCommitData(commitSha string) (localCommitData, error) {
 		}
 	}
 
-	// Get commit details from the latest commit using git log (git show <commitSha> -s --format='%H","%aI","%an","%ae","%cI","%cn","%ce","%B')
 	log.Debug("civisibility.git: getting the latest commit details")
 	out, err := execGitString(telemetry.GetGitCommitInfoCommandType, "show", commitSha, "-s", "--format=%H\",\"%at\",\"%an\",\"%ae\",\"%ct\",\"%cn\",\"%ce\",\"%B")
 	if err != nil {
 		return commitData, err
 	}
 
-	// Split the output into individual components
 	outArray := strings.Split(out, "\",\"")
 	if len(outArray) < 8 {
 		return commitData, errors.New("git log failed")
 	}
 
-	// Parse author and committer dates from Unix timestamp
 	authorUnixDate, _ := strconv.ParseInt(outArray[1], 10, 64)
 	committerUnixDate, _ := strconv.ParseInt(outArray[4], 10, 64)
 
-	// Populate the localGitData struct with the parsed information
 	commitData.CommitSha = outArray[0]
 	commitData.AuthorDate = time.Unix(authorUnixDate, 0)
 	commitData.AuthorName = outArray[2]
@@ -475,33 +457,28 @@ func GetLastLocalGitCommitShas() []string {
 // UnshallowGitRepository converts a shallow clone into a complete clone by fetching all missing commits without git content (only commits and tree objects).
 func UnshallowGitRepository() (bool, error) {
 
-	// let's do a first check to see if the repository is a shallow clone
 	log.Debug("civisibility.unshallow: checking if the repository is a shallow clone")
 	isAShallowClone, err := isAShallowCloneRepository()
 	if err != nil {
 		return false, fmt.Errorf("civisibility.unshallow: error checking if the repository is a shallow clone: %s", err)
 	}
 
-	// if the git repo is not a shallow clone, we can return early
 	if !isAShallowClone {
 		log.Debug("civisibility.unshallow: the repository is not a shallow clone")
 		return false, nil
 	}
 
-	// the git repo is a shallow clone, we need to double check if there are more than just 1 commit in the logs.
 	log.Debug("civisibility.unshallow: the repository is a shallow clone, checking if there are more than one commit in the logs")
 	hasMoreThanOneCommits, err := hasTheGitLogHaveMoreThanOneCommits()
 	if err != nil {
 		return false, fmt.Errorf("civisibility.unshallow: error checking if the git log has more than one commit: %s", err)
 	}
 
-	// if there are more than 1 commits, we can return early
 	if hasMoreThanOneCommits {
 		log.Debug("civisibility.unshallow: the git log has more than one commits")
 		return false, nil
 	}
 
-	// let's check the git version >= 2.27.0 (git --version) to see if we can unshallow the repository
 	log.Debug("civisibility.unshallow: checking the git version")
 	major, minor, patch, err := getGitVersion()
 	if err != nil {
@@ -513,27 +490,20 @@ func UnshallowGitRepository() (bool, error) {
 		return false, nil
 	}
 
-	// after asking for 2 logs lines, if the git log command returns just one commit sha, we reconfigure the repo
-	// to ask for git commits and trees of the last month (no blobs)
-
-	// let's get the remote name
 	remoteName, err := getRemoteName()
 	if err != nil {
 		return false, fmt.Errorf("civisibility.unshallow: error getting the remote name: %s\n%s", err, remoteName)
 	}
 	if remoteName == "" {
-		// if the origin name is empty, we fallback to "origin"
 		remoteName = "origin"
 	}
 	log.Debug("civisibility.unshallow: remote name: %s", remoteName)
 
-	// let's get the sha of the HEAD (git rev-parse HEAD)
 	headSha, err := execGitString(telemetry.GetHeadCommandsType, "rev-parse", "HEAD")
 	if err != nil {
 		return false, fmt.Errorf("civisibility.unshallow: error getting the HEAD sha: %s\n%s", err, headSha)
 	}
 	if headSha == "" {
-		// if the HEAD is empty, we fallback to the current branch (git branch --show-current)
 		headSha, err = execGitString(telemetry.GetBranchCommandsType, "branch", "--show-current")
 		if err != nil {
 			return false, fmt.Errorf("civisibility.unshallow: error getting the current branch: %s\n%s", err, headSha)
@@ -541,41 +511,24 @@ func UnshallowGitRepository() (bool, error) {
 	}
 	log.Debug("civisibility.unshallow: HEAD sha: %s", headSha)
 
-	// let's fetch the missing commits and trees from the last month
-	// git fetch --shallow-since="1 month ago" --update-shallow --filter="blob:none" --recurse-submodules=no $(git config --default origin --get clone.defaultRemoteName) $(git rev-parse HEAD)
 	log.Debug("civisibility.unshallow: fetching the missing commits and trees from the last month")
 	fetchOutput, err := execGitString(telemetry.UnshallowCommandsType, "fetch", unshallowSince, "--update-shallow", "--filter=blob:none", "--recurse-submodules=no", remoteName, headSha)
 
-	// let's check if the last command was unsuccessful
 	if err != nil {
 		log.Debug("civisibility.unshallow: error fetching the missing commits and trees from the last month: %s", err.Error())
-		// ***
-		// The previous command has a drawback: if the local HEAD is a commit that has not been pushed to the remote, it will fail.
-		// If this is the case, we fallback to: `git fetch --shallow-since="1 month ago" --update-shallow --filter="blob:none" --recurse-submodules=no $(git config --default origin --get clone.defaultRemoteName) $(git rev-parse --abbrev-ref --symbolic-full-name @{upstream})`
-		// This command will attempt to use the tracked branch for the current branch in order to unshallow.
-		// ***
 
-		// let's get the remote branch name: git rev-parse --abbrev-ref --symbolic-full-name @{upstream}
 		var remoteBranchName string
 		log.Debug("civisibility.unshallow: getting the remote branch name")
 		remoteBranchName, err = execGitString(telemetry.UnshallowCommandsType, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
 		if err == nil {
-			// let's try the alternative: git fetch --shallow-since="1 month ago" --update-shallow --filter="blob:none" --recurse-submodules=no $(git config --default origin --get clone.defaultRemoteName) $(git rev-parse --abbrev-ref --symbolic-full-name @{upstream})
 			log.Debug("civisibility.unshallow: fetching the missing commits and trees from the last month using the remote branch name")
 			fetchOutput, err = execGitString(telemetry.UnshallowCommandsType, "fetch", unshallowSince, "--update-shallow", "--filter=blob:none", "--recurse-submodules=no", remoteName, remoteBranchName)
 		}
 	}
 
-	// let's check if the last command was unsuccessful
 	if err != nil {
 		log.Debug("civisibility.unshallow: error fetching the missing commits and trees from the last month: %s", err.Error())
-		// ***
-		// It could be that the CI is working on a detached HEAD or maybe branch tracking hasn't been set up.
-		// In that case, this command will also fail, and we will finally fallback to we just unshallow all the things:
-		// `git fetch --shallow-since="1 month ago" --update-shallow --filter="blob:none" --recurse-submodules=no $(git config --default origin --get clone.defaultRemoteName)`
-		// ***
 
-		// let's try the last fallback: git fetch --shallow-since="1 month ago" --update-shallow --filter="blob:none" --recurse-submodules=no $(git config --default origin --get clone.defaultRemoteName)
 		log.Debug("civisibility.unshallow: fetching the missing commits and trees from the last month using the origin name")
 		fetchOutput, err = execGitString(telemetry.UnshallowCommandsType, "fetch", unshallowSince, "--update-shallow", "--filter=blob:none", "--recurse-submodules=no", remoteName)
 	}
@@ -591,12 +544,9 @@ func UnshallowGitRepository() (bool, error) {
 
 // GetGitDiff retrieves the diff between two Git commits using the `git diff` command.
 func GetGitDiff(baseCommit, headCommit string) (string, error) {
-	// git diff -U0 --word-diff=porcelain {baseCommit} {headCommit}
 	if len(baseCommit) != 40 {
-		// not a commit sha
 		var re = regexp.MustCompile(`(?i)^[a-f0-9]{40}$`)
 		if !re.MatchString(baseCommit) {
-			// first let's get the remote
 			remoteOut, err := execGitString(telemetry.GetRemoteCommandsType, "remote", "show")
 			if err != nil {
 				log.Debug("civisibility.git: error on git remote show origin: %s , error: %s", remoteOut, err.Error())
@@ -605,13 +555,11 @@ func GetGitDiff(baseCommit, headCommit string) (string, error) {
 				remoteOut = "origin"
 			}
 
-			// let's ensure we have all the branch names from the remote
 			fetchOut, err := execGitString(telemetry.GetHeadCommandsType, "fetch", remoteOut, baseCommit, "--depth=1")
 			if err != nil {
 				log.Debug("civisibility.git: error fetching %s/%s: %s, error: %s", remoteOut, baseCommit, fetchOut, err.Error())
 			}
 
-			// then let's get the remote branch name
 			baseCommit = fmt.Sprintf("%s/%s", remoteOut, baseCommit)
 		}
 	}
@@ -695,14 +643,12 @@ func getObjectsSha(commitsToInclude []string, commitsToExclude []string) []strin
 
 // CreatePackFiles creates pack files from the given commits to include and exclude.
 func CreatePackFiles(commitsToInclude []string, commitsToExclude []string) []string {
-	// get the objects shas to send
 	objectsShas := getObjectsSha(commitsToInclude, commitsToExclude)
 	if len(objectsShas) == 0 {
 		log.Debug("civisibility: no objects found to send")
 		return nil
 	}
 
-	// create the objects shas string
 	var objectsShasString strings.Builder
 	for _, objectSha := range objectsShas {
 		objectsShasString.WriteString(objectSha + "\n")
@@ -712,22 +658,16 @@ func CreatePackFiles(commitsToInclude []string, commitsToExclude []string) []str
 	var out string
 	var err error
 
-	// Git can throw a cross device error if the temporal folder is in a different drive than the .git folder (eg. symbolic link)
-	// to handle this edge case, we first try with a temp folder and if we fail then we try in the git objects directory,
-	// where git writes the temporary pack it moves, which also keeps the working tree free of temporary files. A directory
-	// that ends without pack files is removed; RemovePackFiles removes the rest after the upload.
 	for _, folder := range packObjectsFolders() {
 		if folder == "" {
 			continue
 		}
-		// get a temporary path to store the pack files
 		temporaryPath, err = os.MkdirTemp(folder, ".dd-pack-objects")
 		if err != nil {
 			log.Warn("civisibility: error creating temporary directory %s: %s", folder, err.Error()) //errtrack:ignore filesystem failure
 			continue
 		}
 
-		// git pack-objects --compression=9 --max-pack-size={MaxPackFileSizeInMb}m "{temporaryPath}"
 		out, err = execGitStringWithInput(telemetry.PackObjectsCommandsType, objectsShasString.String(),
 			"pack-objects", "--compression=9", "--max-pack-size="+strconv.Itoa(MaxPackFileSizeInMb)+"m", temporaryPath+"/")
 		if err == nil {
@@ -741,12 +681,10 @@ func CreatePackFiles(commitsToInclude []string, commitsToExclude []string) []str
 		return nil
 	}
 
-	// construct the full path to the pack files
 	var packFiles []string
 	for packFile := range strings.SplitSeq(out, "\n") {
 		file := filepath.Join(temporaryPath, fmt.Sprintf("-%s.pack", packFile))
 
-		// check if the pack file exists
 		if _, err := os.Stat(file); os.IsNotExist(err) {
 			log.Warn("civisibility: pack file not found: %s", file) //errtrack:ignore repository command output
 			continue
@@ -838,10 +776,8 @@ func isDefaultBranch(branch, defaultBranch, remoteName string) bool {
 
 // detectDefaultBranch detects the default branch using git symbolic-ref
 func detectDefaultBranch(remoteName string) (string, error) {
-	// Try to get the default branch using symbolic-ref
 	defaultRef, err := execGitString(telemetry.SymbolicRefCommandType, "symbolic-ref", "--quiet", "--short", "refs/remotes/"+remoteName+"/HEAD")
 	if err == nil && defaultRef != "" {
-		// Remove the remote prefix to get just the branch name
 		defaultBranch := removeRemotePrefix(defaultRef, remoteName)
 		if defaultBranch != "" {
 			log.Debug("civisibility.git: detected default branch from symbolic-ref: %s", defaultBranch)
@@ -851,7 +787,6 @@ func detectDefaultBranch(remoteName string) (string, error) {
 
 	log.Debug("civisibility.git: could not get symbolic-ref, trying to find a fallback (main, master)...")
 
-	// Fallback to checking for main/master
 	fallbackBranch := findFallbackDefaultBranch(remoteName)
 	if fallbackBranch != "" {
 		return fallbackBranch, nil
@@ -882,60 +817,43 @@ func GetBaseBranchSha(defaultBranch string) (string, error) {
 		return "", errors.New("git executable not found")
 	}
 
-	// Step 1 - collect info we'll need later
-
-	// Step 1a - remote_name
 	remoteName, err := getRemoteName()
 	if err != nil {
 		return "", fmt.Errorf("failed to get remote name: %w", err)
 	}
 
-	// Step 1b - source_branch
 	sourceBranch, err := getSourceBranch()
 	if err != nil {
 		return "", fmt.Errorf("failed to get source branch: %w", err)
 	}
 
-	// Step 1c - Detect default branch automatically
 	detectedDefaultBranch, err := detectDefaultBranch(remoteName)
 	if err != nil {
-		// Fallback to the provided parameter if detection fails
 		if defaultBranch == "" {
-			defaultBranch = "main" // ultimate fallback
+			defaultBranch = "main"
 		}
 		log.Debug("civisibility.git: failed to detect default branch, using fallback: %s", defaultBranch)
 		detectedDefaultBranch = defaultBranch
 	}
 
-	// Step 2 - build candidate branches list and fetch them from remote
 	var candidateBranches []string
 
-	// Check if we have git.pull_request.base_branch from CI provider environment variables
 	ciTags := GetCITags()
 	gitPrBaseBranch := ciTags[constants.GitPrBaseBranch]
 
 	if gitPrBaseBranch != "" {
-		// Step 2b - we have git.pull_request.base_branch
 		log.Debug("civisibility.git: using git.pull_request.base_branch from CI: %s", gitPrBaseBranch)
-		// A pull request's base branch nearly always exists, so it is fetched without asking
-		// the remote first. A fetch that fails leaves it out, as an empty ls-remote did.
 		if len(missingRemoteTrackingBranches([]string{gitPrBaseBranch}, remoteName)) > 0 {
 			fetchBranch(gitPrBaseBranch, remoteName)
 		}
-		// The fetch updates the remote-tracking ref: a pull request's checkout
-		// usually has no local branch of that name. Without telemetry, so git
-		// metrics stay those of the SDK.
 		candidate := gitPrBaseBranch
 		if _, err := execGitString(telemetry.NotSpecifiedCommandsType, "show-ref", "--verify", "--quiet", "refs/remotes/"+remoteName+"/"+gitPrBaseBranch); err == nil {
 			candidate = remoteName + "/" + gitPrBaseBranch
 		}
 		candidateBranches = []string{candidate}
 	} else {
-		// Step 2a - we don't have git.pull_request.base_branch
-		// Fetch all possible base branches from remote
 		checkAndFetchBranches(possibleBaseBranches, remoteName)
 
-		// Get the list of remote branches present in local repo and see which ones are base-like
 		remoteBranches, err := getRemoteBranches(remoteName)
 		if err != nil {
 			return "", fmt.Errorf("failed to get remote branches: %w", err)
@@ -952,21 +870,10 @@ func GetBaseBranchSha(defaultBranch string) (string, error) {
 		return "", errors.New("no candidate base branches found")
 	}
 
-	// Step 3 - find the best base branch. The source is the commit that impacted
-	// tests compare with: a pull request's head when the CI provider gives it,
-	// rather than the merge commit that a pull request checkout can be on.
 	source := sourceBranch
 	if headCommit := ciTags[constants.GitHeadCommit]; headCommit != "" {
 		source = headCommit
 	}
-	// A shallow clone, the default checkout of most CI providers, can hide where
-	// a candidate meets the source: only then is more history fetched, the month
-	// that UnshallowGitRepository fetches for the Git upload. Older merge bases
-	// stay out of reach: the full history of a large repository costs minutes,
-	// and a fetch that fails, such as one racing another test process, would
-	// otherwise trigger it. The comparison runs again even when nothing was
-	// fetched: the Git upload, which can still be running, may have deepened
-	// the clone meanwhile.
 	baseSha, complete, err := findBaseBranchSha(candidateBranches, source, detectedDefaultBranch, remoteName)
 	if !complete {
 		deepenShallowClone(remoteName, append([]string{"HEAD", source}, candidateBranches...))
@@ -1066,7 +973,6 @@ func deepenShallowClone(remoteName string, revisions []string) {
 
 // getRemoteName determines the remote name using the algorithm from algorithm.md
 func getRemoteName() (string, error) {
-	// Try to find remote from upstream tracking
 	upstream, err := execGitString(telemetry.GetRemoteUpstreamTrackingCommandsType, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
 	if err == nil && upstream != "" {
 		parts := strings.Split(upstream, "/")
@@ -1075,10 +981,9 @@ func getRemoteName() (string, error) {
 		}
 	}
 
-	// Fallback to first remote if no upstream
 	remotes, err := execGitString(telemetry.GetRemoteCommandsType, "remote")
 	if err != nil {
-		return "origin", nil // ultimate fallback
+		return "origin", nil
 	}
 
 	lines := strings.Split(strings.TrimSpace(remotes), "\n")

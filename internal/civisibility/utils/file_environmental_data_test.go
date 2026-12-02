@@ -31,11 +31,9 @@ func TestGetEnvironmentalData_NoFile(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 
-	// Set os.Args[0] so that fallback filename is computed.
 	binaryPath := filepath.Join(tempDir, "testbinary")
 	os.Args[0] = binaryPath
 
-	// Since no .env.json file exists, expect nil.
 	if result := getEnvironmentalData(); result != nil {
 		t.Errorf("Expected nil when environmental file does not exist, got: %+v", result)
 	}

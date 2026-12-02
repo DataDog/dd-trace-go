@@ -89,7 +89,7 @@ func main() {
 
 func generateRootConfig(rootDir string, orchestrionLatestVersion string) (map[string]string, error) {
 	var (
-		paths   = []string{"github.com/DataDog/dd-trace-go/v2/orchestrion"} // Allows access to the `/internal/` stuff such as CI Viz.
+		paths   = []string{"github.com/DataDog/dd-trace-go/v2/orchestrion"}
 		modules = make(map[string]string)
 	)
 	err := filepath.WalkDir(rootDir, func(path string, entry fs.DirEntry, err error) error {
@@ -135,7 +135,6 @@ func generateRootConfig(rootDir string, orchestrionLatestVersion string) (map[st
 	if err != nil {
 		return nil, fmt.Errorf("listing packages to import: %w", err)
 	}
-	// Sort to ensure consistent ordering...
 	slices.Sort(paths)
 
 	var buf bytes.Buffer
@@ -164,10 +163,6 @@ func generateRootConfig(rootDir string, orchestrionLatestVersion string) (map[st
 		return nil, err
 	}
 
-	// Replace directives in dependencies don't propagate to the parent module,
-	// so we must include transitive local deps (e.g. testutils/grpc required by
-	// contrib/google.golang.org/grpc) or go mod tidy will try to download the
-	// unreleased version tag and fail.
 	if err := expandTransitiveLocalModules(rootDir, modules); err != nil {
 		return nil, fmt.Errorf("expanding transitive local modules: %w", err)
 	}
@@ -193,7 +188,6 @@ func generateRootConfig(rootDir string, orchestrionLatestVersion string) (map[st
 		return nil, fmt.Errorf("go mod tidy: %w", err)
 	}
 
-	// Make sure this is present in the modules map, as it's not a natural part of it...
 	modules["github.com/DataDog/dd-trace-go/orchestrion/all/v2"] = pkgDir
 	return modules, nil
 }

@@ -50,9 +50,6 @@ func (*TestCaseNestedHandler) Run(ctx context.Context, t *testing.T) {
 		requireCorrelated(t, records[msg], span)
 	}
 	requireNotCorrelated(t, records["dependency-passthrough-then-group"].group(t, "group"))
-	// The outer handler passes its IDs to the inner one with WithAttrs, which
-	// puts them in the group the inner one already has open. The inner one
-	// still adds its own at the root level.
 	requireCorrelated(t, records["dependency-passthrough-group"].group(t, "group"), span)
 }
 

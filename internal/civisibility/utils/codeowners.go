@@ -97,10 +97,6 @@ func discoverCodeOwners() (*codeownership.Resolver, bool, error) {
 		Provider:   tags[constants.CIProviderName],
 	}
 	if workspace := tags[constants.CIWorkspacePath]; workspace != "" {
-		// Source paths are relative to the workspace, the repository root, so
-		// its CODEOWNERS file is read without looking for an enclosing Git root.
-		// An existing workspace decides: a file elsewhere would be matched
-		// against paths it was not written for.
 		resolver, err := codeownership.DiscoverIn(workspace, locations)
 		if err != nil || resolver != nil {
 			return resolver, false, err
@@ -109,10 +105,6 @@ func discoverCodeOwners() (*codeownership.Resolver, bool, error) {
 			return nil, false, nil
 		}
 	}
-	// Standalone test binaries may have no CI workspace, or one that does not
-	// exist where they run: as a last resort, look in the current directory,
-	// then in the binary's directory. Without a current directory, discovery
-	// is retried later rather than settled on a lower-priority file.
 	workingDirectory, err := os.Getwd()
 	if err != nil {
 		return nil, false, err

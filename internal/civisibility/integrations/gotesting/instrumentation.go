@@ -290,14 +290,8 @@ func (p additionalFeaturePath) String() string {
 
 // isCiVisibilityEnabled reports whether DD_CIVISIBILITY_ENABLED enables CI Visibility for this process.
 func isCiVisibilityEnabled() bool {
-	// let's check if the value has already been loaded from the env-vars
 	enabledValue := atomic.LoadInt32(&ciVisibilityEnabledValue)
 	if enabledValue == -1 {
-		// Get the DD_CIVISIBILITY_ENABLED env var, if not present we default to false (for now). This is because if we are here, it means
-		// that the process was instrumented for ci visibility or by using orchestrion.
-		// So effectively this env-var will act as a kill switch for cases where the code is instrumented, but
-		// we don't want the civisibility instrumentation to be enabled.
-		// *** For preview releases we will default to false, meaning that the use of ci visibility must be opt-in ***
 		mode, ok := envconfig.FromEnv()
 		if ok && envconfig.Enabled(mode) {
 			atomic.StoreInt32(&ciVisibilityEnabledValue, 1)
@@ -490,9 +484,6 @@ func testManagementOnlyMetadata(identity *testIdentity) *additionalFeatureMetada
 	if !meta.isDisabled && !meta.isQuarantined && !meta.isAttemptToFix {
 		return nil
 	}
-	// Attempt-to-fix remains metadata-only for these workloads. Re-running a
-	// fuzz callback or example through the testing.T retry machinery changes
-	// the standard library lifecycle and can execute a seed more than once.
 	meta.shouldOrchestrateAttemptToFix = false
 	return meta
 }
@@ -532,27 +523,21 @@ func applyAdditionalFeatureMetadataToExecution(execMeta *testExecutionMetadata, 
 	}
 	execMeta.identity = meta.identity
 	if meta.hasExplicitQuarantined {
-		// Exact Test Management data is applied before parent propagation, which still OR-inherits quarantine today.
 		execMeta.isQuarantined = meta.isQuarantined
 		execMeta.hasExplicitQuarantined = true
 	} else {
-		// Ancestor-level quarantine accumulates with state propagated from parent executions.
 		execMeta.isQuarantined = execMeta.isQuarantined || meta.isQuarantined
 	}
 	if meta.hasExplicitDisabled {
-		// Exact Test Management data is applied before parent propagation, which still OR-inherits disabled today.
 		execMeta.isDisabled = meta.isDisabled
 		execMeta.hasExplicitDisabled = true
 	} else {
-		// Ancestor-level disabled state accumulates with state propagated from parent executions.
 		execMeta.isDisabled = execMeta.isDisabled || meta.isDisabled
 	}
 	if meta.hasExplicitAttemptToFix {
-		// Only explicit attempt-to-fix data can clear inherited attempt-to-fix state.
 		execMeta.isAttemptToFix = meta.isAttemptToFix
 		execMeta.hasExplicitAttemptToFix = true
 	} else {
-		// Non-exact attempt-to-fix state is inherited additively.
 		execMeta.isAttemptToFix = execMeta.isAttemptToFix || meta.isAttemptToFix
 	}
 	execMeta.isEarlyFlakeDetectionEnabled = execMeta.isEarlyFlakeDetectionEnabled || meta.isEarlyFlakeDetectionEnabled
@@ -569,21 +554,8 @@ func syncFeatureMetadataFromExecution(meta *additionalFeatureMetadata, execMeta 
 		return
 	}
 	meta.identity = execMeta.identity
-	// isDisabled and isQuarantined use a one-way ratchet: inherited state from the parent
-	// (propagated via propagateTestExecutionMetadataFlags) can only accumulate true, never
-	// clear back to false. This serves two goals simultaneously:
-	//   1. Prevents corruption: a transient execMeta.isDisabled=false (due to propagation
-	//      ordering) cannot zero ptrMeta.isDisabled=true across retry iterations, which would
-	//      cause all subsequent spans to lose the disabled tag.
-	//   2. Preserves child-inherits-parent skip: when a child has its own retry wrapper but its
-	//      parent is disabled/quarantined, propagateTestExecutionMetadataFlags ORs the parent
-	//      state into execMeta. The ratchet lets that accumulated true reach ptrMeta so that
-	//      postOnRetryEnd (which reads ptrMeta.isDisabled || ptrMeta.isQuarantined) still calls
-	//      SkipNow as expected instead of failing the Go test run.
 	meta.isDisabled = meta.isDisabled || execMeta.isDisabled
 	meta.isQuarantined = meta.isQuarantined || execMeta.isQuarantined
-	// isAttemptToFix and hasExplicit* are set once from the authoritative management directive
-	// and do not need to be synced from execution metadata — they are stable by construction.
 	meta.isEarlyFlakeDetectionEnabled = execMeta.isEarlyFlakeDetectionEnabled
 	meta.isFlakyTestRetriesEnabled = execMeta.isFlakyTestRetriesEnabled
 	meta.isNew = execMeta.isANewTest
@@ -640,20 +612,16 @@ func applyAdditionalFeaturesToTestFunc(
 	parentExecMeta *testExecutionMetadata,
 	wrapperOpts additionalFeatureWrapperOptions,
 ) func(*testing.T) {
-	// Apply additional features
 	settings := integrations.GetSettings()
 
-	// Ensure that session-level additional features and capability tags are initialized before any path returns early.
 	_ = integrations.GetKnownTests()
 
-	// If none of the additional features are enabled, return the original function.
 	if !settings.TestManagement.Enabled && !settings.EarlyFlakeDetection.Enabled && !settings.FlakyTestRetriesEnabled {
 		return f
 	}
 
 	identity := testInfo.identity
 	if identity == nil {
-		// Derive an identity for tests that did not populate it (such as subtests discovered at runtime).
 		identity = newTestIdentity(testInfo.moduleName, testInfo.suiteName, testInfo.testName)
 	}
 	isSubtest := len(identity.Segments) > 1
@@ -666,18 +634,13 @@ func applyAdditionalFeaturesToTestFunc(
 		managementMatchKind:          testManagementMatchNone,
 	}
 
-	// Test Management feature
 	populateTestManagementMetadata(&meta)
 
-	// determine whether attempt-to-fix retries should be orchestrated at this level
 	meta.shouldOrchestrateAttemptToFix = meta.isAttemptToFix
 	if parentExecMeta != nil && parentExecMeta.isAttemptToFix {
-		// The parent already controls the attempt-to-fix loop; subtests should only orchestrate if explicitly requested.
 		meta.shouldOrchestrateAttemptToFix = meta.hasExplicitAttemptToFix && meta.isAttemptToFix && !parentExecMeta.isAttemptToFix
 	}
 	if wrapperOpts.testManagementOnly {
-		// Fuzz seeds use testing's native one-shot corpus lifecycle. They still
-		// honor Test Management state, but never enter retry or EFD scheduling.
 		meta.isEarlyFlakeDetectionEnabled = false
 		meta.isFlakyTestRetriesEnabled = false
 		meta.shouldOrchestrateAttemptToFix = false
@@ -685,27 +648,22 @@ func applyAdditionalFeaturesToTestFunc(
 
 	if isSubtest {
 		if !settings.SubtestFeaturesEnabled {
-			// Feature gate keeps legacy behaviour when subtests support is disabled.
 			return f
 		}
 		// Require an exact match before applying subtest-specific directives; fallbacks remain parent-scoped.
 		if meta.managementMatchKind != testManagementMatchExact {
 			return f
 		}
-		// Subtests currently inherit parent EFD/flaky retry behaviour; disable here to avoid double wrapping.
 		meta.isEarlyFlakeDetectionEnabled = false
 		meta.isFlakyTestRetriesEnabled = false
 	}
 
 	if (meta.isDisabled || meta.isQuarantined) && !meta.isAttemptToFix {
-		// Disabled and quarantined tests have Test Management semantics; unrelated retry features must not own them.
 		meta.isEarlyFlakeDetectionEnabled = false
 		meta.isFlakyTestRetriesEnabled = false
 	}
 
-	// Early Flake Detection feature
 	if meta.isEarlyFlakeDetectionEnabled {
-		// Record whether the test is new so we can surface it in spans later.
 		isKnown, hasKnownData := isKnownTest(testInfo)
 		meta.isNew = hasKnownData && !isKnown
 		if !meta.isNew && settings.ImpactedTestsEnabled {
@@ -720,7 +678,6 @@ func applyAdditionalFeaturesToTestFunc(
 		flakyRetriesSettings = integrations.GetFlakyRetriesSettings()
 		flakyRetryCount = flakyRetriesSettings.RetryCount
 		if counts := flakyRetriesSettings.DynamicRetryCounts; counts != nil {
-			// The dynamic count depends on the duration of the first execution, which has not run yet.
 			flakyRetryCount = slices.Max(counts[:])
 		}
 		remainingFlakyRetryBudget = flakyRetryBudgetRemaining(flakyRetriesSettings)
@@ -744,7 +701,6 @@ func applyAdditionalFeaturesToTestFunc(
 	)
 	logAdditionalFeatureSelection(&meta, selection)
 
-	// get the pointer to use the reference in the wrapper
 	ptrMeta := &meta
 	quarantineProcess := wrapperOpts.quarantinedRaceProcess
 	if quarantineProcess == nil && parentExecMeta != nil {
@@ -767,7 +723,6 @@ func applyAdditionalFeaturesToTestFunc(
 		return wrapWithAdditionalFeatureMetadata(f, ptrMeta, false, true)
 	}
 
-	// Create a unified wrapper that will use a single runTestWithRetry call.
 	wrapper := func(t *testing.T) {
 		t.Helper()
 		originalExecMeta := getTestMetadata(t)
@@ -794,24 +749,17 @@ func applyAdditionalFeaturesToTestFunc(
 			retryAttemptObserveOutputSet:  true,
 			retryAttemptMaskingFallback:   ptrMeta.isDisabled || ptrMeta.isQuarantined,
 			preExecMetaAdjust: func(execMeta *testExecutionMetadata, _ int) {
-				// Synchronize the test execution metadata with the original test execution metadata.
 
 				applyAdditionalFeatureMetadataToExecution(execMeta, ptrMeta)
-				// An exact subtest wrapper owns its retry tags independently from the
-				// surrounding parent attempt. It may still inherit Test Management
-				// state, but parent retry control fields must not make the child claim
-				// retry or attempt-to-fix completion ownership.
 				if isSubtest {
 					execMeta.suppressParentRetryMetadata = true
 				}
 				execMeta.allAttemptsPassed = outcomes.allAttemptsPassed()
 				execMeta.allRetriesFailed = outcomes.allRetriesFailed()
 
-				// Copy test.final_status tracking state from the wrapper-level accumulator.
 				execMeta.anyExecutionPassed = outcomes.anyPassed()
 				execMeta.anyExecutionFailed = outcomes.anyFailed()
 
-				// Propagate flags from the original test metadata.
 				propagateTestExecutionMetadataFlags(execMeta, originalExecMeta)
 
 				syncFeatureMetadataFromExecution(ptrMeta, execMeta)
@@ -879,12 +827,10 @@ func applyAdditionalFeaturesToTestFunc(
 			},
 			postShouldRetry: func(ptrToLocalT *testing.T, execMeta *testExecutionMetadata, _ int, remainingRetries int64) bool {
 				if execMeta.isAttemptToFix && ptrMeta.shouldOrchestrateAttemptToFix {
-					// For attempt-to-fix tests, retry if remaining retries > 0.
 					return remainingRetries > 0
 				}
 
 				if usesEfdRetrySemantics(execMeta) {
-					// Clean skips do not add flakiness signal, so EFD stops before scheduling retries.
 					cleanSkip := ptrToLocalT.Skipped() && !ptrToLocalT.Failed()
 					return !cleanSkip && remainingRetries >= 0
 				}
@@ -899,25 +845,20 @@ func applyAdditionalFeaturesToTestFunc(
 					)
 				}
 
-				// No retries for other cases.
 				return false
 			},
 			postOnRetryEnd: func(t *testing.T, executionIndex int, lastPtrToLocalT *testing.T, result retryGroupPolicyResult) {
-				// if the test is disabled or quarantined, skip the test result to the testing framework
 				if ptrMeta.isDisabled || ptrMeta.isQuarantined {
 					log.Debug("applyAdditionalFeaturesToTestFunc: Skipping test result for disabled or quarantined test")
 					t.SkipNow()
 					return
 				}
 
-				// get the test common privates
 				tCommonPrivates := getTestPrivateFields(t)
 				if tCommonPrivates == nil {
 					panic("getting test private fields failed")
 				}
 
-				// Attempt-to-fix owns result propagation when it is active, even if EFD or FTR
-				// metadata is also present for tag compatibility.
 				attemptToFixActive := ptrMeta.isAttemptToFix
 				if result.failfastRawFailure || result.lateFailure || attemptToFixActive && outcomes.anyFailed() {
 					tCommonPrivates.SetFailed(true)
@@ -929,7 +870,6 @@ func applyAdditionalFeaturesToTestFunc(
 					return
 				}
 
-				// if early flake detection is enabled, we need to set the test status
 				efdOnNewTest := ptrMeta.isEarlyFlakeDetectionEnabled && ptrMeta.isNew && !ptrMeta.efdFellBackToFlakyRetries && !attemptToFixActive
 				efdOnModifiedTest := ptrMeta.isEarlyFlakeDetectionEnabled && ptrMeta.isModified && !ptrMeta.efdFellBackToFlakyRetries && !attemptToFixActive
 				if efdOnNewTest || efdOnModifiedTest {
@@ -956,7 +896,6 @@ func applyAdditionalFeaturesToTestFunc(
 					return
 				}
 
-				// if the test is a flaky test retries test, we need to set the test status
 				if ptrMeta.isFlakyTestRetriesEnabled && !attemptToFixActive {
 					log.Debug("applyAdditionalFeaturesToTestFunc: Setting test status for Flaky Test Retries")
 					tCommonPrivates.SetFailed(lastPtrToLocalT.Failed())
@@ -994,17 +933,14 @@ func applyAdditionalFeaturesToTestFunc(
 		})
 	}
 
-	// Mark the wrapper as instrumented.
 	setInstrumentationMetadata(runtime.FuncForPC(reflect.ValueOf(wrapper).Pointer()), &instrumentationMetadata{IsInternal: true})
 	return wrapper
 }
 
 // runTestWithRetry encapsulates the common retry logic for test functions.
 func runTestWithRetry(options *runTestWithRetryOptions) {
-	// Set this func as a helper func of t
 	options.t.Helper()
 
-	// Initialize execution options variables
 	execOpts := &executionOptions{
 		options:                     options,
 		executionIndex:              -1,
@@ -1036,8 +972,6 @@ func runTestWithRetry(options *runTestWithRetryOptions) {
 		return
 	}
 
-	// The first execution always stays in the parent. Process mode is an opt-in
-	// backend for additional attempts only.
 	shouldRetry := executeTestIteration(execOpts)
 	if execOpts.capabilityFallbackCompleted {
 		return
@@ -1065,10 +999,6 @@ func runTestWithRetry(options *runTestWithRetryOptions) {
 		} else {
 			parallelEFDSelected := shouldUseParallelEFD(options, execOpts.executionMetadata, remainingAttempts, internalParallelEFDMaxConcurrency)
 			if parallelEFDSelected {
-				// Fresh in-process attempts share Go's real testState. Keep them serial so
-				// T.Run can restore one matcher namespace without approximating the native scheduler.
-				// Retain the EFD batch marker because final-status aggregation remains the
-				// same regardless of whether the samples are scheduled concurrently.
 				execOpts.efdBatchMetadataActive = true
 				if options.processRetryCoordinator != nil {
 					log.Debug("runTestWithRetry: deferred process retry unavailable; falling back to in-process retries")
@@ -1079,12 +1009,10 @@ func runTestWithRetry(options *runTestWithRetryOptions) {
 		}
 	}
 	lateFailure := applyRetryAttemptLateFailure(execOpts)
-	// Adjust execution metadata
 	if options.preExecMetaAdjust != nil {
 		options.preExecMetaAdjust(execOpts.executionMetadata, execOpts.executionIndex)
 	}
 
-	// Call onRetryEnd
 	if options.postOnRetryEnd != nil {
 		options.postOnRetryEnd(options.t, execOpts.executionIndex, execOpts.ptrToLocalT, retryGroupPolicyResult{
 			failfastRawFailure: execOpts.failfastRawFailure,
@@ -1093,12 +1021,10 @@ func runTestWithRetry(options *runTestWithRetryOptions) {
 		})
 	}
 
-	// After all test executions, check if we need to close the suite and the module
 	if execOpts.originalExecutionMetadata == nil {
 		checkModuleAndSuite(execOpts.module, execOpts.suite)
 	}
 
-	// Preserve native fatal control flow after aggregate status and telemetry are finalized.
 	if options.t.Failed() && execOpts.nativeFatalTraceReplay {
 		integrations.ExitCiVisibility()
 		replayRetryAttemptNativeTerminalTrace(execOpts.nativeFatalTrace)
@@ -1108,9 +1034,7 @@ func runTestWithRetry(options *runTestWithRetryOptions) {
 		panic(execOpts.nativeFatalPanic)
 	}
 
-	// Re-panic if test failed and panic data exists
 	if options.t.Failed() && execOpts.panicExecutionMetadata != nil {
-		// Ensure we flush all CI visibility data and close the session event
 		integrations.ExitCiVisibility()
 		panic(fmt.Sprintf("test failed and panicked after %d retries.\n%v\n%v", execOpts.executionIndex, execOpts.panicExecutionMetadata.panicData, execOpts.panicExecutionMetadata.panicStacktrace))
 	}
@@ -1364,8 +1288,6 @@ func runTestCleanupCallbacks(t *testing.T, result *testCleanupResult) {
 			}
 			close(done)
 		}()
-		// Recover here rather than inside testing so the panic's cleanup frames
-		// are still available. Native runCleanup still drains remaining callbacks.
 		testingTRunCleanup(t, 0)
 		completed = true
 	}()

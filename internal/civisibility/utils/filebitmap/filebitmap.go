@@ -63,12 +63,12 @@ func (fb *FileBitmap) Set(line int) {
 	if fb.data == nil {
 		return
 	}
-	idx := line - 1      // adjust for zero-based index
-	byteIndex := idx / 8 // each byte holds 8 bits
+	idx := line - 1
+	byteIndex := idx / 8
 	if byteIndex >= len(fb.data) {
 		panic("line out of range")
 	}
-	bitMask := byte(128 >> (idx % 8)) // 128 >> (idx mod 8) creates the proper mask
+	bitMask := byte(128 >> (idx % 8))
 	fb.data[byteIndex] |= bitMask
 }
 

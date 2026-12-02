@@ -1772,8 +1772,6 @@ func runProcessRetryAttemptWithBaselineAndShutdown(
 	if limiterResult.Cause != processRetryLimiterAcquired {
 		return finishSetupFailure(limiterResult.Err, limiterResult.Cause == processRetryLimiterParentDeadline)
 	}
-	// The control bridge can release from its goroutine while teardown runs on
-	// the caller, so slot ownership must change atomically.
 	var limiterReleaseMu sync.Mutex
 	limiterRelease := limiterResult.Release
 	releaseLimiterSlot := func() {
@@ -1959,9 +1957,6 @@ func runProcessRetryAttemptWithBaselineAndShutdown(
 		attempt.TimedOut = errors.Is(startErr, errProcessRetryLaunchDeadline)
 		attempt.Err = errors.Join(attempt.Err, startErr)
 		if hooks.startsSuspended {
-			// A suspended Windows child is not contained by its Job Object until
-			// attachTree succeeds. A post-start cancellation or deadline must kill
-			// that direct child rather than terminating the still-empty job.
 			waitErr = forceKillAndWait(hooks.killDirect)
 		} else {
 			abortCtx, cancelAbort := context.WithCancel(context.Background())
@@ -2022,7 +2017,6 @@ func runProcessRetryAttemptWithBaselineAndShutdown(
 			}
 		}
 		if waitErr != nil || (control != nil && !attempt.BodyAdmitted) {
-			// Admission failure or a pre-ready child exit already owns wait/teardown.
 		} else if attemptDeadlineReached() {
 			attempt.TimedOut = true
 			waitErr = forceKillAndWait(hooks.killTree)
@@ -2034,8 +2028,6 @@ func runProcessRetryAttemptWithBaselineAndShutdown(
 	attemptFromWaitError(&attempt, waitErr)
 	teardownPhase.begin()
 	if !attempt.Unreaped {
-		// The selected test process may have exited while descendants in its
-		// containment unit still hold resources or continue running.
 		if killErr := hooks.killTree(cmd); killErr != nil {
 			markContainmentLost(killErr)
 		}

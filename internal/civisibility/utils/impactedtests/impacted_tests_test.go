@@ -96,7 +96,6 @@ func TestSplitLines(t *testing.T) {
 
 // TestProcessImpactedTest tests the ProcessImpactedTest method of ImpactedTestAnalyzer.
 func TestProcessImpactedTest(t *testing.T) {
-	// Create a dummy TestSpan with the necessary test source tags.
 	span := newDummyTestSpan()
 	testFile := "testfile.go"
 	startLine := 5
@@ -105,11 +104,9 @@ func TestProcessImpactedTest(t *testing.T) {
 	span.tags[constants.TestSourceStartLine] = startLine
 	span.tags[constants.TestSourceEndLine] = endLine
 
-	// Create a bitmap for the test file simulating a modified file.
 	testBitmap := filebitmap.FromActiveRange(startLine, endLine)
 	testBitmapBuffer := testBitmap.GetBuffer()
 
-	// Create an ImpactedTestAnalyzer with modifiedFiles including the test file.
 	modifiedFile := &fileWithBitmap{
 		file:   testFile,
 		bitmap: testBitmapBuffer,
@@ -120,10 +117,8 @@ func TestProcessImpactedTest(t *testing.T) {
 		baseCommitSha:    "dummyBaseSha",
 	}
 
-	// Process the impacted test.
 	isImpacted := analyzer.IsImpacted("test", testFile, startLine, endLine)
 
-	// Verify that the test is marked as impacted.
 	if !isImpacted {
 		t.Error("Expected to be impacted")
 	}
@@ -131,28 +126,21 @@ func TestProcessImpactedTest(t *testing.T) {
 
 // TestNewImpactedTestAnalyzerWithNoBaseBranch tests that the analyzer handles the case where no base branch can be found gracefully.
 func TestNewImpactedTestAnalyzerWithNoBaseBranch(t *testing.T) {
-	// This test verifies that the analyzer can be created even when base branch detection fails
-	// According to the updated algorithm, this should not cause the analyzer creation to fail
 
 	analyzer, err := NewImpactedTestAnalyzer()
 
-	// The analyzer should be created successfully even if no base branch is found
 	if err != nil {
-		// If there's an error, it should only be due to missing current commit, not missing base
 		if !strings.Contains(err.Error(), "current commit is empty") {
 			t.Errorf("Unexpected error creating analyzer: %v", err)
 		}
-		return // Skip the rest if we can't get current commit
+		return
 	}
 
-	// Analyzer should be valid
 	assert.NotNil(t, analyzer, "Analyzer should not be nil")
 	assert.NotNil(t, analyzer.modifiedFiles, "ModifiedFiles should not be nil (can be empty)")
 
-	// The modified files can be empty if no base branch was found
 	t.Logf("Analyzer created with %d modified files", len(analyzer.modifiedFiles))
 
-	// Test that IsImpacted works correctly with empty modified files
 	isImpacted := analyzer.IsImpacted("test", "testfile.go", 1, 10)
 	assert.False(t, isImpacted, "Should not be impacted when no modified files are present")
 }

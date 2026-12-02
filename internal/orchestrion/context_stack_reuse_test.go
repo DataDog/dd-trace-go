@@ -37,30 +37,18 @@ func TestPushReuseNoBuriedRecycledEntry(t *testing.T) {
 	var s contextStack
 	k := stackTestKey{}
 
-	// One object standing in for the span the pool keeps handing back.
 	recycled := &scope{id: 1}
 
 	const iterations = 1000
 	for range iterations {
-		// GLSActivate on a span whose done field is nil (first activation of this
-		// lifecycle — GLSReset left it nil last time round): allocate a fresh cell
-		// and hand it to Push, which captures it on the entry.
 		recycled.done = new(atomic.Bool)
 		s.Push(k, recycled, recycled.done, nil)
 
-		// GLSDeactivate: finished on another goroutine, so the popper was a no-op
-		// and the entry stays behind, marked done.
 		recycled.done.Store(true)
 
-		// GLSReset: clear() drops the span's pointer to the cell. The entry keeps
-		// its own, so the true above stays visible to the next drain. This is the
-		// step that used to flip the signal back to false.
 		recycled.done = nil
 	}
 
-	// Every stale entry must have been drained even though the object behind them
-	// was recycled the whole time. Only the final push survives — nothing has
-	// pushed after it to trigger the drain.
 	assert.LessOrEqual(t, s.Depth(), 1,
 		"pool-recycled entries must not accumulate; depth = %d after %d recycles", s.Depth(), iterations)
 }
@@ -77,22 +65,19 @@ func TestPushReuseNoPeekSurface(t *testing.T) {
 
 	first := newScope(1)
 	s.Push(k, first, first.done, nil)
-	first.finish() // finished on another goroutine
+	first.finish()
 
-	// Pool reuse: the span forgets its cell, but the entry still holds it.
 	firstCell := first.done
 	first.done = nil
 	require.True(t, firstCell.Load(), "the entry's cell keeps the finish visible")
 
 	assert.Nil(t, s.Peek(k), "a finished entry must not be offered as the active scope")
 
-	// A later, unrelated activation drains it and becomes the only live entry.
 	second := newScope(2)
 	s.Push(k, second, second.done, nil)
 	require.Equal(t, 1, s.Depth(), "the stale entry is drained, not stacked under")
 	require.Same(t, second, s.Peek(k), "the live scope is active")
 
-	// When the live scope pops, the drained predecessor must not come back.
 	require.Same(t, second, s.Pop(k), "pop removes the live top")
 	assert.Nil(t, s.Peek(k),
 		"the finished-then-recycled entry must not resurface once the live scope is gone")

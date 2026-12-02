@@ -43,7 +43,6 @@ func TestSpanCounts(t *testing.T) {
 	b.setup(context.Background(), t)
 	host := b.hostPort
 
-	// Schema for the query paths, created with an untraced session.
 	func() {
 		session, err := gocqltrace.NewCluster([]string{host}).CreateSession()
 		require.NoError(t, err)
@@ -110,10 +109,8 @@ func TestSpanCounts(t *testing.T) {
 		t.Logf("%d connect spans", connects)
 	})
 
-	// Each case runs one query under a root and expects queries spans for it.
 	sessionCases := []struct {
-		name string
-		// queries is the number of query spans, per tool when they differ.
+		name                             string
 		otelcQueries, orchestrionQueries int
 		service                          string
 		session                          func(t *testing.T) *gocql.Session
@@ -167,7 +164,6 @@ func TestSpanCounts(t *testing.T) {
 			},
 		},
 		{
-			// Neither a literal nor NewCluster, which orchestrion does not trace.
 			name:         "AssignedFieldsCreateSession",
 			otelcQueries: 1, orchestrionQueries: 0,
 			session: func(t *testing.T) *gocql.Session {
@@ -223,8 +219,6 @@ func TestSpanCounts(t *testing.T) {
 			},
 		},
 		{
-			// The query observer stays unset when the contrib is told not to
-			// trace queries.
 			name:         "ContribCreateTracedSessionQueryDisabled",
 			otelcQueries: 0, orchestrionQueries: 0,
 			session: func(t *testing.T) *gocql.Session {
@@ -234,10 +228,6 @@ func TestSpanCounts(t *testing.T) {
 			},
 		},
 		{
-			// The observer otelc set at gocql.NewCluster is removed too.
-			// Orchestrion sets its own there, which the contrib keeps. This
-			// also checks that the DDOtelcAutomatic method of the otelc
-			// module matches the interface the contrib looks for.
 			name:         "ContribCreateTracedSessionNewClusterQueryDisabled",
 			otelcQueries: 0, orchestrionQueries: 1,
 			session: func(t *testing.T) *gocql.Session {
@@ -247,7 +237,6 @@ func TestSpanCounts(t *testing.T) {
 			},
 		},
 		{
-			// The observers are set on the cluster dependency.NewCluster returns.
 			name:         "DependencyNewCluster",
 			otelcQueries: 1, orchestrionQueries: 1,
 			session: func(t *testing.T) *gocql.Session {
@@ -293,8 +282,6 @@ func TestSpanCounts(t *testing.T) {
 		})
 	}
 
-	// A session built with the contrib's deprecated wrappers is traced by the
-	// wrappers only.
 	t.Run("ContribDeprecatedWrapper", func(t *testing.T) {
 		var connects int
 		spans := traced(t, func(ctx context.Context) {
@@ -315,8 +302,6 @@ func TestSpanCounts(t *testing.T) {
 		assert.Zero(t, connects, "the deprecated wrappers report no connect spans")
 	})
 
-	// An observer the application set is kept under otelc. Orchestrion replaces
-	// the observers of a literal.
 	t.Run("ApplicationObserver", func(t *testing.T) {
 		obs := &countingObserver{}
 		spans := traced(t, func(ctx context.Context) {

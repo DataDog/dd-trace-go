@@ -103,7 +103,6 @@ var lineChangeRegex = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(?P<start>\d+)(?:,
 func NewImpactedTestAnalyzer() (*ImpactedTestAnalyzer, error) {
 	ciTags := utils.GetCITags()
 
-	// Get the current commit SHA
 	currentCommitSha := ciTags[constants.GitHeadCommit]
 	if currentCommitSha == "" {
 		currentCommitSha = ciTags[constants.GitCommitSHA]
@@ -112,30 +111,23 @@ func NewImpactedTestAnalyzer() (*ImpactedTestAnalyzer, error) {
 		return nil, errors.New("civisibility.ImpactedTests: current commit is empty")
 	}
 
-	// Get the base commit SHA
 	baseCommitSha := ciTags[constants.GitPrBaseCommit]
 
-	// If we don't have the base commit from the tags, then let's try to calculate it using the git CLI
 	if baseCommitSha == "" {
 		var err error
-		baseCommitSha, err = utils.GetBaseBranchSha("") // empty string triggers auto-detection
+		baseCommitSha, err = utils.GetBaseBranchSha("")
 		if err != nil {
 			logger.Debug("civisibility.ImpactedTests: Failed to get base commit SHA from git CLI: %s", err.Error())
-			// Don't fail here - we might be on a base branch or in a scenario where
-			// base branch detection isn't possible. Return an analyzer with no modified files.
 		}
 	}
 
-	// Extract the modified files
 	var modifiedFiles []fileWithBitmap
 
-	// Check if the base commit SHA is available
 	if len(baseCommitSha) > 0 {
 		logger.Debug("civisibility.ImpactedTests: PR detected. Retrieving diff lines from Git CLI from BaseCommit %s", baseCommitSha)
 		modifiedFiles = getGitDiffFrom(baseCommitSha, currentCommitSha)
 	}
 
-	// If we still don't have modified files, initialize with empty slice instead of failing
 	if modifiedFiles == nil {
 		logger.Debug("civisibility.ImpactedTests: No modified files found - initializing with empty list")
 		modifiedFiles = []fileWithBitmap{}
@@ -242,21 +234,16 @@ func parseGitDiffOutput(output string) []fileWithBitmap {
 	var currentFile *fileWithBitmap
 	var modifiedLines []lineRange
 
-	// Split output into lines (ignoring empty lines)
 	lines := splitLines(output)
 	for _, line := range lines {
 
-		// Check for the start of a new file diff
 		if headerMatch := diffHeaderRegex.FindStringSubmatch(line); headerMatch != nil {
-			// If there's a file in process, finalize it before iniciar uno nuevo
 			if currentFile != nil {
 				currentFile.bitmap = toFileBitmap(modifiedLines)
 				fileChanges = append(fileChanges, *currentFile)
-				// Clear the modified lines for the new file
 				modifiedLines = modifiedLines[:0]
 			}
 
-			// Extract file path from the named group "file"
 			filePath := ""
 			for i, name := range diffHeaderRegex.SubexpNames() {
 				if name == "fileB" {
@@ -268,7 +255,6 @@ func parseGitDiffOutput(output string) []fileWithBitmap {
 			continue
 		}
 
-		// Check for the line change marker (e.g., @@ -1,2 +3,4 @@)
 		if lineChangeMatch := lineChangeRegex.FindStringSubmatch(line); lineChangeMatch != nil {
 			startLineStr := ""
 			countStr := ""
@@ -282,7 +268,6 @@ func parseGitDiffOutput(output string) []fileWithBitmap {
 			}
 			startLine, err := strconv.Atoi(startLineStr)
 			if err != nil {
-				// In case of error, we skip the line
 				continue
 			}
 			lineCount := 0
@@ -292,12 +277,10 @@ func parseGitDiffOutput(output string) []fileWithBitmap {
 					lineCount = 0
 				}
 				if lineCount > 0 {
-					// Adjust the line count to account for the start line
 					lineCount = lineCount - 1
 				}
 			}
 
-			// Add the range
 			if startLine > 0 {
 				modifiedLines = append(modifiedLines, lineRange{start: startLine, end: startLine + lineCount})
 			}
@@ -437,12 +420,9 @@ func toFileBitmap(modifiedLines []lineRange) []byte {
 	if len(modifiedLines) == 0 {
 		return nil
 	}
-	// Get the maximum count from the last range's end value.
 	maxCount := modifiedLines[len(modifiedLines)-1].end
 	bitmap := filebitmap.FromLineCount(maxCount)
-	// Mark all lines in the ranges as modified.
 	for _, r := range modifiedLines {
-		// Note: This marks lines from r.start to r.end inclusive.
 		for i := r.start; i <= r.end; i++ {
 			bitmap.Set(i)
 		}

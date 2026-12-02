@@ -78,10 +78,9 @@ func TestDyngoFromContextNilUsesGLS(t *testing.T) {
 	}
 
 	op := newDyngoOp(nil)
-	dyngo.RegisterOperation(context.Background(), op) // push onto the GLS
+	dyngo.RegisterOperation(context.Background(), op)
 	t.Cleanup(func() { dyngo.FinishOperation(op, dyngoRes{}) })
 
-	// AppSec's pattern: no context available, rely entirely on the GLS.
 	got, ok := dyngo.FromContext(nil)
 	require.True(t, ok,
 		"FromContext(nil) must find the registered operation via the GLS fallback "+

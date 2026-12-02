@@ -114,8 +114,6 @@ func internalCiVisibilityInitialization(tracerInitializer func([]tracer.StartOpt
 		civisibility.SetState(civisibility.StateInitializing)
 		defer civisibility.SetState(civisibility.StateInitialized)
 
-		// check the debug flag to enable debug logs. The tracer initialization happens
-		// after the CI Visibility initialization so we need to handle this flag ourselves
 		if enabled, _, _ := stableconfig.Bool("DD_TRACE_DEBUG", false); enabled {
 			log.SetLevel(log.LevelDebug)
 		}
@@ -125,28 +123,19 @@ func internalCiVisibilityInitialization(tracerInitializer func([]tracer.StartOpt
 		enabledMode, _ := envconfig.FromEnv()
 		parentOnly := enabledMode == envconfig.EnabledModeParent
 
-		// Since calling this method indicates we are in CI Visibility mode, set the environment variable.
-		// Note: this runs right before tracer.Start below, so config.RecordProductStart's
-		// env-diff telemetry can misattribute this self-mutation to a cross-product change
-		// if another product's Start already ran in this process.
 		_ = os.Setenv(constants.CIVisibilityEnabledEnvironmentVariable, "1")
 
-		// Avoid sampling rate warning (in CI Visibility mode we send all data)
 		_ = os.Setenv("DD_TRACE_SAMPLE_RATE", "1")
 
-		// Preload the CodeOwner file
 		_ = utils.GetCodeOwners()
 
-		// Preload all CI, Git, and CodeOwners tags.
 		ciTags := utils.GetCITags()
 		_ = utils.GetCIMetrics()
 
-		// Check if DD_SERVICE has been set; otherwise default to the repo name (from the spec).
 		var opts []tracer.StartOption
 		serviceName := env.Get("DD_SERVICE")
 		if serviceName == "" {
 			if repoURL, ok := ciTags[constants.GitRepositoryURL]; ok {
-				// regex to sanitize the repository url to be used as a service name
 				repoRegex := regexp.MustCompile(`(?m)/([a-zA-Z0-9\-_.]*)$`)
 				matches := repoRegex.FindStringSubmatch(repoURL)
 				if len(matches) > 1 {
@@ -157,10 +146,8 @@ func internalCiVisibilityInitialization(tracerInitializer func([]tracer.StartOpt
 			}
 		}
 
-		// Initializing additional features asynchronously
 		go func() { ensureAdditionalFeaturesInitialization(serviceName) }()
 
-		// Initialize the tracer
 		log.Debug("civisibility: initializing tracer")
 		tracerInitializer(opts)
 

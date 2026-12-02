@@ -46,19 +46,12 @@ const (
 
 //dd:span span.name:otelc.autostart.main
 func main() {
-	// Lets the test tell a failed injection apart from a failed flush: no span
-	// with enabled=false means no rule applied, no span with enabled=true points
-	// at the tracer-start rule alone.
 	fmt.Printf("otelc.Enabled=%t\n", otelc.Enabled())
 
-	// A local named like a package that a rule imports must not break the
-	// build. Both rules inject code into this function.
 	tracer := tracer.StartSpan(spanName)
 	tracer.Finish()
 	annotated()
 
-	// The injected `defer tracer.Stop()` is what flushes the spans, so main has
-	// to return normally. os.Exit here would skip it and drop them.
 	fmt.Fprintln(os.Stderr, "otelc-autostart: done")
 }
 

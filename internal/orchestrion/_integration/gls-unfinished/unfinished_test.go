@@ -39,7 +39,6 @@ func TestUnfinishedSpanOnGLS(t *testing.T) {
 	defer provider.Shutdown()
 	otel := provider.Tracer("gls-unfinished")
 
-	// Control: a finished span leaves the GLS, so the later span is a root.
 	t.Run("datadog/finished", func(t *testing.T) {
 		done, _ := tracer.StartSpanFromContext(context.Background(), "done")
 		done.Finish()
@@ -50,8 +49,6 @@ func TestUnfinishedSpanOnGLS(t *testing.T) {
 		require.Zero(t, parentID(later), "a finished span must not become a parent")
 	})
 
-	// The returned context is dropped, as moby does. The open span is on the
-	// GLS only.
 	t.Run("datadog/unfinished", func(t *testing.T) {
 		open, _ := tracer.StartSpanFromContext(context.Background(), "open")
 		defer open.Finish()
@@ -63,9 +60,6 @@ func TestUnfinishedSpanOnGLS(t *testing.T) {
 		require.Equal(t, traceID(open), traceID(later))
 	})
 
-	// An enclosing span that finishes on the same goroutine removes the
-	// unfinished span above it (contextStack.PopScope), so the leak is bounded
-	// by the enclosing scope.
 	t.Run("datadog/enclosing-finish-drops-unfinished", func(t *testing.T) {
 		root, ctx := tracer.StartSpanFromContext(context.Background(), "root")
 		open, _ := tracer.StartSpanFromContext(ctx, "open")
@@ -93,7 +87,6 @@ func TestUnfinishedSpanOnGLS(t *testing.T) {
 		require.Equal(t, traceID(open), traceID(later))
 	})
 
-	// Datadog and OpenTelemetry spans share one GLS stack.
 	t.Run("datadog-open/opentelemetry-later", func(t *testing.T) {
 		open, _ := tracer.StartSpanFromContext(context.Background(), "open")
 		defer open.Finish()

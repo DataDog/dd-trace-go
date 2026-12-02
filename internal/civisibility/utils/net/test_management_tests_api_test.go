@@ -25,7 +25,6 @@ import (
 // TestTestManagementTestsApiRequest tests the successful scenario for GetTestManagementTests.
 func TestTestManagementTestsApiRequest(t *testing.T) {
 	var c *client
-	// Create an expected response following the structure defined in the package.
 	expectedResponse := testManagementTestsResponse{}
 	expectedResponse.Data.Type = testManagementTestsRequestType
 	expectedResponse.Data.Attributes.Modules = map[string]TestManagementTestsResponseDataSuites{
@@ -46,55 +45,43 @@ func TestTestManagementTestsApiRequest(t *testing.T) {
 		},
 	}
 
-	// Create a test server that simulates the endpoint behavior.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Read the request body.
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			http.Error(w, "failed to read body", http.StatusBadRequest)
 			return
 		}
 
-		// Check that the request contains the expected Content-Type.
 		if r.Header.Get(HeaderContentType) == ContentTypeJSON {
 			var request testManagementTestsRequest
 			err = json.Unmarshal(body, &request)
 			assert.NoError(t, err, "failed to unmarshal request body")
 
-			// Validate that the request payload has the expected values.
 			assert.Equal(t, c.id, request.Data.ID, "ID mismatch")
 			assert.Equal(t, testManagementTestsRequestType, request.Data.Type, "Type mismatch")
 			assert.Equal(t, c.repositoryURL, request.Data.Attributes.RepositoryURL, "RepositoryURL mismatch")
 			assert.Equal(t, c.branchName, request.Data.Attributes.Branch, "Branch mismatch")
-			// Check the URL (remove the "/" prefix).
 			assert.Equal(t, testManagementTestsURLPath, r.URL.Path[1:], "URL path mismatch")
 
-			// Set the response header and encode the expected JSON response.
 			w.Header().Set(HeaderContentType, ContentTypeJSON)
-			// Set the ID in the response to match the request.
 			expectedResponse.Data.ID = request.Data.ID
 			_ = json.NewEncoder(w).Encode(expectedResponse)
 		}
 	}))
 	defer server.Close()
 
-	// Save the original environment variables and restore them at the end of the test.
 	origEnv := saveEnv()
 	path := os.Getenv("PATH")
 	defer restoreEnv(origEnv)
 
-	// Set the test server URL in the environment.
 	setCiVisibilityEnv(path, server.URL)
 
-	// We create the client (we assume that NewClient() already configures c.repositoryURL, c.id, etc.).
 	cInterface := NewClient()
 	c = cInterface.(*client)
 
-	// Let's call the function we want to test.
 	responseData, err := cInterface.GetTestManagementTests()
 	require.NoError(t, err)
 
-	// Let's compare the part of the response we are interested in.
 	assert.Equal(t, expectedResponse.Data.Attributes, *responseData)
 }
 
@@ -124,7 +111,6 @@ func TestTestManagementTestsApiRequestFailToUnmarshal(t *testing.T) {
 
 // TestTestManagementTestsApiRequestFailToGet simulates a failure in the call to the endpoint.
 func TestTestManagementTestsApiRequestFailToGet(t *testing.T) {
-	// The server responds with an HTTP 500 error.
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "internal processing error", http.StatusInternalServerError)
 	}))
@@ -141,7 +127,6 @@ func TestTestManagementTestsApiRequestFailToGet(t *testing.T) {
 	assert.Nil(t, responseData)
 	assert.NotNil(t, err)
 
-	// We expect the error to contain the string defined in the message.
 	assert.Contains(t, err.Error(), "sending test management tests request")
 }
 

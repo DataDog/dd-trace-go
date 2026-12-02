@@ -213,9 +213,6 @@ func (s *itrState) skippableCandidates(testInfo *testingTInfo) []net.SkippableRe
 	candidates := suiteMap[testInfo.testName]
 	matching := make([]net.SkippableResponseDataAttributes, 0, len(candidates))
 	for _, candidate := range candidates {
-		// Java includes parameters in the test identifier. Go tests do not have
-		// a parameter identifier here, so parameterized candidates must not match
-		// the non-parameterized top-level test.
 		if strings.TrimSpace(candidate.Parameters) != "" {
 			continue
 		}

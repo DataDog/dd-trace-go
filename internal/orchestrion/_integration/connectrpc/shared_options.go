@@ -43,8 +43,6 @@ func countCalls(n *atomic.Int32) connect.Option {
 }
 
 func (tc *TestCaseSharedOptions) Setup(_ context.Context, t *testing.T) {
-	// In both pairs, the shorter slice is used first, so an append into its spare capacity would
-	// overwrite the longer slice's last option before that slice is used.
 	handlerOpts := make([]connect.HandlerOption, 0, 4)
 	countingHandlerOpts := append(handlerOpts, countCalls(&tc.serverIntercepted))
 	tc.protoServer.start(t, connect.NewUnaryHandler(unaryRPC.procedure, echoContentType, handlerOpts...))

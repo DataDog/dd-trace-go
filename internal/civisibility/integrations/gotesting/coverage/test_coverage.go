@@ -744,7 +744,6 @@ func getCoverageStatementsInfo(filename string) (totalStatements, coveredStateme
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		// Skip the header
 		if strings.HasPrefix(line, "mode:") {
 			continue
 		}
@@ -754,25 +753,20 @@ func getCoverageStatementsInfo(filename string) (totalStatements, coveredStateme
 			continue
 		}
 
-		// Split the block info by space
 		infoParts := strings.Fields(blockInfo)
 		if len(infoParts) < 3 {
 			continue
 		}
 
-		// Convert the number of statements and hit count
 		numStmt, err1 := strconv.Atoi(infoParts[1])
 		count, err2 := strconv.Atoi(infoParts[2])
 
-		// Skip if any conversion failed
 		if err1 != nil || err2 != nil {
 			continue
 		}
 
-		// Update total statements
 		totalStatements += numStmt
 
-		// Update covered statements if the hit count is greater than 0
 		if count > 0 {
 			coveredStatements += numStmt
 		}

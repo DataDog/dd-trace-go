@@ -73,8 +73,7 @@ func (tc *TestCase) Run(ctx context.Context, t *testing.T) {
 		func() (any, error) {
 			res, err := client.Do("SET", tc.key, "test_value")
 			if err != nil {
-				// If there was an error, replace the client with a new one...
-				err = errors.Join(err, client.Close()) // Close the old clien
+				err = errors.Join(err, client.Close())
 				newC, newE := tc.Pool.GetContext(ctx)
 				client = newC
 				err = errors.Join(err, newE)

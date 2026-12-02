@@ -124,7 +124,6 @@ func Build(t *testing.T, pkg string, withOtelc bool) string {
 		RequireOtelc(t)
 	}
 
-	// The test runs in its package directory, inside this module.
 	gomod, err := exec.Command("go", "env", "GOMOD").Output()
 	require.NoError(t, err)
 	moduleDir := filepath.Dir(strings.TrimSpace(string(gomod)))
@@ -135,15 +134,11 @@ func Build(t *testing.T, pkg string, withOtelc bool) string {
 	}
 	var build *exec.Cmd
 	if withOtelc {
-		// A private work dir keeps this build from fighting over .otelc-build
-		// with whatever invoked the test.
 		build = exec.Command("otelc", "--work-dir", t.TempDir(), "go", "build", "-o", bin, pkg)
 	} else {
 		build = exec.Command("go", "build", "-o", bin, pkg)
 	}
 	build.Dir = moduleDir
-	// Workspace mode resolves modules differently from the module graph otelc
-	// analyzes, so both builds are pinned to module mode.
 	build.Env = append(os.Environ(), "GOWORK=off")
 	t.Log("building (slow with otelc: it recompiles the dependency closure)")
 	out, err := build.CombinedOutput()

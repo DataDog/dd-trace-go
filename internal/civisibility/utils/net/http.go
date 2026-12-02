@@ -159,10 +159,10 @@ func NewRequestHandlerWithClient(client *http.Client) *RequestHandler {
 // SendRequest sends an HTTP request based on the provided configuration.
 func (rh *RequestHandler) SendRequest(config RequestConfig) (*Response, error) {
 	if config.MaxRetries <= 0 {
-		config.MaxRetries = DefaultMaxRetries // Default retries
+		config.MaxRetries = DefaultMaxRetries
 	}
 	if config.Backoff <= 0 {
-		config.Backoff = DefaultBackoff // Default backoff
+		config.Backoff = DefaultBackoff
 	}
 	if config.Method == "" {
 		return nil, errors.New("HTTP method is required")
@@ -171,9 +171,6 @@ func (rh *RequestHandler) SendRequest(config RequestConfig) (*Response, error) {
 		return nil, errors.New("URL is required")
 	}
 
-	// Buffer one-shot io.Reader payloads so every retry attempt re-sends the
-	// full body rather than a drained reader. config is a local copy (value
-	// receiver), so we can safely overwrite its fields here.
 	if r, ok := config.Body.(io.Reader); ok {
 		buf, err := io.ReadAll(r)
 		if err != nil {
@@ -182,7 +179,6 @@ func (rh *RequestHandler) SendRequest(config RequestConfig) (*Response, error) {
 		config.Body = buf
 	}
 	if len(config.Files) > 0 {
-		// Copy the slice to avoid mutating the caller's FormFile backing array.
 		files := make([]FormFile, len(config.Files))
 		copy(files, config.Files)
 		for i := range files {
@@ -211,8 +207,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 	var req *http.Request
 
 	if len(config.Files) > 0 {
-		// Check if it's a multipart form data request
-		// Create multipart form data body
 		body, contentType, err := createMultipartFormData(config.Files, config.Compressed)
 		if err != nil {
 			return true, nil, err
@@ -235,7 +229,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			req.Header.Set(HeaderContentEncoding, ContentEncodingGzip)
 		}
 	} else if config.Body != nil {
-		// Handle JSON body
 		serializedBody, err := serializeData(config.Body, config.Format)
 		if err != nil {
 			return true, nil, err
@@ -243,7 +236,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 
 		originalSerializedBody := serializedBody
 
-		// Compress body if needed
 		if config.Compressed {
 			serializedBody, err = compressData(serializedBody)
 			if err != nil {
@@ -256,7 +248,7 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			if config.Format == FormatJSON {
 				strBody = string(originalSerializedBody)
 				if len(strBody) > 4096 {
-					strBody = strBody[:4096] + "..." // Truncate for logging
+					strBody = strBody[:4096] + "..."
 				}
 			}
 			log.Debug("ciVisibilityHttpClient: new request with body [method: %s, url: %s, attempt: %d, maxRetries: %d, compressed: %t, format: %s] %d bytes: %s",
@@ -277,7 +269,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			req.Header.Set(HeaderContentEncoding, ContentEncodingGzip)
 		}
 	} else {
-		// Handle requests without a body (e.g., GET requests)
 		var err error
 		req, err = http.NewRequest(config.Method, config.URL, nil)
 		if err != nil {
@@ -288,10 +279,8 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			config.Method, config.URL, attempt, config.MaxRetries)
 	}
 
-	// Set that is possible to handle gzip responses
 	req.Header.Set(HeaderAcceptEncoding, ContentEncodingGzip)
 
-	// Add custom headers if provided
 	for key, value := range config.Headers {
 		req.Header.Set(key, value)
 	}
@@ -299,17 +288,13 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 	resp, err := rh.Client.Do(req)
 	if err != nil {
 		log.Debug("ciVisibilityHttpClient: error = %s", err.Error())
-		// Retry if there's an error
 		exponentialBackoff(attempt, config.Backoff)
 		return false, nil, nil
 	}
-	// Close response body
 	defer resp.Body.Close()
 
-	// Capture the status code
 	statusCode := resp.StatusCode
 
-	// Check for rate-limiting (HTTP 429)
 	if resp.StatusCode == HTTPStatusTooManyRequests {
 		log.Debug("ciVisibilityHttpClient: response status code = %d", resp.StatusCode)
 
@@ -318,10 +303,8 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			if resetTime, err := strconv.ParseInt(rateLimitReset, 10, 64); err == nil {
 				var waitDuration time.Duration
 				if resetTime > time.Now().Unix() {
-					// Assume it's a Unix timestamp
 					waitDuration = time.Until(time.Unix(resetTime, 0))
 				} else {
-					// Assume it's a duration in seconds
 					waitDuration = time.Duration(resetTime) * time.Second
 				}
 				if waitDuration > 0 {
@@ -331,14 +314,11 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			}
 		}
 
-		// Fallback to exponential backoff if header is missing or invalid
 		exponentialBackoff(attempt, config.Backoff)
 		return false, nil, nil
 	}
 
-	// Check status code for retries
 	if statusCode >= 406 {
-		// Retry if the status code is >= 406
 		log.Debug("ciVisibilityHttpClient: response status code = %d", resp.StatusCode)
 		exponentialBackoff(attempt, config.Backoff)
 		return false, nil, nil
@@ -351,7 +331,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 		return false, nil, nil
 	}
 
-	// Decompress response if it is gzip compressed
 	compressedResponse := false
 	if resp.Header.Get(HeaderContentEncoding) == ContentEncodingGzip {
 		compressedResponse = true
@@ -363,7 +342,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 		}
 	}
 
-	// Determine response format from headers
 	responseFormat := "unknown"
 	mediaType, _, err := mime.ParseMediaType(resp.Header.Get(HeaderContentType))
 	if err == nil {
@@ -372,11 +350,6 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 		}
 	}
 
-	// When the caller requires a JSON response but the server returned something
-	// unrecognised (e.g. a keep-alive reuse EOF that Go promotes to a 200 with an
-	// empty/plain-text body), treat it as a transient failure and retry.  Upload
-	// endpoints that never decode the response body must leave ExpectJSONResponse
-	// false so they are unaffected.
 	if config.ExpectJSONResponse && responseFormat == "unknown" && statusCode >= 200 && statusCode < 300 {
 		log.Debug("ciVisibilityHttpClient: expected JSON response but got format %q [method: %s, url: %s, status_code: %d]; retrying",
 			responseFormat, config.Method, config.URL, statusCode)
@@ -389,10 +362,8 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 			config.Method, config.URL, resp.StatusCode, responseFormat, len(responseBody))
 	}
 
-	// Determine if we can unmarshal based on status code (2xx)
 	canUnmarshal := statusCode >= 200 && statusCode < 300
 
-	// Return the successful response with status code and unmarshal capability
 	return true, &Response{Body: responseBody, Format: responseFormat, StatusCode: statusCode, CanUnmarshal: canUnmarshal, Compressed: compressedResponse}, nil
 }
 
@@ -402,13 +373,10 @@ func (rh *RequestHandler) internalSendRequest(config *RequestConfig, attempt int
 func serializeData(data any, format string) ([]byte, error) {
 	switch v := data.(type) {
 	case []byte:
-		// If it's already a byte array, use it directly
 		return v, nil
 	case io.Reader:
-		// If it's an io.Reader, read the content
 		return io.ReadAll(v)
 	default:
-		// Otherwise, serialize it according to the specified format
 		if format == FormatJSON {
 			return json.Marshal(data)
 		}

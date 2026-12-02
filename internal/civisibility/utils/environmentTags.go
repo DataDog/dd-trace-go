@@ -54,21 +54,17 @@ func GetCITags() map[string]string {
 	ciTagsMutex.Lock()
 	defer ciTagsMutex.Unlock()
 
-	// Return the current tags if they are already initialized
 	if currentCiTags != nil {
 		return currentCiTags
 	}
 
 	if originalCiTags == nil {
-		// If the original tags are not initialized, create them
 		originalCiTags = createCITagsMap()
 	}
 
-	// Create a new map with the added tags
 	newTags := maps.Clone(originalCiTags)
 	maps.Copy(newTags, addedTags)
 
-	// Update the current tags
 	currentCiTags = newTags
 	return currentCiTags
 }
@@ -97,13 +93,11 @@ func AddCITagsMap(tags map[string]string) {
 	ciTagsMutex.Lock()
 	defer ciTagsMutex.Unlock()
 
-	// Add the tag to the added tags dictionary
 	if addedTags == nil {
 		addedTags = make(map[string]string)
 	}
 	maps.Copy(addedTags, tags)
 
-	// Reset the current tags
 	currentCiTags = nil
 }
 
@@ -129,21 +123,17 @@ func GetCIMetrics() map[string]float64 {
 	ciMetricsMutex.Lock()
 	defer ciMetricsMutex.Unlock()
 
-	// Return the current metrics if they are already initialized
 	if currentCiMetrics != nil {
 		return currentCiMetrics
 	}
 
 	if originalCiMetrics == nil {
-		// If the original metrics are not initialized, create them
 		originalCiMetrics = createCIMetricsMap()
 	}
 
-	// Create a new map with the added metrics
 	newMetrics := maps.Clone(originalCiMetrics)
 	maps.Copy(newMetrics, addedMetrics)
 
-	// Update the current metrics
 	currentCiMetrics = newMetrics
 	return currentCiMetrics
 }
@@ -172,13 +162,11 @@ func AddCIMetricsMap(metrics map[string]float64) {
 	ciMetricsMutex.Lock()
 	defer ciMetricsMutex.Unlock()
 
-	// Add the metric to the added metrics dictionary
 	if addedMetrics == nil {
 		addedMetrics = make(map[string]float64)
 	}
 	maps.Copy(addedMetrics, metrics)
 
-	// Reset the current metrics
 	currentCiMetrics = nil
 }
 
@@ -257,7 +245,6 @@ func parseRuntimeTagsOverrides() map[string]string {
 func createCITagsMap() map[string]string {
 	localTags := getProviderTagsFunc()
 
-	// Populate runtime values
 	localTags[constants.OSPlatform] = runtime.GOOS
 	localTags[constants.OSVersion] = osinfo.OSVersion()
 	localTags[constants.OSArchitecture] = runtime.GOARCH
@@ -269,12 +256,10 @@ func createCITagsMap() map[string]string {
 	log.Debug("civisibility: os architecture: %s", localTags[constants.OSArchitecture])
 	log.Debug("civisibility: runtime version: %s", localTags[constants.RuntimeVersion])
 
-	// Get command line test command, without the flags that change between runs.
 	cmd := testCommand(os.Args)
 	localTags[constants.TestCommand] = cmd
 	log.Debug("civisibility: test command: %s", cmd)
 
-	// Populate the test session name
 	if testSessionName, ok := env.Lookup(constants.CIVisibilityTestSessionNameEnvironmentVariable); ok {
 		localTags[constants.TestSessionName] = testSessionName
 	} else if jobName, ok := localTags[constants.CIJobName]; ok {
@@ -284,7 +269,6 @@ func createCITagsMap() map[string]string {
 	}
 	log.Debug("civisibility: test session name: %s", localTags[constants.TestSessionName])
 
-	// Check if the user provided the test service
 	if ddService := env.Get("DD_SERVICE"); ddService != "" {
 		localTags[constants.UserProvidedTestServiceTag] = "true"
 	} else {
@@ -292,14 +276,11 @@ func createCITagsMap() map[string]string {
 	}
 
 	if bazel.IsPayloadFilesModeEnabled() {
-		// Payload-file mode relies on the environmental data file instead of invoking the Git CLI.
 		applyEnvironmentalDataIfRequiredFunc(localTags)
 		log.Debug("civisibility: skipping local git enrichment in payload-file mode")
 	} else {
-		// Populate missing git data
 		gitData, _ := getLocalGitDataFunc()
 
-		// Populate Git metadata from the local Git repository if not already present in localTags
 		if _, ok := localTags[constants.CIWorkspacePath]; !ok {
 			localTags[constants.CIWorkspacePath] = gitData.SourceRoot
 		}
@@ -313,7 +294,6 @@ func createCITagsMap() map[string]string {
 			localTags[constants.GitBranch] = gitData.Branch
 		}
 
-		// If the commit SHA matches, populate additional Git metadata
 		if localTags[constants.GitCommitSHA] == gitData.CommitSha {
 			if _, ok := localTags[constants.GitCommitAuthorDate]; !ok {
 				localTags[constants.GitCommitAuthorDate] = gitData.AuthorDate.String()
@@ -338,7 +318,6 @@ func createCITagsMap() map[string]string {
 			}
 		}
 
-		// If the head commit SHA is available, populate additional Git head metadata
 		if headCommitSha, ok := localTags[constants.GitHeadCommit]; ok {
 			if headCommitData, err := fetchCommitDataFunc(headCommitSha); err != nil {
 				log.Warn("civisibility: failed to fetch head commit data for %s: %s", headCommitSha, err.Error()) //errtrack:ignore repository command failure
@@ -355,11 +334,9 @@ func createCITagsMap() map[string]string {
 			}
 		}
 
-		// Apply environmental data if is available
 		applyEnvironmentalDataIfRequiredFunc(localTags)
 	}
 
-	// Apply the Bazel provider fallback only after all other CI provider sources had a chance to populate the tag.
 	mode := bazel.CurrentMode()
 	if (mode.ManifestEnabled || mode.PayloadFilesEnabled) && localTags[constants.CIProviderName] == "" {
 		localTags[constants.CIProviderName] = "bazel"

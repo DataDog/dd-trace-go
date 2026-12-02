@@ -52,20 +52,12 @@ func TestSpanGLSNoLeakCrossGoroutine(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test finishes the
-	// span before handing it to the worker, which is a deliberate use-after-Finish
-	// that the pool would legitimately recycle. Now that the Orchestrion gate is
-	// gone, an inherited DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would turn
-	// pooling on here and make this exercise that unsupported path instead of the
-	// non-pooled reclaim it is written for.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
 	const iterations = 5000
 	base := context.Background()
 	for range iterations {
-		// "owner": create AND finish the span on a different goroutine, so the
-		// matching pop never runs on this (the pushing) goroutine.
 		var s *tracer.Span
 		var wg sync.WaitGroup
 		wg.Go(func() {
@@ -74,22 +66,13 @@ func TestSpanGLSNoLeakCrossGoroutine(t *testing.T) {
 		})
 		wg.Wait()
 
-		// "worker" (this goroutine): re-inject the finished span and discard the
-		// context, the way a consumer makes its handler a child of the consume
-		// span. This pushes onto THIS goroutine's GLS stack.
 		_ = tracer.ContextWithSpan(base, s)
 	}
 
 	depth := orchestrion.GLSStackDepth()
-	// Lower bound: the push must actually happen. Because the tracer source is
-	// GLS-agnostic, a missing ContextWithSpan injection means nothing is ever
-	// pushed and depth would be 0 — so the leak check alone would pass
-	// vacuously. Requiring >= 1 turns a missing push injection into a failure.
 	require.GreaterOrEqualf(t, depth, 1,
 		"GLS push never happened (depth=0): the ContextWithSpan injection in "+
 			"ddtrace/tracer/orchestrion.yml is not applied")
-	// Upper bound: it must not grow with the number of records. Without the
-	// reclaim, this goroutine's stack would grow to one entry per record.
 	require.LessOrEqualf(t, depth, 2,
 		"GLS leaked: depth=%d after %d cross-goroutine push/finish cycles; "+
 			"the reclaim injection in ddtrace/tracer/orchestrion.yml is not applied",
@@ -116,12 +99,6 @@ func TestSpanGLSNoHeapLeakCrossGoroutine(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test finishes the
-	// span before handing it to the worker, which is a deliberate use-after-Finish
-	// that the pool would legitimately recycle. Now that the Orchestrion gate is
-	// gone, an inherited DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would turn
-	// pooling on here and make this exercise that unsupported path instead of the
-	// non-pooled reclaim it is written for.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -143,15 +120,6 @@ func TestSpanGLSNoTraceMergeAfterCrossGoroutineFinish(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test keeps a
-	// *tracer.Span past its Finish and reads it afterwards, which is what the
-	// span pool forbids ("avoid inspecting the spans by calling any function"),
-	// because the pool may already have recycled it into unrelated work. Now that
-	// the Orchestrion gate is gone, an inherited
-	// DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would make that read racy and
-	// the assertion meaningless. GLS reclaim is the subject here; the pooled path
-	// is covered by TestSpanPoolEnabledUnderOrchestrion and, behaviourally, by
-	// TestGLSNoHeapLeakWithSpanPool, whose workload respects the contract.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -200,15 +168,6 @@ func TestSpanGLSFinishedParentOnlyHonoredViaExplicitContext(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test keeps a
-	// *tracer.Span past its Finish and reads it afterwards, which is what the
-	// span pool forbids ("avoid inspecting the spans by calling any function"),
-	// because the pool may already have recycled it into unrelated work. Now that
-	// the Orchestrion gate is gone, an inherited
-	// DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would make that read racy and
-	// the assertion meaningless. GLS reclaim is the subject here; the pooled path
-	// is covered by TestSpanPoolEnabledUnderOrchestrion and, behaviourally, by
-	// TestGLSNoHeapLeakWithSpanPool, whose workload respects the contract.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -234,8 +193,6 @@ func TestSpanGLSFinishedParentOnlyHonoredViaExplicitContext(t *testing.T) {
 	})
 
 	t.Run("GLS fallback does not inherit", func(t *testing.T) {
-		// Same span pushed onto this goroutine's stack, but the caller passes a
-		// context that carries nothing, so the GLS is the only parent source.
 		_ = tracer.ContextWithSpan(context.Background(), finished)
 
 		child, _ := tracer.StartSpanFromContext(context.Background(), "fallback.child")
@@ -282,15 +239,6 @@ func TestSpanGLSSequentialRequestsStayIndependent(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test keeps a
-	// *tracer.Span past its Finish and reads it afterwards, which is what the
-	// span pool forbids ("avoid inspecting the spans by calling any function"),
-	// because the pool may already have recycled it into unrelated work. Now that
-	// the Orchestrion gate is gone, an inherited
-	// DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would make that read racy and
-	// the assertion meaningless. GLS reclaim is the subject here; the pooled path
-	// is covered by TestSpanPoolEnabledUnderOrchestrion and, behaviourally, by
-	// TestGLSNoHeapLeakWithSpanPool, whose workload respects the contract.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -303,7 +251,7 @@ func TestSpanGLSSequentialRequestsStayIndependent(t *testing.T) {
 		child, _ := tracer.StartSpanFromContext(ctx, "async.work")
 		outliving = append(outliving, child)
 
-		span.Finish() // pops child's slot, so this request's own span is left behind
+		span.Finish()
 		seenTraceIDs[span.Context().TraceID()] = struct{}{}
 	}
 	for _, child := range outliving {
@@ -343,15 +291,6 @@ func TestSpanGLSLiveSurvivorDoesNotParentNextRequest(t *testing.T) {
 	}
 	require.True(t, glsWoven)
 
-	// WithSpanPool(false) is explicit rather than assumed. This test keeps a
-	// *tracer.Span past its Finish and reads it afterwards, which is what the
-	// span pool forbids ("avoid inspecting the spans by calling any function"),
-	// because the pool may already have recycled it into unrelated work. Now that
-	// the Orchestrion gate is gone, an inherited
-	// DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED=true would make that read racy and
-	// the assertion meaningless. GLS reclaim is the subject here; the pooled path
-	// is covered by TestSpanPoolEnabledUnderOrchestrion and, behaviourally, by
-	// TestGLSNoHeapLeakWithSpanPool, whose workload respects the contract.
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false), tracer.WithSpanPool(false)))
 	defer tracer.Stop()
 
@@ -365,9 +304,6 @@ func TestSpanGLSLiveSurvivorDoesNotParentNextRequest(t *testing.T) {
 		leaf, _ := tracer.StartSpanFromContext(childCtx, "async.work.step")
 		outliving = append(outliving, child, leaf)
 
-		// The non-LIFO finish. A position-matched exit would take leaf's slot
-		// here and leave child live on the stack after the scope that opened it
-		// has ended; the scope exit takes child and leaf along with srv.
 		span.Finish()
 		seenTraceIDs[span.Context().TraceID()] = struct{}{}
 	}
@@ -399,17 +335,16 @@ func TestSpanGLSDoubleFinishSameGoroutine(t *testing.T) {
 	defer outer.Finish()
 	inner, _ := tracer.StartSpanFromContext(octx, "inner")
 
-	// GLS top is inner: a bare context resolves to it via the GLS fallback.
 	got, ok := tracer.SpanFromContext(context.Background())
 	require.True(t, ok)
 	require.Equal(t, inner, got, "inner should be the active span via GLS")
 
-	inner.Finish() // injected pop restores outer as the GLS top
+	inner.Finish()
 	got, ok = tracer.SpanFromContext(context.Background())
 	require.True(t, ok)
 	require.Equal(t, outer, got, "inner.Finish must restore outer as the active span")
 
-	inner.Finish() // double finish: identity-match pop must NOT remove outer
+	inner.Finish()
 	got, ok = tracer.SpanFromContext(context.Background())
 	require.True(t, ok)
 	require.Equal(t, outer, got, "a second inner.Finish must not over-pop outer")
