@@ -7,6 +7,7 @@ package echo
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
 	"github.com/DataDog/dd-trace-go/v2/appsec/events"
@@ -37,9 +38,10 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 		})
 		// Wrap the echo response to allow monitoring of the response status code in httpsec.WrapHandler()
 		httpsec.WrapHandler(handler, span, &httpsec.Config{
-			Framework:   "github.com/labstack/echo/v4",
-			Route:       c.Path(),
-			RouteParams: params,
+			Framework:     "github.com/labstack/echo/v4",
+			Route:         c.Path(),
+			RouteInferred: routeInferred(c),
+			RouteParams:   params,
 		}).ServeHTTP(&statusResponseWriter{Response: c.Response()}, c.Request())
 		// If an error occurred, wrap it under an echo.HTTPError. We need to do this so that APM doesn't override
 		// the response code tag with 500 in case it doesn't recognize the error type.
@@ -51,6 +53,48 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter) echo.HandlerFunc {
 		return err
 	}
 
+}
+
+// routeInferred reports that c.Path() is not the route of the request. The router
+// answers 405, or OPTIONS, for a path whose routes have other methods (the
+// methods of Allow), with the path of one of these routes. It is the route of the
+// request only when the router finds that same path for each of these methods:
+// routes that echo matches alike can name their parameters differently
+// (/jobs/:id and /jobs/:jobID). A path that leads to the routes that matched the
+// request shows it: the path of the request, unless a middleware changed it after
+// routing, or the path of the route, with its escaped ":" unescaped, unless a
+// static route matches its text. A path that leads elsewhere cannot show it. With
+// host routers, c.Path() is never the route of such an answer.
+func routeInferred(c echo.Context) bool {
+	allow, miss := c.Get(echo.ContextKeyHeaderAllow).(string)
+	if !miss {
+		return false
+	}
+	e, req := c.Echo(), c.Request()
+	if len(e.Routers()) > 0 {
+		// A middleware can change the host that selected the router: the router
+		// that answered is unknown.
+		return true
+	}
+	for _, path := range [...]string{echo.GetPath(req), strings.ReplaceAll(c.Path(), "\\:", ":")} {
+		if findsRoute(e, req, allow, path, c.Path()) {
+			return false
+		}
+	}
+	return true
+}
+
+// findsRoute reports that the router of e finds route for path with each method
+// of allow.
+func findsRoute(e *echo.Echo, req *http.Request, allow, path, route string) bool {
+	for method := range strings.SplitSeq(allow, ",") {
+		probe := e.NewContext(req, nil)
+		e.Router().Find(strings.TrimSpace(method), path, probe)
+		if probe.Path() != route {
+			return false
+		}
+	}
+	return true
 }
 
 // statusResponseWriter wraps an echo response to allow tracking/retrieving its status code through a Status() method
