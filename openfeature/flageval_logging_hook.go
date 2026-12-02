@@ -15,7 +15,7 @@ import (
 // It uses the Finally hook stage (same as flagEvalHook) to cover success, error, and default paths.
 // Finally fires on error/default paths, unlike After.
 type flagEvalLoggingHook struct {
-	of.UnimplementedHook
+	evaluationOutcome
 	writer *flagEvalLoggingWriter
 }
 
@@ -41,7 +41,7 @@ func (h *flagEvalLoggingHook) Finally(
 	if h.writer == nil {
 		return
 	}
-	h.writer.record(hookContext, details)
+	h.writer.record(hookContext, h.finalDetails(hookContext, details))
 }
 
 // isRuntimeDefault returns true when this provider path returns the caller's supplied default.

@@ -38,7 +38,7 @@ var (
 // It uses the Finally hook stage so that metrics are recorded after all evaluation logic
 // completes, including type conversion errors and "not ready" state evaluations.
 type flagEvalMetricsHook struct {
-	of.UnimplementedHook
+	evaluationOutcome
 	metrics *flagEvalMetrics
 }
 
@@ -58,7 +58,7 @@ func (h *flagEvalMetricsHook) Finally(
 	if h.metrics == nil {
 		return
 	}
-	h.metrics.record(ctx, hookContext.FlagKey(), details)
+	h.metrics.record(ctx, hookContext.FlagKey(), h.finalDetails(hookContext, details))
 }
 
 // flagEvalMetrics manages OTel metric instruments for flag evaluation tracking.
