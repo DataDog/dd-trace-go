@@ -157,19 +157,20 @@ jobs:
           key: go-pkg-mod-multios-${{ hashFiles('**/go.sum') }}
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
 
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ./
           tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -179,7 +180,7 @@ jobs:
         uses: ./.github/actions/cache-metrics
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           # Walking GOMODCACHE/GOCACHE costs tens of seconds on Windows, so only do it
           # where no pull request is waiting on the result.
           measure-sizes: ${{ github.event_name != 'pull_request' }}
@@ -189,6 +190,6 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage.txt
           format: go-coverprofile
