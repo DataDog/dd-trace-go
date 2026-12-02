@@ -162,8 +162,6 @@ func mergeMetadataHeaders(md metadata.MD, headers http.Header) {
 			continue
 		}
 
-		// Skip the content-type header of the grpc request
-		// Note: all envoy set headers are lower-case
 		if k == "content-type" {
 			continue
 		}

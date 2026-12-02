@@ -135,24 +135,19 @@ func (tr *Tracer) TraceReceiveFunc(s Subscription, opts ...Option) func(ctx cont
 		if cfg.propagationAsSpanLinks && parentSpanCtx != nil {
 			var links []tracer.SpanLink
 
-			// Distinguish a normal extracted context from an stub formed in the case of DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT=restart,
-			// which zeroes trace/span IDs and stores the producer link in SpanLinks.
 			if parentSpanCtx.TraceIDLower() != 0 || parentSpanCtx.TraceIDUpper() != 0 || parentSpanCtx.SpanID() != 0 {
-				// Link to the producer without reparenting the consumer trace.
 				links = []tracer.SpanLink{{
 					TraceID:     parentSpanCtx.TraceIDLower(),
 					TraceIDHigh: parentSpanCtx.TraceIDUpper(),
 					SpanID:      parentSpanCtx.SpanID(),
 				}}
 			} else {
-				// extract=restart zeroes IDs; reuse links already on the stub context.
 				links = parentSpanCtx.SpanLinks()
 			}
 			if len(links) > 0 {
 				opts = append(opts, tracer.WithSpanLinks(links))
 			}
 
-			// copy any baggage into the new span without reparenting
 			baggage = make(map[string]string)
 			parentSpanCtx.ForeachBaggageItem(func(k, v string) bool {
 				baggage[k] = v
@@ -160,7 +155,6 @@ func (tr *Tracer) TraceReceiveFunc(s Subscription, opts ...Option) func(ctx cont
 			})
 		} else {
 			opts = append(opts, tracer.ChildOf(parentSpanCtx))
-			// If there are span links as a result of context extraction, add them as a StartSpanOption
 			if parentSpanCtx != nil && parentSpanCtx.SpanLinks() != nil {
 				opts = append(opts, tracer.WithSpanLinks(parentSpanCtx.SpanLinks()))
 			}
@@ -168,9 +162,6 @@ func (tr *Tracer) TraceReceiveFunc(s Subscription, opts ...Option) func(ctx cont
 		if projectID := projectIDFromResourceName(s.String()); projectID != "" {
 			opts = append(opts, tracer.Tag(ext.GCPProjectID, projectID))
 		}
-		// The subscription the message is received from. The topic of the
-		// subscription is not tagged: neither the SDK nor the message carries
-		// it, and it is not derived from the subscription.
 		if isResourcePath(s.String(), "subscriptions") {
 			opts = append(opts, tracer.Tag(ext.PubsubSubscriptionName, s.String()))
 		}

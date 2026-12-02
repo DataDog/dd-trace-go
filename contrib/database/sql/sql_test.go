@@ -283,7 +283,6 @@ func TestOpenOptions(t *testing.T) {
 		db, err := Open(driverName, dsn, withStatsdClient(m), WithDBStats())
 		require.NoError(t, err)
 
-		// The polling interval has been reduced to 500ms for the sake of this test, so at least one round of `pollDBStats` should be complete in 1s
 		deadline := time.Now().Add(1 * time.Second)
 		wantStats := []string{MaxOpenConnections, OpenConnections, InUse, Idle, WaitCount, WaitDuration, MaxIdleClosed, MaxIdleTimeClosed, MaxLifetimeClosed}
 		var calls1 []string
@@ -292,21 +291,17 @@ func TestOpenOptions(t *testing.T) {
 				t.Fatalf("Stats not collected in expected interval of %v", interval)
 			}
 			calls := m.CallNames()
-			// if the expected volume of stats has been collected, ensure 9/9 of the DB Stats are included
 			if len(calls) >= len(wantStats) {
 				for _, s := range wantStats {
 					if !assert.Contains(t, calls, s) {
 						t.Fatalf("Missing stat %s", s)
 					}
 				}
-				// all expected stats have been collected; exit out of loop, test should pass
 				calls1 = calls
 				break
 			}
-			// not all stats have been collected yet, try again in 50ms
 			time.Sleep(50 * time.Millisecond)
 		}
-		// Close DB and assert the no further stats have been collected; db.Close should stop the pollDBStats goroutine.
 		db.Close()
 		time.Sleep(50 * time.Millisecond)
 		assert.Equal(t, calls1, m.CallNames())

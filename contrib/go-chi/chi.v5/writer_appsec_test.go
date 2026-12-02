@@ -384,14 +384,12 @@ func TestCommitTrackerState(t *testing.T) {
 	})
 
 	t.Run("flush", func(t *testing.T) {
-		// The recorder is a known server writer: its Flush locks the status.
 		rec := httptest.NewRecorder()
 		tw, ct, ww := track(t, rec, 1)
 		tw.(http.Flusher).Flush()
 		assert.True(t, ct.Committed())
 		assert.Equal(t, 200, ct.Status(), "chi reports 0 after a flush")
 		if chiFlushSendsHeader {
-			// chi v5.4 sends WriteHeader(200) to the target in Flush.
 			assert.Equal(t, 200, ww.Status())
 		} else {
 			assert.Equal(t, 0, ww.Status(), "chi reports 0 after a flush")
@@ -435,8 +433,6 @@ func TestCommitTrackerState(t *testing.T) {
 	})
 
 	t.Run("FlushError, unknown writer", func(t *testing.T) {
-		// A writer that the tracker does not know can ignore the flush, or buffer it:
-		// the flush reaches it, but the state stays the one without the tracker.
 		f := newFakeRaw()
 		tw, ct, _ := track(t, flushErrorOnly{f}, 1)
 		require.NoError(t, http.NewResponseController(tw).Flush())
@@ -444,7 +440,6 @@ func TestCommitTrackerState(t *testing.T) {
 		assert.False(t, ct.Committed())
 		assert.Equal(t, 0, ct.Status())
 
-		// A compressing writer ignores a flush before the first write.
 		rec := httptest.NewRecorder()
 		tw, ct, _ = track(t, plain{&ignoringWriter{ResponseWriter: rec}}, 1)
 		require.NoError(t, http.NewResponseController(tw).Flush())
@@ -453,7 +448,6 @@ func TestCommitTrackerState(t *testing.T) {
 	})
 
 	t.Run("FlushError, outer tracker", func(t *testing.T) {
-		// The outer tracker recorded a flush (known writer): the inner one records it.
 		rec := httptest.NewRecorder()
 		otw, oct, _ := track(t, rec, 1)
 		_, ict, _ := track(t, plain{otw}, 1)
@@ -461,7 +455,6 @@ func TestCommitTrackerState(t *testing.T) {
 		assert.True(t, oct.Committed())
 		assert.True(t, ict.Committed())
 
-		// The outer tracker did not record it (an unknown writer under it): neither does the inner one.
 		raw := &ignoringWriter{ResponseWriter: httptest.NewRecorder()}
 		otw, oct, _ = track(t, plain{raw}, 1)
 		_, ict, _ = track(t, plain{otw}, 1)
@@ -471,22 +464,18 @@ func TestCommitTrackerState(t *testing.T) {
 	})
 
 	t.Run("flush then WriteHeader", func(t *testing.T) {
-		// The controller flush sends the implicit 200 and bypasses chi: a later
-		// WriteHeader changes chi's status, but not the response.
 		tw, ct, _ := track(t, plain{httptest.NewRecorder()}, 1)
 		require.NoError(t, http.NewResponseController(tw).Flush())
 		tw.WriteHeader(404)
 		assert.Equal(t, 200, ct.Status())
 		assert.Equal(t, 200, tw.(middleware.WrapResponseWriter).Status())
 
-		// A status that was sent before the flush stays.
 		tw, ct, _ = track(t, plain{httptest.NewRecorder()}, 1)
 		tw.WriteHeader(201)
 		require.NoError(t, http.NewResponseController(tw).Flush())
 		tw.WriteHeader(404)
 		assert.Equal(t, 201, ct.Status())
 
-		// A child tracker reads the same status from its parent.
 		tw, ct, _ = track(t, plain{httptest.NewRecorder()}, 1)
 		_, child, _ := track(t, plain{tw}, 1)
 		require.NoError(t, http.NewResponseController(tw).Flush())
@@ -564,9 +553,6 @@ func TestCommitTrackerState(t *testing.T) {
 	})
 
 	t.Run("hijack only through Unwrap", func(t *testing.T) {
-		// The chi writer over a plain wrapper of hijackOnly is not a Hijacker: the
-		// controller hijack reaches the writer without the tracker (a limit that main
-		// has too), so the response is not recorded as sent.
 		f := newFakeRaw()
 		tw, ct, _ := track(t, plain{hijackOnly{f}}, 1)
 		_, isHijacker := tw.(http.Hijacker)
@@ -615,13 +601,11 @@ func TestCommitTrackerParent(t *testing.T) {
 		require.Same(t, oct, ict.parent)
 		assert.False(t, ict.Committed())
 
-		// The state is read live, also when the outer flush is after the creation.
 		otw.(http.Flusher).Flush()
 		assert.True(t, ict.Committed())
 		assert.Equal(t, 200, ict.Status())
 		assert.True(t, rec.Flushed)
 
-		// A flush before the creation.
 		_, ict, _ = track(t, plain{otw}, 1)
 		assert.True(t, ict.Committed())
 		assert.Equal(t, 200, ict.Status())

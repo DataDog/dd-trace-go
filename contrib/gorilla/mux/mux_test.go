@@ -462,7 +462,6 @@ func TestAppSec(t *testing.T) {
 	t.Run("request-uri", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
-		// Send an LFI attack (according to appsec rule id crs-930-110)
 		req, err := http.NewRequest("POST", srv.URL+"/../../../secret.txt", nil)
 		if err != nil {
 			panic(err)
@@ -470,18 +469,14 @@ func TestAppSec(t *testing.T) {
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
-		// Check that the server behaved as intended (404 after the 301)
 		require.Equal(t, http.StatusNotFound, res.StatusCode)
-		// The span should contain the security event
 		finished := mt.FinishedSpans()
-		require.Len(t, finished, 2) // 301 + 404
+		require.Len(t, finished, 2)
 
-		// The first 301 redirection should contain the attack via the request uri
 		event := finished[0].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
 		require.True(t, strings.Contains(event, "server.request.uri.raw"))
 		require.True(t, strings.Contains(event, "crs-930-110"))
-		// The second request should contain the event via the referrer header
 		event = finished[1].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
 		require.True(t, strings.Contains(event, "server.request.headers.no_cookies"))
@@ -492,7 +487,6 @@ func TestAppSec(t *testing.T) {
 	t.Run("path-params", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
-		// Send a security scanner attack (according to appsec rule id crs-913-120)
 		req, err := http.NewRequest("POST", srv.URL+"/path0.0/param0/path0.1/param1/path0.2/appscan_fingerprint/path0.3/param3", nil)
 		if err != nil {
 			panic(err)
@@ -500,12 +494,10 @@ func TestAppSec(t *testing.T) {
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
-		// Check that the handler was properly called
 		b, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, "Hello World!\n", string(b))
 		require.Equal(t, http.StatusOK, res.StatusCode)
-		// The span should contain the security event
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 		event := finished[0].Tag("_dd.appsec.json").(string)
@@ -751,8 +743,6 @@ func TestSemanticModeCapturedAtRouterCreation(t *testing.T) {
 			router := NewRouter()
 			router.HandleFunc("/users/{id}", func(http.ResponseWriter, *http.Request) {})
 
-			// Reload global tracer configuration after router creation without resetting
-			// httptrace's captured mode. Resource naming must retain the router's mode.
 			require.NoError(t, os.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", strconv.FormatBool(!tt.initialOTel)))
 			require.NoError(t, tracer.Start(tracer.WithTraceEnabled(false)))
 
@@ -913,14 +903,11 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 	router.PathPrefix("/api").Handler(okHandler())
 	router.Handle("/users/{id}", okHandler())
 	router.Handle("/f.{ext:json|jsonl}", okHandler())
-	// gorilla's regexp prefers the first alternative: v is "a" in /p/ab.
 	router.PathPrefix("/p/{v:a|ab}").Handler(okHandler())
 	encoded := NewRouter()
 	encoded.UseEncodedPath()
 	encoded.Handle("/u/{id}", okHandler())
 	encoded.Handle("/a%2Fb", okHandler())
-	// Without path cleaning, a prefix that ends with "/" matches a rest that
-	// starts with "/".
 	unclean := NewRouter()
 	unclean.SkipClean(true)
 	unclean.PathPrefix("/api/").Handler(okHandler())
@@ -939,10 +926,7 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		{router, "/p/ab", "/p/{v}{param1}"},
 		{router, "/p/a/x", "/p/{v}/{param1}"},
 		{router, "/users/100%25", "/users/{id}"},
-		// gorilla matches the unescaped path: its rest is a literal %2F.
 		{router, "/static/%252F", "/static/{param1}"},
-		// UseEncodedPath cannot be read, but only the escaped path starts with
-		// what gorilla matched.
 		{encoded, "/u/a%2Fb", "/u/{id}"},
 		{encoded, "/a%2Fb", "/a%2Fb"},
 		{unclean, "/api//x", "/api/{param1}"},
@@ -958,13 +942,10 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.target)
 	}
 
-	// A subrouter without a route for the request answers with its miss handlers:
-	// gorilla matched the prefix route of the subrouter, the route of the request.
 	org := NewRouter()
 	sub := org.PathPrefix("/org/{org}").Subrouter()
 	sub.Handle("/item/{id}", okHandler()).Methods(http.MethodGet)
 	sub.NotFoundHandler = http.NotFoundHandler()
-	// A subrouter that is also the handler of its route.
 	dual := NewRouter()
 	dualPrefix := dual.PathPrefix("/dual/{t}")
 	dualSub := dualPrefix.Subrouter()
@@ -973,14 +954,11 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	})
 	dualPrefix.Handler(dualSub)
-	// A route without a handler: gorilla matched it, and answers 404.
 	bare := NewRouter()
 	bare.NewRoute().Path("/bare/{id}")
 	sub.MethodNotAllowedHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	})
-	// A prefix route with a handler: gorilla runs it on a 405 of its subrouter,
-	// not on a 404.
 	team := NewRouter()
 	parent := team.PathPrefix("/team/{t}")
 	teamSub := parent.Subrouter()
@@ -990,15 +968,12 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	})
 	parent.Handler(okHandler())
-	// A router that is the handler of a route.
 	inner := gorillamux.NewRouter()
 	inner.Handle("/inner/{id}", okHandler())
 	team.Handle("/inner/{id}", inner)
 	child := gorillamux.NewRouter()
 	child.PathPrefix("/api").Handler(okHandler())
 	team.PathPrefix("/api").Handler(child)
-	// A route of a subrouter whose handler is a router, under a prefix route that
-	// is also the handler of its subrouter.
 	nested := NewRouter()
 	nestedPrefix := nested.PathPrefix("/nest/{t}")
 	nestedSub := nestedPrefix.Subrouter()
@@ -1006,12 +981,10 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 	item.Handle("/nest/{t}/item/{id}", okHandler())
 	nestedSub.Handle("/item/{id}", item)
 	nestedPrefix.Handler(nestedSub)
-	// A route without a handler whose matcher selects the handler.
 	team.Path("/selected/{id}").MatcherFunc(func(_ *http.Request, m *gorillamux.RouteMatch) bool {
 		m.Handler = okHandler()
 		return true
 	})
-	// StrictSlash redirects the escaped path to the route with its "/".
 	strict := NewRouter()
 	strict.UseEncodedPath()
 	strict.StrictSlash(true)
@@ -1020,7 +993,7 @@ func TestAppSecNormalizedRoutePathPrefix(t *testing.T) {
 		router         *Router
 		method, target string
 		status         int
-		want           string // empty: no tag
+		want           string
 	}{
 		{org, http.MethodGet, "/org/1/item/3", http.StatusOK, "/org/{org}/item/{id}"},
 		{org, http.MethodPost, "/org/1/item/3", http.StatusMethodNotAllowed, "/org/{org}/{param1}"},

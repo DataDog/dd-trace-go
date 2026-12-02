@@ -82,16 +82,12 @@ var extensionName = reflect.TypeOf((*datadogExtension)(nil)).Elem().Name()
 // Init is used to help you initialize the extension
 func (i datadogExtension) Init(ctx context.Context, params *graphql.Params) context.Context {
 	if ctx == nil {
-		// No init context is available, attempt to fall back to a suitable alternative...
 		if params.Context != nil {
 			ctx = params.Context
 		} else {
-			// In case we didn't get a user context, use a stand-in context.TODO
 			ctx = context.TODO()
 		}
 	}
-	// This span allows us to regroup parse, validate & resolvers under a single service entry span. It is finished once
-	// the execution is done (or after parse or validate have failed).
 	span, ctx := tracer.StartSpanFromContext(ctx, spanServer,
 		instrumentation.ServiceNameWithSource(i.config.serviceName, i.config.serviceSource),
 		spanTagKind,

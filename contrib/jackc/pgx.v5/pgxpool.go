@@ -20,8 +20,6 @@ func NewPool(ctx context.Context, connString string, opts ...Option) (*pgxpool.P
 }
 
 func NewPoolWithConfig(ctx context.Context, config *pgxpool.Config, opts ...Option) (*pgxpool.Pool, error) {
-	// pgxpool.NewWithConfig panics if the config was not created using pgxpool.ParseConfig, which should ensure everything
-	// is properly initialized, so it doesn't make sense to check for a nil config here.
 
 	tracer := wrapPgxPoolTracer(config, opts...)
 	config.ConnConfig.Tracer = tracer

@@ -49,7 +49,6 @@ func TestAppSec(t *testing.T) {
 	t.Run("request-uri", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
-		// Send an LFI attack (according to appsec rule id crs-930-110)
 		req, err := http.NewRequest("POST", srv.URL+"/lfi/../../../secret.txt", nil)
 		if err != nil {
 			panic(err)
@@ -57,16 +56,13 @@ func TestAppSec(t *testing.T) {
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
-		// Check that the server behaved as intended
 		require.Equal(t, http.StatusOK, res.StatusCode)
 		b, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, "Hello World!\n", string(b))
-		// The span should contain the security event
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// The first 301 redirection should contain the attack via the request uri
 		event := finished[0].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
 		require.True(t, strings.Contains(event, "server.request.uri.raw"))
@@ -77,7 +73,6 @@ func TestAppSec(t *testing.T) {
 	t.Run("path-params", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
-		// Send a security scanner attack (according to appsec rule id crs-913-120)
 		req, err := http.NewRequest("POST", srv.URL+"/path0.0/param0/path0.1/param1/path0.2/appscan_fingerprint/path0.3/param3", nil)
 		if err != nil {
 			panic(err)
@@ -85,12 +80,10 @@ func TestAppSec(t *testing.T) {
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
-		// Check that the handler was properly called
 		b, err := io.ReadAll(res.Body)
 		require.NoError(t, err)
 		require.Equal(t, "Hello Params!\n", string(b))
 		require.Equal(t, http.StatusOK, res.StatusCode)
-		// The span should contain the security event
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 		event := finished[0].Tag("_dd.appsec.json").(string)
@@ -159,13 +152,10 @@ func TestAppSec(t *testing.T) {
 			require.NoError(t, err)
 			defer res.Body.Close()
 
-			// Check that the handler was properly called
 			b, err := io.ReadAll(res.Body)
 			require.NoError(t, err)
 			require.Equal(t, `{"hello":"world"}`, string(b))
 
-			// Verify the WAF has indeed been able to see the response body, which means it produced the
-			// response body schema derivative.
 			finished := mt.FinishedSpans()
 			require.Len(t, finished, 1)
 			require.Equal(t, `[{"hello":[8]}]`, finished[0].Tag("_dd.appsec.s.res.body"))
@@ -376,19 +366,14 @@ func TestControlFlow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
-			// Create a Gin router
 			router := gin.New()
-			// Setup the middleware
 			router.Use(tc.middlewares...)
-			// Add the endpoint
 			router.GET("/", tc.handler)
 
-			// Perform the request and record the output
 			rec := httptest.NewRecorder()
 			req, _ := http.NewRequest("GET", "/", nil)
 			router.ServeHTTP(rec, req)
 
-			// Check the request was performed as expected
 			tc.test(t, rec, mt)
 		})
 	}

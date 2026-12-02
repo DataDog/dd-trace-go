@@ -163,13 +163,8 @@ func groupName(c optValuer) (name string, isShareGroup bool) {
 	if g, _ := c.OptValue(kgo.ConsumerGroup).(string); g != "" {
 		return g, false
 	}
-	// franz-go before v1.21.4 has no ShareGroup case in OptValue and returns nil.
 	g, ok := c.OptValue(kgo.ShareGroup).(string)
 	if !ok {
-		// Share groups always subscribe with ConsumeTopics, so only warn for
-		// clients that could be one. This excludes producers and
-		// partition-assigned consumers, but cannot exclude direct consumers
-		// that use ConsumeTopics.
 		if topics, _ := c.OptValue(kgo.ConsumeTopics).(map[string]*regexp.Regexp); len(topics) > 0 {
 			warnShareGroupUnsupported.Do(func() {
 				instr.Logger().Warn("contrib/twmb/franz-go: this franz-go version does not report ShareGroup through OptValue; share group DSM tagging is disabled")
@@ -231,8 +226,6 @@ func (h *tracingHook) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 // OnFetchRecordUnbuffered is a kgo hook called when a fetched record is
 // removed from the consumer's buffer. It starts the consume span.
 func (h *tracingHook) OnFetchRecordUnbuffered(r *kgo.Record, polled bool) {
-	// We shouldn't start a span if the record is not polled, because it
-	// means it was discarded in some way before reaching user code.
 	if !polled {
 		return
 	}
@@ -361,14 +354,8 @@ func (h *tracingHook) setConsumeDSMCheckpoint(r *kgo.Record) {
 	if !ok {
 		return
 	}
-	// Handlers receive r.Context, so downstream checkpoints can continue the
-	// pathway from it. ctx derives from r.Context and keeps the consume span.
 	r.Context = ctx
 	datastreams.InjectToBase64Carrier(ctx, carrier)
-	// Share groups have no per-partition committed offset: the broker tracks
-	// per-record acknowledgement and may deliver a partition's records to
-	// several members, out of order and with redeliveries. Reporting consumed
-	// offsets as commit offsets would produce a misleading consumer lag.
 	if g != nil && !g.isShareGroup {
 		tracer.TrackKafkaCommitOffset(g.name, r.Topic, r.Partition, r.Offset)
 	}

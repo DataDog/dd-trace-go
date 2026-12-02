@@ -238,31 +238,17 @@ func (t *pgxTracer) TraceBatchQuery(ctx context.Context, conn *pgx.Conn, data pg
 	if !t.cfg.traceBatch {
 		return
 	}
-	// pgx reports a batch query only once its result has been read, and provides no
-	// timestamp for when the query itself started. The time elapsed since the previous
-	// checkpoint (the batch start, or the prior query's result) is the closest available
-	// estimate of this query's cost, so the span covers that interval. Attributing the
-	// interval until the next query is read instead would charge each query's cost to the
-	// query queued before it. The first query's span starts at the batch start, so it also
-	// absorbs the time to write the whole batch to the wire; server-side buffering can
-	// still attribute a batch-wide wait to the first query, since only client read times
-	// are observable.
-	// batchState is stored per-batch in the context so concurrent batches on different pool
-	// connections each track their own checkpoint without racing on shared tracer state.
 	now := time.Now()
 	start := now
 	if bs, _ := ctx.Value(contextKeyBatchState{}).(*batchState); bs != nil {
 		start = bs.lastCheckpoint
 		bs.lastCheckpoint = now
-	} // else: the hook fired without a traced batch start; the span deliberately
-	// reports as zero-duration rather than guessing an interval it cannot know.
+	}
 	opts := t.spanOptions(t.connInfoFor(conn), operationTypeQuery, data.SQL,
 		tracer.Tag(tagRowsAffected, data.CommandTag.RowsAffected()),
 		tracer.StartTime(start),
 	)
 	span, _ := tracer.StartSpanFromContext(ctx, "pgx.batch.query", opts...)
-	// FinishTime pins the end exactly at the checkpoint so consecutive query spans
-	// tile the batch span without gaps or overlap.
 	span.Finish(tracer.WithError(data.Err), tracer.FinishTime(now))
 }
 
@@ -330,9 +316,6 @@ func (t *pgxTracer) TraceConnectStart(ctx context.Context, data pgx.TraceConnect
 	if !t.cfg.traceConnect {
 		return ctx
 	}
-	// data.ConnConfig is the config this connection is actually being established with,
-	// handed over by pgx without copying, so it is both free to read and already
-	// reflects any BeforeConnect rewrites.
 	ci := newConnInfo(data.ConnConfig)
 	opts := t.spanOptions(&ci, operationTypeConnect, "")
 	_, ctx = tracer.StartSpanFromContext(ctx, "pgx.connect", opts...)
@@ -356,9 +339,6 @@ func (t *pgxTracer) TraceAcquireStart(ctx context.Context, pool *pgxpool.Pool, d
 	if !t.cfg.traceAcquire {
 		return ctx
 	}
-	// Acquire is scoped to the pool, not to a single connection: this span previously
-	// read pool.Config(), which returns the same base config the snapshot was taken
-	// from, so the cache is always equivalent here.
 	opts := t.spanOptions(&t.connInfo, operationTypeAcquire, "")
 	_, ctx = tracer.StartSpanFromContext(ctx, "pgx.pool.acquire", opts...)
 	return ctx
@@ -392,8 +372,6 @@ func (t *pgxTracer) TraceRelease(pool *pgxpool.Pool, data pgxpool.TraceReleaseDa
 	customData := data.Conn.PgConn().CustomData()
 	acquiredAt, ok := customData[customDataKeyAcquiredAt].(time.Time)
 	delete(customData, customDataKeyAcquiredAt)
-	// AcquireAllIdle returns connections without running the acquire hooks, so a release can
-	// arrive for a connection that has no acquire time.
 	if !ok {
 		return
 	}

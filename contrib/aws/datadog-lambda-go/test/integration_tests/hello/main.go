@@ -26,16 +26,13 @@ func handleRequest(ctx context.Context, ev events.APIGatewayProxyRequest) (event
 	slog.Info("Current span", "span_id", currentSpanContext.SpanID())
 	slog.Info("Current trace", "trace_id", currentSpanContext.TraceID())
 
-	// HTTP request
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://www.datadoghq.com", nil)
 	client := http.Client{}
 	client = *httptrace.WrapClient(&client)
 	client.Do(req)
 
-	// Metric
 	ddlambda.Distribution("hello-go.dog", 1)
 
-	// User-defined span
 	for i := 0; i < 10; i++ {
 		s, _ := tracer.StartSpanFromContext(ctx, "child.span")
 		time.Sleep(100 * time.Millisecond)

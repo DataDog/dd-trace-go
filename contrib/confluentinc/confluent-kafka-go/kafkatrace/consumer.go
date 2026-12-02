@@ -76,12 +76,6 @@ func newConsumerSpanConfig(tr *Tracer) *tracer.StartSpanConfig {
 }
 
 func (tr *Tracer) StartConsumeSpan(msg Message) *tracer.Span {
-	// Partition, offset, topic, and the Kafka cluster ID (fetched
-	// asynchronously in the background after the Tracer is created, see
-	// ClusterIDFetch) are genuinely
-	// per-message/mutable, so they stay dynamic instead of moving into the
-	// static consumerSpanCfg base. tagFns are user-supplied per-message
-	// callbacks and are dynamic by nature.
 	tags := map[string]any{
 		ext.ResourceName:             "Consume Topic " + msg.GetTopicPartition().GetTopic(),
 		ext.MessagingKafkaPartition:  msg.GetTopicPartition().GetPartition(),
@@ -100,29 +94,19 @@ func (tr *Tracer) StartConsumeSpan(msg Message) *tracer.Span {
 		for key, tagFn := range tr.tagFns {
 			customTags[key] = tagFn(msg)
 		}
-		// Applied after the cached static base so a custom tag wins over
-		// it on key collision, matching pre-migration behavior where
-		// custom-tag options were appended last.
 		opts = append(opts, tracer.WithTags(customTags))
 	}
 	if !math.IsNaN(tr.analyticsRate) {
-		// Applied last, after any custom tag, so the configured analytics
-		// rate always wins a collision with a custom tag targeting
-		// ext.EventSampleRate. Pre-migration, this Tag() call was always
-		// appended after the tagFns loop for the same reason.
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, tr.analyticsRate))
 	}
-	// kafka supports headers, so try to extract a span context
 	carrier := MessageCarrier{msg: msg}
 	if spanctx, err := tracer.Extract(carrier); err == nil {
-		// If there are span links as a result of context extraction, add them as a StartSpanOption
 		if spanctx != nil && spanctx.SpanLinks() != nil {
 			opts = append(opts, tracer.WithSpanLinks(spanctx.SpanLinks()))
 		}
 		opts = append(opts, tracer.ChildOf(spanctx))
 	}
 	span, _ := tracer.StartSpanFromContext(tr.ctx, tr.consumerSpanName, opts...)
-	// reinject the span context so consumers can pick it up
 	tracer.Inject(span.Context(), carrier)
 	return span
 }

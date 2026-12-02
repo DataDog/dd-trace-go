@@ -105,8 +105,6 @@ func initRequestStateCache(ctx context.Context, ttl time.Duration) *ttlcache.Cac
 
 	cache.OnEviction(func(_ context.Context, reason ttlcache.EvictionReason, item *ttlcache.Item[string, *requestStateEntry]) {
 		entry := item.Value()
-		// Atomically claim ownership. If the handler already claimed this
-		// entry via CompareAndSwap, our CAS fails and we skip Close().
 		if !entry.claimed.CompareAndSwap(false, true) {
 			return
 		}
@@ -138,10 +136,8 @@ func writeJSON(w http.ResponseWriter, statusCode int, v any) error {
 // handleCallout processes POST / from the gateway and dispatches based on
 // whether a request-id is present (two-tier dispatch).
 func (h *handler) handleCallout(w http.ResponseWriter, r *http.Request) {
-	// Cap the request body to prevent OOM from oversized payloads. The limit
-	// accounts for base64 encoding expansion (~4/3×) plus JSON envelope overhead.
 	maxReqSize := int64(h.effectiveBodyParsingSizeLimit()) * 2
-	const minRequestSize = 1 << 20 // 1MB floor for envelope-only requests
+	const minRequestSize = 1 << 20
 	if maxReqSize < minRequestSize {
 		maxReqSize = minRequestSize
 	}
@@ -155,10 +151,8 @@ func (h *handler) handleCallout(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if msg.RequestID == "" {
-		// Tier 1: new request
 		h.handleNewRequest(w, r, &msg)
 	} else {
-		// Tier 2: continuation with existing request-id
 		h.handleContinuation(w, &msg)
 	}
 }
@@ -187,8 +181,6 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 		return
 	}
 
-	// Ensure the RequestState is always closed unless ownership is transferred
-	// to the cache for subsequent phases.
 	cached := false
 	defer func() {
 		if !cached {
@@ -196,7 +188,6 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 		}
 	}()
 
-	// If blocked (io.EOF), build block response
 	if err == io.EOF {
 		writeJSON(w, http.StatusOK, calloutResult{Block: buildBlockResult(reqState.BlockAction())})
 		return
@@ -204,7 +195,6 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 
 	requestID := uuid.New().String()
 
-	// If the processor wants the request body AND it was provided inline, process it now.
 	if reqState.State == proxy.MessageTypeRequestBody && hasRawBody(addrs.Body) {
 		bodyBytes, decErr := decodeRawBase64Body(addrs.Body, h.effectiveBodyParsingSizeLimit())
 		if decErr != nil {
@@ -221,7 +211,6 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 		}
 	}
 
-	// Build continue response with propagation headers
 	propHeaders, err := reqState.PropagationHeaders()
 	if err != nil {
 		instr.Logger().Warn("apim_callout: error getting propagation headers: %s\n", err.Error())
@@ -232,13 +221,10 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 		PropagateHeaders: propHeaders,
 	}
 
-	// If the processor still wants the request body but it wasn't provided inline,
-	// tell the gateway how much body to send.
 	if reqState.State == proxy.MessageTypeRequestBody && !hasRawBody(addrs.Body) {
 		result.AllowedBodySize = h.bodyParsingSizeLimit
 	}
 
-	// Transfer ownership to the cache for subsequent phases
 	h.requestStateCache.Set(requestID, &requestStateEntry{rs: &reqState}, ttlcache.DefaultTTL)
 	cached = true
 
@@ -248,8 +234,6 @@ func (h *handler) handleNewRequest(w http.ResponseWriter, r *http.Request, msg *
 // handleContinuation processes a callout message with an existing request-id.
 // It dispatches to the appropriate phase handler based on the cached request state.
 func (h *handler) handleContinuation(w http.ResponseWriter, msg *calloutMessage) {
-	// Look up request state from cache. Atomically claim the entry before
-	// deleting it so the eviction callback won't race with us on Close().
 	item := h.requestStateCache.Get(msg.RequestID)
 	if item == nil {
 		instr.Logger().Debug("apim_callout: no request state found for request_id %q, returning continue\n", msg.RequestID)
@@ -259,23 +243,13 @@ func (h *handler) handleContinuation(w http.ResponseWriter, msg *calloutMessage)
 
 	entry := item.Value()
 	if !entry.claimed.CompareAndSwap(false, true) {
-		// Already claimed by another goroutine (e.g., eviction), fail-open.
 		writeJSON(w, http.StatusOK, calloutResult{})
 		return
 	}
 
 	reqState := entry.rs
 
-	// Log a warning if the declared phase is truly unexpected.
-	// Valid transitions that should NOT warn:
-	//   - State is a request phase and declared is a response phase (gateway
-	//     moved from request to response processing, normal 4-call pattern)
-	//   - Declared phase matches the current state exactly
-	// Dispatch is based on reqState.State, not the phase field, so this is
-	// informational only and does not affect processing.
 	if msg.Phase != "" && msg.Phase != reqState.State.String() {
-		// A request→response transition is expected when the gateway skips
-		// directly from inbound to outbound processing.
 		if !(reqState.State.Request() && (msg.Phase == proxy.MessageTypeResponseHeaders.String() || msg.Phase == proxy.MessageTypeResponseBody.String())) {
 			instr.Logger().Warn("apim_callout: phase mismatch for request_id %q: declared %q, expected %q\n", msg.RequestID, msg.Phase, reqState.State.String())
 		}
@@ -289,9 +263,6 @@ func (h *handler) handleContinuation(w http.ResponseWriter, msg *calloutMessage)
 		h.handleResponseBodyPhase(w, msg, reqState)
 
 	case reqState.State.Request() || reqState.State == proxy.MessageTypeResponseHeaders:
-		// Request phase complete (state is RequestHeaders/RequestTrailers after
-		// OnRequestHeaders or OnRequestBody with GetEndOfStream=true), or
-		// ResponseHeaders if somehow re-entered. Proceed to response headers.
 		h.handleResponseHeadersPhase(w, msg, reqState)
 
 	default:
@@ -304,16 +275,12 @@ func (h *handler) handleContinuation(w http.ResponseWriter, msg *calloutMessage)
 
 // handleRequestBodyPhase handles continuation when the processor expects a request body.
 func (h *handler) handleRequestBodyPhase(w http.ResponseWriter, msg *calloutMessage, reqState *proxy.RequestState) {
-	// Check if the gateway skipped the body phase and jumped to response headers.
-	// This happens when the addresses contain a status_code field.
 	var respAddrs addressesResponseHeaders
 	if err := json.Unmarshal(msg.Addresses, &respAddrs); err == nil && respAddrs.StatusCode > 0 {
-		// Gateway skipped request body phase, go directly to response headers.
 		h.processResponseHeaders(w, msg, reqState, &respAddrs)
 		return
 	}
 
-	// Normal request body phase
 	var addrs addressesBody
 	if err := json.Unmarshal(msg.Addresses, &addrs); err != nil {
 		instr.Logger().Error("apim_callout: error decoding body addresses: %s\n", err.Error())
@@ -346,7 +313,6 @@ func (h *handler) handleRequestBodyPhase(w http.ResponseWriter, msg *calloutMess
 		}
 	}
 
-	// More phases coming, keep in cache (unclaim so eviction can work again)
 	entry := &requestStateEntry{rs: reqState}
 	h.requestStateCache.Set(msg.RequestID, entry, ttlcache.DefaultTTL)
 	writeJSON(w, http.StatusOK, calloutResult{})

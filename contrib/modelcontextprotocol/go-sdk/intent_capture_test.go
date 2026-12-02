@@ -250,7 +250,6 @@ func TestIntentCapture(t *testing.T) {
 	schemaMap, ok := tool.InputSchema.(map[string]any)
 	require.True(t, ok, "expected input schema to be a map[string]any, got %T", tool.InputSchema)
 
-	// Verify the input schema has the telemetry property added
 	props := schemaMap["properties"].(map[string]any)
 	assert.Contains(t, props, "operation")
 	assert.Contains(t, props, "x")
@@ -265,7 +264,6 @@ func TestIntentCapture(t *testing.T) {
 	assert.Equal(t, instrmcp.IntentPrompt, intentSchema["description"])
 	assert.Equal(t, false, telemetrySchema["additionalProperties"])
 
-	// Ensure telemetry is required, and others are not affected
 	required := schemaMap["required"].([]any)
 	assert.Contains(t, required, "operation")
 	assert.Contains(t, required, "x")
@@ -286,13 +284,11 @@ func TestIntentCapture(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, result)
 
-	// Received arguments
 	assert.Equal(t, "add", receivedArgs["operation"])
 	assert.Equal(t, float64(5), receivedArgs["x"])
 	assert.Equal(t, float64(3), receivedArgs["y"])
 	assert.NotContains(t, receivedArgs, "telemetry")
 
-	// Received request also does not contain telemetry
 	assert.NotContains(t, receivedRequest.Params.Arguments, "telemetry")
 
 	tracer.Flush()
@@ -301,9 +297,7 @@ func TestIntentCapture(t *testing.T) {
 	assert.Equal(t, "tool", toolSpan.Meta["span.kind"])
 	assert.Equal(t, "calculator", toolSpan.Name)
 	assert.Contains(t, toolSpan.Meta, "intent")
-	// telemetry should not be recorded in the input
 	assert.NotContains(t, toolSpan.Meta["input"], "telemetry")
 
-	// The intent *is* captured on the span
 	assert.Equal(t, "test intent description", toolSpan.Meta["intent"])
 }

@@ -47,9 +47,6 @@ func TestTraceFields(t *testing.T) {
 func TestTraceFields128BitDisabled(t *testing.T) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED", "false")
 
-	// Re-initialize to account for the race between setting the env var in the
-	// test and reading it in the contrib. Restore the original config afterwards
-	// so this override doesn't leak into other tests or benchmarks.
 	orig := cfg
 	t.Cleanup(func() { cfg = orig })
 	cfg = newConfig()

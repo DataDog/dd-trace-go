@@ -78,7 +78,6 @@ func handleS3Operation(in middleware.DeserializeInput, out middleware.Deserializ
 	// URL format: https://BUCKETNAME.s3.REGION.amazonaws.com/KEYNAME?x-id=OPERATIONNAME
 	key := strings.TrimPrefix(req.URL.Path, "/")
 	bucket := strings.Split(req.URL.Host, ".")[0]
-	// the AWS SDK sometimes wraps the eTag in quotes
 	etag := strings.Trim(res.Header.Get("ETag"), "\"")
 	if key == "" || bucket == "" || etag == "" {
 		internal.Instr.Logger().Debug("Unable to create S3 span pointer because required fields could not be found.")
@@ -90,8 +89,6 @@ func handleS3Operation(in middleware.DeserializeInput, out middleware.Deserializ
 	hash := generatePointerHash(components)
 
 	link := tracer.SpanLink{
-		// We leave trace_id and span_id as 0.
-		// The Datadog frontend will use `ptr.hash` to find the linked span.
 		TraceID: 0,
 		SpanID:  0,
 		Attributes: map[string]string{
@@ -106,11 +103,8 @@ func handleS3Operation(in middleware.DeserializeInput, out middleware.Deserializ
 }
 
 func handleDynamoDbOperation(ctx context.Context, span *tracer.Span) {
-	// Retrieve table name from context
 	tableNameVal := ctx.Value(DynamoDbTableName{})
 	if tableNameVal == nil {
-		// This could be a DynamoDB operation that's not supported by span pointers,
-		// so we return without logging anything.
 		return
 	}
 	tableName, ok := tableNameVal.(string)
@@ -118,7 +112,6 @@ func handleDynamoDbOperation(ctx context.Context, span *tracer.Span) {
 		return
 	}
 
-	// Retrieve key map from context
 	keyMapVal := ctx.Value(DynamoDbKeyMap{})
 	if keyMapVal == nil {
 		return
@@ -131,7 +124,6 @@ func handleDynamoDbOperation(ctx context.Context, span *tracer.Span) {
 	// Hash calculation rules: https://github.com/DataDog/dd-span-pointer-rules/blob/main/AWS/DynamoDB/Item/README.md
 	var componentsToHash []string
 
-	// Extract and sort the keys
 	keys := make([]string, 0, len(keyMap))
 	for k := range keyMap {
 		keys = append(keys, k)

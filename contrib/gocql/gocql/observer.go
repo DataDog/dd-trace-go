@@ -35,9 +35,6 @@ func CreateTracedSession(cluster *gocql.ClusterConfig, opts ...WrapOption) (*goc
 	} else if automatic(cluster.ConnectObserver) {
 		cluster.ConnectObserver = nil
 	}
-	// In an otelc build, a hook on gocql's CreateSession sets the observers
-	// this function left nil. Calling NewSession, which CreateSession only
-	// forwards to, keeps them unset.
 	return gocql.NewSession(*cluster)
 }
 

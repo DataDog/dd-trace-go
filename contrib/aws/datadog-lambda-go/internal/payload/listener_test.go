@@ -245,12 +245,10 @@ func FuzzStripInjectedContext(f *testing.F) {
 		l := MakeListener(Config{StripInjectedContext: true})
 		_, out := l.HandlerStarted(context.Background(), json.RawMessage(in))
 
-		// Invariant 1: valid JSON in → valid JSON out (fail-open guarantee)
 		if json.Valid([]byte(in)) && !json.Valid(out) {
 			t.Fatalf("valid JSON became invalid: in=%q out=%q", in, out)
 		}
 
-		// Invariant 2: idempotent
 		_, out2 := l.HandlerStarted(context.Background(), out)
 		if !bytes.Equal(out, out2) {
 			t.Fatalf("not idempotent: once=%q twice=%q", out, out2)

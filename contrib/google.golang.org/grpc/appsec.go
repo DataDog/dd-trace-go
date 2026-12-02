@@ -90,14 +90,11 @@ func appsecStreamHandlerMiddleware(method string, span *tracer.Span, handler grp
 			remoteAddr = p.Addr.String()
 		}
 
-		// Create the handler operation and listen to blocking gRPC actions to detect a blocking condition
 		ctx, op, blockAtomic := grpcsec.StartHandlerOperation(ctx, span, grpcsec.HandlerOperationArgs{
 			Method:     method,
 			Metadata:   md,
 			RemoteAddr: remoteAddr,
 		})
-
-		// Create a ServerStream wrapper with appsec RPC handler operation and the Go context (to implement the ServerStream interface)
 
 		defer func() {
 			var statusCode int
@@ -109,12 +106,10 @@ func appsecStreamHandlerMiddleware(method string, span *tracer.Span, handler grp
 			applyAction(blockAtomic, &rpcErr)
 		}()
 
-		// Check if a blocking condition was detected so far with the start operation event (ip blocking, metadata blocking, etc.)
 		if applyAction(blockAtomic, &rpcErr) {
 			return
 		}
 
-		// Call the original handler - let the deferred function above handle the blocking condition and return error
 		return handler(srv, &appsecServerStream{
 			ServerStream:     stream,
 			handlerOperation: op,

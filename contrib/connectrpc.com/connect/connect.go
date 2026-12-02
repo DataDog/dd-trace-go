@@ -137,8 +137,6 @@ func (i *interceptor) WrapStreamingClient(next connectrpc.StreamingClientFunc) c
 		ctx, traced := i.cfg.claimCall(ctx, spec.Procedure, clientCallKey{}, nil)
 		if !traced {
 			conn := next(ctx, spec)
-			// Streams have no per-call identity, so a stream to the same procedure opened through
-			// another client within a traced call is passed through too: keep it in the trace.
 			if marker := handledCall(ctx, clientCallKey{}, spec.Procedure, nil); marker != nil && marker.traced {
 				injectSpan(ctx, conn.RequestHeader())
 			}

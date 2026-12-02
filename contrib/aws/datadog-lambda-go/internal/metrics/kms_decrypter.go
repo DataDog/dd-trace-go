@@ -69,11 +69,6 @@ func decryptKMS(kmsClient clientDecrypter, ciphertext string) (string, error) {
 		return "", fmt.Errorf("failed to encode cipher text to base64: %v", err)
 	}
 
-	// When the API key is encrypted using the AWS console, the function name is added as an
-	// encryption context. When the API key is encrypted using the AWS CLI, no encryption context
-	// is added. We need to try decrypting the API key both with and without the encryption context.
-
-	// Try without encryption context, in case API key was encrypted using the AWS CLI
 	functionName := os.Getenv(functionNameEnvVar)
 	params := &kms.DecryptInput{
 		CiphertextBlob: decodedBytes,
@@ -83,7 +78,6 @@ func decryptKMS(kmsClient clientDecrypter, ciphertext string) (string, error) {
 
 	if err != nil {
 		logger.Debug("Failed to decrypt ciphertext without encryption context, retrying with encryption context")
-		// Try with encryption context, in case API key was encrypted using the AWS Console
 		params = &kms.DecryptInput{
 			CiphertextBlob: decodedBytes,
 			EncryptionContext: map[string]string{

@@ -189,15 +189,12 @@ func getHeadersFromEventHeaders(ctx context.Context, ev json.RawMessage) map[str
 
 	lowercaseHeaders := map[string]string{}
 
-	// extract values from event headers into lowercaseheaders
 	for k, v := range eh.Headers {
 		lowercaseHeaders[strings.ToLower(k)] = v
 	}
 
-	// now extract from multivalue headers
 	for k, v := range eh.MultiValueHeaders {
 		if len(v) > 0 {
-			// If this key was not already extracted from event headers, extract first value from multivalue headers
 			if _, ok := lowercaseHeaders[strings.ToLower(k)]; !ok {
 				lowercaseHeaders[strings.ToLower(k)] = v[0]
 			}

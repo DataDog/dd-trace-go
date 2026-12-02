@@ -77,28 +77,20 @@ type mySQLConfig struct {
 
 // mySQLConfigFromDSN parses the MySQL DSN string to a Config.
 func mySQLConfigFromDSN(dsn string) (cfg *mySQLConfig, err error) {
-	// New config with some default values
 	cfg = &mySQLConfig{
 		Loc:       time.UTC,
 		Collation: defaultCollation,
 	}
 
-	// [user[:password]@][net[(addr)]]/dbname[?param1=value1&paramN=valueN]
-	// Find the last '/' (since the password or the net addr might contain a '/')
 	foundSlash := false
 	for i := len(dsn) - 1; i >= 0; i-- {
 		if dsn[i] == '/' {
 			foundSlash = true
 			var j, k int
 
-			// left part is empty if i <= 0
 			if i > 0 {
-				// [username[:password]@][protocol[(address)]]
-				// Find the last '@' in dsn[:i]
 				for j = i; j >= 0; j-- {
 					if dsn[j] == '@' {
-						// username[:password]
-						// Find the first ':' in dsn[:j]
 						for k = 0; k < j; k++ {
 							if dsn[k] == ':' {
 								cfg.Passwd = dsn[k+1 : j]
@@ -111,8 +103,6 @@ func mySQLConfigFromDSN(dsn string) (cfg *mySQLConfig, err error) {
 					}
 				}
 
-				// [protocol[(address)]]
-				// Find the first '(' in dsn[j+1:i]
 				for k = j + 1; k < i; k++ {
 					if dsn[k] == '(' {
 						// dsn[i-1] must be == ')' if an address is specified
@@ -129,8 +119,6 @@ func mySQLConfigFromDSN(dsn string) (cfg *mySQLConfig, err error) {
 				cfg.Net = dsn[j+1 : k]
 			}
 
-			// dbname[?param1=value1&...&paramN=valueN]
-			// Find the first '?' in dsn[i+1:]
 			for j = i + 1; j < len(dsn); j++ {
 				if dsn[j] == '?' {
 					break
@@ -150,12 +138,10 @@ func mySQLConfigFromDSN(dsn string) (cfg *mySQLConfig, err error) {
 		return nil, errInvalidDSNUnsafeCollation
 	}
 
-	// Set default network if empty
 	if cfg.Net == "" {
 		cfg.Net = "tcp"
 	}
 
-	// Set default address if empty
 	if cfg.Addr == "" {
 		switch cfg.Net {
 		case "tcp":

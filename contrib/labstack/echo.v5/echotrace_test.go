@@ -549,14 +549,12 @@ func TestIgnoreRequestFunc(t *testing.T) {
 	defer mt.Stop()
 	var called, traced bool
 
-	// setup
 	ignoreRequestFunc := func(_ *echo.Context) bool {
 		return true
 	}
 	router := echo.New()
 	router.Use(Middleware(WithIgnoreRequest(ignoreRequestFunc)))
 
-	// a handler with an error and make the requests
 	router.GET("/err", func(c *echo.Context) error {
 		_, traced = tracer.SpanFromContext(c.Request().Context())
 		called = true
@@ -566,7 +564,6 @@ func TestIgnoreRequestFunc(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, r)
 
-	// verify the error is correct and the stacktrace is disabled
 	assert.True(called)
 	assert.False(traced)
 
@@ -903,15 +900,12 @@ func TestWrapOnAddRouteChainShortCircuitsOnUserError(t *testing.T) {
 		return wantErr
 	}
 	Wrap(e)
-	// Echo panics on AddRoute failure; assert the error message contains ours.
 	defer func() {
 		r := recover()
 		require.NotNil(t, r)
 		require.Contains(t, fmt.Sprint(r), wantErr.Error())
 	}()
 	e.GET("/should-fail", func(c *echo.Context) error { return c.NoContent(200) })
-	// If we get here, registration unexpectedly succeeded. The defer above
-	// won't observe a panic, so the test fails via require.NotNil(t, r=nil).
 	require.Nil(t, telemetry.AppEndpoints, "our OnAddRoute should not have recorded the route")
 }
 

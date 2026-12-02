@@ -144,8 +144,6 @@ func WithIgnoreRequest(f func(c *gin.Context) bool) OptionFn {
 }
 
 func defaultResourceNamer(c *gin.Context) string {
-	// getName is a hacky way to check whether *gin.Context implements the FullPath()
-	// method introduced in v1.4.0, falling back to the previous implementation otherwise.
 	getName := func(req *http.Request, c interface{ HandlerName() string }) string {
 		if fp, ok := c.(interface {
 			FullPath() string

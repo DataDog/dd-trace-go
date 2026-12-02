@@ -182,21 +182,17 @@ func TestUserContext(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
-	// setup
 	router := fiber.New()
 
-	// define a custom context key
 	type contextKey string
 	const fooKey contextKey = "foo"
 
-	// add a middleware that adds a value to the context
 	router.Use(func(c *fiber.Ctx) error {
 		ctx := context.WithValue(c.UserContext(), fooKey, "bar")
 		c.SetUserContext(ctx)
 		return c.Next()
 	})
 
-	// add the middleware
 	router.Use(Middleware(WithService("foobar")))
 
 	router.Get("/", func(c *fiber.Ctx) error {
@@ -218,7 +214,6 @@ func TestUserContext(t *testing.T) {
 	assert.Nil(err)
 	defer resp.Body.Close()
 
-	// verify both middleware span and router span finished
 	spans := mt.FinishedSpans()
 	assert.Len(spans, 2)
 	assert.Equal(spans[1].SpanID(), spans[0].ParentID())

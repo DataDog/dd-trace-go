@@ -140,9 +140,6 @@ func (ddh *datadogHook) DialHook(hook redis.DialHook) redis.DialHook {
 		if ddh.replaced.Load() {
 			return hook(ctx, network, addr)
 		}
-		// Every tag DialHook sets is static (constant for the client's
-		// lifetime), so the span can start from spanCfg alone, with no
-		// per-call tag map.
 		span, ctx := tracer.StartSpanFromContext(ctx, "redis.dial", tracer.WithStartSpanConfig(ddh.spanCfg))
 
 		conn, err := hook(ctx, network, addr)

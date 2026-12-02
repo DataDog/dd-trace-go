@@ -64,8 +64,6 @@ func middleware(cfg *config) fiber.Handler {
 		opts := []tracer.StartSpanOption{
 			tracer.SpanType(ext.SpanTypeWeb),
 			instrumentation.ServiceNameWithSource(cfg.serviceName, cfg.serviceSource),
-			// c.Method() aliases fasthttp's connection buffer (zero-copy); clone it so the
-			// tag remains valid after fasthttp reuses the buffer for a later request.
 			tracer.Tag(ext.HTTPMethod, strings.Clone(c.Method())),
 			tracer.Tag(ext.HTTPURL, string(c.Request().URI().PathOriginal())),
 			tracer.Measured(),
@@ -73,22 +71,14 @@ func middleware(cfg *config) fiber.Handler {
 		if !math.IsNaN(cfg.analyticsRate) {
 			opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 		}
-		// Create a http.Header object so that a parent trace can be extracted. Fiber uses a non-standard header carrier
 		h := http.Header{}
 		for k, headers := range c.GetReqHeaders() {
-			// GetReqHeaders returns keys and values that alias fasthttp's connection buffer
-			// (zero-copy); clone them since h may be used to populate span tags, and the
-			// buffer can be reused by fasthttp for a later request before spans are flushed.
 			k = strings.Clone(k)
 			for _, v := range headers {
-				// GetReqHeaders returns a list of headers associated with the given key.
-				// http.Header.Add supports appending multiple values, so the previous
-				// value will not be overwritten.
 				h.Add(k, strings.Clone(v))
 			}
 		}
 		if spanctx, err := tracer.Extract(tracer.HTTPHeadersCarrier(h)); err == nil {
-			// If there are span links as a result of context extraction, add them as a StartSpanOption
 			if spanctx != nil && spanctx.SpanLinks() != nil {
 				opts = append(opts, tracer.WithSpanLinks(spanctx.SpanLinks()))
 			}
@@ -104,10 +94,8 @@ func middleware(cfg *config) fiber.Handler {
 
 		defer span.Finish()
 
-		// pass the span through the request UserContext
 		c.SetUserContext(ctx)
 
-		// pass the execution down the line
 		var err error
 		var handledResponse bool
 		if instr.AppSecEnabled() {
@@ -120,10 +108,7 @@ func middleware(cfg *config) fiber.Handler {
 		span.SetTag(ext.HTTPRoute, c.Route().Path)
 
 		status := c.Response().StatusCode()
-		// on the off chance we don't yet have a status after the rest of the things have run
 		if status == 0 {
-			// 0 - means we do not have a status code at this point
-			// in case the response was returned by a middleware without one
 			status = http.StatusOK
 		}
 		span.SetTag(ext.HTTPCode, strconv.Itoa(status))
@@ -131,7 +116,6 @@ func middleware(cfg *config) fiber.Handler {
 		if err != nil {
 			span.SetTag(ext.Error, err)
 		} else if cfg.isStatusError(status) {
-			// mark 5xx server error
 			span.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%d: %s", status, http.StatusText(status)))
 		}
 		if handledResponse {

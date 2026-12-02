@@ -116,12 +116,10 @@ func resourcePath(path string) string {
 	var out strings.Builder
 
 	if strings.HasPrefix(path, prefixWatch) {
-		// strip out /watch
 		path = strings.TrimPrefix(path, prefixWatch)
 		out.WriteString(prefixWatch)
 	}
 
-	// {type}/{name}
 	var lastType string
 	for i, str := range strings.Split(path, "/") {
 		if i > 0 {
@@ -131,7 +129,6 @@ func resourcePath(path string) string {
 			lastType = str
 			out.WriteString(lastType)
 		} else {
-			// parse {name}
 			out.WriteString(typeToPlaceholder(lastType))
 		}
 	}

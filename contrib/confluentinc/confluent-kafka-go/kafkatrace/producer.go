@@ -81,10 +81,6 @@ func newProducerSpanConfig(tr *Tracer) *tracer.StartSpanConfig {
 }
 
 func (tr *Tracer) StartProduceSpan(msg Message) *tracer.Span {
-	// Partition, topic, and the Kafka cluster ID (fetched asynchronously in
-	// the background after the Tracer is created, see ClusterIDFetch) are
-	// genuinely per-message/mutable, so they stay dynamic instead of moving
-	// into the static producerSpanCfg base.
 	tags := map[string]any{
 		ext.ResourceName:             "Produce Topic " + msg.GetTopicPartition().GetTopic(),
 		ext.MessagingKafkaPartition:  msg.GetTopicPartition().GetPartition(),
@@ -97,17 +93,14 @@ func (tr *Tracer) StartProduceSpan(msg Message) *tracer.Span {
 		tracer.WithTags(tags),
 		tracer.WithStartSpanConfig(tr.producerSpanCfg),
 	}
-	// if there's a span context in the headers, use that as the parent
 	carrier := NewMessageCarrier(msg)
 	if spanctx, err := tracer.Extract(carrier); err == nil {
-		// If there are span links as a result of context extraction, add them as a StartSpanOption
 		if spanctx != nil && spanctx.SpanLinks() != nil {
 			opts = append(opts, tracer.WithSpanLinks(spanctx.SpanLinks()))
 		}
 		opts = append(opts, tracer.ChildOf(spanctx))
 	}
 	span, _ := tracer.StartSpanFromContext(tr.ctx, tr.producerSpanName, opts...)
-	// inject the span context so consumers can pick it up
 	tracer.Inject(span.Context(), carrier)
 	return span
 }

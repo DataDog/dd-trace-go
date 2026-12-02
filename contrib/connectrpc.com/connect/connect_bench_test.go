@@ -52,8 +52,6 @@ func BenchmarkUnaryInterceptor(b *testing.B) {
 		client := newClient(WithMetadataTags())
 		b.ReportAllocs()
 		for b.Loop() {
-			// Simulate a realistic amount of header traffic: a couple of application
-			// headers alongside the propagation headers Datadog tracing itself adds.
 			request := connectrpc.NewRequest(wrapperspb.String("hello"))
 			request.Header().Set("User-Agent", "connect-go/1.16.2")
 			request.Header().Set("X-Request-Id", "9219028207762307503")

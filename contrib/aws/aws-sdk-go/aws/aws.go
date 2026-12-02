@@ -283,12 +283,10 @@ func sqsTags(params interface{}, region string, partition string) (map[string]in
 }
 
 func extractSQSMetadata(queueURL string, region string, partition string) (queueName string, arn string) {
-	// Remove trailing slash if present
 	if len(queueURL) > 0 && queueURL[len(queueURL)-1] == '/' {
 		queueURL = queueURL[:len(queueURL)-1]
 	}
 
-	// *.amazonaws.com/{accountID}/{queueName}
 	parts := strings.Split(queueURL, "/")
 	if len(parts) < 2 {
 		return "", ""

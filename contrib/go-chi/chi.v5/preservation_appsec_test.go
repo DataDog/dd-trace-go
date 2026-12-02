@@ -144,7 +144,7 @@ func headerCondition(name, value string) string {
 // parameters that AppSec gives at each step must not mix the values of the
 // routing stages.
 func TestResponsePhaseCompatibility(t *testing.T) {
-	const legacy = false // chi v1 read the last value of a name before the route was reported
+	const legacy = false
 	alpha, beta := pathCondition("id", "alpha"), pathCondition("id", "beta")
 	stage := headerCondition("x-stage", "ready")
 
@@ -153,12 +153,10 @@ func TestResponsePhaseCompatibility(t *testing.T) {
 		conditions []string
 		target     string
 		build      func(h http.HandlerFunc) http.Handler
-		writes     bool // the handler sends the status 200
-		wantBlock  bool // 403 before the route was reported
+		writes     bool
+		wantBlock  bool
 	}{
 		{
-			// chi matched id=alpha; the endpoint has id=beta. The response header is the
-			// first condition, so the path condition is evaluated in the response phase.
 			name: "response-first-mount", conditions: []string{stage, alpha}, wantBlock: true,
 			target: "/tenant/alpha/items/beta", build: mountWithTracerOnChild("/items/{id}"),
 		},
@@ -171,7 +169,6 @@ func TestResponsePhaseCompatibility(t *testing.T) {
 			target: "/tenant/alpha/items/beta", build: mountWithTracerOnChild("/items/{id}"),
 		},
 		{
-			// No request has id = alpha AND id = beta.
 			name: "two-values-mount", conditions: []string{alpha, beta},
 			target: "/tenant/alpha/items/beta", build: mountWithTracerOnChild("/items/{id}"),
 		},
@@ -180,7 +177,6 @@ func TestResponsePhaseCompatibility(t *testing.T) {
 			target: "/tenant/alpha/items/beta", build: mountWithTracerOnEndpoint("/items/{id}"),
 		},
 		{
-			// chi never has id = alpha and op = gamma: id is beta when op is known.
 			name: "no-combination", conditions: []string{alpha, pathCondition("op", "gamma")},
 			target: "/tenant/alpha/users/beta/gamma", build: mountWithTracerOnChild("/users/{id}/{op}"),
 		},
@@ -189,8 +185,6 @@ func TestResponsePhaseCompatibility(t *testing.T) {
 			target: "/tenant/alpha/users/beta/gamma", build: mountWithTracerOnChild("/users/{id}/{op}"),
 		},
 		{
-			// With the tracer on the mount, chi knows "*" = "items/beta" and the endpoint
-			// gets "*" = "" with id = beta: no request has "*" = "items/beta" and id = beta.
 			name: "wildcard-combination", conditions: []string{pathCondition("*", "items/beta"), beta},
 			target: "/api/items/beta", build: func(h http.HandlerFunc) http.Handler {
 				root, child := chi.NewRouter(), chi.NewRouter()

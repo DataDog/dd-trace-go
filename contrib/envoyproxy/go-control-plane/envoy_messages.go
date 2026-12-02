@@ -39,11 +39,6 @@ func (m messageRequestHeaders) ExtractRequest(ctx context.Context) (proxy.Pseudo
 		return proxy.PseudoRequest{}, err
 	}
 
-	// Captured before mergeMetadataHeaders, which fills an absent X-Forwarded-For
-	// from the ext_proc stream's own metadata. The GCLB positional contract below
-	// describes the request that travelled through the load balancer, not the gRPC
-	// connection carrying this callout, so only the proxied request's own header
-	// may decide identity.
 	requestForwardedFor := headers["X-Forwarded-For"]
 
 	var remoteAddr string
@@ -55,9 +50,6 @@ func (m messageRequestHeaders) ExtractRequest(ctx context.Context) (proxy.Pseudo
 
 	headers["Host"] = append(headers["Host"], pseudoHeaders[":authority"])
 
-	// X-Forwarded-For is deliberately left exactly as received, forged entries
-	// and all, so the WAF keeps inspecting the header the client actually sent.
-	// The trustworthy address travels beside it instead.
 	var clientIP netip.Addr
 	if m.component(ctx) == componentNameGCPServiceExtension {
 		if trustedIP, ok := trustedClientIP(m.ProcessingRequest.GetAttributes(), requestForwardedFor, m.trustGCLBXForwardedFor); ok {
@@ -184,12 +176,10 @@ func (m messageRequestHeaders) BodyParsingSizeLimit(ctx context.Context) int {
 // timeouts the acknowledgement exists to prevent, whereas acknowledging a gateway that did
 // not need it only costs a round trip per chunk.
 func (m messageRequestHeaders) AckBodyMessagesUntilEndOfStream(ctx context.Context) bool {
-	// Explicitly configured as something other than Google Cloud.
 	if m.integration != GCPServiceExtensionIntegration {
 		return false
 	}
 
-	// Explicitly identified by the header the documentation instructs customers to inject.
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		if values := md.Get(datadogEnvoyIntegrationHeader); len(values) > 0 && values[0] == "1" {
 			return false
@@ -207,14 +197,10 @@ func (m messageRequestHeaders) SpanOptions(ctx context.Context) []tracer.StartSp
 }
 
 func (m messageRequestHeaders) component(ctx context.Context) string {
-	// As the integration (callout container) is run by default with the GCP Service Extension value,
-	// we can consider that if this flag is false, it means that it is running in a custom integration.
 	if m.integration != GCPServiceExtensionIntegration {
 		return m.integration.String()
 	}
 
-	// In newer version of the documentation, customers are instructed to inject the
-	// Datadog integration header in their Envoy configuration to identify the integration.
 	if md, ok := metadata.FromIncomingContext(ctx); ok {
 		valuesEnvoy := md.Get(datadogEnvoyIntegrationHeader)
 		if len(valuesEnvoy) > 0 && valuesEnvoy[0] == "1" {
@@ -227,11 +213,6 @@ func (m messageRequestHeaders) component(ctx context.Context) string {
 		}
 	}
 
-	// Envoy Gateway cannot inject a header from its EnvoyExtensionPolicy CRD, so it has to
-	// be named explicitly through the integration above. Presence in Kubernetes used to be
-	// taken as proof of Envoy Gateway, which cannot work: a Google Cloud Service Extensions
-	// callout deployed on GKE is equally in Kubernetes, so the two are indistinguishable by
-	// that signal.
 	return componentNameGCPServiceExtension
 }
 

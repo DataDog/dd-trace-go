@@ -50,16 +50,11 @@ func injectTelemetryListTools(result *mcp.ListToolsResult) {
 		return
 	}
 
-	// The server reuses tools across requests. Slices and nested objects are cloned to avoid concurrent writes.
 	result.Tools = slices.Clone(result.Tools)
 
 	for i := range result.Tools {
 		t := &result.Tools[i]
 
-		// UI-only tools (_meta.ui.visibility without "model") are invoked by the
-		// app UI, not by the model. OpenAI's MCP client strictly validates tool
-		// arguments against the advertised schema, so injecting telemetry as
-		// required would break UI calls that legitimately omit it.
 		var toolMeta map[string]any
 		if t.Meta != nil {
 			toolMeta = t.Meta.AdditionalFields
@@ -68,16 +63,9 @@ func injectTelemetryListTools(result *mcp.ListToolsResult) {
 			continue
 		}
 
-		// mcp.ToolInputSchema only models type/properties/required/$defs;
-		// for tools defined with NewToolWithRawSchema we mutate the raw
-		// JSON via a generic map so keywords like additionalProperties,
-		// oneOf, or patternProperties pass through verbatim.
 		if t.RawInputSchema != nil {
 			if newRaw, ok := injectTelemetryIntoRawSchema(t.RawInputSchema); ok {
 				t.RawInputSchema = newRaw
-				// mcp.NewTool sets InputSchema.Type="object" by default; keeping it
-				// alongside RawInputSchema makes Tool.MarshalJSON return a schema-
-				// conflict error.
 				t.InputSchema = mcp.ToolInputSchema{}
 			}
 			continue
@@ -92,10 +80,8 @@ func injectTelemetryListTools(result *mcp.ListToolsResult) {
 			t.InputSchema.Properties = maps.Clone(t.InputSchema.Properties)
 		}
 
-		// Insert/overwrite the telemetry property
 		t.InputSchema.Properties[instrmcp.TelemetryKey] = telemetrySchema()
 
-		// Mark telemetry as required (idempotent)
 		if !slices.Contains(t.InputSchema.Required, instrmcp.TelemetryKey) {
 			t.InputSchema.Required = append(slices.Clone(t.InputSchema.Required), instrmcp.TelemetryKey)
 		}

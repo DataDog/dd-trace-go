@@ -226,8 +226,6 @@ func TestHandleResponseUnknownRequestID(t *testing.T) {
 func TestHandleInvalidAddresses(t *testing.T) {
 	h := newTestHandler(t)
 
-	// Send valid outer JSON but with invalid addresses content.
-	// We bypass doPost because json.Marshal would reject the invalid RawMessage.
 	body := []byte(`{"addresses": "not an object"}`)
 	req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -602,7 +600,7 @@ func TestAppSecBodyParsing(t *testing.T) {
 	t.Run("no-monitoring-event-on-body-parsing-disabled", func(t *testing.T) {
 		mt := mocktracer.Start()
 		t.Cleanup(mt.Stop)
-		h := NewHandler(AppsecAPIMConfig{Context: t.Context()}) // no body parsing limit set, defaults to large
+		h := NewHandler(AppsecAPIMConfig{Context: t.Context()})
 
 		reqBody := base64.StdEncoding.EncodeToString([]byte(`{ "name": "<script>alert(1)</script>" }`))
 		end2EndRequest(t, h, "/", "PUT",
@@ -613,8 +611,6 @@ func TestAppSecBodyParsing(t *testing.T) {
 		require.Len(t, finished, 1)
 
 		span := finished[0]
-		// The body should still be analyzed with the default limit
-		// Just verify no crash and the span is created
 		require.NotNil(t, span)
 	})
 }
@@ -633,7 +629,6 @@ func TestRequestStateCleanup(t *testing.T) {
 		t.Cleanup(mt.Stop)
 		h := NewHandler(AppsecAPIMConfig{Context: t.Context()})
 
-		// Send a request that will be blocked at the header phase
 		rr := doPost(t, h, calloutMessage{
 			Addresses: marshalAddresses(t, addressesRequestHeaders{
 				Method:    "GET",
@@ -647,9 +642,6 @@ func TestRequestStateCleanup(t *testing.T) {
 		result := decodeResult(t, rr)
 		require.NotNil(t, result.Block)
 
-		// Force GC to trigger Pinner finalizers. If the RequestState was not
-		// properly closed, this will panic with "runtime.Pinner: found leaking
-		// pinned pointer; forgot to call Unpin()?"
 		runtime.GC()
 	})
 
@@ -660,7 +652,6 @@ func TestRequestStateCleanup(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		h := NewHandler(AppsecAPIMConfig{Context: ctx})
 
-		// Send a request that continues (gets cached), but never send the response
 		rr := doPost(t, h, calloutMessage{
 			Addresses: marshalAddresses(t, addressesRequestHeaders{
 				Method:    "GET",
@@ -674,14 +665,10 @@ func TestRequestStateCleanup(t *testing.T) {
 		result := decodeResult(t, rr)
 		require.Nil(t, result.Block)
 
-		// Cancel context to trigger cache shutdown. The cached RequestState
-		// should be evicted and closed.
 		cancel()
 
-		// Give the shutdown goroutine time to run
 		runtime.Gosched()
 
-		// Force GC -- if the cached state was not closed on shutdown, Pinner panics
 		runtime.GC()
 	})
 }

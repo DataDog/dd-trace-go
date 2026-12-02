@@ -286,9 +286,8 @@ func testDialUnixSocket(t *testing.T, name string) {
 			return
 		}
 		defer conn.Close()
-		// Answer a single command, enough for the PING below.
 		r := bufio.NewReader(conn)
-		for range 3 { // *1, $4, PING
+		for range 3 {
 			if _, err := r.ReadString('\n'); err != nil {
 				return
 			}

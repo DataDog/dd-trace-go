@@ -61,7 +61,6 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			// Skip tracing when an ignored route matches, or when the ignoreRequestFunc does.
 			if isIgnoredRoute(cfg, c) || (cfg.ignoreRequestFunc != nil && cfg.ignoreRequestFunc(c)) {
 				return next(c)
 			}
@@ -93,19 +92,15 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 
 			span, ctx, finishSpans := httptrace.StartRequestSpan(request, opts...)
 
-			// pass the span through the request context
 			c.SetRequest(request.WithContext(ctx))
 
-			next := next // avoid modifying the value of next in the outer closure scope
+			next := next
 			if instr.AppSecEnabled() {
 				next = withAppSec(next, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled))
 			}
-			// serve the request to the next middleware
 			err := next(c)
 			var echoStatus int
 			if err != nil && !shouldIgnoreError(cfg, err) {
-				// It is impossible to determine what the final status code of a request is in echo.
-				// This is the best we can do.
 				if echoErr, ok := cfg.translateError(err); ok {
 					if cfg.isStatusError(echoErr.Code) {
 						finishOpts = append(finishOpts, tracer.WithError(err))
@@ -113,7 +108,6 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 					echoStatus = echoErr.Code
 
 				} else {
-					// Any error that is not an *echo.HTTPError will be treated as an error with 500 status code.
 					if cfg.isStatusError(500) {
 						finishOpts = append(finishOpts, tracer.WithError(err))
 					}

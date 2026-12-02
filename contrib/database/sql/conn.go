@@ -308,17 +308,12 @@ func WithSpanTags(ctx context.Context, tags map[string]string) context.Context {
 // providedPeerService returns the peer service tag if provided manually by the user,
 // derived from a possible sources (span tags, context, ...)
 func (tc *TracedConn) providedPeerService(ctx context.Context) string {
-	// This occurs if the user sets peer.service explicitly while creating the connection
-	// through the use of sqltrace.WithSpanTags
 	if meta, ok := ctx.Value(spanTagsKey).(map[string]string); ok {
 		if peerServiceTag, ok := meta[ext.PeerService]; ok {
 			return peerServiceTag
 		}
 	}
 
-	// This occurs if the SQL Connection is opened or registered using
-	// WithCustomTags.  This is lower precedence than above since it is
-	// less specific
 	if len(tc.cfg.tags) > 0 {
 		if v, ok := tc.cfg.tags[ext.PeerService].(string); ok {
 			return v
@@ -332,10 +327,6 @@ func (tc *TracedConn) providedPeerService(ctx context.Context) string {
 // with a span ID injected into SQL comments. The returned span ID should be used when the SQL span is created
 // following the traced database call.
 func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tracer.DBMPropagationMode) (cquery string, spanID uint64, baseHash string) {
-	// The sql span only gets created after the call to the database because we need to be able to skip spans
-	// when a driver returns driver.ErrSkip. In order to work with those constraints, a new span id is generated and
-	// used during SQL comment injection and returned for the sql span to be used later when/if the span
-	// gets created.
 	var spanCtx *tracer.SpanContext
 	if span, ok := tracer.SpanFromContext(ctx); ok {
 		spanCtx = span.Context()
@@ -343,7 +334,6 @@ func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tra
 
 	carrier := tracer.SQLCommentCarrier{Query: query, Mode: mode, DBServiceName: tc.cfg.serviceName, PeerDBHostname: tc.meta[ext.TargetHost], PeerDBName: tc.meta[ext.DBName], PeerService: tc.providedPeerService(ctx)}
 	if err := carrier.Inject(spanCtx); err != nil {
-		// this should never happen
 		instr.Logger().Warn("contrib/database/sql: failed to inject query comments: %s", err.Error())
 	}
 	return carrier.Query, carrier.SpanID, carrier.BaseHash

@@ -69,14 +69,11 @@ func BeforeRoundTrip(ctx hook.HookContext, _ *http.Transport, req *http.Request)
 
 	traced, after, err := observeRoundTrip(req)
 	if err != nil {
-		// AppSec blocked the request: skip the real round trip and return the
-		// error from AfterRoundTrip.
 		ctx.SetSkipCall(true)
 		ctx.SetData(&roundTripState{err: err})
 		return
 	}
 
-	// Replace the original request with the traced one.
 	ctx.SetParam(roundTripRequestParam, traced)
 	ctx.SetData(&roundTripState{after: after})
 }

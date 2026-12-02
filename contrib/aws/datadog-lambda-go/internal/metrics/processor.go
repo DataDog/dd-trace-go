@@ -113,31 +113,24 @@ func (p *processor) processMetrics() {
 	shouldExit := false
 	for !shouldExit {
 		shouldSendBatch := false
-		// Batches metrics until timeout is reached
 		select {
 		case <-doneChan:
-			// This process is being cancelled by the context,(probably due to a lambda deadline), exit without flushing.
 			shouldExit = true
 		case m, ok := <-p.metricsChan:
 			if !ok {
-				// The channel has now been closed
 				shouldSendBatch = true
 				shouldExit = true
 			} else {
 				p.batcher.AddMetric(m)
 			}
 		case <-ticker.C:
-			// We are ready to send a batch to our backend
 			shouldSendBatch = true
 		}
-		// Since the go select statement picks randomly if multiple values are available, it's possible the done channel was
-		// closed, but another channel was selected instead. We double check the done channel, to make sure this isn't he case.
 		select {
 		case <-doneChan:
 			shouldExit = true
 			shouldSendBatch = false
 		default:
-			// Non-blocking
 		}
 
 		if shouldSendBatch {

@@ -76,9 +76,6 @@ func (cs *clientStream) RecvMsg(m interface{}) (err error) {
 		defer func() { finishWithError(span, err, cs.method, cs.cfg) }()
 	}
 	err = cs.ClientStream.RecvMsg(m)
-	// RecvMsg has returned, so the attempt is committed and the retry window
-	// is closed. Record the commit whether tracing is enabled or not, so that
-	// SendMsg knows when reading the transport context is safe.
 	cs.committed.Store(true)
 	if span != nil {
 		if p, ok := peer.FromContext(cs.ClientStream.Context()); ok {
@@ -152,13 +149,9 @@ func StreamClientInterceptor(opts ...Option) grpc.StreamClientInterceptor {
 				return nil, err
 			}
 
-			// the Peer call option only works with unary calls, so for streams
-			// we need to set it via FromContext
 			if p, ok := peer.FromContext(stream.Context()); ok {
 				setSpanTargetFromPeer(span, *p)
 			}
-			// The read above committed the stream attempt (#4757), so message
-			// spans may read the transport context from now on.
 			committed = true
 
 			go func() {
@@ -166,11 +159,7 @@ func StreamClientInterceptor(opts ...Option) grpc.StreamClientInterceptor {
 				finishWithError(span, stream.Context().Err(), method, cfg)
 			}()
 		} else {
-			// if call tracing is disabled, just call streamer, but still return
-			// a clientStream so that messages can be traced if enabled
 
-			// it's possible there's already a span on the context even though
-			// we're not tracing calls, so inject it if it's there
 			ctx = injectSpanIntoContext(ctx)
 
 			var err error

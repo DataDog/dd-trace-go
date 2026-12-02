@@ -171,13 +171,13 @@ func TestRoundTripperErrors(t *testing.T) {
 		makeRequests(rt, s.URL, t)
 		spans := mt.FinishedSpans()
 		assert.Len(t, spans, 3)
-		s := spans[0] // 400 is error
+		s := spans[0]
 		assert.Equal(t, "400: Bad Request", s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "400", s.Tag(ext.HTTPCode))
-		s = spans[1] // 500 is not error
+		s = spans[1]
 		assert.Empty(t, s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "500", s.Tag(ext.HTTPCode))
-		s = spans[2] // 200 is not error
+		s = spans[2]
 		assert.Empty(t, s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "200", s.Tag(ext.HTTPCode))
 	})
@@ -189,13 +189,13 @@ func TestRoundTripperErrors(t *testing.T) {
 		makeRequests(rt, s.URL, t)
 		spans := mt.FinishedSpans()
 		assert.Len(t, spans, 3)
-		s := spans[0] // 400 is not error
+		s := spans[0]
 		assert.Empty(t, s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "400", s.Tag(ext.HTTPCode))
-		s = spans[1] // 500 is error
+		s = spans[1]
 		assert.Equal(t, "500: Internal Server Error", s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "500", s.Tag(ext.HTTPCode))
-		s = spans[2] // 200 is not error
+		s = spans[2]
 		assert.Empty(t, s.Tag(ext.ErrorMsg))
 		assert.Equal(t, "200", s.Tag(ext.HTTPCode))
 	})

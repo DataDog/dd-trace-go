@@ -311,23 +311,15 @@ func TestAppsecHTTP30X(t *testing.T) {
 
 	spans := mt.FinishedSpans()
 
-	// Logically: Handler, Downstream, Redirect 1, Redirect 2
-	// The last one finished is the Handler, which is the service entry span we tag onto.
 	require.Len(t, spans, 4)
 
-	serviceSpan := spans[3] // The last one closed...
-	// First has been moved to /redirect...
+	serviceSpan := spans[3]
 	assert.Equal(t, "/redirect", serviceSpan.Tags()["appsec.api.redirection.move_target"], "unexpected or missing appsec.api.redirection.move_target tag")
-	// Then has been redirected to /final...
 	assert.Equal(t, "/final", serviceSpan.Tags()["appsec.api.redirection.redirect_target"], "unexpected or missing appsec.api.redirection.redirect_target tag")
-	// And finally, has received a non-redirect response
 	assert.Equal(t, float64(1), serviceSpan.Tags()["appsec.api.redirection.nothing"], "unexpected or missing appsec.api.redirection.nothing tag")
-	// Which makes a total of 3 downstream requests for this redirect chain
 	assert.Equal(t, float64(3), serviceSpan.Tags()["_dd.appsec.downstream_request"], "unexpected or missing _dd.appsec.downstream_request tag")
 
-	// We have analyzed the final response body alright
 	assert.Equal(t, "TAG_API10_RES_BODY", serviceSpan.Tags()["_dd.appsec.trace.res_body"], "unexpected or missing _dd.appsec.trace.res_body tag")
-	// But we have not analyzed any of the redirect response bodies
 	assert.NotContains(t, serviceSpan.Tags(), "_dd.appsec.trace.3xx_res_body")
 }
 
@@ -397,9 +389,6 @@ func TestAppsecHTTP30XRedirectChainKeepsFirstHop(t *testing.T) {
 // but for CONNECT, whose pattern is then the redirect path.
 func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	t.Setenv("DD_API_SECURITY_ENABLED", "true")
-	// Registered before AppSec starts (as when Remote Config enables it): Handle
-	// registers the redirect handler itself, of the type of the redirects that
-	// ServeMux generates.
 	late := NewServeMux()
 	late.Handle("/lsub/", http.RedirectHandler("/lsub/", http.StatusTemporaryRedirect))
 	testutils.StartAppSec(t)
@@ -407,19 +396,13 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	underlying := http.NewServeMux()
 	underlying.HandleFunc("/direct/{path...}", func(http.ResponseWriter, *http.Request) {})
 	underlying.HandleFunc("/panics/{path...}", func(http.ResponseWriter, *http.Request) { panic("handler") })
-	// The handler changes the path values after ServeMux matched the route.
 	clearPath := func(_ http.ResponseWriter, r *http.Request) { r.SetPathValue("path", "") }
 	underlying.HandleFunc("/uset/{path...}", clearPath)
-	// A redirect handler registered on the caller-provided *http.ServeMux.
 	underlying.Handle("CONNECT /redir/{path...}", http.RedirectHandler("/next", http.StatusFound))
 	underlying.Handle("/usub/", http.RedirectHandler("/usub/", http.StatusTemporaryRedirect))
-	// With a pattern that the path with a "/" added matches exactly, ServeMux
-	// generates a redirect for /esub/x/.., but not for its escaped form.
 	underlying.Handle("/esub/", http.RedirectHandler("/esub/", http.StatusTemporaryRedirect))
 	underlying.HandleFunc("/esub/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	mux := NewServeMux(WithServeMux(underlying))
-	// A redirect handler registered for a pattern is not a redirect of ServeMux,
-	// wherever it redirects to.
 	mux.Handle("CONNECT /credir/{path...}", http.RedirectHandler("/next", http.StatusFound))
 	mux.Handle("/rsub/", http.RedirectHandler("/rsub/?canonical=1", http.StatusFound))
 	mux.Handle("/csub/", http.RedirectHandler("https://canonical.example/csub/", http.StatusFound))
@@ -431,15 +414,9 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	mux.HandleFunc("/set/{path...}", clearPath)
 
 	mux.HandleFunc("/static/", func(http.ResponseWriter, *http.Request) {})
-	// The normalized route follows the path that the mux matched, not the path
-	// of the request URI.
 	stripped := http.StripPrefix("/api", mux)
-	// A handler behind http.StripPrefix reports the pattern and the path values
-	// that a ServeMux bound before the prefix was stripped.
 	std := http.NewServeMux()
 	std.Handle("/files/{path...}", http.StripPrefix("/files", WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), "svc", "res")))
-	// A handler before the ServeMux rewrites URL.Path only: URL.RawPath no longer
-	// encodes it, and ServeMux matches the escaped path.
 	std.Handle("/v2/", WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), "svc", "res"))
 	rewritten := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/v2/item"
@@ -452,14 +429,13 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 	mux.HandleFunc("/x/{id}", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/pair/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
 	mux.HandleFunc("/sub/", func(http.ResponseWriter, *http.Request) {})
-	// A handler that redirects itself keeps its route.
 	mux.HandleFunc("/moved/{id}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
 	})
 
 	for _, tc := range []struct {
 		method, target string
-		want           string // empty: no tag
+		want           string
 		redirect       bool
 	}{
 		{http.MethodGet, "/direct/a/b", "/direct/{path}", false},
@@ -475,11 +451,9 @@ func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
 		{http.MethodConnect, "/users/x%20%2Fadmin", "", true},
 		{http.MethodConnect, "/users/s3cr3t%2F..%2Ftoken", "", true},
 		{http.MethodConnect, "/users/.%2Fs3cr3t", "", true},
-		// Before Go 1.27, the redirect path is cleaned: /users/s3cr3t-token/.
 		{http.MethodConnect, "/users/s3cr3t-token/.", "", true},
 		{http.MethodConnect, "/users/s3cr3t-token/x/..", "", true},
 		{http.MethodConnect, "/users/s3cr3t-token/x%2F%2E%2E", "", true},
-		// ServeMux does not clean the path of a CONNECT request.
 		{http.MethodConnect, "/pair/../s3cr3t", "", true},
 		{http.MethodConnect, "/pair/%2e%2e/s3cr3t", "", true},
 		{http.MethodConnect, "/sub/x/..", "/sub/{param1}", false},

@@ -48,11 +48,6 @@ func (cs *cachedServiceName) String() string {
 		return *v
 	}
 	svc := cs.getValue()
-	// Cache the value only after the tracer starts. Do not cache an empty
-	// string. tracer.Start resolves the tracer configuration (env variables and
-	// tracer options), so a value cached before tracer.Start runs can be
-	// wrong. The Load above returns a stored empty string for all later calls.
-	// The service name can become non-empty after the tracer starts.
 	if svc != "" && instr.TracerInitialized() {
 		cs.value.Store(&svc)
 	}

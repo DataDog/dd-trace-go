@@ -310,10 +310,6 @@ func TestIntentFromContext_AbsentWhenNoTelemetry(t *testing.T) {
 }
 
 func TestIntentCaptureRawInputSchemaViaNewToolListsWithoutConflict(t *testing.T) {
-	// mcp.NewTool defaults InputSchema.Type to "object"; combined with
-	// WithRawInputSchema this leaves BOTH set, and Tool.MarshalJSON refuses
-	// to encode a tool with both. Intent capture must clear the structured
-	// schema when it keeps the raw one.
 	testTracer(t)
 
 	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))

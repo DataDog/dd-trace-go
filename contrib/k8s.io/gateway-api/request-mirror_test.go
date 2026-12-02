@@ -27,23 +27,19 @@ func TestRequestMirror(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// Send a request to the server
 		_, err := srv.Client().Get(srv.URL + "/?x=$globals")
 		require.Error(t, err, io.EOF, "EOF is expected because the connection is hijacked and closed")
 
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 
-		// Check common span tags
 		require.Equal(t, "server", spans[0].Tag("span.kind"))
 		require.Equal(t, "GET /", spans[0].Tag("resource.name"))
 		require.Equal(t, "GET", spans[0].Tag("http.method"))
 
-		// Check appsec event
 		require.NotEmpty(t, spans[0].Tag("appsec.event"))
 		require.NotEmpty(t, spans[0].Tag("_dd.appsec.enabled"))
 
-		// Check no response tags
 		require.Empty(t, spans[0].Tag("http.status_code"))
 	})
 
@@ -51,23 +47,19 @@ func TestRequestMirror(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// Send a request to the server
 		_, err := srv.Client().Post(srv.URL, "application/json", strings.NewReader(`{"x":"$globals"}`))
 		require.Error(t, err, io.EOF, "EOF is expected because the connection is hijacked and closed")
 
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 
-		// Check common span tags
 		require.Equal(t, "server", spans[0].Tag("span.kind"))
 		require.Equal(t, "POST /", spans[0].Tag("resource.name"))
 		require.Equal(t, "POST", spans[0].Tag("http.method"))
 
-		// Check appsec event
 		require.NotEmpty(t, spans[0].Tag("appsec.event"))
 		require.NotEmpty(t, spans[0].Tag("_dd.appsec.enabled"))
 
-		// Check no response tags
 		require.Empty(t, spans[0].Tag("http.status_code"))
 	})
 }

@@ -50,9 +50,6 @@ func startTestServer(t *testing.T) (calloutURL, healthURL string) {
 	go func() { errCh <- startHealthCheck(ctx, cfg) }()
 	go func() { errCh <- startCalloutServer(ctx, cfg) }()
 
-	// Cancel context and wait for both goroutines to fully return (including
-	// deferred tracer.Stop) before the test ends. Without this, -count=N runs
-	// race on tracer lifecycle and leak pinned WAF memory.
 	t.Cleanup(func() {
 		cancel()
 		for range 2 {
@@ -63,7 +60,6 @@ func startTestServer(t *testing.T) (calloutURL, healthURL string) {
 	calloutURL = fmt.Sprintf("http://127.0.0.1:%d", calloutPort)
 	healthURL = fmt.Sprintf("http://127.0.0.1:%d", healthPort)
 
-	// Wait for both servers to be ready
 	waitForReady(t, calloutURL+"/", healthURL+"/")
 
 	return calloutURL, healthURL

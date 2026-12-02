@@ -362,10 +362,6 @@ func TestSpanTree(t *testing.T) {
 		{
 			rootSpan, ctx := tracer.StartSpanFromContext(context.Background(), "root")
 
-			// Streaming RPC leading to trace:
-			// root -> client stream -> client send message -> server stream
-			//  -> server receive message -> server send message
-			//  -> client receive message
 			ctx, cancel := context.WithCancel(ctx)
 			ctx = metadata.AppendToOutgoingContext(ctx, "custom_metadata_key", "custom_metadata_value")
 			stream, err := client.StreamPing(ctx)
@@ -379,8 +375,6 @@ func TestSpanTree(t *testing.T) {
 			assert.NoError(err)
 			cancel()
 
-			// Wait until the client stream tracer goroutine gets awoken by the context
-			// cancellation and finishes its span
 			waitForSpans(mt, 6)
 
 			rootSpan.Finish()
@@ -481,9 +475,6 @@ func TestStreamPeerFromContext(t *testing.T) {
 		roundTrip(t, stream)
 		assertPeer(t, stream.Context(), rig.port)
 
-		// The stream context must also carry the stream call span so that code
-		// which wraps the stream parents new spans to the grpc.client span
-		// instead of starting a new trace.
 		span, ok := tracer.SpanFromContext(stream.Context())
 		require.True(t, ok, "the stream context must carry the stream call span")
 		var found bool
@@ -531,10 +522,6 @@ func TestStreamMessagePeerTags(t *testing.T) {
 		}
 	})
 
-	// With call tracing disabled, the interceptor never reads the transport
-	// context at stream creation, so transparent retries stay enabled until
-	// the first receive returns. Message spans must respect that window: the
-	// span of the first send carries no peer tags, every later span does.
 	t.Run("messages only", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -571,9 +558,6 @@ func TestStreamMessagePeerTags(t *testing.T) {
 		}
 	})
 
-	// Context and Header commits the stream attempt as well. A caller that
-	// calls either method closes the retry window itself, so message spans
-	// after that point may read the transport context.
 	t.Run("messages only after Context and Header", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -587,15 +571,10 @@ func TestStreamMessagePeerTags(t *testing.T) {
 
 		stream, err := rig.client.StreamPing(context.Background())
 		require.NoError(t, err)
-		// The caller closes the retry window through Context before the first
-		// send, so the send span may already read the transport context.
 		_ = stream.Context()
 		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
 		_, err = stream.Recv()
 		require.NoError(t, err)
-		// The headers arrived with the first reply, so Header returns at once.
-		// The call commits the attempt, so the send span after it may read the
-		// transport context as well.
 		_, err = stream.Header()
 		require.NoError(t, err)
 		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
@@ -608,7 +587,6 @@ func TestStreamMessagePeerTags(t *testing.T) {
 				msgSpans = append(msgSpans, s)
 			}
 		}
-		// The spans finish in order: send, receive, send, receive.
 		require.Len(t, msgSpans, 4)
 		for _, s := range msgSpans {
 			assert.Equal(t, "127.0.0.1", s.Tag(ext.TargetHost), "grpc.message span must carry the peer host tag")

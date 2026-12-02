@@ -294,35 +294,31 @@ func TestPeek(t *testing.T) {
 	assert := assert.New(t)
 
 	for _, tt := range [...]struct {
-		max  int    // content length
-		txt  string // stream
-		n    int    // bytes to peek at
-		snip string // expected snippet
-		err  error  // expected error
+		max  int
+		txt  string
+		n    int
+		snip string
+		err  error
 	}{
 		0: {
-			// extract 3 bytes from a content of length 7
 			txt:  "ABCDEFG",
 			max:  7,
 			n:    3,
 			snip: "ABC",
 		},
 		1: {
-			// extract 7 bytes from a content of length 7
 			txt:  "ABCDEFG",
 			max:  7,
 			n:    7,
 			snip: "ABCDEFG",
 		},
 		2: {
-			// extract 100 bytes from a content of length 9 (impossible scenario)
 			txt:  "ABCDEFG",
 			max:  9,
 			n:    100,
 			snip: "ABCDEFG",
 		},
 		3: {
-			// extract 5 bytes from a content of length 2 (impossible scenario)
 			txt:  "ABCDEFG",
 			max:  2,
 			n:    5,
@@ -355,8 +351,6 @@ func TestPeek(t *testing.T) {
 		assert.Equal(tt.snip, snip)
 
 		if readcloser != nil {
-			// if a non-nil io.ReadCloser was sent, the returned io.ReadCloser
-			// must always return the entire original content.
 			all, err := io.ReadAll(rc)
 			assert.Nil(err)
 			assert.Equal(tt.txt, string(all))

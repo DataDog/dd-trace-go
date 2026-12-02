@@ -173,8 +173,6 @@ func (w *KafkaWriter) Close() error {
 
 // WriteMessages calls kafka-go.Writer.WriteMessages and traces the requests.
 func (w *KafkaWriter) WriteMessages(ctx context.Context, msgs ...kafka.Message) error {
-	// although there's only one call made to the SyncProducer, the messages are
-	// treated individually, so we create a span for each one
 	spans := make([]*tracer.Span, len(msgs))
 	for i := range msgs {
 		tMsg := wrapMessage(&msgs[i])

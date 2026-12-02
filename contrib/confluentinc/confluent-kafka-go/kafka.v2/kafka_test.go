@@ -196,17 +196,13 @@ func TestConsumerFunctionalWithClusterID(t *testing.T) {
 	)
 	require.Len(t, spans, 2)
 
-	// Verify cluster ID is set as a span tag on both produce and consume spans.
-	// The cluster ID is auto-fetched from the broker, so we just verify it's
-	// present and consistent across spans.
-	s0 := spans[0] // produce
-	s1 := spans[1] // consume
+	s0 := spans[0]
+	s1 := spans[1]
 	clusterID, ok := s0.Tag(ext.MessagingKafkaClusterID).(string)
 	require.True(t, ok, "produce span should have a cluster ID tag")
 	assert.NotEmpty(t, clusterID)
 	assert.Equal(t, clusterID, s1.Tag(ext.MessagingKafkaClusterID))
 
-	// Verify DSM pathway hash includes kafka_cluster_id in edge tags
 	p, ok := datastreams.PathwayFromContext(datastreams.ExtractFromBase64Carrier(context.Background(), NewMessageCarrier(msg)))
 	assert.True(t, ok)
 	mt := mocktracer.Start()
@@ -397,26 +393,23 @@ func TestDeprecatedContext(t *testing.T) {
 	tracer.Start()
 	defer tracer.Stop()
 
-	// Create the span to be passed
 	parentSpan, ctx := tracer.StartSpanFromContext(context.Background(), "test_parent_context")
 
 	c, err := NewConsumer(&kafka.ConfigMap{
-		"go.events.channel.enable": true, // required for the events channel to be turned on
+		"go.events.channel.enable": true,
 		"group.id":                 testGroupID,
 		"socket.timeout.ms":        10,
 		"session.timeout.ms":       10,
 		"enable.auto.offset.store": false,
-	}, WithContext(ctx)) // Adds the parent context containing a span
+	}, WithContext(ctx))
 	assert.NoError(t, err)
 
 	err = c.Subscribe(testTopic, nil)
 	assert.NoError(t, err)
 
-	// This span context will be ignored
 	messageSpan, _ := tracer.StartSpanFromContext(context.Background(), "test_context_from_message")
 	messageSpanContext := messageSpan.Context()
 
-	/// Produce a message with a span
 	go func() {
 		msg := &kafka.Message{
 			TopicPartition: kafka.TopicPartition{
@@ -438,20 +431,16 @@ func TestDeprecatedContext(t *testing.T) {
 
 	msg := (<-c.Events()).(*kafka.Message)
 
-	// Extract the context from the message
 	carrier := NewMessageCarrier(msg)
 	spanContext, err := tracer.Extract(carrier)
 	assert.NoError(t, err)
 
 	parentContext := parentSpan.Context()
 
-	/// The context passed is the one from the parent context
 	assert.EqualValues(t, parentContext.TraceID(), spanContext.TraceID())
-	/// The context passed is not the one passed in the message
 	assert.NotEqualValues(t, messageSpanContext.TraceID(), spanContext.TraceID())
 
 	c.Close()
-	// wait for the events channel to be closed
 	<-c.Events()
 
 }

@@ -170,7 +170,6 @@ func TestParsePatternNames(t *testing.T) {
 }
 
 func TestServeMuxGo122Patterns(t *testing.T) {
-	// A mux with go1.21 patterns ("/bar") and go1.22 patterns ("GET /foo")
 	mux := http.NewServeMux()
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		route := Route(r.Pattern)
@@ -182,7 +181,6 @@ func TestServeMuxGo122Patterns(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	// Check for the /bar route
 	res, err := srv.Client().Get(srv.URL + "/bar/1337")
 	require.NoError(t, err)
 	body, err := io.ReadAll(res.Body)
@@ -190,7 +188,6 @@ func TestServeMuxGo122Patterns(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "/bar/{id}", string(body))
 
-	// Check for the /foo route
 	res, err = srv.Client().Get(srv.URL + "/foo/42/baz")
 	require.NoError(t, err)
 	body, err = io.ReadAll(res.Body)

@@ -47,7 +47,6 @@ func TestAppSecResponseCommitWriters(t *testing.T) {
 		return c.Run(t, appsecwire.Row{Name: t.Name(), Proto: proto, Handler: h, Middlewares: mws, Want: want})
 	}
 
-	// A. Known server writer under httptrace: the fix applies.
 	t.Run("R12-http2-flush-only", func(t *testing.T) {
 		run(t, appsecwire.HTTP2, appsecwire.FlushOnly, flushed)
 	})
@@ -63,8 +62,6 @@ func TestAppSecResponseCommitWriters(t *testing.T) {
 	t.Run("R16-h2c-flush-only", func(t *testing.T) {
 		run(t, appsecwire.H2C, appsecwire.FlushOnly, flushed)
 	})
-	// A Flush after an informational response is still the start of the final
-	// response. The recorder locks the status 103.
 	t.Run("R17-early-hints-http1", func(t *testing.T) {
 		run(t, appsecwire.HTTP1, appsecwire.FlushOnly, flushed, appsecwire.EarlyHints)
 	})
@@ -77,7 +74,6 @@ func TestAppSecResponseCommitWriters(t *testing.T) {
 		run(t, appsecwire.Recorder, appsecwire.FlushOnly, want, appsecwire.EarlyHints)
 	})
 
-	// B. Another writer under httptrace: the behavior of main stays.
 	blocked := appsecwire.Want{Status: 403, Body: appsecwire.BlockBody, Span: "403", Blocked: true, Outcome: "blocked"}
 	t.Run("G2-gzip-around-nested-flush-only", func(t *testing.T) {
 		nested := appsecwire.Contrib{Mount: func(h http.Handler) http.Handler {
@@ -88,8 +84,6 @@ func TestAppSecResponseCommitWriters(t *testing.T) {
 			Request: appsecwire.AcceptGzip, Want: blocked,
 		})
 	})
-	// Known gap (decision a): a pass-through wrapper forwards the Flush, but
-	// httptrace cannot know that the wrapper really sends it.
 	t.Run("G4-pass-through-flush-only", func(t *testing.T) {
 		want := appsecwire.Want{Status: 200, Body: appsecwire.BlockBody, Span: "403", Blocked: true, Outcome: "blocked", Logged: true}
 		run(t, appsecwire.HTTP1, appsecwire.FlushOnly, want, appsecwire.PassThrough)
@@ -107,8 +101,6 @@ func TestAppSecResponseCommitWriters(t *testing.T) {
 	t.Run("G7-same-name-recorder", func(t *testing.T) {
 		run(t, appsecwire.HTTP1, appsecwire.FlushOnly, blocked, appsecwire.SameNameRecorder)
 	})
-	// Known gap (decision e): a writer under httptrace that has only Unwrap lets
-	// a ResponseController go around httptrace to the raw writer.
 	t.Run("U1-unwrap-only-controller-flush", func(t *testing.T) {
 		want := appsecwire.Want{Status: 200, Body: appsecwire.BlockBody, Span: "403", Blocked: true, Outcome: "blocked", Logged: true}
 		run(t, appsecwire.HTTP1, appsecwire.ControllerFlush, want, appsecwire.UnwrapOnly)
@@ -125,8 +117,6 @@ func TestAppSecResponseCommitWithoutAppSec(t *testing.T) {
 	t.Setenv("DD_APPSEC_ENABLED", "false")
 	mount := func(h http.Handler) http.Handler { return WrapHandler(h, "service", "resource") }
 
-	// R14: net/http logs "superfluous response.WriteHeader" if the status 0
-	// stays after a Flush. A known flush records the status 200.
 	t.Run("R14-flush-then-write", func(t *testing.T) {
 		res := appsecwire.Serve(t, appsecwire.HTTP1, mount(http.HandlerFunc(appsecwire.FlushThenWrite)), appsecwire.Request{})
 		assert.Equal(t, 200, res.Status)
@@ -136,7 +126,6 @@ func TestAppSecResponseCommitWithoutAppSec(t *testing.T) {
 		assert.Equal(t, "200", res.Spans[0].Status)
 	})
 
-	// G3: gzhttp ignores the Flush, so the application status must stay.
 	t.Run("G3-gzip-flush-then-404", func(t *testing.T) {
 		res := appsecwire.Serve(t, appsecwire.HTTP1, appsecwire.Gzip(mount(http.HandlerFunc(appsecwire.FlushThenNotFound))), appsecwire.AcceptGzip)
 		assert.Equal(t, 404, res.Status)

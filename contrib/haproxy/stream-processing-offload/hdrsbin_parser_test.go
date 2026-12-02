@@ -89,10 +89,8 @@ func TestParseHAProxyReqHdrsBin_Table(t *testing.T) {
 			build: func() []byte {
 				var tmp [10]byte
 				var b []byte
-				// name len = 0
 				n := varint.PutUvarint(tmp[:], 0)
 				b = append(b, tmp[:n]...)
-				// value len = 1 + value byte
 				n = varint.PutUvarint(tmp[:], 1)
 				b = append(b, tmp[:n]...)
 				b = append(b, 'x')
@@ -166,20 +164,17 @@ func TestParseHAProxyReqHdrsBin_Table(t *testing.T) {
 func FuzzParseHAProxyReqHdrsBin(f *testing.F) {
 	f.Add(encodeTerminator(nil))
 
-	// Single header
 	var b1 []byte
 	b1 = encodeHeader(b1, "Host", "example.com")
 	b1 = encodeTerminator(b1)
 	f.Add(b1)
 
-	// Duplicates
 	var b2 []byte
 	b2 = encodeHeader(b2, "X-A", "1")
 	b2 = encodeHeader(b2, "X-A", "2")
 	b2 = encodeTerminator(b2)
 	f.Add(b2)
 
-	// Long multi-byte varints
 	longName := string(bytes.Repeat([]byte("N"), 300))
 	longValue := string(bytes.Repeat([]byte("V"), 500))
 	var b3 []byte
@@ -187,10 +182,8 @@ func FuzzParseHAProxyReqHdrsBin(f *testing.F) {
 	b3 = encodeTerminator(b3)
 	f.Add(b3)
 
-	// Malformed: truncated varint
 	f.Add([]byte{0xF0})
 
-	// Malformed: empty name, non-empty value
 	var tmp [10]byte
 	var b4 []byte
 	n := varint.PutUvarint(tmp[:], 0)
@@ -201,8 +194,7 @@ func FuzzParseHAProxyReqHdrsBin(f *testing.F) {
 	f.Add(b4)
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// Bound the size to avoid excessive memory/time usage
-		if len(data) > 1<<16 { // 64KiB cap keeps runs fast
+		if len(data) > 1<<16 {
 			t.Skip()
 		}
 

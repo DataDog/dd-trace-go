@@ -174,8 +174,6 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		assert.Nil(t, span.Tag(ext.ErrorMsg))
 	})
 
-	// With the span pool, a finished call span's trace may already be flushed and its spans
-	// reused, so a late operation must not start a message span under it.
 	t.Run("no message spans after the call span has finished", func(t *testing.T) {
 		tr, agent, err := tracertest.Bootstrap(t, tracer.WithSpanPool(true), tracer.WithLogger(testutils.DiscardLogger()))
 		require.NoError(t, err)
@@ -223,8 +221,6 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		assert.Equal(t, 20, counts[operationMessage])
 	})
 
-	// connect reports a stream the server has ended as an io.EOF from Send, and the server's
-	// error from Receive.
 	for _, protocol := range testProtocols {
 		t.Run("server fails first/"+protocol.name, func(t *testing.T) {
 			mt := mocktracer.Start()
@@ -272,13 +268,12 @@ func TestStreamingClientCallSpan(t *testing.T) {
 	nope := connectrpc.NewError(connectrpc.CodeNotFound, errors.New("nope"))
 	unavailable := connectrpc.NewError(connectrpc.CodeUnavailable, errors.New("unavailable"))
 	for _, test := range []struct {
-		name string
-		conn func(*fakeClientConn)
-		// run returns the errors of the operations it runs, which must be the conn's own.
+		name      string
+		conn      func(*fakeClientConn)
 		run       func(connectrpc.StreamingClientConn) []error
 		wantErrs  []error
 		wantCode  any
-		wantError string // a substring of the recorded error; empty if none may be recorded
+		wantError string
 	}{
 		{
 			name:     "end of stream",
@@ -333,7 +328,6 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		})
 	}
 
-	// A panic while recovering from a panic in a conn method would replace the original panic.
 	t.Run("reads the spec and peer only once", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -372,15 +366,13 @@ func TestStreamingClientTerminalError(t *testing.T) {
 		return func(_ int32, err error) bool { return !slices.Contains(errs, err) }
 	}
 	for _, test := range []struct {
-		name string
-		// errCheck is called with the number of calls so far, including this one.
-		errCheck   func(calls int32, err error) bool
-		noCallSpan bool
-		run        func(*streamingClientConn)
-		wantCode   any
-		// wantError is a substring of the recorded error; empty if none may be recorded.
+		name           string
+		errCheck       func(calls int32, err error) bool
+		noCallSpan     bool
+		run            func(*streamingClientConn)
+		wantCode       any
 		wantError      string
-		wantCheckCalls int32 // checked if positive, or with noCallSpan
+		wantCheckCalls int32
 	}{
 		{
 			name: "real error beats an earlier cancellation",
@@ -422,7 +414,6 @@ func TestStreamingClientTerminalError(t *testing.T) {
 			wantCode: "internal", wantError: "boom",
 		},
 		{
-			// Were the rejected error only a fallback, the status would stay canceled.
 			name:     "rejected real error still replaces a suppressed one",
 			errCheck: rejects(rejected),
 			run: func(c *streamingClientConn) {
@@ -490,7 +481,6 @@ func TestStreamingClientTerminalError(t *testing.T) {
 			wantCode: "internal", wantError: "real failure", wantCheckCalls: 1,
 		},
 		{
-			// A stateful check would flip its verdict if the primary error were checked twice.
 			name:     "error check runs once for the primary error",
 			errCheck: func(calls int32, _ error) bool { return calls == 1 },
 			run: func(c *streamingClientConn) {
@@ -568,7 +558,6 @@ func TestStreamingClientTerminalError(t *testing.T) {
 		})
 	}
 
-	// An application may keep using a stream whose call span has finished.
 	t.Run("errors after the finish are not kept", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -894,15 +883,10 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, 1, clientMessages, "only the final Receive creates a client message span")
 	})
 
-	// Only the write side reads the metadata: Receive may run concurrently with the application
-	// setting it, or with net/http adding cookies once the first Send has started the request.
 	for _, test := range []struct {
-		name string
-		opts []Option
-		// run runs the stream's operations, calling setHeader after the first one.
-		run func(stream connectrpc.StreamingClientConn, setHeader func())
-		// wantTagged is the finish-order index of the one span with the metadata, or -1 for the
-		// call span; wantValue tells whether it was read before or after setHeader.
+		name       string
+		opts       []Option
+		run        func(stream connectrpc.StreamingClientConn, setHeader func())
 		wantTagged int
 		wantValue  string
 	}{
@@ -924,7 +908,6 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 			},
 		},
 		{
-			// The value the write side saw is kept, even if the headers change afterwards.
 			name: "without a call span, Send(nil), then Receive", opts: []Option{WithStreamCalls(false)}, wantTagged: 0, wantValue: "early",
 			run: func(stream connectrpc.StreamingClientConn, setHeader func()) {
 				_ = stream.Send(nil)
@@ -968,7 +951,6 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		})
 	}
 
-	// Under -race, these fail if the interceptor reads the metadata from Receive.
 	for _, mode := range []struct {
 		name string
 		opts []Option
@@ -1068,8 +1050,6 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Nil(t, metadataTag(mt.FinishedSpans()[0], "x-late"))
 	})
 
-	// The tracer may reuse a finished span for another trace, so the stream must not tag it even
-	// though the span object is live again.
 	t.Run("never tags a finished call span", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()

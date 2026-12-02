@@ -156,7 +156,6 @@ func injectTraceContext(carrier tracer.TextMapCarrier, entryPtr *types.PutEvents
 		return
 	}
 
-	// Get current detail string
 	var detail string
 	if entryPtr.Detail == nil || *entryPtr.Detail == "" {
 		detail = "{}"
@@ -164,23 +163,18 @@ func injectTraceContext(carrier tracer.TextMapCarrier, entryPtr *types.PutEvents
 		detail = *entryPtr.Detail
 	}
 
-	// Basic JSON structure validation
 	if len(detail) < 2 || detail[len(detail)-1] != '}' {
 		instr.Logger().Debug("Unable to parse detail JSON. Not injecting trace context into EventBridge payload.")
 		return
 	}
 
-	// Create new detail string
 	var newDetail string
 	if len(detail) > 2 {
-		// Case where detail is not empty
 		newDetail = fmt.Sprintf(`%s,"%s":%s}`, detail[:len(detail)-1], datadogKey, traceContextJSON)
 	} else {
-		// Cae where detail is empty
 		newDetail = fmt.Sprintf(`{"%s":%s}`, datadogKey, traceContextJSON)
 	}
 
-	// Check sizes
 	if len(newDetail) > maxSizeBytes {
 		instr.Logger().Debug("Payload size too large to pass context")
 		return

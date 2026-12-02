@@ -83,19 +83,12 @@ func AfterRegister(ictx hook.HookContext) {
 	name, _ := ictx.GetParam(0).(string)
 	drv, _ := ictx.GetParam(1).(driver.Driver)
 	mu.Lock()
-	// Drivers call database/sql.Register from their own init(). database/sql
-	// reaches this hook through //go:linkname, which is not an import, so a
-	// driver like github.com/lib/pq can be initialized before the contrib.
-	// sqltrace.Register would panic then, so queue the driver for init.
 	if !ready {
 		pending = append(pending, registration{name, drv})
 		mu.Unlock()
 		return
 	}
 	mu.Unlock()
-	// otelc imports this package from main, so Go initializes it after the
-	// tracer and the contrib, just before main. Drivers registered from main
-	// or later reach this line.
 	sqltrace.Register(name, drv)
 }
 
@@ -107,16 +100,12 @@ type openResult struct {
 func BeforeOpen(ictx hook.HookContext, driverName, dataSourceName string) {
 	mu.Lock()
 	if !ready {
-		// Let database/sql.Open run. The OpenDB hook it calls sets up an
-		// earlyConnector.
 		earlyOpens++
 		mu.Unlock()
 		ictx.SetData(earlyDSN(dataSourceName))
 		return
 	}
 	mu.Unlock()
-	// For a driver it does not know, sqltrace.Open calls database/sql.Open,
-	// which reaches this hook again. Letting that call through stops a loop.
 	if !isRegistered(driverName) {
 		return
 	}
@@ -154,9 +143,6 @@ func BeforeOpenDB(ictx hook.HookContext, c driver.Connector) {
 	waiting := !ready || earlyOpens > 0
 	mu.Unlock()
 	if waiting {
-		// The contrib cannot be called before init, so init traces this
-		// connector later. An Open that started before init also waits, so
-		// that it keeps its DSN.
 		ec := &earlyConnector{Connector: c}
 		ictx.SetParam(0, ec)
 		ictx.SetData(ec)
@@ -164,10 +150,8 @@ func BeforeOpenDB(ictx hook.HookContext, c driver.Connector) {
 	}
 	traced, wrapped := wrapConnector(c, "")
 	if !wrapped {
-		// The contrib's own OpenDB passes a connector it already traces.
 		return
 	}
-	// Replace the original connector with the traced one.
 	ictx.SetParam(0, traced)
 	ictx.SetData(traced)
 }

@@ -54,7 +54,6 @@ type clientIPTestCase struct {
 
 func clientIPTestCases() []clientIPTestCase {
 	return []clientIPTestCase{
-		// --- S1: source.ip is present and authoritative ----------------------
 		{
 			name:         "source.ip with no X-Forwarded-For",
 			integration:  GCPServiceExtensionIntegration,
@@ -94,10 +93,6 @@ func clientIPTestCases() []clientIPTestCase {
 			wantClientIP: "203.0.113.77",
 		},
 
-		// --- S2: zero configuration, GCLB-shaped X-Forwarded-For -------------
-		// Google Cloud appends two entries of its own, so the client observed by
-		// the load balancer is always the second-to-last one:
-		// https://cloud.google.com/load-balancing/docs/https#x-forwarded-for_header
 		{
 			name:           "GCLB-shaped X-Forwarded-For resolves to the observed client",
 			integration:    GCPServiceExtensionIntegration,
@@ -129,7 +124,6 @@ func clientIPTestCases() []clientIPTestCase {
 			wantClientIP:   "2001:db8::1",
 		},
 
-		// --- S3: not enough to decide, fall back to the default resolver -----
 		{
 			name:           "single X-Forwarded-For entry resolves nothing",
 			integration:    GCPServiceExtensionIntegration,
@@ -173,17 +167,11 @@ func clientIPTestCases() []clientIPTestCase {
 			requestHeaders: map[string]string{"X-Forwarded-For": "203.0.113.77"},
 		},
 		{
-			// mergeMetadataHeaders fills an absent X-Forwarded-For from the ext_proc
-			// stream's metadata. That header describes the gRPC connection carrying
-			// the callout, not the request that crossed the load balancer, so the
-			// positional rule must not read it.
 			name:        "X-Forwarded-For present only in stream metadata resolves nothing",
 			integration: GCPServiceExtensionIntegration,
 			metadata:    metadata.Pairs("x-forwarded-for", "203.0.113.77", "x-forwarded-for", "82.67.164.163"),
 		},
 		{
-			// Same, but source.ip is authoritative regardless of which transport the
-			// header came from.
 			name:         "stream-metadata X-Forwarded-For does not stop source.ip",
 			integration:  GCPServiceExtensionIntegration,
 			metadata:     metadata.Pairs("x-forwarded-for", "203.0.113.77", "x-forwarded-for", "82.67.164.163"),
@@ -196,7 +184,6 @@ func clientIPTestCases() []clientIPTestCase {
 			attributes:  testSourceIPAttributes(structpb.NewStringValue("fe80::1%eth0")),
 		},
 
-		// --- S4: anything but GCP Service Extensions is left alone -----------
 		{
 			name:           "plain envoy integration resolves nothing",
 			integration:    EnvoyIntegration,
@@ -298,15 +285,9 @@ func TestExtractRequestPreservesXFFVerbatim(t *testing.T) {
 			got := tc.extract(t)
 
 			if raw, ok := tc.requestHeaders["X-Forwarded-For"]; ok {
-				// The request carried the header: it must arrive untouched, and
-				// stream metadata must not be allowed to displace it.
 				require.Equal(t, []string{raw}, got.forwardedFor)
 				return
 			}
-			// The request carried no header. mergeMetadataHeaders then substitutes
-			// the ext_proc stream's copy, which is long-standing behaviour and is
-			// what the WAF has always inspected in that case — identity resolution
-			// is what must ignore it, not the header view.
 			require.Equal(t, tc.metadata.Get("x-forwarded-for"), got.forwardedFor)
 		})
 	}

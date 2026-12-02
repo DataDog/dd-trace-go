@@ -229,10 +229,6 @@ func decodeRawBase64Body(raw json.RawMessage, maxDecodedSize int) ([]byte, error
 	}
 	src := raw[first+1 : last]
 	if maxDecodedSize > 0 {
-		// Keep one base64 group (4 chars -> 3 bytes) past the limit so an
-		// oversized body decodes to strictly more than maxDecodedSize, letting
-		// the body buffer detect the overflow and mark it truncated. The bound
-		// is a multiple of 4, so slicing keeps whole, unpadded groups.
 		maxEncodedLen := (maxDecodedSize/3 + 1) * 4
 		if len(src) > maxEncodedLen {
 			src = src[:maxEncodedLen]

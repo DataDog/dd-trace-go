@@ -32,22 +32,13 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 		handler := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			c.SetRequest(r)
 			err = next(c)
-			// If the error is a monitoring one, AppSec will take care of writing
-			// the response. Skip our error handling entirely.
 			if _, ok := err.(*events.BlockingSecurityEvent); ok {
 				return
 			}
 			if err == nil {
 				return
 			}
-			// In echo v5 there is no c.Error() method. We must commit the
-			// response with the correct status code before httpsec reads it.
-			// Only commit if the response hasn't already been written by the
-			// handler or a downstream middleware.
 			if r, unwrapErr := echo.UnwrapResponse(c.Response()); unwrapErr == nil && !r.Committed {
-				// Prefer the user-configured HTTPErrorHandler when available so
-				// custom error renderers are honored; fall back to a minimal
-				// JSON response otherwise.
 				if e != nil && e.HTTPErrorHandler != nil {
 					e.HTTPErrorHandler(c, err)
 				} else {
@@ -64,19 +55,12 @@ func withAppSec(next echo.HandlerFunc, span trace.TagSetter, e *echo.Echo) echo.
 				}
 			}
 		})
-		// Wrap the echo response to allow monitoring of the response status code in httpsec.WrapHandler()
 		httpsec.WrapHandler(handler, span, &httpsec.Config{
 			Framework:     "github.com/labstack/echo/v5",
 			Route:         c.Path(),
 			RouteInferred: routeInferred(c),
 			RouteParams:   params,
 		}).ServeHTTP(&statusResponseWriter{c.Response()}, c.Request())
-		// If an error occurred, wrap it under an echo.HTTPError so APM doesn't
-		// override the response code tag with 500 when it doesn't recognize the
-		// error type. By this point the inner http.HandlerFunc has either
-		// committed the response (via e.HTTPErrorHandler or our JSON fallback)
-		// or the response was already committed by the handler, so the status
-		// recorded on the echo Response is final.
 		if _, ok := err.(*echo.HTTPError); !ok && err != nil {
 			status := responseStatus(c)
 			if status == 0 {

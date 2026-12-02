@@ -250,14 +250,12 @@ func TestIntegrationToolCallSuccess(t *testing.T) {
 	assert.Contains(t, toolSpan.Tags, "mcp_tool_kind:server")
 	assert.Contains(t, toolSpan.Tags, "mcp_tool:calculator")
 
-	// Session id must be the same between spans
 	assert.Contains(t, initSpan.Tags, "mcp_session_id:"+sessionID)
 	assert.Contains(t, toolSpan.Tags, "mcp_session_id:"+sessionID)
 
 	assert.Equal(t, "calculator", toolSpan.Name)
 	assert.Equal(t, "tool", toolSpan.Meta["span.kind"])
 
-	// Verify the span is NOT marked as an error (success case)
 	assert.NotContains(t, toolSpan.Meta, "error.message")
 	assert.NotContains(t, toolSpan.Meta, "error.type")
 	assert.NotContains(t, toolSpan.Meta, "error.stack")
@@ -290,10 +288,6 @@ func TestIntegrationToolCallSuccess(t *testing.T) {
 	err = json.Unmarshal([]byte(outputStr), &outputData)
 	require.NoError(t, err)
 
-	// go-sdk >= v1.7.0 appends a serialized-JSON TextContent fallback when a tool's
-	// structured output is not a JSON object (SEP-2106), so the block count is
-	// upstream-dependent. The handler's own block stays at index 0 because the SDK
-	// appends rather than prepends.
 	content := outputData["content"].([]any)
 	require.NotEmpty(t, content)
 	contentItem := content[0].(map[string]any)

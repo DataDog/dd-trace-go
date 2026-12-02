@@ -134,13 +134,10 @@ func Dial(network, address string, options ...interface{}) (redis.Conn, error) {
 func DialContext(ctx context.Context, network, address string, options ...interface{}) (redis.Conn, error) {
 	dialOpts, cfg := parseOptions(options...)
 	instr.Logger().Debug("contrib/gomodule/redigo: Dialing with context %s %s, %#v", network, address, cfg)
-	// Marked so the otelc hook on redis.DialContext leaves this dial alone; see
-	// TraceMark. No effect without otelc.
 	c, err := redis.DialContext(TraceMark(ctx), network, address, dialOpts...)
 	if err != nil {
 		return nil, err
 	}
-	// A unix socket path is the whole host, even when it contains a colon.
 	host, port := address, ""
 	if network != "unix" && network != "unixpacket" {
 		if h, p, err := net.SplitHostPort(address); err == nil {

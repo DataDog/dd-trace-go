@@ -352,12 +352,10 @@ func queueURL(requestInput middleware.InitializeInput) string {
 }
 
 func extractSQSMetadata(queueURL string, region string, partition string) (queueName string, arn string) {
-	// Remove trailing slash if present
 	if len(queueURL) > 0 && queueURL[len(queueURL)-1] == '/' {
 		queueURL = queueURL[:len(queueURL)-1]
 	}
 
-	// *.amazonaws.com/{accountID}/{queueName}
 	parts := strings.Split(queueURL, "/")
 	if len(parts) < 2 {
 		return "", ""
@@ -620,33 +618,25 @@ func (mw *traceMiddleware) deserializeTraceMiddleware(stack *middleware.Stack) e
 	) {
 		span, _ := tracer.SpanFromContext(ctx)
 
-		// Get values out of the request.
 		if req, ok := in.Request.(*smithyhttp.Request); ok {
-			// Make a copy of the URL so we don't modify the outgoing request
 			url := *req.URL
-			url.User = nil // Do not include userinfo in the HTTPURL tag.
-			// Obfuscate the query string (for example, a presigned URL signature),
-			// or remove it when it must not be reported.
+			url.User = nil
 			redactURLQuery(&url)
 			span.SetTag(ext.HTTPMethod, req.Method)
 			span.SetTag(ext.HTTPURL, url.String())
 			span.SetTag(ext.AWSAgent, req.Header.Get("User-Agent"))
 		}
 
-		// Continue through the middleware chain which eventually sends the request.
 		out, metadata, err = next.HandleDeserialize(ctx, in)
 
-		// Get values out of the response.
 		if res, ok := out.RawResponse.(*smithyhttp.Response); ok {
 			span.SetTag(ext.HTTPCode, res.StatusCode)
 		}
 
-		// Extract the request id.
 		if requestID, ok := awsmiddleware.GetRequestIDMetadata(metadata); ok {
 			span.SetTag(ext.AWSRequestID, requestID)
 		}
 
-		// Create span pointers
 		spanpointers.AddSpanPointers(ctx, in, out, span)
 
 		return out, metadata, err

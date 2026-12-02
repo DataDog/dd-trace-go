@@ -216,20 +216,16 @@ func TestAppSec(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
-		// The ext_proc response can unblock the client immediately before the
-		// server goroutine finishes the span.
 		require.Eventually(t, func() bool {
 			return len(mt.FinishedSpans()) == 1
 		}, time.Second, time.Millisecond)
 		finished := mt.FinishedSpans()
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, "18.18.18.18", span.Tag("http.client_ip"))
 
-		// Appsec
 		require.Equal(t, 1.0, span.Tag("_dd.appsec.enabled"))
 	})
 
@@ -288,11 +284,6 @@ func TestAppSec(t *testing.T) {
 	})
 
 	t.Run("source-ip-wins-over-forged-x-forwarded-for", func(t *testing.T) {
-		// This is the vulnerability being fixed. The client controls
-		// X-Forwarded-For, so before this change it decided the identity the
-		// denylist was evaluated against; a forged public entry preceding the
-		// genuine one won. The reported peer must win instead, which means the
-		// forged denylisted value no longer decides anything.
 		client, mt, cleanup := setup()
 		defer cleanup()
 
@@ -325,9 +316,6 @@ func TestAppSec(t *testing.T) {
 	})
 
 	t.Run("gclb-x-forwarded-for-resolves-without-any-attribute", func(t *testing.T) {
-		// Zero configuration: no forwarded attribute at all, just the header
-		// shape Google Cloud produces. The forged leading entry is denylisted
-		// and must not be the one identity is taken from.
 		client, mt, cleanup := setup()
 		defer cleanup()
 
@@ -360,9 +348,6 @@ func TestAppSec(t *testing.T) {
 	})
 
 	t.Run("source-ip-does-not-hide-headers-from-the-waf", func(t *testing.T) {
-		// Resolving identity outside the headers must not stop the WAF from
-		// inspecting them: an attack payload still has to be detected while the
-		// reported peer drives the client IP.
 		client, mt, cleanup := setup()
 		defer cleanup()
 
@@ -381,9 +366,6 @@ func TestAppSec(t *testing.T) {
 	})
 
 	t.Run("downgraded-to-envoy-keeps-header-based-resolution", func(t *testing.T) {
-		// A deployment that identifies itself as plain Envoy keeps the previous
-		// behaviour exactly, X-Forwarded-For included: the GCLB positional rule
-		// is not portable and must not run there.
 		client, mt, cleanup := setup()
 		defer cleanup()
 
@@ -512,15 +494,13 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 		_, err = stream.Recv()
 		require.NoError(t, err)
 
-		// Send a processing response headers with the information that it would be followed by a body, but don't send the body
-		// It is mimicking a scenario where the response headers are sent and a body is present, but response body processing is disabled in the Envoy configuration
 		sendProcessingResponseHeaders(t, stream, map[string]string{"test": "match-no-block-response-header", "Content-Type": "application/json"}, "200", true)
 		_, err = stream.Recv()
 		require.NoError(t, err)
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
@@ -576,11 +556,10 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 
 		end2EndStreamRequest(t, stream, "/", "OPTION", map[string]string{"User-Agent": "Chrome"}, map[string]string{"test": "match-response-header"}, true, false, "", "")
 
-		// Handle the immediate response
 		res, err := stream.Recv()
 		require.IsType(t, &envoyextproc.ProcessingResponse_ImmediateResponse{}, res.GetResponse())
 		require.Equal(t, uint32(0), res.GetImmediateResponse().GetGrpcStatus().Status)
-		require.Equal(t, envoytypes.StatusCode(418), res.GetImmediateResponse().GetStatus().Code) // 418 because of the rule file
+		require.Equal(t, envoytypes.StatusCode(418), res.GetImmediateResponse().GetStatus().Code)
 		var blockBody map[string]any
 		require.NoError(t, json.Unmarshal(res.GetImmediateResponse().GetBody(), &blockBody))
 		require.Len(t, res.GetImmediateResponse().GetHeaders().SetHeaders, 2)
@@ -589,13 +568,12 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 		checkForAppsecEvent(t, finished, map[string]int{"headers-003": 1})
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, 1.0, span.Tag("_dd.appsec.enabled"))
 		require.Equal(t, "true", span.Tag("appsec.event"))
@@ -787,45 +765,6 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 		require.NotContains(t, span.Tags(), "_dd.appsec.json")
 	})
 
-	// This test is failing because the external processor is waiting for a body to run the waf on the response headers
-	// This scenario only happen if the Envoy configuration doesn't allow the mode override, and so Envoy never sends the body
-	/*t.Run("blocking-event-on-response-headers-with-body-not-sent", func(t *testing.T) {
-		client, mt, cleanup := setup()
-		defer cleanup()
-
-		ctx := context.Background()
-		stream, err := client.Process(ctx)
-		require.NoError(t, err)
-
-		sendProcessingRequestHeaders(t, stream, map[string]string{"User-Agent": "Chromium", "Content-Type": "application/json"}, "GET", "/", false)
-		_, err = stream.Recv()
-		require.NoError(t, err)
-
-		// Send a processing response headers with the information that it would be followed by a body, but don't send the body
-		// It is mimicking a scenario where the response headers are sent and a body is present, but response body processing is disabled in the Envoy configuration
-		sendProcessingResponseHeaders(t, stream, map[string]string{"test": "match-response-header", "Content-Type": "application/json"}, "200", true)
-
-		// Res should be an immediate response with the blocking event
-		res, err := stream.Recv()
-		require.IsType(t, &envoyextproc.ProcessingResponse_ImmediateResponse{}, res.GetResponse())
-		require.Equal(t, uint32(0), res.GetImmediateResponse().GetGrpcStatus().Status)
-		require.Equal(t, envoytypes.StatusCode(403), res.GetImmediateResponse().GetStatus().Code)
-		requireSetHeader(t, res.GetImmediateResponse().GetHeaders().SetHeaders, "Content-Type", "application/json")
-		require.NoError(t, err)
-
-		err = stream.CloseSend()
-		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
-
-		finished := mt.FinishedSpans()
-		require.Len(t, finished, 1)
-		checkForAppsecEvent(t, finished, map[string]int{"custom-001": 1, "headers-003": 1})
-
-		// Check for tags
-		span := finished[0]
-		require.Equal(t, "true", span.Tag("appsec.event"))
-		require.Equal(t, "true", span.Tag("appsec.blocked"))
-	})*/
 }
 
 func TestAppSecAPISecurityBodyParsingEnabled(t *testing.T) {
@@ -1065,7 +1004,6 @@ func TestAppSecBodyParsingActivation(t *testing.T) {
 		client, mt, cleanup := setup(GCPServiceExtensionIntegration, nil)
 		defer cleanup()
 
-		// Set the metadata for an envoy request
 		md := metadata.New(map[string]string{
 			"x-datadog-envoy-integration": "1",
 		})
@@ -1078,12 +1016,11 @@ func TestAppSecBodyParsingActivation(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check that no appsec event was created
 		span := finished[0]
 		require.Contains(t, span.Tags(), "appsec.event")
 		require.Contains(t, span.Tags(), "_dd.appsec.json")
@@ -1094,7 +1031,6 @@ func TestAppSecBodyParsingActivation(t *testing.T) {
 		client, mt, cleanup := setup(GCPServiceExtensionIntegration, &bodySize)
 		defer cleanup()
 
-		// Set the metadata for an envoy request
 		md := metadata.New(map[string]string{
 			"x-datadog-envoy-integration": "1",
 		})
@@ -1107,12 +1043,11 @@ func TestAppSecBodyParsingActivation(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check that no appsec event was created
 		span := finished[0]
 		require.NotContains(t, span.Tags(), "appsec.event")
 		require.NotContains(t, span.Tags(), "_dd.appsec.json")
@@ -1215,7 +1150,6 @@ func TestResponseBodyTruncationClosesStreamEarlyOnSelfManagedEnvoy(t *testing.T)
 	t.Setenv("DD_APPSEC_WAF_TIMEOUT", "10ms")
 	testutils.StartAppSec(t)
 
-	// Given
 	bodySize := 2
 	rig, err := newEnvoyAppsecRig(t, EnvoyIntegration, false, &bodySize)
 	require.NoError(t, err)
@@ -1223,8 +1157,6 @@ func TestResponseBodyTruncationClosesStreamEarlyOnSelfManagedEnvoy(t *testing.T)
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
-	// A regression here leaves the stream open waiting for an end-of-stream chunk that this
-	// test never sends, so bound the stream to fail instead of hanging.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -1237,7 +1169,6 @@ func TestResponseBodyTruncationClosesStreamEarlyOnSelfManagedEnvoy(t *testing.T)
 	_, err = stream.Recv()
 	require.NoError(t, err)
 
-	// When: a single chunk overflows the parsing limit, so analysis completes before EOS
 	err = stream.Send(&envoyextproc.ProcessingRequest{
 		Request: &envoyextproc.ProcessingRequest_ResponseBody{
 			ResponseBody: &envoyextproc.HttpBody{Body: []byte("too large")},
@@ -1245,7 +1176,6 @@ func TestResponseBodyTruncationClosesStreamEarlyOnSelfManagedEnvoy(t *testing.T)
 	})
 	require.NoError(t, err)
 
-	// Then: that message is still acknowledged, but the stream ends right after it
 	response, err := stream.Recv()
 	require.NoError(t, err)
 	require.IsType(t, &envoyextproc.ProcessingResponse_ResponseBody{}, response.GetResponse())
@@ -1355,7 +1285,6 @@ func TestGeneratedSpan(t *testing.T) {
 
 		ctx := context.Background()
 
-		// add metadata to the context
 		ctx = metadata.AppendToOutgoingContext(ctx,
 			"x-datadog-trace-id", "12345",
 			"x-datadog-parent-id", "67890",
@@ -1368,12 +1297,11 @@ func TestGeneratedSpan(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, "http.request", span.OperationName())
 		require.Equal(t, "https://datadoghq.com/../../../resource-span/.?id=test", span.Tag("http.url"))
@@ -1384,7 +1312,6 @@ func TestGeneratedSpan(t *testing.T) {
 		require.Equal(t, "Mistake Not...", span.Tag("http.useragent"))
 		require.Equal(t, "envoy", span.Tag("component"))
 
-		// Check for trace context
 		require.Equal(t, "00000000000000000000000000003039", span.Context().TraceID())
 		require.Equal(t, uint64(67890), span.ParentID())
 	})
@@ -1422,8 +1349,6 @@ func TestMalformedEnvoyProcessing(t *testing.T) {
 		require.Error(t, err)
 		_, _ = stream.Recv()
 
-		// No span created, the request is invalid.
-		// span couldn't be created without request data
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 0)
 	})
@@ -1495,12 +1420,11 @@ func TestAppSecComponentName(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check for component tag
 		span := finished[0]
 		require.Equal(t, "gcp-service-extension", span.Tag("component"))
 	})
@@ -1517,12 +1441,11 @@ func TestAppSecComponentName(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check for component tag
 		span := finished[0]
 		require.Equal(t, "gcp-service-extension", span.Tag("component"))
 	})
@@ -1539,12 +1462,11 @@ func TestAppSecComponentName(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+		_, _ = stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check for component tag
 		span := finished[0]
 		require.Equal(t, "envoy", span.Tag("component"))
 	})
@@ -1794,8 +1716,6 @@ func sendProcessingResponseBodyStreamed(t *testing.T, stream envoyextproc.Extern
 func end2EndStreamRequest(t *testing.T, stream envoyextproc.ExternalProcessor_ProcessClient, path string, method string, requestHeaders map[string]string, responseHeaders map[string]string, blockOnResponseHeaders bool, blockOnResponseBody bool, requestBody string, responseBody string) {
 	t.Helper()
 
-	// First part: request
-	// 1- Send the headers
 	sendProcessingRequestHeaders(t, stream, requestHeaders, method, path, len(requestBody) != 0)
 
 	res, err := stream.Recv()
@@ -1804,7 +1724,6 @@ func end2EndStreamRequest(t *testing.T, stream envoyextproc.ExternalProcessor_Pr
 	require.Equal(t, envoyextproc.CommonResponse_CONTINUE, res.GetRequestHeaders().GetResponse().GetStatus())
 
 	if res.GetModeOverride().GetRequestBodyMode() == envoyextprocfilter.ProcessingMode_STREAMED {
-		// 2- Send the body
 		msgRequestBodySent := sendProcessingRequestBodyStreamed(t, stream, []byte(requestBody), 1)
 
 		for i := 0; i < msgRequestBodySent; i++ {
@@ -1814,42 +1733,33 @@ func end2EndStreamRequest(t *testing.T, stream envoyextproc.ExternalProcessor_Pr
 		}
 	}
 
-	// 3- Send the trailers
 	sendProcessingRequestTrailers(t, stream, map[string]string{"key": "value"})
 
 	res, err = stream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, res.GetRequestTrailers())
 
-	// Second part: response
-	// 1- Send the response headers
 	sendProcessingResponseHeaders(t, stream, responseHeaders, "200", len(responseBody) != 0)
 
 	if blockOnResponseHeaders {
-		// Should have received an immediate response for blocking
-		// Let the test handle the response
 		return
 	}
 
 	res, err = stream.Recv()
 	if err == io.EOF {
-		// Stream closed, the processor don't analyze more
 		return
 	}
 
 	require.NoError(t, err)
 	require.IsType(t, &envoyextproc.ProcessingResponse_ResponseHeaders{}, res.GetResponse())
 
-	// At this stage, the processor should have required the body (streamed mode override)
 	require.Equal(t, res.GetModeOverride().GetResponseBodyMode(), envoyextprocfilter.ProcessingMode_STREAMED)
 	require.Equal(t, envoyextproc.CommonResponse_CONTINUE, res.GetResponseHeaders().GetResponse().GetStatus())
 
-	// 2- Send the response body
 	msgResponseBodySent := sendProcessingResponseBodyStreamed(t, stream, []byte(responseBody), 1)
 
 	responsesToRead := msgResponseBodySent
 	if blockOnResponseBody {
-		// Leave the blocking response for the caller to assert.
 		responsesToRead--
 	}
 	for i := 0; i < responsesToRead; i++ {
@@ -1862,7 +1772,6 @@ func end2EndStreamRequest(t *testing.T, stream envoyextproc.ExternalProcessor_Pr
 		return
 	}
 
-	// The stream should now be closed
 	tt, err := stream.Recv()
 	require.Nil(t, tt)
 	require.Equal(t, io.EOF, err)
@@ -1975,8 +1884,6 @@ func requireUnblockedStream(t *testing.T, stream envoyextproc.ExternalProcessor_
 
 	sendProcessingResponseHeaders(t, stream, nil, "200", false)
 	if _, err := stream.Recv(); err != nil && !errors.Is(err, io.EOF) {
-		// io.EOF just means the processor is done with this stream, which is the
-		// normal outcome when there is no body left to analyze.
 		require.NoError(t, err)
 	}
 

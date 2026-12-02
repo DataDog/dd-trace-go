@@ -184,43 +184,36 @@ func ObserveRoundTrip(cfg *config.RoundTripperConfig, req *http.Request) (*http.
 		opts = append(opts, cfg.SpanOpts...)
 	}
 
-	// Start a new span
 	span, ctx := tracer.StartSpanFromContext(req.Context(), spanName, opts...)
 
-	// Apply the before hook, if any
 	if cfg.Before != nil {
 		cfg.Before(req, span)
 	}
 
-	// Setup ClientTrace for detailed timing if enabled
 	var timings *httpTraceTimings
 	if cfg.ClientTimings {
 		timings = &httpTraceTimings{}
 		ctx = httptrace.WithClientTrace(ctx, newClientTrace(timings))
 	}
 
-	// Clone the request so we can modify it without causing visible side-effects to the caller...
 	req = req.Clone(ctx)
 	for k, v := range baggage.All(ctx) {
 		span.SetBaggageItem(k, v)
 	}
 	if cfg.Propagation {
-		// inject the span context into the http request copy
 		err := tracer.Inject(span.Context(), tracer.HTTPHeadersCarrier(req.Header))
 		if err != nil {
-			// this should never happen
 			fmt.Fprintf(os.Stderr, "contrib/net/http.Roundtrip: failed to inject http headers: %s\n", err.Error())
 		}
 	}
 
 	var afterAppsec func(*http.Response)
 
-	// if RASP is enabled, check whether the request is supposed to be blocked.
 	if config.Instrumentation.AppSecRASPEnabled() {
 		var err error
 		afterAppsec, err = httpsec.ProtectRoundTrip(ctx, req)
 		if err != nil {
-			span.Finish() // Finish the span as we're blocking the request...
+			span.Finish()
 			return nil, nil, err
 		}
 	}

@@ -240,11 +240,6 @@ func createWrapperFromClient(tc *Client) func(oldProcess func(cmd redis.Cmder) e
 }
 
 func cmderToString(cmd redis.Cmder) string {
-	// We want to support multiple versions of the go-redis library. In
-	// older versions Cmder implements the Stringer interface, while in
-	// newer versions that was removed, and this String method which
-	// sometimes returns an error is used instead. By doing a type assertion
-	// we can support both versions.
 	switch v := cmd.(type) {
 	case fmt.Stringer:
 		return v.String()

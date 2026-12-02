@@ -55,13 +55,8 @@ func init() {
 // features that require additional properties to be configured without having
 // to update your code.
 func Wrap(e *echo.Echo, opts ...Option) *echo.Echo {
-	// Prepend the internal echo-instance option so user-provided opts can't
-	// override it (only Wrap should set this).
 	opts = append([]Option{withEchoInstance(e)}, opts...)
 	e.Use(Middleware(opts...))
-	// Chain OnAddRoute with any user-set callback so we don't silently
-	// overwrite the user's hook. The user's callback runs first; if it
-	// returns an error, route registration aborts and ours is skipped.
 	if prev := e.OnAddRoute; prev != nil {
 		e.OnAddRoute = func(r echo.Route) error {
 			if err := prev(r); err != nil {
@@ -72,9 +67,6 @@ func Wrap(e *echo.Echo, opts ...Option) *echo.Echo {
 	} else {
 		e.OnAddRoute = OnAddRoute
 	}
-	// Binder is intentionally NOT wrapped here. The wrap is applied lazily on
-	// the first request (see the per-request closure in Middleware) so that
-	// any user-configured Binder assigned after Wrap is still preserved.
 	return e
 }
 
@@ -101,15 +93,6 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
-			// Lazily install the AppSec Binder wrap on the first request. This
-			// preserves any user-set Binder assigned after Wrap as the inner
-			// delegate. Only Wrap sets cfg.echoInstance; Middleware used
-			// stand-alone (e.g. for scoped tracing) leaves it nil.
-			//
-			// Safety: sync.Once provides a happens-before barrier, and the
-			// echo middleware chain ensures no handler calls c.Bind() before
-			// our middleware runs for that request — so concurrent first
-			// requests synchronize correctly through bindOnce.
 			if cfg.echoInstance != nil {
 				cfg.bindOnce.Do(func() {
 					if _, ok := cfg.echoInstance.Binder.(*appsecBinder); !ok {
@@ -118,7 +101,6 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 				})
 			}
 
-			// If we have an ignoreRequestFunc, use it to see if we proceed with tracing
 			if cfg.ignoreRequestFunc != nil && cfg.ignoreRequestFunc(c) {
 				return next(c)
 			}
@@ -139,14 +121,12 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 
 			span, ctx, finishSpans := httptrace.StartRequestSpan(request, opts...)
 
-			// pass the span through the request context
 			c.SetRequest(request.WithContext(ctx))
 
-			next := next // avoid modifying the value of next in the outer closure scope
+			next := next
 			if instr.AppSecEnabled() {
 				next = withAppSec(next, span, cfg.echoInstance)
 			}
-			// serve the request to the next middleware
 			err := next(c)
 			var echoStatus int
 			if err != nil && !shouldIgnoreError(cfg, err) {

@@ -134,8 +134,6 @@ func (l *Listener) HandlerStarted(ctx context.Context, msg json.RawMessage) (con
 		pr := MakeProcessor(ctx, l.apiClient, ts, l.config.BatchInterval, l.config.ShouldRetryOnFailure, l.config.CircuitBreakerInterval, l.config.CircuitBreakerTimeout, l.config.CircuitBreakerTotalFailures)
 		l.processor = pr
 
-		// Setting the context on the client will mean that future requests will be cancelled correctly
-		// if the lambda times out.
 		l.apiClient.context = ctx
 
 		pr.StartProcessing()
@@ -149,21 +147,17 @@ func (l *Listener) HandlerStarted(ctx context.Context, msg json.RawMessage) (con
 // HandlerFinished implemented as part of the wrapper.HandlerListener interface
 func (l *Listener) HandlerFinished(ctx context.Context, err error) {
 	if l.isAgentRunning {
-		// use the agent
-		// flush the metrics from the DogStatsD client to the Agent
 		if l.statsdClient != nil {
 			if err := l.statsdClient.Flush(); err != nil {
 				logger.Error(fmt.Errorf("can't flush the DogStatsD client: %s", err))
 			}
 		}
-		// send a message to the Agent to flush the metrics
 		if l.config.LocalTest {
 			if err := l.extensionManager.Flush(); err != nil {
 				logger.Error(fmt.Errorf("error while flushing the metrics: %s", err))
 			}
 		}
 	} else {
-		// use the api
 		if l.processor != nil {
 			if err != nil {
 				l.submitEnhancedMetrics("errors", ctx)
@@ -241,10 +235,8 @@ func getEnhancedMetricsTags(ctx context.Context) []string {
 	isColdStart := ctx.Value("cold_start")
 
 	if lc, ok := lambdacontext.FromContext(ctx); ok {
-		// ex: arn:aws:lambda:us-east-1:123497558138:function:golang-layer:alias
 		splitArn := strings.Split(lc.InvokedFunctionArn, ":")
 
-		// malformed arn string
 		if len(splitArn) < 5 {
 			logger.Debug("malformed arn string in the LambdaContext")
 			return []string{}
@@ -263,16 +255,12 @@ func getEnhancedMetricsTags(ctx context.Context) []string {
 
 		tags := []string{functionName, region, accountId, memorySize, coldStart, datadogLambda}
 
-		// Check if our slice contains an alias or version
 		if len(splitArn) > 7 {
 			alias = splitArn[7]
 
-			// If we have an alias...
 			switch alias != "" {
-			// If the alias is $Latest, drop the $ for ddog tag conventio
 			case strings.HasPrefix(alias, "$"):
 				alias = strings.TrimPrefix(alias, "$")
-			// If this is not a version number, we will have an alias and executed version
 			case isNotNumeric(alias):
 				executedVersion = fmt.Sprintf("executedversion:%s", lambdacontext.FunctionVersion)
 				tags = append(tags, executedVersion)

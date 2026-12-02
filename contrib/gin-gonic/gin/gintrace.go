@@ -59,15 +59,12 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 			finishSpan(cfg, c, finishSpans)
 		}()
 
-		// pass the span through the request context
 		c.Request = c.Request.WithContext(ctx)
 
-		// Use AppSec if enabled by user
 		if instr.AppSecEnabled() {
 			useAppSec(c, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled))
 		}
 
-		// serve the request to the next middleware
 		c.Next()
 
 		if len(c.Errors) > 0 {

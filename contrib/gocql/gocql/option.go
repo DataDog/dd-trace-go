@@ -123,15 +123,6 @@ func (c *config) shouldIgnoreError(err error) bool {
 // finishes with an error.
 func WithErrorCheck(fn func(err error) bool) WrapOptionFn {
 	return func(cfg *config) {
-		// When the error is explicitly marked as not-an-error, that is
-		// when this errCheck function returns false, the APM code will
-		// just skip the error and pretend the span was successful.
-		//
-		// A typical use-case is gocql.ErrNotFound which is returned when scanning data,
-		// but no data is available so zero rows are returned.
-		//
-		// This only affects whether the span/trace is marked as success/error,
-		// the calls to the gocql API still return the upstream error code.
 		cfg.errCheck = fn
 	}
 }
