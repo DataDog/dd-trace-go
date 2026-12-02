@@ -8,7 +8,6 @@ package grpc
 import (
 	"context"
 
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 
 	"google.golang.org/grpc/stats"
@@ -32,18 +31,13 @@ type serverStatsHandler struct {
 
 // TagRPC starts a new span for the initiated RPC request.
 func (h *serverStatsHandler) TagRPC(ctx context.Context, rti *stats.RPCTagInfo) context.Context {
-	spanOpts := append([]tracer.StartSpanOption{
-		tracer.Measured(),
-		tracer.Tag(ext.SpanKind, ext.SpanKindServer)},
-		h.cfg.spanOpts...,
-	)
 	_, ctx = startSpanFromContext(
 		ctx,
+		h.cfg,
 		rti.FullMethodName,
 		h.cfg.spanName,
-		h.cfg.serviceName.String(),
-		h.cfg.serviceSource,
-		spanOpts...,
+		serverStatsSpanBase,
+		false,
 	)
 	ctx = context.WithValue(ctx, fullMethodNameKey{}, rti.FullMethodName)
 	return ctx

@@ -66,13 +66,12 @@ func (cs *clientStream) RecvMsg(m interface{}) (err error) {
 	if _, ok := cs.cfg.untracedMethods[cs.method]; cs.cfg.traceStreamMessages && !ok {
 		span, _ = startSpanFromContext(
 			cs.ctx,
+			cs.cfg,
 			cs.method,
 			"grpc.message",
-			cs.cfg.serviceName.String(),
-			cs.cfg.serviceSource,
-			cs.cfg.startSpanOptions()...,
+			clientMessageSpanBase,
+			true,
 		)
-		span.SetTag(ext.Component, componentName)
 		defer func() { finishWithError(span, err, cs.method, cs.cfg) }()
 	}
 	err = cs.ClientStream.RecvMsg(m)
@@ -93,13 +92,12 @@ func (cs *clientStream) SendMsg(m interface{}) (err error) {
 	if _, ok := cs.cfg.untracedMethods[cs.method]; cs.cfg.traceStreamMessages && !ok {
 		span, _ = startSpanFromContext(
 			cs.ctx,
+			cs.cfg,
 			cs.method,
 			"grpc.message",
-			cs.cfg.serviceName.String(),
-			cs.cfg.serviceSource,
-			cs.cfg.startSpanOptions()...,
+			clientMessageSpanBase,
+			true,
 		)
-		span.SetTag(ext.Component, componentName)
 		defer func() { finishWithError(span, err, cs.method, cs.cfg) }()
 	}
 	err = cs.ClientStream.SendMsg(m)
@@ -121,6 +119,7 @@ func StreamClientInterceptor(opts ...Option) grpc.StreamClientInterceptor {
 	for _, fn := range opts {
 		fn.apply(cfg)
 	}
+	cfg.finalize()
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring StreamClientInterceptor: %#v", cfg)
 	return func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 		var methodKind string
@@ -141,7 +140,7 @@ func StreamClientInterceptor(opts ...Option) grpc.StreamClientInterceptor {
 				span *tracer.Span
 				err  error
 			)
-			span, ctx, err = doClientRequest(ctx, cfg, method, methodKind, cc, opts,
+			span, ctx, err = doClientRequest(ctx, cfg, method, clientStreamCallSpanBase, methodKind, cc, opts,
 				func(ctx context.Context, opts []grpc.CallOption) error {
 					var err error
 					stream, err = streamer(ctx, desc, cc, method, opts...)
@@ -200,12 +199,13 @@ func UnaryClientInterceptor(opts ...Option) grpc.UnaryClientInterceptor {
 	for _, fn := range opts {
 		fn.apply(cfg)
 	}
+	cfg.finalize()
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring UnaryClientInterceptor: %#v", cfg)
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if _, ok := cfg.untracedMethods[method]; ok {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
-		span, _, err := doClientRequest(ctx, cfg, method, methodKindUnary, cc, opts,
+		span, _, err := doClientRequest(ctx, cfg, method, clientUnarySpanBase, "", cc, opts,
 			func(ctx context.Context, opts []grpc.CallOption) error {
 				return invoker(ctx, method, req, reply, cc, opts...)
 			})
@@ -217,20 +217,11 @@ func UnaryClientInterceptor(opts ...Option) grpc.UnaryClientInterceptor {
 // doClientRequest starts a new span and invokes the handler with the new context
 // and options. The span should be finished by the caller.
 func doClientRequest(
-	ctx context.Context, cfg *config, method string, methodKind string, cc *grpc.ClientConn, opts []grpc.CallOption,
+	ctx context.Context, cfg *config, method string, base spanBase, methodKind string, cc *grpc.ClientConn, opts []grpc.CallOption,
 	handler func(ctx context.Context, opts []grpc.CallOption) error,
 ) (*tracer.Span, context.Context, error) {
 	// inject the trace id into the metadata
-	span, ctx := startSpanFromContext(
-		ctx,
-		method,
-		cfg.spanName,
-		cfg.serviceName.String(),
-		cfg.serviceSource,
-		cfg.startSpanOptions(
-			tracer.Tag(ext.Component, componentName),
-			tracer.Tag(ext.SpanKind, ext.SpanKindClient))...,
-	)
+	span, ctx := startSpanFromContext(ctx, cfg, method, cfg.spanName, base, true)
 	if methodKind != "" {
 		span.SetTag(tagMethodKind, methodKind)
 	}
@@ -272,14 +263,14 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	if !ok {
 		return ctx
 	}
+	// FromOutgoingContext returns a fresh deep copy of any existing outgoing
+	// metadata, so we can inject into it directly without a second copy.
 	md, ok := metadata.FromOutgoingContext(ctx)
-	if ok {
-		// we have to copy the metadata because its not safe to modify
-		md = md.Copy()
-	} else {
-		md = metadata.MD{}
+	if !ok || len(md) == 0 {
+		md = make(metadata.MD, 8)
 	}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
+	w := grpcutil.NewMDWriter(md)
+	if err := tracer.Inject(span.Context(), &w); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
 	}
 	return metadata.NewOutgoingContext(ctx, md)

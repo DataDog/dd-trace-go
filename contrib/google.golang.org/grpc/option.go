@@ -28,40 +28,57 @@ func (fn OptionFn) apply(cfg *config) {
 	fn(cfg)
 }
 
+type resolvedService struct {
+	name string
+	opt  tracer.StartSpanOption
+}
+
 type cachedServiceName struct {
 	// value is read and published by concurrent interceptor calls. It must be
 	// atomic: a plain string can be observed half-written on weakly ordered CPUs
 	// (non-zero length, nil data), which crashes when the tracer compares it.
-	value    atomic.Pointer[string]
+	value    atomic.Pointer[resolvedService]
 	getValue func() string
+	source   string
 }
 
-func newCachedServiceName(getValue func() string) *cachedServiceName {
-	c := &cachedServiceName{getValue: getValue}
+func newCachedServiceName(getValue func() string, source string) *cachedServiceName {
+	c := &cachedServiceName{getValue: getValue, source: source}
 	// warmup cache
-	_ = c.String()
+	_ = c.resolve()
 	return c
 }
 
-func (cs *cachedServiceName) String() string {
+func (cs *cachedServiceName) resolve() resolvedService {
 	if v := cs.value.Load(); v != nil {
 		return *v
 	}
 	svc := cs.getValue()
+	resolved := resolvedService{
+		name: svc,
+		opt:  instrumentation.ServiceNameWithSource(svc, cs.source),
+	}
 	// Cache the value only after the tracer starts. Do not cache an empty
 	// string. tracer.Start resolves the tracer configuration (env variables and
 	// tracer options), so a value cached before tracer.Start runs can be
 	// wrong. The Load above returns a stored empty string for all later calls.
 	// The service name can become non-empty after the tracer starts.
 	if svc != "" && instr.TracerInitialized() {
-		cs.value.Store(&svc)
+		cs.value.Store(&resolved)
 	}
-	return svc
+	return resolved
+}
+
+func (cs *cachedServiceName) String() string {
+	return cs.resolve().name
+}
+
+func (cs *cachedServiceName) startSpanOption() tracer.StartSpanOption {
+	return cs.resolve().opt
 }
 
 type config struct {
 	serviceName         *cachedServiceName
-	serviceSource       string
 	spanName            string
 	nonErrorCodes       map[codes.Code]bool
 	errCheck            func(method string, err error) bool
@@ -75,6 +92,13 @@ type config struct {
 	withErrorDetailTags bool
 	spanOpts            []tracer.StartSpanOption
 	tags                map[string]interface{}
+	customTagsOpt       tracer.StartSpanOption
+}
+
+func (cfg *config) finalize() {
+	if len(cfg.tags) > 0 {
+		cfg.customTagsOpt = tracer.WithTags(cfg.tags)
+	}
 }
 
 func defaults(cfg *config) {
@@ -101,8 +125,7 @@ func defaults(cfg *config) {
 func clientDefaults(cfg *config) {
 	cfg.serviceName = newCachedServiceName(func() string {
 		return instr.ServiceName(instrumentation.ComponentClient, nil)
-	})
-	cfg.serviceSource = string(instrumentation.PackageGRPC)
+	}, string(instrumentation.PackageGRPC))
 	cfg.spanName = instr.OperationName(instrumentation.ComponentClient, nil)
 	defaults(cfg)
 }
@@ -110,8 +133,7 @@ func clientDefaults(cfg *config) {
 func serverDefaults(cfg *config) {
 	cfg.serviceName = newCachedServiceName(func() string {
 		return instr.ServiceName(instrumentation.ComponentServer, nil)
-	})
-	cfg.serviceSource = string(instrumentation.PackageGRPC)
+	}, string(instrumentation.PackageGRPC))
 	cfg.spanName = instr.OperationName(instrumentation.ComponentServer, nil)
 	defaults(cfg)
 }
@@ -119,10 +141,15 @@ func serverDefaults(cfg *config) {
 // WithService sets the given service name for the intercepted client.
 func WithService(name string) OptionFn {
 	return func(cfg *config) {
-		cfg.serviceName = newCachedServiceName(func() string {
-			return name
+		cs := &cachedServiceName{
+			getValue: func() string { return name },
+			source:   instrumentation.ServiceSourceWithServiceOption,
+		}
+		cs.value.Store(&resolvedService{
+			name: name,
+			opt:  instrumentation.ServiceNameWithSource(name, instrumentation.ServiceSourceWithServiceOption),
 		})
-		cfg.serviceSource = instrumentation.ServiceSourceWithServiceOption
+		cfg.serviceName = cs
 	}
 }
 

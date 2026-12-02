@@ -34,49 +34,118 @@ func init() {
 	instr = instrumentation.Load(instrumentation.PackageGRPC)
 }
 
-// cache a constant option: saves one allocation per call
-var spanTypeRPC = tracer.SpanType(ext.AppTypeRPC)
+// spanBase holds a prebuilt, read-only StartSpanConfig option for a fixed
+// gRPC span category along with the pre-sized tag map capacity needed to hold
+// its static tags plus the per-RPC dynamic tags without rehashing.
+type spanBase struct {
+	opt    tracer.StartSpanOption
+	tagCap int
+}
+
+func newSpanBase(opts ...tracer.StartSpanOption) spanBase {
+	base := tracer.NewStartSpanConfig(opts...)
+	return spanBase{
+		opt:    tracer.WithStartSpanConfig(base),
+		tagCap: len(base.Tags) + 5, // 4 dynamic RPC tags + 1 service override tag
+	}
+}
+
+var (
+	spanTypeRPC = tracer.SpanType(ext.AppTypeRPC)
+	rpcSystem   = tracer.Tag(ext.RPCSystem, ext.RPCSystemGRPC)
+	component   = tracer.Tag(ext.Component, componentName)
+
+	clientUnarySpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, component,
+		tracer.Tag(ext.SpanKind, ext.SpanKindClient),
+		tracer.Tag(tagMethodKind, methodKindUnary),
+	)
+	clientStreamCallSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, component,
+		tracer.Tag(ext.SpanKind, ext.SpanKindClient),
+	)
+	clientMessageSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, component,
+	)
+	serverUnarySpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, tracer.Measured(), component,
+		tracer.Tag(ext.SpanKind, ext.SpanKindServer),
+		tracer.Tag(tagMethodKind, methodKindUnary),
+	)
+	serverStreamCallSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, tracer.Measured(), component,
+		tracer.Tag(ext.SpanKind, ext.SpanKindServer),
+	)
+	serverMessageSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, tracer.Measured(), component,
+	)
+	clientStatsSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem,
+		tracer.Tag(ext.SpanKind, ext.SpanKindClient),
+	)
+	serverStatsSpanBase = newSpanBase(
+		spanTypeRPC, rpcSystem, tracer.Measured(),
+		tracer.Tag(ext.SpanKind, ext.SpanKindServer),
+	)
+)
+
+var codeTagValues = func() [17]any {
+	var vals [17]any
+	for i := range vals {
+		vals[i] = codes.Code(i).String()
+	}
+	return vals
+}()
+
+func codeTagValue(c codes.Code) any {
+	if c < codes.Code(len(codeTagValues)) {
+		return codeTagValues[c]
+	}
+	return c.String()
+}
 
 type fullMethodNameKey struct{}
 
-func (cfg *config) startSpanOptions(opts ...tracer.StartSpanOption) []tracer.StartSpanOption {
-	if len(cfg.tags) == 0 && len(cfg.spanOpts) == 0 {
-		return opts
-	}
-
-	ret := make([]tracer.StartSpanOption, 0, 1+len(cfg.tags)+len(opts))
-	for _, opt := range opts {
-		ret = append(ret, opt)
-	}
-	for _, opt := range cfg.spanOpts {
-		ret = append(ret, opt)
-	}
-	for key, tag := range cfg.tags {
-		ret = append(ret, tracer.Tag(key, tag))
-	}
-	return ret
-}
-
 func startSpanFromContext(
-	ctx context.Context, method, operation string, serviceName string, serviceSource string, opts ...tracer.StartSpanOption,
+	ctx context.Context, cfg *config, method, operation string, base spanBase, includeCustomTags bool,
 ) (*tracer.Span, context.Context) {
-	methodElements := strings.SplitN(strings.TrimPrefix(method, "/"), "/", 2)
-	opts = append(opts,
-		instrumentation.ServiceNameWithSource(serviceName, serviceSource),
-		tracer.ResourceName(method),
-		tracer.Tag(tagMethodName, method),
-		spanTypeRPC,
-		tracer.Tag(ext.RPCSystem, ext.RPCSystemGRPC),
-		tracer.Tag(ext.GRPCFullMethod, method),
-		tracer.Tag(ext.RPCService, methodElements[0]),
+	rpcService, _, _ := strings.Cut(strings.TrimPrefix(method, "/"), "/")
+	tagCap := base.tagCap + len(cfg.spanOpts)
+	if includeCustomTags {
+		tagCap += len(cfg.tags)
+	}
+	var buf [8]tracer.StartSpanOption
+	opts := append(buf[:0],
+		// Must precede base.opt so c.Tags is freshly allocated and
+		// WithStartSpanConfig copies base.Tags instead of aliasing it.
+		func(c *tracer.StartSpanConfig) {
+			if c.Tags == nil {
+				c.Tags = make(map[string]any, tagCap)
+			}
+			// Box method once for the three tags that share the same string value.
+			var methodAny any = method
+			c.Tags[ext.ResourceName] = methodAny
+			c.Tags[tagMethodName] = methodAny
+			c.Tags[ext.GRPCFullMethod] = methodAny
+			c.Tags[ext.RPCService] = rpcService
+		},
+		base.opt,
+		cfg.serviceName.startSpanOption(),
 	)
-	md, _ := metadata.FromIncomingContext(ctx) // nil is ok
-	if sctx, err := tracer.Extract(grpcutil.MDCarrier(md)); err == nil {
-		// If there are span links as a result of context extraction, add them as a StartSpanOption
-		if sctx != nil && sctx.SpanLinks() != nil {
-			opts = append(opts, tracer.WithSpanLinks(sctx.SpanLinks()))
+	if len(cfg.spanOpts) > 0 {
+		opts = append(opts, cfg.spanOpts...)
+	}
+	if includeCustomTags && cfg.customTagsOpt != nil {
+		opts = append(opts, cfg.customTagsOpt)
+	}
+	if md, ok := metadata.FromIncomingContext(ctx); ok && len(md) > 0 {
+		if sctx, err := tracer.Extract(grpcutil.MDCarrier(md)); err == nil && sctx != nil {
+			// If there are span links as a result of context extraction, add them as a StartSpanOption
+			if links := sctx.SpanLinks(); len(links) > 0 {
+				opts = append(opts, tracer.WithSpanLinks(links))
+			}
+			opts = append(opts, tracer.ChildOf(sctx))
 		}
-		opts = append(opts, tracer.ChildOf(sctx))
 	}
 	return tracer.StartSpanFromContext(ctx, operation, opts...)
 }
@@ -94,7 +163,7 @@ func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
 		// errCheck reports this is not an error, so it's not recorded on the span.
 		err = nil
 	}
-	span.SetTag(tagCode, errcode.String())
+	span.SetTag(tagCode, codeTagValue(errcode))
 	if e, ok := status.FromError(err); ok && cfg.withErrorDetailTags {
 		for i, d := range e.Details() {
 			if d, ok := d.(proto.Message); ok {
