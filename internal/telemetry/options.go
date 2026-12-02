@@ -29,18 +29,15 @@ func WithTags(tags []string) LogOption {
 		}
 
 		if key.tags == "" {
-			// Fast path: no existing tags, just assign
 			key.tags = compiled
 			return
 		}
 
-		// Slow path: merge and deduplicate
 		seen := make(map[string]struct{})
 
 		var builder strings.Builder
 		builder.Grow(len(key.tags) + len(compiled) + 1)
 
-		// Add existing tags
 		for tag := range strings.SplitSeq(key.tags, ",") {
 			if builder.Len() > 0 {
 				builder.WriteByte(',')
@@ -49,7 +46,6 @@ func WithTags(tags []string) LogOption {
 			seen[tag] = struct{}{}
 		}
 
-		// Add new tags, skipping duplicates
 		for tag := range strings.SplitSeq(compiled, ",") {
 			if _, exists := seen[tag]; !exists {
 				if builder.Len() > 0 {

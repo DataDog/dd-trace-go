@@ -36,10 +36,6 @@ func TestReportError_QueuedBeforeClientExists_StackPointsAtCallSite(t *testing.T
 	client, rt := telemetrytest.NewCapturingClient(t)
 	defer client.Close()
 
-	// SwapClient (not StartApp) replays the queue synchronously and skips
-	// AppStart plus the async flush goroutine StartApp also kicks off,
-	// keeping this test deterministic and focused on exactly the replay
-	// mechanism under test.
 	telemetry.SwapClient(client)
 	client.Flush()
 

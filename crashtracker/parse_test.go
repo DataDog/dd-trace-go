@@ -16,13 +16,6 @@ import (
 )
 
 func TestSplitDumpHandlesOversizedLine(t *testing.T) {
-	// A single line longer than the scanner's token limit (maxCrashDumpSize)
-	// trips bufio.Scanner's ErrTooLong. This is the only producer of a thread
-	// with Incomplete: true and zero frames, and it feeds reportIncomplete, so
-	// it decides whether a torn dump is reported as partial or silently as
-	// complete — worth covering even though a dump this size is rare. A
-	// normal line precedes the oversized one so the test also proves lines
-	// scanned before the failure point survive into preamble.
 	dump := append([]byte("panic: boom\n"), bytes.Repeat([]byte("x"), maxCrashDumpSize+1)...)
 
 	preamble, threads := splitDump(dump)
@@ -237,9 +230,6 @@ func TestParseCrashDump(t *testing.T) {
 }
 
 func TestParseSignalQuit(t *testing.T) {
-	// SetCrashOutput captures SIGQUIT too (an operator Ctrl-\ or a diagnostic
-	// dump-all-goroutines signal), and the runtime reports it in the
-	// top-level "SIG…: …" form, e.g. "SIGQUIT: quit".
 	preamble := []string{"SIGQUIT: quit"}
 	got := parseSignal(preamble)
 	if got == nil {
@@ -307,8 +297,6 @@ func TestParseSignalIgnoresPanicMessageMentioningSignal(t *testing.T) {
 }
 
 func TestParseCrashDumpCrashingGoroutineFrames(t *testing.T) {
-	// The panic fixture's crashing goroutine is goroutine 1 with four frames:
-	// panic, main.inner, main.middle, main.main.
 	dump := readFixture(t, "panic_simple.txt")
 	r := parseCrashDump(dump)
 
@@ -324,7 +312,6 @@ func TestParseCrashDumpCrashingGoroutineFrames(t *testing.T) {
 			t.Errorf("frame %d Function = %q, want %q", i, got, want)
 		}
 	}
-	// main.main() is the last frame; its location is the real source line.
 	last := r.Error.Stack.Frames[3]
 	if last.File == "" || last.Line == 0 {
 		t.Errorf("main.main frame missing location: %+v", last)
@@ -345,12 +332,6 @@ func TestErrorMessageMultilinePanic(t *testing.T) {
 }
 
 func TestErrorMessageRecoveredNestedPanic(t *testing.T) {
-	// A panic recovered and re-raised during deferred cleanup prints the
-	// original panic, then the final one that actually terminated the
-	// process, as additional preamble lines before the blank separator.
-	// collectPanicMessage does not special-case this shape — it just
-	// continues to the blank line — so this proves the final panic is no
-	// longer silently dropped.
 	preamble := []string{"panic: first", "\tpanic: second [recovered]", ""}
 	got := errorMessage(preamble, nil)
 	if !strings.Contains(got, "second") {
@@ -369,9 +350,6 @@ func TestErrorMessageSingleLinePanicUnaffected(t *testing.T) {
 }
 
 func TestErrorTypeWindowsException(t *testing.T) {
-	// Exact header format from runtime/signal_windows.go's winthrow, verified
-	// against Go's own test suite (crash_test.go, signal_windows_test.go,
-	// syscall_windows_test.go pin "Exception 0x80000003"/"0x2a"/"0xbad").
 	tests := []string{
 		"Exception 0xc0000005 0x0 0x18 0x7ff6a2345678",
 		"Exception 0x80000003 0x0 0x0 0x7ff6a1b2c3d4",
@@ -412,10 +390,6 @@ func TestCapThreadsKeepsCrashedGoroutineWhenTruncating(t *testing.T) {
 }
 
 func TestParseFramesCapsDeepStack(t *testing.T) {
-	// Synthesize a goroutine stack far deeper than maxFramesPerThread, the
-	// shape a real stack-overflow crash produces: one goroutine, thousands of
-	// (function, location) line pairs. maxReportThreads (goroutine count)
-	// does nothing to bound this — the cap under test is per-goroutine.
 	const depth = maxFramesPerThread * 2
 	lines := make([]string, 0, depth*2)
 	for range depth {
@@ -439,13 +413,6 @@ func TestParseFramesCapsDeepStack(t *testing.T) {
 }
 
 func TestParseSignalDoesNotPopulateSiCodeHuman(t *testing.T) {
-	// Documents a known gap rather than masking it: si_code is signal- and
-	// platform-specific (SEGV_MAPERR, BUS_ADRALN, FPE_INTDIV, ...), needing the
-	// same kind of per-GOOS table this package already has for signalNumbers —
-	// deliberately not built here without the same verification rigor that
-	// went into signalNumbers, given how wrong an unverified one went for
-	// SIGBUS. If this ever gets implemented, this test should start failing,
-	// which is the correct prompt to update it alongside SigInfo's doc comment.
 	dump := readFixture(t, "sigsegv.txt")
 	r := parseCrashDump(dump)
 	if r.SigInfo == nil {
@@ -457,11 +424,6 @@ func TestParseSignalDoesNotPopulateSiCodeHuman(t *testing.T) {
 }
 
 func TestParseFramesContinuesPastElisionMarker(t *testing.T) {
-	// Shape of a real captured stack-overflow dump (runtime/traceback.go
-	// prints the innermost 50 and outermost 50 logical frames and elides the
-	// middle): a few inner frames, the elision marker, then the resumed
-	// outer frames down to main.main/runtime.main. Trimmed to a handful of
-	// frames on each side rather than the real dump's 16-million-frame gap.
 	lines := []string{
 		"main.recurse(0x0?)",
 		"\t/tmp/main.go:10 +0x34",
@@ -484,8 +446,6 @@ func TestParseFramesContinuesPastElisionMarker(t *testing.T) {
 	if consumed != len(lines) {
 		t.Errorf("consumed = %d, want %d (all lines, including those after the marker)", consumed, len(lines))
 	}
-	// 2 frames before the marker + 3 after (recurse, main.main, runtime.main):
-	// the marker itself contributes no frame.
 	if len(frames) != 5 {
 		t.Fatalf("len(frames) = %d, want 5", len(frames))
 	}

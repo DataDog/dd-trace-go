@@ -423,19 +423,16 @@ func TestComplexScenarios(t *testing.T) {
 	})
 
 	t.Run("multiple DD_TAGS with same key uses last value", func(t *testing.T) {
-		// Note: This tests internal.ParseTagString behavior
 		t.Setenv("DD_TAGS", "key:first,key:second")
 
 		res, err := buildResource(context.Background())
 		require.NoError(t, err)
 
-		// The last value should win (depends on internal.ParseTagString implementation)
 		attrs := res.Attributes()
 		hasKey := false
 		for _, attr := range attrs {
 			if attr.Key == "key" {
 				hasKey = true
-				// Value will be one of them depending on map iteration
 				assert.Contains(t, []string{"first", "second"}, attr.Value.AsString())
 			}
 		}

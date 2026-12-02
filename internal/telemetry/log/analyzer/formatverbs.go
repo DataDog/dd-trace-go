@@ -79,7 +79,7 @@ func (r *formatVerbsRunner) run(pass *analysis.Pass) (any, error) {
 	ins.Preorder([]ast.Node{(*ast.CallExpr)(nil)}, func(n ast.Node) {
 		call := n.(*ast.CallExpr)
 		if call.Ellipsis.IsValid() || len(call.Args) < 2 {
-			return // spread call (f(format, v...)), or no variadic arg to check
+			return
 		}
 
 		filename := pass.Fset.Position(call.Pos()).Filename
@@ -97,12 +97,6 @@ func (r *formatVerbsRunner) run(pass *analysis.Pass) (any, error) {
 
 		format, ok := constStringValue(pass, call.Args[0])
 		if !ok {
-			// Non-constant format: constantlogmsg's problem for internalLogPkg's
-			// Error/Warn (its DefaultFuncs covers exactly those two), but
-			// nothing else covers Debug/Info there, or any of stdLogFuncNames —
-			// enforce it here for those, restoring what the retired
-			// internalLogVariableFormat/stdLogVariableFormat ruleguard rules
-			// checked before this package replaced them.
 			if r.needsConstantFormatCheck(pkg, fn) && !nolintSuppressed(pass, call.Pos(), call.Pos(), "gocritic", "logformatverbs") {
 				pass.Reportf(call.Args[0].Pos(), "%s.%s: format argument must be a compile-time constant string; a variable format string breaks dedup and can leak uncontrolled data", pkg, fn)
 			}
@@ -110,25 +104,16 @@ func (r *formatVerbsRunner) run(pass *analysis.Pass) (any, error) {
 		}
 		finalVerb, vFamilyCount, finalVerbArg := lastVerb(format)
 		if vFamilyCount == 0 {
-			return // no %v-family verb: nothing for this check
+			return
 		}
 
-		// The final verb's actual argument, resolved via fmt's own explicit
-		// argument-indexing rules — not necessarily call.Args' last element.
-		// A format like "%[2]s %[1]v" puts its (only) %v-family verb on
-		// argument 1, regardless of which argument is textually or
-		// positionally last in the call. call.Args[0] is the format string,
-		// so fmt argument n is call.Args[n]; fall back to the plain last
-		// argument if the resolved index is somehow out of range (should
-		// only happen for a format string invalid enough that fmt itself
-		// would fail at runtime).
 		lastArg := call.Args[len(call.Args)-1]
 		if finalVerbArg > 0 && finalVerbArg < len(call.Args) {
 			lastArg = call.Args[finalVerbArg]
 		}
 		lastArgIsErrorDotError := isErrorDotErrorCall(pass, lastArg)
 		if lastArgIsErrorDotError && vFamilyCount == 1 && finalVerb == 'v' {
-			return // sole %v-family verb, in final position, backed by err.Error()
+			return
 		}
 		if nolintSuppressed(pass, call.Pos(), call.Pos(), "gocritic", "logformatverbs") {
 			return
@@ -138,14 +123,6 @@ func (r *formatVerbsRunner) run(pass *analysis.Pass) (any, error) {
 		lastIsError := errIface != nil && lastType != nil && types.Implements(lastType, errIface)
 		switch {
 		case finalVerb != 'v' || vFamilyCount > 1:
-			// vFamilyCount > 1 alongside a final %v means at least one OTHER
-			// %v-family verb precedes it — necessarily non-final, and
-			// forbidden regardless of ITS OWN argument's type (position
-			// matters per policy, not just the final argument's type). Report
-			// this before considering whether the final argument is an error:
-			// suggesting err.Error() for the final verb alone would still
-			// leave the earlier verb unflagged, surfacing as a second,
-			// different diagnostic on the next run instead of fixing anything.
 			pass.Reportf(call.Pos(), "%s.%s: %%v/%%+v/%%#v must be the last format verb; use a specific verb like %%s, %%d, or %%q for earlier arguments", pkg, fn)
 		case !lastIsError:
 			pass.Reportf(call.Pos(), "%s.%s: %%v/%%+v/%%#v exposes uncontrolled data via reflection; use a specific verb like %%s, %%d, or %%q", pkg, fn)
@@ -225,56 +202,51 @@ func constStringValue(pass *analysis.Pass, expr ast.Expr) (string, bool) {
 // count as the 'v' family; the flags are just modifiers on it.
 func lastVerb(format string) (verb byte, vFamilyCount int, finalVerbArg int) {
 	i := 0
-	nextArg := 1 // fmt's own implicit argument counter, 1-based
+	nextArg := 1
 	for i < len(format) {
 		if format[i] != '%' {
 			i++
 			continue
 		}
-		i++ // consume '%'
+		i++
 		if i >= len(format) {
 			break
 		}
 		if format[i] == '%' {
-			i++ // %% escape: a literal percent, not a verb
+			i++
 			continue
 		}
 		for i < len(format) && strings.IndexByte("-+# 0", format[i]) >= 0 {
-			i++ // flags
+			i++
 		}
 		argIndex, hasIndex := 0, false
 		if ni, n, ok := skipArgIndex(format, i); ok {
-			i, argIndex, hasIndex = ni, n, true // %[n]v: explicit index before width/verb
+			i, argIndex, hasIndex = ni, n, true
 		}
 		if i < len(format) && format[i] == '*' {
-			i++       // width via argument
-			nextArg++ // '*' always consumes the next sequential implicit argument
-			// for the width itself, regardless of any index applied to the verb
-			// (confirmed against fmt's own behavior: %*[2]d still reads the width
-			// from the next sequential argument, not from index 2) — every verb
-			// after this one is shifted by one real call argument that a naive
-			// nextArg count would miss.
+			i++
+			nextArg++
 		} else {
 			for i < len(format) && format[i] >= '0' && format[i] <= '9' {
-				i++ // width
+				i++
 			}
 		}
 		if i < len(format) && format[i] == '.' {
 			i++
 			if ni, n, ok := skipArgIndex(format, i); ok {
-				i, argIndex, hasIndex = ni, n, true // %.[n]*v: explicit index before precision
+				i, argIndex, hasIndex = ni, n, true
 			}
 			if i < len(format) && format[i] == '*' {
-				i++       // precision via argument
-				nextArg++ // same reasoning as the width '*' above
+				i++
+				nextArg++
 			} else {
 				for i < len(format) && format[i] >= '0' && format[i] <= '9' {
-					i++ // precision
+					i++
 				}
 			}
 		}
 		if ni, n, ok := skipArgIndex(format, i); ok {
-			i, argIndex, hasIndex = ni, n, true // %d[n]v-style index right before the verb
+			i, argIndex, hasIndex = ni, n, true
 		}
 		if i >= len(format) {
 			break

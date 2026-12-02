@@ -419,8 +419,6 @@ func loadConfig() *Config {
 	}
 	p := provider.New()
 
-	// Resolve agent URL from DD_TRACE_AGENT_URL, DD_AGENT_HOST, DD_TRACE_AGENT_PORT.
-	// All three are read through the provider so telemetry is reported for each.
 	agentURLStr := p.GetString("DD_TRACE_AGENT_URL", "")
 	agentHost := p.GetString("DD_AGENT_HOST", "")
 	agentPort := p.GetString("DD_TRACE_AGENT_PORT", "")
@@ -436,8 +434,6 @@ func loadConfig() *Config {
 	cfg.dogstatsdAddr = initialDogstatsdURL(dogstatsdURL, dogstatsdHost, dogstatsdPort, agentHost, DefaultSocketDSDPath)
 
 	cfg.debug = p.GetBool("DD_TRACE_DEBUG", false)
-	// OTEL_LOG_LEVEL=debug already reaches debug mode through DD_TRACE_DEBUG, which
-	// keeps DD_TRACE_DEBUG precedence; only the higher levels set a threshold here.
 	cfg.logLevel = log.LevelInfo
 	if lvl, ok := log.ParseLevel(p.GetString("OTEL_LOG_LEVEL", "")); ok && lvl != log.LevelDebug {
 		cfg.logLevel = lvl
@@ -532,7 +528,6 @@ func loadConfig() *Config {
 	cfg.otlpExportMetricsMode = p.GetString("OTEL_METRICS_EXPORTER", "otlp") == "otlp"
 	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator("DD_TRACE_AGENT_PROTOCOL_VERSION", TraceProtocolVersionStringV1, validateTraceProtocolVersion))
 	cfg.otlpExportMode = p.GetString("OTEL_TRACES_EXPORTER", "") == "otlp"
-	// DD_TRACE_AGENT_PROTOCOL_VERSION overrides OTEL_TRACES_EXPORTER
 	if p.IsSet("DD_TRACE_AGENT_PROTOCOL_VERSION") {
 		cfg.otlpExportMode = false
 		cfg.traceProtocolOverridesOTLP = true
@@ -553,18 +548,12 @@ func loadConfig() *Config {
 	v, origin := p.GetBoolWithOrigin("OTEL_TRACES_SPAN_METRICS_ENABLED", false)
 	if origin != telemetry.OriginDefault {
 		cfg.otlpSpanMetricsEnabled = &v
-		// When OTEL_TRACES_SPAN_METRICS_ENABLED is explicitly set to false and
-		// DD_TRACE_STATS_COMPUTATION_ENABLED was not explicitly configured,
-		// disable native stats too: the user has signalled they want no SDK-side
-		// span metrics, and the Datadog-Client-Computed-Stats header should
-		// therefore be absent.
 		if !v {
 			if _, statsOrigin := p.GetBoolWithOrigin("DD_TRACE_STATS_COMPUTATION_ENABLED", true); statsOrigin == telemetry.OriginDefault {
 				cfg.SetStatsComputationEnabled(false, telemetry.OriginCalculated)
 			}
 		}
 	}
-	// Only warn about OTLP metrics values the span metrics exporter is going to use.
 	warnOTLPMetrics := cfg.OTLPSpanMetricsEnabled()
 	metricsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isOTLPHTTPURL, warnOTLPMetrics)
 	cfg.otlpMetricsURL = resolveOTLPSignalURL(metricsEndpoint, resolveOTLPEndpoint(cfg.agentURL, genericEndpoint), otlpMetricsPath, false)
@@ -652,7 +641,6 @@ func loadConfig() *Config {
 		reportGlobalTagTelemetry(k, v, globalTagsOrigin)
 	}
 
-	// Parse feature flags from DD_TRACE_FEATURES as a set
 	cfg.featureFlags = make(map[string]struct{})
 	if featuresStr := p.GetString("DD_TRACE_FEATURES", ""); featuresStr != "" {
 		for _, feat := range strings.FieldsFunc(featuresStr, func(r rune) bool {
@@ -674,9 +662,7 @@ func loadConfig() *Config {
 
 	cfg.maxTagsHeaderLen = resolveMaxTagsHeaderLen(p.GetInt("DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH", DefaultMaxTagsHeaderLen))
 
-	// AWS_LAMBDA_FUNCTION_NAME being set indicates that we're running in an AWS Lambda environment.
 	// See: https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html
-	// TODO: Is it possible that we can just use `v != ""` to configure one setting, `lambdaMode` instead
 	if v, ok := env.Lookup("AWS_LAMBDA_FUNCTION_NAME"); ok {
 		cfg.logToStdout = true
 		if v != "" {
@@ -684,14 +670,9 @@ func loadConfig() *Config {
 		}
 	}
 
-	// Internal metrics default to off in Lambda: they add per-invocation statsd
-	// overhead for little value and are not usable as distributions there.
 	cfg.internalMetricsEnabled = p.GetBool("DD_TRACE_INTERNAL_METRICS_ENABLED", !cfg.isLambdaFunction)
 
-	// Hostname lookup, if DD_TRACE_REPORT_HOSTNAME is true
-	// If the hostname lookup fails, an error is set and the hostname is not reported
 	// The tracer will fail to start if the hostname lookup fails when it is explicitly configured
-	// to report the hostname.
 	if p.GetBool("DD_TRACE_REPORT_HOSTNAME", false) {
 		hostname, err := os.Hostname()
 		if err != nil {
@@ -701,9 +682,7 @@ func loadConfig() *Config {
 		cfg.hostname = hostname
 		cfg.reportHostname = true
 	}
-	// Check if DD_TRACE_SOURCE_HOSTNAME was explicitly set, it takes precedence over the hostname lookup
 	if sourceHostname, ok := env.Lookup("DD_TRACE_SOURCE_HOSTNAME"); ok {
-		// Explicitly configured hostname - always report it
 		cfg.hostname = sourceHostname
 		cfg.reportHostname = true
 	}

@@ -29,10 +29,6 @@ func ServerAndClient(h http.Handler) (*http.Server, *http.Client) {
 	s := &http.Server{
 		Handler: h,
 	}
-	// NB: no further synchronization is required to make sure s is ready to
-	// accept connections. There is already synchronization through the
-	// connPool's connection channel, so NewConn and Accept won't return until
-	// there is a matching call to the other, or until p is closed.
 	go s.Serve(p)
 	return s, c
 }

@@ -59,7 +59,6 @@ const (
 //
 // - Datadog hostname takes precedence over OTEL hostname if both are present
 func buildResource(ctx context.Context, opts ...resource.Option) (*resource.Resource, error) {
-	// Step 1: Parse OTEL_RESOURCE_ATTRIBUTES as base layer
 	otelAttrs := make(map[string]string)
 	if otelAttrStr := env.Get(envOtelResourceAttributes); otelAttrStr != "" {
 		otelAttrs = parseOtelResourceAttributes(otelAttrStr)
@@ -68,59 +67,45 @@ func buildResource(ctx context.Context, opts ...resource.Option) (*resource.Reso
 		otelAttrs[deploymentEnvironmentNameKey] = v
 	}
 
-	// Step 2: Parse DD_TAGS
 	ddTags := make(map[string]string)
 	if ddTagsStr := env.Get(envDDTags); ddTagsStr != "" {
 		ddTags = internal.ParseTagString(ddTagsStr)
 	}
 
-	// Step 3: Overlay Datadog attributes (these win over OTEL)
-	// Start with OTEL attributes as base
 	attrs := make(map[string]string)
 	maps.Copy(attrs, otelAttrs)
 
-	// Overlay OTEL_SERVICE_NAME → service.name, trimmed like the OTel SDK's env detector.
 	if otelService := strings.TrimSpace(env.Get(envOtelServiceName)); otelService != "" {
 		attrs["service.name"] = otelService
 	}
 
-	// Overlay DD_SERVICE → service.name
 	if ddService := env.Get(envDDService); ddService != "" {
 		attrs["service.name"] = ddService
 	}
 
-	// Overlay DD_ENV → deployment.environment.name
 	if ddEnv := env.Get(envDDEnv); ddEnv != "" {
 		attrs[deploymentEnvironmentNameKey] = ddEnv
 	}
 
-	// Overlay DD_VERSION → service.version
 	if ddVersion := env.Get(envDDVersion); ddVersion != "" {
 		attrs["service.version"] = ddVersion
 	}
 
-	// Overlay DD_TAGS (all key-value pairs)
 	maps.Copy(attrs, ddTags)
 
-	// sdklog.WithResource re-merges OTEL_RESOURCE_ATTRIBUTES; keep the deprecated key in sync.
 	if _, ok := otelAttrs[deploymentEnvironmentKey]; ok {
 		attrs[deploymentEnvironmentKey] = attrs[deploymentEnvironmentNameKey]
 	}
 
-	// Step 4: Handle hostname with special rules
-	// OTEL_RESOURCE_ATTRIBUTES[host.name] has highest priority - never override it
 	if _, hasOtelHostname := otelAttrs["host.name"]; !hasOtelHostname {
-		// OTEL didn't set hostname, so check DD settings
 		hostname, shouldAddHostname := resolveHostname()
 		if shouldAddHostname && hostname != "" {
 			attrs["host.name"] = hostname
 		}
 	}
 
-	// Step 5: Convert map to attribute.KeyValue slice
 	keyValues := make([]attribute.KeyValue, 0, len(attrs))
 	for k, v := range attrs {
-		// Map known semantic convention keys
 		switch k {
 		case "service.name":
 			keyValues = append(keyValues, semconv.ServiceName(v))
@@ -131,18 +116,14 @@ func buildResource(ctx context.Context, opts ...resource.Option) (*resource.Reso
 		case "host.name":
 			keyValues = append(keyValues, semconv.HostName(v))
 		default:
-			// All other attributes as-is
 			keyValues = append(keyValues, attribute.String(k, v))
 		}
 	}
 
-	// Merge with any user-provided resource options
 	opts = append(opts, resource.WithAttributes(keyValues...))
 
-	// Always include telemetry SDK info
 	opts = append(opts, resource.WithTelemetrySDK())
 
-	// Create the resource
 	return resource.New(ctx, opts...)
 }
 
@@ -158,29 +139,21 @@ func buildResource(ctx context.Context, opts ...resource.Option) (*resource.Reso
 // Just setting DD_HOSTNAME alone does NOT add hostname - it needs DD_TRACE_REPORT_HOSTNAME=true.
 // This ensures hostname is only sent when explicitly enabled (privacy by default).
 func resolveHostname() (string, bool) {
-	// Check if DD_TRACE_REPORT_HOSTNAME is set to "true"
 	reportHostname := env.Get(envDDTraceReportHostname)
 	if reportHostname != "true" {
-		// Hostname reporting not enabled - do not add hostname
 		return "", false
 	}
 
-	// DD_TRACE_REPORT_HOSTNAME=true, so we should add hostname
-	// Priority: DD_HOSTNAME → detected hostname
-
-	// Check DD_HOSTNAME first
 	if ddHostname := env.Get(envDDHostname); ddHostname != "" {
 		return ddHostname, true
 	}
 
-	// Try to detect hostname
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
 		return hostname, true
 	} else if err != nil {
 		log.Warn("unable to look up hostname: %s", err.Error()) //errtrack:ignore host environment failure
 	}
 
-	// Could not determine hostname
 	return "", false
 }
 

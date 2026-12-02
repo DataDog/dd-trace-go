@@ -48,11 +48,6 @@ func main() {
 	)
 	flag.Parse()
 
-	// Some Datadog dev environments set OTEL_* env vars (Claude Code
-	// workspaces, certain CI runners). If those leak into the tracer, the
-	// trace writer switches to OTLP export mode and our traces never reach
-	// the agent over UDS — which silently invalidates the entire soak run.
-	// Unset the relevant ones up front. This only affects the current process.
 	for _, k := range []string{
 		"OTEL_TRACES_EXPORTER", "OTEL_METRICS_EXPORTER", "OTEL_LOGS_EXPORTER",
 		"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL",
@@ -64,14 +59,9 @@ func main() {
 		os.Unsetenv(k)
 	}
 
-	// Capture customer-visible error log lines. These are the exact strings
-	// that appear in the customer's Datadog log search.
 	logCap := newLogCapture()
 	defer logCap.dump()
 
-	// Spin up a UDP statsd sink so we can intercept the tracer's metrics
-	// counters in-process. The tracer fires these via datadog-go/v5; the wire
-	// format is plain text statsd packets we can parse trivially.
 	sink, statsdAddr, err := startStatsdSink()
 	if err != nil {
 		fail("statsd sink: %v", err)
@@ -86,10 +76,6 @@ func main() {
 		tracer.WithEnv("dev"),
 	)
 
-	// Drive load: <concurrency> goroutines, each generating spans at the
-	// target rate for <duration>. The work inside each span is intentionally
-	// trivial — the bug we're verifying is in the transport layer, not in
-	// any user code path.
 	ctx, cancel := context.WithTimeout(context.Background(), *duration)
 	defer cancel()
 
@@ -108,12 +94,6 @@ func main() {
 				case <-tick.C:
 					span := tracer.StartSpan("staleidle.soak.op")
 					span.SetTag("worker", "soak")
-					// Force manual keep so each span survives priority
-					// sampling and reaches the writer / transport. Without
-					// this the tracer drops P0 traces locally (because the
-					// agent advertises client_drop_p0s) and the transport
-					// layer — which is what we're trying to exercise — never
-					// runs.
 					span.SetTag(ext.ManualKeep, true)
 					span.Finish()
 					spansCreated.Add(1)
@@ -124,15 +104,10 @@ func main() {
 	wg.Wait()
 	driveElapsed := time.Since(start)
 
-	// tracer.Stop blocks until all pending flushes have been attempted.
-	// After it returns, statsd packets for the final flush may still be in
-	// flight on the local UDP loopback; give them a moment to land.
 	tracer.Stop()
 	time.Sleep(500 * time.Millisecond)
 	sink.close()
 
-	// Emit a single JSON line on stdout. soak.sh redirects this into the
-	// per-scenario results file.
 	result := map[string]any{
 		"label":                    *label,
 		"duration_s":               driveElapsed.Seconds(),
@@ -262,11 +237,6 @@ func (s *statsdSink) handle(packet []byte) {
 	scanner := bufio.NewScanner(strings.NewReader(string(packet)))
 	for scanner.Scan() {
 		line := scanner.Text()
-		// DogStatsD format:
-		//   <METRIC>:<VALUE>|<TYPE>[|@<SAMPLE_RATE>][|#<TAG>,<TAG>...][|c:<CID>][|T<TS>]
-		// We accept all metric types here (counters / gauges / timings /
-		// histograms) and only record the value verbatim; the caller decides
-		// what to do with it.
 		colon := strings.IndexByte(line, ':')
 		if colon < 0 {
 			continue
@@ -274,8 +244,6 @@ func (s *statsdSink) handle(packet []byte) {
 		metric := line[:colon]
 		rest := line[colon+1:]
 
-		// Split on '|'. Field 0 is the value; field 1 is the type; later
-		// fields may include @<rate>, #<tags>, c:<container>, T<timestamp>.
 		fields := strings.Split(rest, "|")
 		if len(fields) < 2 {
 			continue
@@ -285,9 +253,6 @@ func (s *statsdSink) handle(packet []byte) {
 			continue
 		}
 
-		// Extract just the tag list (the field that starts with '#'), if any.
-		// Importantly, tags do NOT include the trailing c:<container> or
-		// T<timestamp> segments — those are separate '|'-delimited fields.
 		var tags []string
 		for _, f := range fields[1:] {
 			if strings.HasPrefix(f, "#") {

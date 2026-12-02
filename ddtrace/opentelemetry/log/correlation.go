@@ -37,19 +37,14 @@ func (w *ddSpanWrapper) IsRecording() bool {
 
 // ddSpanContextToOtel converts a Datadog span context to an OTel SpanContext.
 func ddSpanContextToOtel(ddCtx *tracer.SpanContext) oteltrace.SpanContext {
-	// Convert DD trace ID (128-bit) to OTel TraceID
 	var traceID oteltrace.TraceID
 	traceID = ddCtx.TraceIDBytes()
 
-	// Convert DD span ID (64-bit) to OTel SpanID (64-bit)
 	var spanID oteltrace.SpanID
 	binary.BigEndian.PutUint64(spanID[:], ddCtx.SpanID())
 
-	// Extract sampling decision from DD span context by injecting as W3C traceparent
-	// This respects the actual sampling decision (not just default behavior)
 	traceFlags := extractTraceFlagsFromDDContext(ddCtx)
 
-	// Create OTel span context
 	config := oteltrace.SpanContextConfig{
 		TraceID:    traceID,
 		SpanID:     spanID,
@@ -69,19 +64,13 @@ func ddSpanContextToOtel(ddCtx *tracer.SpanContext) oteltrace.SpanContext {
 // - SamplingPriority < 0: span is dropped (no flags)
 // - No SamplingPriority set: defaults to sampled (FlagsSampled)
 func extractTraceFlagsFromDDContext(ddCtx *tracer.SpanContext) oteltrace.TraceFlags {
-	// Check the DD sampling priority to determine if span is sampled
 	if priority, ok := ddCtx.SamplingPriority(); ok {
-		// Sampling priority is set - use it to determine flags
 		if priority < 0 {
-			// Negative priority means drop/not sampled
 			return 0
 		}
-		// Non-negative priority means sampled
 		return oteltrace.FlagsSampled
 	}
 
-	// No sampling priority set - default to sampled
-	// This matches DD's default behavior where spans are sampled unless explicitly dropped
 	return oteltrace.FlagsSampled
 }
 
@@ -93,34 +82,26 @@ func extractTraceFlagsFromDDContext(ddCtx *tracer.SpanContext) oteltrace.TraceFl
 //
 // This function is internal and used automatically by ddAwareLogger.
 func contextWithDDSpan(ctx context.Context) context.Context {
-	// Check if there's already an OTel span in the context
 	if oteltrace.SpanFromContext(ctx).SpanContext().IsValid() {
-		// OTel span already present, no need to bridge
 		return ctx
 	}
 
-	// Check if there's a DD span in the context
 	ddSpan, ok := tracer.SpanFromContext(ctx)
 	if !ok {
-		// No DD span, return original context
 		return ctx
 	}
 
-	// Create an OTel span wrapper for the DD span
 	otelSpanCtx := ddSpanContextToOtel(ddSpan.Context())
 
-	// Verify the span context is valid
 	if !otelSpanCtx.IsValid() {
-		// Something went wrong with conversion, return original context
 		return ctx
 	}
 
 	wrapper := &ddSpanWrapper{
-		Span:        oteltrace.SpanFromContext(ctx), // Use existing (noop) span
+		Span:        oteltrace.SpanFromContext(ctx),
 		dd:          ddSpan,
 		spanContext: otelSpanCtx,
 	}
 
-	// Add the wrapped span to the context
 	return oteltrace.ContextWithSpan(ctx, wrapper)
 }

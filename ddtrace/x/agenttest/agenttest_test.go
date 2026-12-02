@@ -184,8 +184,6 @@ func TestAgent_RequireSpan_NotFound(t *testing.T) {
 	a := New().(*agent)
 	a.spans = []*Span{makeSpan("http.request", "svc", "/", "web", nil)}
 
-	// Run RequireSpan in its own goroutine so that runtime.Goexit() (called by
-	// Fatalf) only terminates that goroutine, not the test goroutine.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

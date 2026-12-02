@@ -104,9 +104,6 @@ func TestWaitForAndSentPayloads(t *testing.T) {
 }
 
 func TestStartError(t *testing.T) {
-	// LLMObs enabled with an empty ML app makes the tracer start fail. The
-	// explicit empty value overrides DD_LLMOBS_ML_APP when the test
-	// environment sets it, so the error path stays deterministic.
 	tt := testtracer.Start(t,
 		testtracer.WithTracerStartOpts(
 			tracer.WithLLMObsEnabled(true),
@@ -151,7 +148,6 @@ func withDefaults(opts ...testtracer.Option) []testtracer.Option {
 }
 
 func TestSourceCompat(t *testing.T) {
-	// Start with a defaulted option slice, the way dd-source helpers do.
 	tt := startLLMObs(t, withDefaults(testtracer.WithRequestDelay(0))...)
 
 	span, _ := llmobs.StartToolSpan(context.Background(), "compat_tool")
@@ -160,7 +156,6 @@ func TestSourceCompat(t *testing.T) {
 	toolSpan := findToolSpan(tt.WaitForLLMObsSpans(t, 1), "compat_tool")
 	require.NotNil(t, toolSpan)
 	assert.Equal(t, "tool", toolSpan.Meta["span.kind"])
-	// Field reads that dd-source suites make on the captured spans.
 	assert.NotEqual(t, "error", toolSpan.Status)
 	assert.Contains(t, toolSpan.Tags, "ml_app:testtracer-app")
 	assert.Empty(t, toolSpan.SessionID)
@@ -225,13 +220,10 @@ func TestWaitForRejectsConditionAfterDeadline(t *testing.T) {
 func TestWaitForFlushesBeforeAccepting(t *testing.T) {
 	tt := startLLMObs(t)
 
-	// Capture a first span, so later snapshots already satisfy a count-based
-	// condition.
 	span, _ := llmobs.StartToolSpan(context.Background(), "first")
 	span.Finish()
 	require.Len(t, tt.WaitForLLMObsSpans(t, 1), 1)
 
-	// The condition below is satisfied by the first span alone.
 	span, _ = llmobs.StartToolSpan(context.Background(), "second")
 	span.Finish()
 

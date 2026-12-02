@@ -266,10 +266,9 @@ func extractInferredPubsubContext(headers http.Header) *pubsubContext {
 
 	parts := strings.Split(subscriptionName, "/")
 
-	// check that subscriptionName matches format projects/{project_id}/subscriptions/{subscription_id}.
-	if len(parts) != 4 || // must have 4 segments
-		parts[0] != "projects" || parts[2] != "subscriptions" || // must match 'projects' and 'subscriptions'
-		parts[1] == "" || parts[3] == "" { // project and subscription IDs can't be empty
+	if len(parts) != 4 ||
+		parts[0] != "projects" || parts[2] != "subscriptions" ||
+		parts[1] == "" || parts[3] == "" {
 		return nil
 	}
 

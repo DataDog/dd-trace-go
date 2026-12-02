@@ -19,15 +19,13 @@ import (
 func createTransport() *http.Transport {
 	return &http.Transport{
 		DialContext: (&net.Dialer{
-			Timeout: 30 * time.Second,
-			// Enables TCP keep-alives to detect broken connections
+			Timeout:   30 * time.Second,
 			KeepAlive: 30 * time.Second,
 			// Disable RFC 6555 Fast Fallback ("Happy Eyeballs")
 			FallbackDelay: -1 * time.Nanosecond,
 		}).DialContext,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 5,
-		// This parameter is set to avoid connections sitting idle in the pool indefinitely
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   5,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,

@@ -166,7 +166,6 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		errorFn = cfg.isStatusError
 	}
 	statusError := errorFn(status)
-	// if status is 0, treat it like 200 unless 0 was called out in DD_TRACE_HTTP_SERVER_ERROR_STATUSES
 	if status == 0 {
 		if statusError {
 			statusStr = "0"
@@ -188,12 +187,6 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		opt(fc)
 	}
 	if fc.NoDebugStack {
-		// This is a workaround to ensure that the error stack is not set when NoDebugStack is true.
-		// This is required because the error stack is set when we call `s.SetTag(ext.Error, err)` just
-		// a few lines above.
-		// This is also caused by the fact that the error stack generation is controlled by `tracer.WithDebugStack` (globally)
-		// or `tracer.NoDebugStack` (per span, but only when we finish the span). These two options don't allow to control
-		// the error stack generation per span that happens in `FinishRequestSpan` before calling `s.Finish`.
 		s.SetTag("error.stack", "")
 	}
 	if otelSemanticsEnabled {
@@ -312,13 +305,9 @@ func ObfuscateQueryString(rawQuery string, opts ...ObfuscateQueryStringOption) s
 		return ""
 	}
 	if cfg.dropQueryString {
-		// Fail closed: the configured regexp is not valid, thus the query string
-		// cannot be obfuscated.
 		return ""
 	}
 	if allowlist := cfg.getQueryStringAllowlist(config.isClient); allowlist != nil {
-		// When an allowlist is configured, only keep the specified parameter keys.
-		// This avoids running the expensive obfuscation regex entirely.
 		return filterQueryStringByAllowlist(rawQuery, allowlist)
 	}
 	if cfg.useDefaultObfuscator {
@@ -329,8 +318,6 @@ func ObfuscateQueryString(rawQuery string, opts ...ObfuscateQueryStringOption) s
 	}
 	if cfg.queryStringRegexp != nil {
 		if cfg.queryStringSizeLimit > 0 && len(rawQuery) > cfg.queryStringSizeLimit {
-			// Bound the cost of the custom regexp: it cannot stop before it
-			// is done. Do not truncate: the tail can contain a secret.
 			return "<redacted>"
 		}
 		return cfg.queryStringRegexp.ReplaceAllLiteralString(rawQuery, "<redacted>")
@@ -339,10 +326,6 @@ func ObfuscateQueryString(rawQuery string, opts ...ObfuscateQueryStringOption) s
 }
 
 func urlFromRequest(r *http.Request, queryString bool, isClient bool, authority string) string {
-	// Quoting net/http comments about net.Request.URL on server requests:
-	// "For most requests, fields other than Path and RawQuery will be
-	// empty. (See RFC 7230, Section 5.3)"
-	// This is why we can't rely entirely on url.URL.String(), url.URL.Host, url.URL.Scheme, etc...
 	var url string
 	path := r.URL.EscapedPath()
 	scheme := "http"

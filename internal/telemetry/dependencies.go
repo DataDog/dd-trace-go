@@ -26,7 +26,6 @@ type dependencies struct {
 func (d *dependencies) Payload() transport.Payload {
 	d.once.Do(func() {
 		deps := d.loadDeps()
-		// Requirement described here:
 		// https://github.com/DataDog/instrumentation-telemetry-api-docs/blob/main/GeneratedDocumentation/ApiDocs/v2/producing-telemetry.md#app-dependencies-loaded
 		const maxPerPayload = 2000
 		if len(deps) > maxPerPayload {

@@ -188,8 +188,6 @@ func TestLogAndReportError_NilError(t *testing.T) {
 
 	logs := recorder.Logs()
 	assert.Len(t, logs, 1)
-	// The format string stays msg+": %s" regardless of err's nil-ness, so the
-	// local dedup key doesn't fragment based on a runtime nil check.
 	assert.Contains(t, logs[0], "sdk defect with no error: <nil>")
 }
 
@@ -358,12 +356,6 @@ func TestLogAndReportPanic_PanickyError(t *testing.T) {
 }
 
 func TestLogAndReportError_PercentInMessageLoggedVerbatim(t *testing.T) {
-	// Regression test: LogAndReportError used to pass msg unescaped into
-	// internal/log.Error's format string, so a constant message containing a
-	// percent was parsed as a format verb instead of logged literally —
-	// LogAndReportError("operation %s failed", err) consumed errStr at the
-	// embedded verb and left the appended one MISSING, and "reached 100%
-	// capacity" tripped go vet's printf check.
 	origSend := sendLog
 	defer func() { sendLog = origSend }()
 	sendLog = func(telemetry.Record, ...telemetry.LogOption) {}
@@ -372,9 +364,6 @@ func TestLogAndReportError_PercentInMessageLoggedVerbatim(t *testing.T) {
 	undo := internallog.UseLogger(recorder)
 	defer undo()
 
-	// Flush after each message: internal/log aggregates by key and flushes a
-	// map, so a single flush of both messages would leave their relative
-	// order to Go's randomized map iteration.
 	LogAndReportError("sdk error: reached 100% capacity", errors.New("boom"))
 	internallog.Flush()
 

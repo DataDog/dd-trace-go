@@ -74,8 +74,6 @@ func TestReportDefaultDoesNotIncrementSeqID(t *testing.T) {
 	ReportDefault("DD_ENV", "default")
 	ReportDefault("DD_VERSION", "default")
 
-	// Defaults must not advance the counter — subsequent Report calls should
-	// continue incrementing from where they left off before the defaults.
 	Report("DD_TRACE_DEBUG", "true", telemetry.OriginEnvVar)
 	seqAfterSecondReport := rec.Configuration[len(rec.Configuration)-1].SeqID
 

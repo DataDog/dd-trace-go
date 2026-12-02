@@ -17,7 +17,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 		input    string
 		expected string
 	}{
-		// Empty and basic cases
 		{
 			name:     "empty URL",
 			input:    "",
@@ -39,7 +38,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/api/v1/users",
 		},
 
-		// URL parsing tests
 		{
 			name:     "URL with query params",
 			input:    "http://example.com/api/users?id=123",
@@ -56,7 +54,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/api/users",
 		},
 
-		// Integer parameter tests
 		{
 			name:     "integer ID (2 digits)",
 			input:    "/users/12",
@@ -78,7 +75,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/users/{param:int_id}",
 		},
 
-		// Integer ID parameter tests
 		{
 			name:     "integer ID minimal length with dash",
 			input:    "/items/1-2",
@@ -100,7 +96,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/items/{param:int_id}",
 		},
 
-		// Hex parameter tests
 		{
 			name:     "hex ID (6+ chars with digit)",
 			input:    "/commits/abc123",
@@ -132,7 +127,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/h/{param:hex}",
 		},
 
-		// Hex ID parameter tests
 		{
 			name:     "hex ID with separators",
 			input:    "/items/abc123-def.def2_def3",
@@ -154,7 +148,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/items/{param:int_id}",
 		},
 
-		// String parameter tests
 		{
 			name:     "long string (20+ chars)",
 			input:    "/files/verylongfilename12345",
@@ -176,7 +169,6 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/users/{param:str}",
 		},
 
-		// Path tests
 		{
 			name:     "more than 8 path elements",
 			input:    "/a/b/c/d/e/f/g/h/i/j/k",
@@ -193,14 +185,12 @@ func TestSimplifyHTTPRoute(t *testing.T) {
 			expected: "/a",
 		},
 
-		// Empty elements handling
 		{
 			name:     "consecutive slashes",
 			input:    "/api//v1///users//123",
 			expected: "/api/v1/users/{param:int}",
 		},
 
-		// Complex scenarios
 		{
 			name:     "mixed parameter types",
 			input:    "/api/v2/users/123/posts/abc123/comments/hello%20world",

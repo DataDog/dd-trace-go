@@ -321,9 +321,6 @@ func TestShutdownOnce(t *testing.T) {
 	tp := NewTracerProvider()
 	otel.SetTracerProvider(tp)
 	tp.Shutdown()
-	// attempt to get the Tracer after shutdown and
-	// start a span. The context and span returned
-	// should be no-op types.
 	tr := otel.Tracer("")
 	ctx, sp := tr.Start(context.Background(), "after_shutdown")
 	assert.Equal(uint32(1), tp.stopped)
@@ -485,12 +482,10 @@ func TestMergeOtelDDBaggage(t *testing.T) {
 	t.Run("otelBag and ddBag contain members", func(t *testing.T) {
 		assert := assert.New(t)
 
-		// Set up Datadog baggage first
 		ctx := context.Background()
 		ctx = baggage.Set(ctx, "testKey1", "ddValue1")
 		ctx = baggage.Set(ctx, "testKey2", "ddValue2")
 
-		// Set up OpenTelemetry baggage with one key that duplicated dd baggage, and one unique key
 		m1, err := otelbaggage.NewMember("testKey1", "otelValue1")
 		assert.NoError(err)
 		m2, err := otelbaggage.NewMember("testKey3", "otelValue3")
@@ -499,17 +494,15 @@ func TestMergeOtelDDBaggage(t *testing.T) {
 		assert.NoError(err)
 		ctx = otelbaggage.ContextWithBaggage(ctx, bag)
 
-		// Create tracer and start span
 		tp := NewTracerProvider()
 		otel.SetTracerProvider(tp)
 		tr := otel.Tracer("baggage.test")
 		ctx, span := tr.Start(ctx, "baggage.span")
 		defer span.End()
 
-		// Check DD Baggage API
 		value, ok := baggage.Get(ctx, "testKey1")
 		assert.True(ok)
-		assert.Equal("otelValue1", value) // Otel takes precedence on key conflict
+		assert.Equal("otelValue1", value)
 		value, ok = baggage.Get(ctx, "testKey2")
 		assert.True(ok)
 		assert.Equal("ddValue2", value)
@@ -525,25 +518,21 @@ func TestMergeOtelDDBaggage(t *testing.T) {
 	t.Run("otelBag empty", func(t *testing.T) {
 		assert := assert.New(t)
 
-		// Set up Datadog baggage
 		ctx := context.Background()
 		ctx = baggage.Set(ctx, "testKey", "ddValue")
 
-		// Create tracer and start span
 		tp := NewTracerProvider()
 		otel.SetTracerProvider(tp)
 		tr := otel.Tracer("baggage.test")
 		ctx, span := tr.Start(ctx, "baggage.span")
 		defer span.End()
 
-		// Assert dd key is retrievable via otel baggage API
 		otelBag := otelbaggage.FromContext(ctx)
 		assert.Equal("ddValue", otelBag.Member("testKey").Value())
 	})
 	t.Run("ddBag empty", func(t *testing.T) {
 		assert := assert.New(t)
 
-		// Set up OpenTelemetry baggage
 		ctx := context.Background()
 		m, err := otelbaggage.NewMember("testKey", "otelValue")
 		assert.NoError(err)
@@ -551,14 +540,12 @@ func TestMergeOtelDDBaggage(t *testing.T) {
 		assert.NoError(err)
 		ctx = otelbaggage.ContextWithBaggage(ctx, bag)
 
-		// Create tracer and start span
 		tp := NewTracerProvider()
 		otel.SetTracerProvider(tp)
 		tr := otel.Tracer("baggage.test")
 		ctx, span := tr.Start(ctx, "baggage.span")
 		defer span.End()
 
-		// Assert otel key is retrievable via dd baggage API
 		value, ok := baggage.Get(ctx, "testKey")
 		assert.True(ok)
 		assert.Equal("otelValue", value)
@@ -631,20 +618,15 @@ func Test_otelCtxToDDCtx_SamplingDecision_Priority(t *testing.T) {
 		SpanID:  oteltrace.SpanID{0x01},
 	})
 
-	// Zero value TraceFlags sampling decision - In an OTel Span the sampling decision is taken at start, this
-	// means that the sampling decision we will receive will always be filled.
-	// Zero value means that the trace should be dropped
 	ctx := &otelCtxToDDCtx{parentSpanCtx}
 	assert.Equal(t, uint32(1), ctx.SamplingDecision())
 	assert.EqualValues(t, ext.PriorityAutoReject, *ctx.Priority())
 
-	// Set sampling decision to true
 	parentSpanCtx = parentSpanCtx.WithTraceFlags(parentSpanCtx.TraceFlags().WithSampled(true))
 	ctx = &otelCtxToDDCtx{parentSpanCtx}
 	assert.Equal(t, uint32(2), ctx.SamplingDecision())
 	assert.EqualValues(t, ext.PriorityAutoKeep, *ctx.Priority())
 
-	// Set sampling decision to false
 	parentSpanCtx = parentSpanCtx.WithTraceFlags(parentSpanCtx.TraceFlags().WithSampled(false))
 	ctx = &otelCtxToDDCtx{parentSpanCtx}
 	assert.Equal(t, uint32(1), ctx.SamplingDecision())

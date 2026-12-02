@@ -48,14 +48,10 @@ func TestTestLogConsumerLateLog(t *testing.T) {
 	t.Run("inner", func(t *testing.T) {
 		consumer = TestLogConsumer(t)
 	})
-	// The inner subtest has returned, so its cleanup ran and marked the
-	// consumer done.
 	c := consumer.(*testLogConsumer)
 	if !c.done {
 		t.Fatal("cleanup did not mark the consumer done")
 	}
-	// Any further line must be dropped rather than logged: finishedTB.Log
-	// panics, and a panic here fails the test.
 	c.TB = finishedTB{}
 	c.Accept(testcontainers.Log{Content: []byte("late log line")})
 }
@@ -110,12 +106,9 @@ func TestTestLogConsumerConcurrentTeardown(t *testing.T) {
 	tb := blockingTB{started: make(chan struct{}), release: make(chan struct{})}
 	c := &testLogConsumer{TB: tb}
 
-	// Admit a line; it blocks inside t.Log.
 	go c.Accept(testcontainers.Log{Content: []byte("in-flight line")})
 	<-tb.started
 
-	// markDone is the function the test cleanup runs. While the admitted
-	// t.Log call is executing it must block, not mark done and return.
 	cleanupDone := make(chan struct{})
 	go func() {
 		c.markDone()
@@ -128,7 +121,6 @@ func TestTestLogConsumerConcurrentTeardown(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	// Once the admitted call returns, the cleanup must finish.
 	close(tb.release)
 	select {
 	case <-cleanupDone:

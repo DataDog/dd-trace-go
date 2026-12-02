@@ -29,13 +29,11 @@ import (
 )
 
 func main() {
-	// Initialize fake data
 	initFakeData()
 
 	// Experimentally determined value to keep GC overhead around 30%.
 	debug.SetGCPercent(35)
 
-	// Start app
 	app := apps.Config{}
 	app.RunHTTP(func() http.Handler {
 		mux := httptrace.NewServeMux()

@@ -24,15 +24,12 @@ func TestLogsExportTelemetry(t *testing.T) {
 		recorder := &telemetrytest.RecordClient{}
 		defer telemetry.MockClient(recorder)()
 
-		// Create telemetry tracker for HTTP/protobuf
 		let := NewLogsExportTelemetry("http", "protobuf")
 
-		// Record some log exports
 		let.RecordLogRecords(5)
 		let.RecordLogRecords(10)
 		let.RecordLogRecords(3)
 
-		// Check that metrics were recorded
 		key := telemetrytest.MetricKey{
 			Namespace: telemetry.NamespaceTracers,
 			Name:      "otel.log_records",
@@ -96,11 +93,9 @@ func TestLogsExportTelemetry(t *testing.T) {
 		recorder := &telemetrytest.RecordClient{}
 		defer telemetry.MockClient(recorder)()
 
-		// Create a test exporter
 		testExp := &testExporter{}
 		let := NewLogsExportTelemetry("http", "protobuf")
 
-		// Wrap it with telemetry
 		te := &telemetryExporter{
 			Exporter:  testExp,
 			telemetry: let,
@@ -108,18 +103,15 @@ func TestLogsExportTelemetry(t *testing.T) {
 
 		ctx := context.Background()
 
-		// Create some test log records
 		records := []sdklog.Record{
-			{}, // Empty records for testing
+			{},
 			{},
 			{},
 		}
 
-		// Export records
 		err := te.Export(ctx, records)
 		require.NoError(t, err)
 
-		// Verify telemetry was recorded
 		key := telemetrytest.MetricKey{
 			Namespace: telemetry.NamespaceTracers,
 			Name:      "otel.log_records",
@@ -146,10 +138,8 @@ func TestLogsExportTelemetry(t *testing.T) {
 
 		let := NewLogsExportTelemetry("http", "protobuf")
 
-		// Record zero
 		let.RecordLogRecords(0)
 
-		// Verify no metrics were recorded
 		key := telemetrytest.MetricKey{
 			Namespace: telemetry.NamespaceTracers,
 			Name:      "otel.log_records",
@@ -157,7 +147,6 @@ func TestLogsExportTelemetry(t *testing.T) {
 			Kind:      "count",
 		}
 
-		// The key might exist but should have zero value, or not exist at all
 		if handle, ok := recorder.Metrics[key]; ok {
 			assert.Equal(t, float64(0), handle.Get(), "expected zero count for zero records")
 		}

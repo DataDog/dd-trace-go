@@ -84,8 +84,6 @@ func setMetricsExportEnv(t *testing.T) {
 }
 
 func TestInstallGlobalWithMetricsExport(t *testing.T) {
-	// installGlobal reads the global config, which an earlier test may have cached
-	// with metrics disabled. Registered before t.Setenv so it runs after the env is restored.
 	t.Cleanup(func() { internalconfig.CreateNew() })
 	setMetricsExportEnv(t)
 	t.Setenv("OTEL_METRIC_EXPORT_INTERVAL", "86400000")
@@ -126,15 +124,12 @@ func TestInstallGlobalKeepsUserProvider(t *testing.T) {
 // the failure, so it must not be classified as an SDK defect via
 // RuntimeRegistrationError, which tracer.Start would report to Error Tracking.
 func TestStartHookKeepsUserProviderRegistrationErrorLocal(t *testing.T) {
-	// Registered before t.Setenv so it runs after the env is restored.
 	t.Cleanup(func() {
 		installedProvider = nil
 		otel.SetMeterProvider(noop.NewMeterProvider())
 		internalconfig.CreateNew()
 	})
 	installedProvider = nil
-	// A view applying AggregationLastValue to go.memory.used conflicts with
-	// that instrument's kind, so creating it on the user's provider fails.
 	userMP := sdkmetric.NewMeterProvider(
 		sdkmetric.WithReader(sdkmetric.NewManualReader()),
 		sdkmetric.WithView(sdkmetric.NewView(
@@ -193,14 +188,11 @@ func TestMetricsDisabledByOtelSDKDisabled(t *testing.T) {
 // TestInstallGlobalSkippedWhenOtelSDKDisabled verifies that installGlobal installs nothing
 // when OTEL_SDK_DISABLED=true overrides DD_METRICS_OTEL_ENABLED=true.
 func TestInstallGlobalSkippedWhenOtelSDKDisabled(t *testing.T) {
-	// Registered before t.Setenv so it runs after the env is restored.
 	t.Cleanup(func() {
 		installedProvider = nil
 		otel.SetMeterProvider(noop.NewMeterProvider())
 		internalconfig.CreateNew()
 	})
-	// Start from a clean state so installGlobal doesn't return early because a
-	// provider is already installed.
 	installedProvider = nil
 	otel.SetMeterProvider(noop.NewMeterProvider())
 	setMetricsExportEnv(t)

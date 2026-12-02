@@ -130,23 +130,14 @@ func newConfig() config {
 		appsecEnabledMode:                        sync.OnceValue(appsecEnabledAtStartup),
 	}
 	if s, ok := env.Lookup(EnvQueryStringRegexp); !ok {
-		// Use the in-code state-machine obfuscator instead of `defaultQueryStringRegexp`:
-		// it gives the same result in linear time.
 		c.useDefaultObfuscator = true
 	} else if isDefaultQueryStringPattern(s) {
-		// A configured regexp has its matches replaced in full, thus the JWT
-		// delimiter is also replaced. The state machine gives the same result
-		// as the regexp package, in linear time.
 		c.useDefaultObfuscator = true
 		c.replaceJWTDelimiter = true
 	} else if s != "" {
-		// An empty value disables the obfuscation.
 		if r, err := regexp.Compile(s); err == nil {
 			c.queryStringRegexp = r
 		} else {
-			// Fail closed: do not report a query string that we cannot obfuscate.
-			// Do not log the error: it contains the regexp, which can contain
-			// sensitive data.
 			log.Warn("Could not compile regexp from %s. The query string will not be reported.", EnvQueryStringRegexp)
 			c.dropQueryString = true
 		}

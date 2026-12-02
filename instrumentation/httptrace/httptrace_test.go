@@ -797,21 +797,16 @@ func TestURLTagQueryStringRegexpEnv(t *testing.T) {
 	ptr := func(s string) *string { return &s }
 	for _, tc := range []struct {
 		name      string
-		value     *string // nil: not set
+		value     *string
 		allowlist string
 		want      string
 	}{
-		// Not set: the JWT delimiter is kept.
 		{name: "unset", want: "http://example.com/x?jwt=<redacted>&q=%22<redacted>%22&a=1"},
-		// A configured copy of the default regexp: each match is replaced in
-		// full, thus the JWT delimiter is also replaced.
 		{name: "default", value: ptr(defaultQueryStringPattern), want: "http://example.com/x?jwt<redacted>&q=<redacted>%22&a=1"},
 		{name: "default-non-capturing", value: ptr(defaultQueryStringPatternNonCapturing), want: "http://example.com/x?jwt<redacted>&q=<redacted>%22&a=1"},
 		{name: "custom", value: ptr("a=[^&]+"), want: "http://example.com/x?jwt=" + jwt + "&q=%22" + jwt + "%22&<redacted>"},
-		// The groups of a custom regexp are not copied back.
 		{name: "custom-capture-groups", value: ptr("(a)=([^&]+)"), want: "http://example.com/x?jwt=" + jwt + "&q=%22" + jwt + "%22&<redacted>"},
 		{name: "disabled", value: ptr(""), want: "http://example.com/x?" + query},
-		// Fail closed, also when an allowlist is set.
 		{name: "invalid", value: ptr("(?<=x)a"), want: "http://example.com/x"},
 		{name: "invalid-with-allowlist", value: ptr("(?<=x)a"), allowlist: "a", want: "http://example.com/x"},
 	} {
@@ -1045,8 +1040,6 @@ func TestObfuscateQueryStringDefaultLiteral(t *testing.T) {
 }
 
 func TestObfuscateQueryStringDefault(t *testing.T) {
-	// SSH key bodies for the 100-repetition boundary.
-	// Note: {100,} counts group repetitions, not bytes — %2F/%5C/%2B each count as one.
 	ssh99 := strings.Repeat("a", 99)
 	ssh100 := strings.Repeat("a", 100)
 	ssh101 := strings.Repeat("a", 101)
@@ -1064,11 +1057,9 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		input string
 		want  string
 	}{
-		// Sensitive keys: key=value and JSON-quoted forms.
 		{name: "empty", input: "", want: ""},
 		{name: "no_sensitive_key", input: "safe=value", want: "safe=value"},
 		{name: "key_only_no_eq", input: "pass", want: "pass"},
-		// Basic keyword matches.
 		{name: "password", input: "password=secret", want: "<redacted>"},
 		{name: "PASSWORD_case", input: "PASSWORD=secret", want: "<redacted>"},
 		{name: "pwd", input: "pwd=secret", want: "<redacted>"},
@@ -1100,46 +1091,29 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		{name: "consumer_secret", input: "consumer_secret=x", want: "<redacted>"},
 		{name: "signature", input: "signature=x", want: "<redacted>"},
 		{name: "signed", input: "signed=x", want: "<redacted>"},
-		// Password prefixes and suffixes.
 		{name: "old_password", input: "old_password=x", want: "<redacted>"},
 		{name: "oldpassword", input: "oldpassword=x", want: "<redacted>"},
 		{name: "new-pwd", input: "new-pwd=x", want: "<redacted>"},
 		{name: "password1", input: "password1=x", want: "<redacted>"},
 		{name: "new_password2", input: "new_password2=x", want: "<redacted>"},
-		// "password3" is not a keyword; "password" is followed by '3', not by a suffix.
 		{name: "password3", input: "password3=x", want: "password3=x"},
-		// The prefix is part of the match.
 		{name: "old_prefix_in_context", input: "a=1&old_pwd=x&b=2", want: "a=1&<redacted>&b=2"},
-		// Boundary: empty value does not match ([^&]+ requires ≥1 char).
 		{name: "empty_value", input: "password=", want: "password="},
 		{name: "empty_value_amp", input: "password=&foo=bar", want: "password=&foo=bar"},
-		// Context: sensitive key embedded among safe params.
 		{name: "prefix_safe", input: "safe=1&password=secret", want: "safe=1&<redacted>"},
 		{name: "suffix_safe", input: "password=secret&safe=1", want: "<redacted>&safe=1"},
 		{name: "surrounded", input: "a=1&password=secret&b=2", want: "a=1&<redacted>&b=2"},
-		// Multiple sensitive params: each is redacted independently.
 		{name: "two_sensitive", input: "password=x&token=y", want: "<redacted>&<redacted>"},
-		// URL-encoded = (%3D).
 		{name: "pct3D", input: "password%3Dsecret", want: "<redacted>"},
-		// %20 spaces around =.
 		{name: "pct20_spaces", input: "password%20=%20value", want: "<redacted>"},
-		// JSON-quoted form "key":"value": the optional leading quote is part of the match.
 		{name: "json_form", input: `"password":"value"`, want: `<redacted>`},
 		{name: "json_form_in_object", input: `{"user":"a","password":"value"}`, want: `{"user":"a",<redacted>}`},
-		// Same with %22/%3A URL-encoded delimiters.
 		{name: "json_form_pct", input: `%22password%22:%22value%22`, want: `<redacted>`},
-		// The leading quote is optional.
 		{name: "json_form_no_leading_quote", input: `password":"value"`, want: `<redacted>`},
-		// A leading quote on a key=value form is also part of the match.
 		{name: "quote_key_value", input: `"token=abc`, want: `<redacted>`},
-		// A quote that is not followed by a keyword is not part of a match.
 		{name: "quote_no_keyword", input: `"user":"value"`, want: `"user":"value"`},
-		// Value longer than the old 4096-byte truncation cap: the closing quote
-		// falls past the cutoff.  The full string must still be redacted (no
-		// partial secret exposed in http.url).
 		{name: "json_form_long_value", input: `"password":"` + strings.Repeat("x", 4100) + `"`, want: `<redacted>`},
 
-		// Alt 2: bearer token: all the token characters are redacted.
 		{name: "bearer_one_char", input: "bearer x", want: "<redacted>"},
 		{name: "bearer_case", input: "Bearer X", want: "<redacted>"},
 		{name: "bearer_one_char_digit", input: "bearer 1", want: "<redacted>"},
@@ -1151,51 +1125,32 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		{name: "bearer_long", input: "bearer abc.DEF_123-xyz", want: "<redacted>"},
 		{name: "bearer_stops_at_amp", input: "bearer abc&x=1", want: "<redacted>&x=1"},
 		{name: "bearer_stops_at_invalid", input: "bearer abc!def", want: "<redacted>!def"},
-		// Bearer with a JWT: the bearer branch has priority at the same start.
 		{name: "bearer_jwt", input: "bearer%20" + jwt3, want: "<redacted>"},
-		// No match: nothing after space.
 		{name: "bearer_no_char", input: "bearer ", want: "bearer "},
-		// No match: no space before token.
 		{name: "bearer_no_space", input: "bearer", want: "bearer"},
-		// No match: char not in [a-z0-9._-].
 		{name: "bearer_invalid_char", input: "bearer !", want: "bearer !"},
 
-		// Short token: exactly 13 [a-z0-9] chars after "token:" or "token%3A".
 		{name: "token_colon_13", input: "token:1234567890abc", want: "<redacted>"},
 		{name: "token_colon_13_upper", input: "TOKEN:1234567890ABC", want: "<redacted>"},
 		{name: "token_pct3A_13", input: "token%3A1234567890abc", want: "<redacted>"},
-		// Boundary: 12 chars → no match.
 		{name: "token_colon_12", input: "token:123456789012", want: "token:123456789012"},
-		// Boundary: 14 chars → first 13 matched, trailing char unredacted.
 		{name: "token_colon_14", input: "token:12345678901234", want: "<redacted>4"},
-		// No match: empty after colon.
 		{name: "token_colon_empty", input: "token:", want: "token:"},
-		// No match: invalid chars (not in [a-z0-9]).
 		{name: "token_colon_invalid_chars", input: "token:!!!!!!!!!!!!!!", want: "token:!!!!!!!!!!!!!!"},
-		// No match: colon with too few chars — the sensitive-key branch is also inapplicable (no =).
 		{name: "token_colon_short", input: "token:abc", want: "token:abc"},
-		// Embedded in params.
 		{name: "token_colon_embedded", input: "safe=1&token:1234567890abc&other=2", want: "safe=1&<redacted>&other=2"},
 
-		// GitHub tokens: gh[opsu]_ followed by exactly 36 alphanumeric chars.
 		{name: "gho_36", input: "gho_abcdefghijklmnopqrstuvwxyz0123456789", want: "<redacted>"},
 		{name: "ghp_36", input: "ghp_abcdefghijklmnopqrstuvwxyz0123456789", want: "<redacted>"},
 		{name: "ghs_36", input: "ghs_abcdefghijklmnopqrstuvwxyz0123456789", want: "<redacted>"},
 		{name: "ghu_36", input: "ghu_abcdefghijklmnopqrstuvwxyz0123456789", want: "<redacted>"},
 		{name: "gho_36_upper", input: "GHO_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", want: "<redacted>"},
-		// No match: 'a' not in [opsu].
 		{name: "gha_36", input: "gha_abcdefghijklmnopqrstuvwxyz0123456789", want: "gha_abcdefghijklmnopqrstuvwxyz0123456789"},
-		// Boundary: 35 chars → no match.
 		{name: "gho_35", input: "gho_abcdefghijklmnopqrstuvwxyz012345678", want: "gho_abcdefghijklmnopqrstuvwxyz012345678"},
-		// Boundary: 37 chars → first 36 matched, trailing char unredacted.
 		{name: "gho_37", input: "gho_abcdefghijklmnopqrstuvwxyz01234567890", want: "<redacted>0"},
-		// No match: non-alphanumeric chars break the 36-char run.
 		{name: "gho_invalid_chars", input: "gho_abcdefghijklmnopqrstuvwxyz012345!!!!!", want: "gho_abcdefghijklmnopqrstuvwxyz012345!!!!!"},
-		// Embedded in params.
 		{name: "gho_embedded", input: "key=x&gho_abcdefghijklmnopqrstuvwxyz0123456789&other=y", want: "key=x&<redacted>&other=y"},
 
-		// JWT: a delimiter, then ey[I-L] + body + dot + ey[I-L] + body, optional
-		// third segment. The delimiter is kept in the output.
 		{name: "jwt_2seg", input: jwt2, want: "<redacted>"},
 		{name: "jwt_3seg", input: jwt3, want: "<redacted>"},
 		{name: "jwt_param", input: "jwt=" + jwt3, want: "jwt=<redacted>"},
@@ -1206,47 +1161,30 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		{name: "jwt_dot_delimiter", input: "a." + jwt3, want: "a.<redacted>"},
 		{name: "jwt_colon_delimiter", input: "a:" + jwt3, want: "a:<redacted>"},
 		{name: "jwt_space_delimiter", input: "a " + jwt3, want: "a <redacted>"},
-		// '=' padding is only allowed at the end of a segment.
 		{name: "jwt_padding", input: "eyJhbGc=.eyJzdWI=", want: "<redacted>"},
 		{name: "jwt_pct3D", input: "eyJhbGc%3D.eyJzdWI%3D", want: "<redacted>"},
 		{name: "jwt_padding_middle", input: "eyJhb=Gc.eyJzdWI", want: "eyJhb=Gc.eyJzdWI"},
-		// Case-insensitive prefix: EY + [I-L] matches.
 		{name: "jwt_upper", input: "EYJhbGciOiJIUzI1NiJ9.EYJzdWIiOiJ1c2VyMTIzIn0", want: "<redacted>"},
-		// Third segment with URL-encoded chars.
 		{name: "jwt_3seg_pct", input: jwtHeader + "." + jwtPayload + ".sig%2Fwith%2Bchars", want: "<redacted>"},
-		// No delimiter: a word character, '-' or '%' (without two hex digits) before the JWT.
 		{name: "jwt_glued_word", input: "x=abc" + jwt3, want: "x=abc" + jwt3},
 		{name: "jwt_glued_underscore", input: "x=_" + jwt3, want: "x=_" + jwt3},
 		{name: "jwt_glued_dash", input: "x=-" + jwt3, want: "x=-" + jwt3},
 		{name: "jwt_glued_bad_pct", input: "x=%g1" + jwt3, want: "x=%g1" + jwt3},
-		// Ordinary words that contain "ey[I-L]".
 		{name: "jwt_keyLength", input: "keyLength=12", want: "keyLength=12"},
 		{name: "jwt_monkeyIsland", input: "game=monkeyIsland", want: "game=monkeyIsland"},
 		{name: "jwt_heyJude", input: "song=heyJude.eyJoe", want: "song=heyJude.eyJoe"},
-		// A delimiter that is the end of a previous match cannot start a JWT.
 		{name: "jwt_after_pem_newline", input: "-----BEGIN PRIVATE KEY-----B-----END PRIVATE KEY-----\n" + jwt2, want: "<redacted>" + jwt2},
-		// No match: only one segment (no dot + second ey[I-L]).
 		{name: "jwt_one_seg", input: jwtHeader, want: jwtHeader},
-		// No match: second segment doesn't start with ey[I-L].
 		{name: "jwt_bad_second", input: jwtHeader + ".abc123", want: jwtHeader + ".abc123"},
-		// No match: third char not in [I-L] (M is out of range).
 		{name: "jwt_bad_prefix", input: "eyMhbGciOiJIUzI1NiJ9.eyMzdWIiOiJ1c2VyIn0", want: "eyMhbGciOiJIUzI1NiJ9.eyMzdWIiOiJ1c2VyIn0"},
-		// No match: first segment body is empty (dot immediately after ey[I-L]).
 		{name: "jwt_empty_first_body", input: "eyJ.eyJzdWIiOiJ1c2VyIn0", want: "eyJ.eyJzdWIiOiJ1c2VyIn0"},
-		// Embedded in params.
 		{name: "jwt_embedded", input: "safe=1&" + jwt2 + "&other=2", want: "safe=1&<redacted>&other=2"},
-		// Unicode: a non-ASCII rune is a delimiter, except the runes that fold to
-		// an ASCII letter (U+212A KELVIN SIGN, U+017F LATIN SMALL LETTER LONG S).
-		// An invalid UTF-8 byte is a delimiter.
 		{name: "jwt_unicode_delimiter", input: "é" + jwt2, want: "é<redacted>"},
 		{name: "jwt_kelvin_not_delimiter", input: "\u212a" + jwt2, want: "\u212a" + jwt2},
 		{name: "jwt_long_s_not_delimiter", input: "\u017f" + jwt2, want: "\u017f" + jwt2},
 		{name: "jwt_invalid_utf8_delimiter", input: "\xff" + jwt2, want: "\xff<redacted>"},
-		// A continuation byte of a valid UTF-8 sequence is not a delimiter.
 		{name: "jwt_kelvin_header", input: "&ey\u212aabc.eyJabc", want: "&<redacted>"},
 
-		// PEM private key block, with the optional trailing fence and newline.
-		// Note: (?:\s|%20) between PRIVATE and KEY has no +, so exactly one space/encoded-space.
 		{name: "pem_rsa", input: "-----BEGIN RSA PRIVATE KEY-----MIIEABCDEF-----END RSA PRIVATE KEY-----", want: "<redacted>"},
 		{name: "pem_ec", input: "-----BEGIN EC PRIVATE KEY-----MIIEABCDEF-----END EC PRIVATE KEY-----", want: "<redacted>"},
 		{name: "pem_no_type", input: "-----BEGIN PRIVATE KEY-----MIIEABCDEF-----END PRIVATE KEY-----", want: "<redacted>"},
@@ -1256,23 +1194,12 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		{name: "pem_pct0A", input: "-----BEGIN RSA PRIVATE KEY-----%0AMIIE%0A-----END RSA PRIVATE KEY-----%0Ax", want: "<redacted>x"},
 		{name: "pem_no_trailing_fence", input: "-----BEGIN RSA PRIVATE KEY-----MIIE-----END RSA PRIVATE KEY&x", want: "<redacted>&x"},
 		{name: "pem_short_trailing_fence", input: "-----BEGIN RSA PRIVATE KEY-----MIIE-----END RSA PRIVATE KEY----", want: "<redacted>----"},
-		// No match: CERTIFICATE has no PRIVATE keyword.
 		{name: "pem_certificate", input: "-----BEGIN CERTIFICATE-----MIIEABCDEF-----END CERTIFICATE-----", want: "-----BEGIN CERTIFICATE-----MIIEABCDEF-----END CERTIFICATE-----"},
-		// No match: double space between PRIVATE and KEY — the single (?:\s|%20) can't span two spaces.
 		{name: "pem_double_space", input: "-----BEGIN RSA PRIVATE  KEY-----MIIEABCDEF-----END RSA PRIVATE  KEY-----", want: "-----BEGIN RSA PRIVATE  KEY-----MIIEABCDEF-----END RSA PRIVATE  KEY-----"},
-		// No match: missing END block.
 		{name: "pem_no_end", input: "-----BEGIN RSA PRIVATE KEY-----MIIEABCDEF", want: "-----BEGIN RSA PRIVATE KEY-----MIIEABCDEF"},
-		// Embedded in params.
 		{name: "pem_embedded", input: "key=x&-----BEGIN RSA PRIVATE KEY-----BODY-----END RSA PRIVATE KEY-----&safe=1", want: "key=x&<redacted>&safe=1"},
-		// Label with two "PRIVATE KEY" occurrences: the first is followed by a
-		// space (not the fence), so matchPEMBodyAndEnd fails there in O(1).
-		// The scanner must continue to the second occurrence which IS directly
-		// followed by "-----BODY-----END PRIVATE KEY".  A break-on-first-failure
-		// would leave this block unredacted.
 		{name: "pem_double_label", input: "-----BEGIN PRIVATE KEY PRIVATE KEY-----BODY-----END PRIVATE KEY-----", want: "<redacted>"},
 
-		// SSH public key: key type + ≥1 spaces + ≥100 repetitions of [a-z0-9/.+] or %2F/%5C/%2B.
-		// Quirk: bare '\' is absent from [a-z0-9/.+]; only %5C (URL-encoded '\') is accepted.
 		{name: "ssh_100", input: "ssh-rsa " + ssh100, want: "<redacted>"},
 		{name: "ssh_101", input: "ssh-rsa " + ssh101, want: "<redacted>"},
 		{name: "ssh_upper", input: "SSH-RSA " + ssh100, want: "<redacted>"},
@@ -1282,51 +1209,32 @@ func TestObfuscateQueryStringDefault(t *testing.T) {
 		{name: "ssh_dss", input: "ssh-dss " + ssh100, want: "<redacted>"},
 		{name: "ecdsa", input: "ecdsa-sha2-nistp256 " + ssh100, want: "<redacted>"},
 		{name: "ecdsa_bad_type", input: "ecdsa-sha2 " + ssh100, want: "ecdsa-sha2 " + ssh100},
-		// Base64 padding and key comment.
 		{name: "ssh_padding", input: "ssh-rsa " + ssh100 + "==&x", want: "<redacted>&x"},
 		{name: "ssh_pct3D_padding", input: "ssh-rsa " + ssh100 + "%3D%3D&x", want: "<redacted>&x"},
 		{name: "ssh_comment", input: "ssh-rsa " + ssh100 + "= user@host&x", want: "<redacted>@host&x"},
 		{name: "ssh_comment_pct20", input: "ssh-rsa " + ssh100 + "%20user.name-1&x", want: "<redacted>&x"},
 		{name: "ssh_trailing_space", input: "ssh-rsa " + ssh100 + " &x", want: "<redacted> &x"},
-		// No match: a space is required after the key type.
 		{name: "ssh_no_space", input: "ssh-rsa" + ssh100, want: "ssh-rsa" + ssh100},
-		// / . + are valid body chars.
 		{name: "ssh_with_slash", input: "ssh-rsa " + ssh99 + "/", want: "<redacted>"},
 		{name: "ssh_with_dot", input: "ssh-rsa " + ssh99 + ".", want: "<redacted>"},
 		{name: "ssh_with_plus", input: "ssh-rsa " + ssh99 + "+", want: "<redacted>"},
-		// %2F/%5C/%2B each count as one repetition toward the 100 minimum.
 		{name: "ssh_pct2F_counts_one", input: "ssh-rsa " + ssh99 + "%2F", want: "<redacted>"},
 		{name: "ssh_pct5C_counts_one", input: "ssh-rsa " + ssh99 + "%5C", want: "<redacted>"},
 		{name: "ssh_pct2B_counts_one", input: "ssh-rsa " + ssh99 + "%2B", want: "<redacted>"},
-		// Boundary: 99 repetitions → no match.
 		{name: "ssh_99", input: "ssh-rsa " + ssh99, want: "ssh-rsa " + ssh99},
-		// Quirk: bare '\' is not in the char class → the run stops before it, preventing 100 repetitions.
 		{name: "ssh_bare_backslash", input: "ssh-rsa " + ssh99 + "\\", want: "ssh-rsa " + ssh99 + "\\"},
-		// No match: wrong prefix.
 		{name: "ssh_wrong_prefix", input: "ssh-dsa " + ssh100, want: "ssh-dsa " + ssh100},
-		// Embedded in params.
 		{name: "ssh_embedded", input: "key=x&ssh-rsa " + ssh100 + "&safe=1", want: "key=x&<redacted>&safe=1"},
-		// A short key body must not hide a later match. Regression test: the
-		// previous state machine skipped the body of a failed SSH key match.
 		{name: "ssh_short_body_then_key", input: "ssh-rsa AAApassword=secret", want: "ssh-rsa AAA<redacted>"},
 		{name: "ssh_short_body_then_jwt", input: "ssh-rsa AAA/" + jwt2, want: "ssh-rsa AAA/<redacted>"},
 
-		// Cross-alternative interactions.
-		// Multiple sensitive keywords: each sensitive param redacted independently.
 		{name: "mix_multi_sensitive_keys", input: "user=john&password=secret&api_key=mykey&safe=1", want: "user=john&<redacted>&<redacted>&safe=1"},
-		// Sensitive key + bearer token.
 		{name: "mix_sensitive_key_bearer", input: "safe=1&password=secret&bearer x", want: "safe=1&<redacted>&<redacted>"},
-		// Sensitive key sub-string match: "token" inside "access_token" is matched (no word-boundary anchoring).
 		{name: "mix_sensitive_key_substring", input: "access_token=xxx", want: "access_<redacted>"},
-		// A JWT in a sensitive value is redacted by the sensitive-key branch.
 		{name: "mix_sensitive_key_jwt_value", input: "access_token=" + jwt3 + "&state=1", want: "access_<redacted>&state=1"},
-		// Sensitive key + JWT: safe param followed by a standalone JWT.
 		{name: "mix_sensitive_key_jwt", input: "callback=ok&" + jwt2 + "&other=1", want: "callback=ok&<redacted>&other=1"},
-		// Sensitive key + GitHub token.
 		{name: "mix_sensitive_key_github", input: "password=x&gho_abcdefghijklmnopqrstuvwxyz0123456789", want: "<redacted>&<redacted>"},
-		// A quote is both an optional prefix of alt 1 and a JWT delimiter: alt 1 has priority.
 		{name: "mix_quote_alt1_then_jwt", input: `"` + jwt2, want: `"<redacted>`},
-		// All 7 alternatives in one string.
 		{
 			name: "mix_all_alts",
 			input: "password=secret" +
@@ -1490,11 +1398,11 @@ func BenchmarkURLFromRequest(b *testing.B) {
 }
 
 func BenchmarkObfuscateQueryStringDefault(b *testing.B) {
-	noMatchLong := strings.Repeat("xx=yy&zz=ww&", 350) // ~4.2 KiB, no keyword prefixes
+	noMatchLong := strings.Repeat("xx=yy&zz=ww&", 350)
 	sensitiveDense := strings.Repeat("password=x&apikey=y&token=z&", 50)
-	pemAdversarial := "-----BEGIN " + strings.Repeat("a", 4096)  // matcher walks deep, no closing "-----"
-	sshAdversarial := "ssh-rsa " + strings.Repeat("a", 99) + "X" // 'X' is alphaNum → count=100 → matches (min-length boundary)
-	sshFail := "ssh-rsa " + strings.Repeat("a", 99) + "!"        // '!' not in body charset → count=99 → fails after full scan
+	pemAdversarial := "-----BEGIN " + strings.Repeat("a", 4096)
+	sshAdversarial := "ssh-rsa " + strings.Repeat("a", 99) + "X"
+	sshFail := "ssh-rsa " + strings.Repeat("a", 99) + "!"
 	sshMatch := "ssh-rsa " + strings.Repeat("a", 200)
 	mixedLong1 := "sz=300x50&iu=/12345678901/ad_unit_test&output=&tile=1&ss_req=1&d_imp=1&d_imp_hdr=1&t=%26devmake%3Dacme%26devmakedate%3D1700000000000%26uxloc%3DBANNER_TOP%26appname%3DTestApp%26devid%3Daaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%26appver%3D10.200.0%26devmodel%3DAcme-default%26gppsid%3D%26usid%3Daaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-20260101120000-12345678901234567%26screen%3DLANDING%26contenttype%3DDISPLAY%26contentgenre%3D%26contentrating%3D%26dlid%3D11111111-2222-3333-4444-555555555555%26mvpd%3DTestApp%26tile%3D1%26carouselPosition%3D1%26gpp%3D%26carouselName%3DFeatured%2BBanner%2BSlot%2BUS%26devbrand%3DAcme%26partnername%3DTestApp%26devlang%3Den%26devlat%3D0%26apptype%3DEntertainment%26contentlang%3Den%26lowEnd%3Dtrue%26devcountry%3DUSA%26devtype%3Ddpid%26resellerId%3Dtestreseller%26platform%3DTVOS&ppid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&rdid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&is_lat=0&idtype=dpid&ip=198.51.100.1&c=1234567890123456789&gdpr=1&gdpr_consent=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBB"
 	mixedLong2 := "sz=300x50&iu=/12345678901/ad_unit_test&output=&tile=1&ss_req=1&d_imp=1&d_imp_hdr=1&t=%26gpp%3D%26mvpd%3DTestApp%26usid%3Daaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-20260101120000-12345678901234567%26platform%3DTVOS%26uxloc%3DBANNER_TOP%26tile%3D1%26devcountry%3DUSA%26devbrand%3DAcme%26devtype%3Ddpid%26appname%3DTestApp%26carouselPosition%3D1%26screen%3DLANDING%26devid%3Daaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee%26contenttype%3DDISPLAY%26contentgenre%3D%26contentrating%3D%26appver%3D10.200.0%26carouselName%3DFeatured%2BBanner%2BSlot%2BUS%26partnername%3DTestApp%26devmake%3Dacme%26devmakedate%3D1700000000000%26devlang%3Den%26contentlang%3Den%26devlat%3D0%26devmodel%3DAcme-default%26lowEnd%3Dtrue%26dlid%3D11111111-2222-3333-4444-555555555555%26apptype%3DEntertainment%26gppsid%3D&ppid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&rdid=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee&is_lat=0&idtype=dpid&ip=198.51.100.1&c=9876543210987654321&gdpr=1&gdpr_consent=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.BBBBBBBBBBBBB"
@@ -1509,7 +1417,7 @@ func BenchmarkObfuscateQueryStringDefault(b *testing.B) {
 		{"bearer/match", "bearer " + strings.Repeat("abcdefghij", 4)},
 		{"jwt/match", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"},
 		{"pem/adversarial", pemAdversarial},
-		{"ssh_rsa/near_miss", sshAdversarial}, // body is alphaNum → matches; validates min-length boundary
+		{"ssh_rsa/near_miss", sshAdversarial},
 		{"ssh_rsa/fail", sshFail},
 		{"ssh_rsa/match", sshMatch},
 		{"mixed_traffic/really_long_1", mixedLong1},
@@ -1584,35 +1492,21 @@ func TestObfuscateAdversarialScaling(t *testing.T) {
 		t.Skip("timing test")
 	}
 	const (
-		smallSize = 4 << 10
-		largeSize = 64 << 10
-		// maxRatio is the limit of the time ratio between the large and the
-		// small input. It is the geometric mean of the linear ratio
-		// (largeSize/smallSize) and the quadratic ratio
-		// ((largeSize/smallSize)^2).
-		maxRatio = 64.0
-		// minBatch is the minimum duration of a batch. A long batch makes the
-		// fast inputs precise.
-		minBatch = time.Millisecond
-		// batchTicks is the minimum number of clock ticks in a batch. The
-		// rounding error of a batch is at most one tick, thus it is at most 10%
-		// of the batch. This is small compared to the noise factor of 4.
-		batchTicks = 10
-		rounds     = 9
-		attempts   = 3
-		// maxDuration is the longest accepted estimate for the first attempt of
-		// all subtests. The real duration is about 20% longer.
+		smallSize   = 4 << 10
+		largeSize   = 64 << 10
+		maxRatio    = 64.0
+		minBatch    = time.Millisecond
+		batchTicks  = 10
+		rounds      = 9
+		attempts    = 3
 		maxDuration = 25 * time.Second
 	)
 	tick := clockTick()
 	batchTime := max(minBatch, batchTicks*tick)
 	small, large := adversarialQueryStrings(smallSize), adversarialQueryStrings(largeSize)
-	// Each subtest runs two batches for each round and about four batches to
-	// find the batch sizes.
 	if d := time.Duration(len(small)*(2*rounds+4)) * batchTime; d > maxDuration {
 		t.Skipf("the clock tick is %v, thus the test needs about %v (limit: %v)", tick, d, maxDuration)
 	}
-	// batchSize returns the number of calls that take at least batchTime.
 	batchSize := func(s string) int {
 		for calls := 1; ; calls *= 2 {
 			start := time.Now()
@@ -1624,7 +1518,6 @@ func TestObfuscateAdversarialScaling(t *testing.T) {
 			}
 		}
 	}
-	// batch returns the time per call of one batch.
 	batch := func(s string, calls int) time.Duration {
 		start := time.Now()
 		for range calls {
@@ -1635,21 +1528,14 @@ func TestObfuscateAdversarialScaling(t *testing.T) {
 	for name, s := range small {
 		t.Run(name, func(t *testing.T) {
 			l := large[name]
-			// The result must be the same as the regexp result. The regexp is
-			// slow on the adversarial inputs, thus the test checks only the
-			// small input.
 			require.Equal(t, obfuscateWithDefaultRegexp(s), obfuscateQueryStringDefault(s))
 			sCalls, lCalls := batchSize(s), batchSize(l)
-			// A noisy machine can slow down one measurement. Linear code passes
-			// at least one of the attempts; quadratic code fails all of them.
 			const noTime = time.Duration(math.MaxInt64)
 			var ratio float64
 			var ds, dl time.Duration
 			for range attempts {
 				ds, dl = noTime, noTime
 				for range rounds {
-					// A batch of zero time is not valid. It must not become
-					// the fastest batch, and the ratio must not divide by it.
 					if d := batch(s, sCalls); d > 0 {
 						ds = min(ds, d)
 					}
@@ -1677,7 +1563,6 @@ func TestObfuscateAdversarialScaling(t *testing.T) {
 // of many milliseconds. It keeps the smallest of a few steps, because a
 // preemption can make a step longer, but never shorter.
 func clockTick() time.Duration {
-	// next spins until the clock changes and returns the new time.
 	next := func(from time.Time) time.Time {
 		for {
 			if now := time.Now(); now.Sub(from) != 0 {
@@ -1687,8 +1572,6 @@ func clockTick() time.Duration {
 	}
 	tick := time.Duration(math.MaxInt64)
 	for range 5 {
-		// The first step aligns the probe with the start of a tick. The second
-		// step is a full tick.
 		start := next(time.Now())
 		tick = min(tick, next(start).Sub(start))
 	}
@@ -2021,23 +1904,17 @@ func TestStartRequestSpanMergedBaggage(t *testing.T) {
 	tracer.Start()
 	defer tracer.Stop()
 
-	// Create a base context with pre-set baggage.
 	baseCtx := baggage.Set(context.Background(), "pre_key", "pre_value")
 
-	// Create an HTTP request with that context.
 	req := httptest.NewRequest(http.MethodGet, "/somePath", nil).WithContext(baseCtx)
 
-	// Set the baggage header with additional baggage items.
 	req.Header.Set("baggage", "header_key=header_value,another_header=another_value")
 
-	// Start the request span, which will extract header baggage and merge it with the context's baggage.
 	span, ctx, _ := StartRequestSpan(req)
 	span.Finish()
 
-	// Retrieve the merged baggage from the span's context.
 	mergedBaggage := baggage.All(ctx)
 
-	// Verify that both pre-set and header baggage items are present.
 	assert.Equal(t, "pre_value", mergedBaggage["pre_key"], "should contain pre-set baggage")
 	assert.Equal(t, "header_value", mergedBaggage["header_key"], "should contain header baggage")
 	assert.Equal(t, "another_value", mergedBaggage["another_header"], "should contain header baggage")
@@ -2048,25 +1925,17 @@ func TestBaggageSpanTagsOpentracer(t *testing.T) {
 	defer tracer.Stop()
 	ctx := context.Background()
 
-	// Create an HTTP request with no additional baggage context
 	req := httptest.NewRequest(http.MethodGet, "/somePath", nil).WithContext(ctx)
 	req.Header.Set("x-datadog-trace-id", "1")
 	req.Header.Set("x-datadog-parent-id", "2")
-	req.Header.Set("baggage", "session.id=789")  // w3c baggage header
-	req.Header.Set("ot-baggage-user.id", "1234") // opentracer baggage header
+	req.Header.Set("baggage", "session.id=789")
+	req.Header.Set("ot-baggage-user.id", "1234")
 
-	// Start the request span, which will extract baggage and add it as span tags
 	reqSpan, _, _ := StartRequestSpan(req)
 	m := reqSpan.AsMap()
 
-	// Keys that SHOULD be present:
 	assert.Contains(t, m, "baggage.session.id", "baggage.session.id should be included in span tags")
 	assert.Equal(t, "789", m["baggage.session.id"], "should contain session.id value")
-
-	// Keys that should NOT be present (user.id is ot-baggage header)
-	// This assertion WILL FAIL until baggage revamp is complete; therefore, commented out
-	// Baggage revamp Jira card: APMAPI-1442
-	// assert.NotContains(t, m, "baggage.user.id", "baggage.user.id should not be included in span tags")
 
 	reqSpan.Finish()
 }
@@ -2086,7 +1955,6 @@ type baggageSpanTagTest struct {
 func runBaggageSpanTagTest(t *testing.T, tc baggageSpanTagTest) {
 	t.Helper()
 
-	// Set up environment variable if specified
 	if tc.envValue != "" {
 		os.Setenv("DD_TRACE_BAGGAGE_TAG_KEYS", tc.envValue)
 		defer os.Unsetenv("DD_TRACE_BAGGAGE_TAG_KEYS")
@@ -2098,31 +1966,25 @@ func runBaggageSpanTagTest(t *testing.T, tc baggageSpanTagTest) {
 	tracer.Start()
 	defer tracer.Stop()
 
-	// Create base context with pre-set baggage if specified
 	ctx := context.Background()
 	for key, value := range tc.preSetBaggage {
 		ctx = baggage.Set(ctx, key, value)
 	}
 
-	// Create HTTP request with context
 	req := httptest.NewRequest(http.MethodGet, "/somePath", nil).WithContext(ctx)
 
-	// Set baggage header
 	if tc.baggageHeader != "" {
 		req.Header.Set("baggage", tc.baggageHeader)
 	}
 
-	// Start request span and get span tags
 	span, _, _ := StartRequestSpan(req)
 	m := span.AsMap()
 
-	// Check expected tags
 	for key, expectedValue := range tc.expectedTags {
 		assert.Contains(t, m, key, key+" should be included in span tags")
 		assert.Equal(t, expectedValue, m[key], fmt.Sprintf("should contain %s value", key))
 	}
 
-	// Check unexpected tags
 	for _, key := range tc.unexpectedTags {
 		assert.NotContains(t, m, key, key+" should not be included in span tags")
 	}
@@ -2233,14 +2095,12 @@ func TestStartRequestSpanOnlyBaggageCreatesNewTrace(t *testing.T) {
 	tracer.Start()
 	defer tracer.Stop()
 
-	// Create a request with only baggage header, no trace context
 	req := httptest.NewRequest(http.MethodGet, "/somePath", nil).WithContext(context.Background())
 	req.Header.Set("baggage", "foo=bar")
 
 	span, ctx, _ := StartRequestSpan(req)
 	span.Finish()
 
-	// Verify that a new trace was created with a non-zero trace ID
 	sc := span.Context()
 	lower := sc.TraceIDLower()
 	assert.NotZero(
@@ -2249,7 +2109,6 @@ func TestStartRequestSpanOnlyBaggageCreatesNewTrace(t *testing.T) {
 		"expected a new non‐zero TraceIDLower when only baggage header is present",
 	)
 
-	// Verify that baggage is still propagated despite the new trace
 	baggageMap := baggage.All(ctx)
 	assert.Equal(t, "bar", baggageMap["foo"], "should propagate baggage even when it's the only header")
 

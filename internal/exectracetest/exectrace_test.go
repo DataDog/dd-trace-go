@@ -88,8 +88,6 @@ func TestSpanDoubleFinish(t *testing.T) {
 		bar.Finish()
 		foo.Finish()
 		bar.Finish()
-		// If we don't handle double finish right, we will see CPU profile samples
-		// for waste tagged with the trace/span IDs from foo
 		waste(d)
 	}
 

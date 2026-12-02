@@ -31,18 +31,15 @@ func (ts TraceSource) String() string {
 
 // ParseTraceSource parses a hexadecimal string into a TraceSource bitmask
 func ParseTraceSource(hexStr string) (TraceSource, error) {
-	// Ensure at least 2 chars, allowing up to 8 for forward compatibility (32-bit)
 	if len(hexStr) < 2 || len(hexStr) > 8 {
 		return 0, errors.New("invalid length for TraceSource mask, expected 2 to 8 characters")
 	}
 
-	// Parse the full mask as a 32-bit unsigned integer
 	value, err := strconv.ParseUint(hexStr, 16, 32)
 	if err != nil {
 		return 0, fmt.Errorf("invalid hexadecimal format: %w", err)
 	}
 
-	// Extract only the least significant 8 bits (ensuring compliance with 8-bit mask)
 	return TraceSource(value & 0xFF), nil
 }
 

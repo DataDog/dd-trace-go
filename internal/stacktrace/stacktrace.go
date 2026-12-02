@@ -156,10 +156,7 @@ func (q *queue[T]) Remove() T {
 //	  -> receiver: ""
 //	  -> function: TestFunc.func1
 func parseSymbol(name string) symbol {
-	// Check for receiver first: pkg.(*Type) or pkg.(Type)
-	// Look for ".(" which marks the start of a receiver
 	if idx := strings.Index(name, ".("); idx != -1 {
-		// Find the closing paren of the receiver
 		receiverEnd := strings.IndexByte(name[idx+2:], ')')
 		if receiverEnd != -1 {
 			receiverEnd += idx + 2
@@ -173,8 +170,6 @@ func parseSymbol(name string) symbol {
 		}
 	}
 
-	// Find where the package ends and the symbol begins. The package path ends
-	// at the first dot after its final slash.
 	lastSlash := strings.LastIndexByte(name, '/')
 	searchStart := lastSlash + 1
 	firstDotAfterSlash := strings.IndexByte(name[searchStart:], '.')
@@ -186,10 +181,6 @@ func parseSymbol(name string) symbol {
 	pkg := name[:pkgEnd]
 	remainder := name[pkgEnd+1:]
 
-	// The runtime omits parentheses for value receivers, yielding
-	// pkg.Type.Method. Only classify the unambiguous two-component form: extra
-	// components may belong to closures or compiler-generated wrappers. Dots in
-	// generic type arguments do not delimit components.
 	if receiverEnd := indexSymbolDot(remainder); receiverEnd != -1 {
 		receiver := remainder[:receiverEnd]
 		fn := remainder[receiverEnd+1:]
@@ -343,8 +334,8 @@ func (r RawStackTrace) SymbolicateWithRedaction() StackTrace {
 	}
 
 	return iteratorFromRaw(r.PCs, frameOptions{
-		skipInternalFrames:      false, // Keep DD internal frames
-		redactCustomerFrames:    true,  // Redact customer code
+		skipInternalFrames:      false,
+		redactCustomerFrames:    true,
 		internalPackagePrefixes: internalSymbolPrefixes,
 	}).capture()
 }
@@ -355,28 +346,22 @@ func (iter *framesIterator) capture() StackTrace {
 	nbStoredFrames := 0
 	topFramesQueue := newQueue[StackFrame](iter.topFrameDepth)
 
-	// We have to make sure we don't store more than maxDepth frames
-	// if there is more than maxDepth frames, we get X frames from the bottom of the stack and Y from the top
 	for frame, ok := iter.Next(); ok; frame, ok = iter.Next() {
-		// we reach the top frames: start to use the queue
 		if nbStoredFrames >= iter.maxDepth-iter.topFrameDepth {
 			if iter.topFrameDepth == 0 {
 				break
 			}
 			topFramesQueue.Add(frame)
-			// queue is full, remove the oldest frame
 			if topFramesQueue.Length() > iter.topFrameDepth {
 				topFramesQueue.Remove()
 			}
 			continue
 		}
 
-		// Bottom frames: directly store them in the stack
 		stack[nbStoredFrames] = frame
 		nbStoredFrames++
 	}
 
-	// Stitch the top frames to the stack
 	for topFramesQueue.Length() > 0 {
 		stack[nbStoredFrames] = topFramesQueue.Remove()
 		nbStoredFrames++
@@ -414,10 +399,6 @@ type framesIterator struct {
 func iterator(skip, maxDepth int, opts frameOptions) *framesIterator {
 	topFrameDepth := reservedTopFrameDepth(maxDepth)
 
-	// We want to always skip frames belonging to the internal machinery of the
-	// stacktrace collection. Concretely, this means hiding the following call
-	// frames from the chain:
-	// [*framesIterator.capture] -> [*framesIterator.Next] -> [*framesIterator.next] -> [*framesIterator.prepareNextBatch] -> [runtime.Callers]
 	const internalMachinerySkip = 5
 
 	return &framesIterator{
@@ -462,20 +443,17 @@ func iteratorFromRaw(pcs []uintptr, opts frameOptions) *framesIterator {
 // Returns nil slice if no more frames are available.
 func (it *framesIterator) prepareNextBatch() []uintptr {
 	if it.useRawPCs {
-		// Use pre-captured PCs for deferred symbolication.
 		remaining := len(it.rawPCs) - it.cacheDepth
 		if remaining == 0 {
 			return nil
 		}
 
-		// Process a batch of PCs up to cacheSize.
 		end := min(it.cacheDepth+it.cacheSize, len(it.rawPCs))
 		pcs := it.rawPCs[it.cacheDepth:end]
 		it.cacheDepth = end
 		return pcs
 	}
 
-	// Live mode: call [runtime.Callers].
 	n := runtime.Callers(it.cacheDepth, it.cache)
 	if n == 0 {
 		return nil
@@ -641,30 +619,17 @@ func isKnownThirdPartyLibrary(pkg string) bool {
 
 // isStandardLibraryPackage checks if a package is from Go's standard library
 func isStandardLibraryPackage(pkg string) bool {
-	// Handle test packages (e.g., "strconv.test", "net/http.test")
-	// When running `go test strconv`, Go creates a test binary with package name "strconv.test"
-	// Strip the .test suffix if present to check if the remaining part is a stdlib package
 	pkg = strings.TrimSuffix(pkg, ".test")
 
-	// Special case: main package is user code, not stdlib
 	if pkg == "main" {
 		return false
 	}
 
-	// Standard library detection: no dot in the first path element
-	// Mirrors go/build's IsStandardImportPath.
-	// For standard library imports, the first element doesn't contain a dot.
 	// See: https://github.com/golang/go/blob/861c90c907db1129dcd1540eecd3c66b6309db7a/src/cmd/go/internal/search/search.go#L529
-	// Examples:
-	//   "fmt" -> first element "fmt" (no dot) -> standard library
-	//   "net/http" -> first element "net" (no dot) -> standard library
-	//   "github.com/user/pkg" -> first element "github.com" (has dot) -> NOT standard library
 	before, _, ok := strings.Cut(pkg, "/")
 	if !ok {
-		// single-element path like "fmt", "os", "runtime"
 		return !strings.Contains(pkg, ".")
 	}
-	// multi-element path like "net/http", "encoding/json", or "github.com/user/pkg"
 	first := before
 	return !strings.Contains(first, ".")
 }

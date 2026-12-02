@@ -253,7 +253,6 @@ func TestFileSizeLimits(t *testing.T) {
 		assert.False(t, scfg.isEmpty()) // file parsing succeeded
 	})
 	t.Run("over limit", func(t *testing.T) {
-		// Build a valid stable configuration file that surpasses maxFileSize
 		header := `"config_id": 67890
 		"apm_configuration_default":
 		`
@@ -267,7 +266,7 @@ func TestFileSizeLimits(t *testing.T) {
 		assert.NoError(t, err)
 		defer os.Remove("test.yml")
 		scfg := parseFile("test.yml")
-		assert.True(t, scfg.isEmpty()) // file parsing succeeded
+		assert.True(t, scfg.isEmpty())
 	})
 }
 
@@ -276,17 +275,14 @@ func TestParseFileNonLinux(t *testing.T) {
 		t.Skip("This test for non-linux platforms")
 	}
 
-	// Capture log output
 	tl := &testLogger{}
 	defer log.UseLogger(tl)()
 
-	// Test that we don't log warnings for non-existent files on non-Linux systems
 	config := parseFile(localFilePath)
 	assert.NotNil(t, config)
 	assert.Empty(t, config.Config)
 	assert.Empty(t, tl.String(), "Should not log warnings for non-existent files on non-Linux systems")
 
-	// Test that we do log warnings for other errors
 	filePath := "test.yml"
 	err := os.MkdirAll(filePath, 0755)
 	assert.NoError(t, err)

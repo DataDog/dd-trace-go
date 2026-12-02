@@ -39,8 +39,6 @@ func TestStartIdempotent(t *testing.T) {
 }
 
 func TestStartWithOptions(t *testing.T) {
-	// Options must be accepted and applied without error. WithEnabled(false)
-	// keeps the call from starting a child.
 	err := crashtracker.Start(
 		crashtracker.WithService("mysvc"),
 		crashtracker.WithEnv("prod"),

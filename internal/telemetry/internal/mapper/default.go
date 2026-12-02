@@ -69,7 +69,6 @@ type heartbeatEnricher struct {
 }
 
 func (t *heartbeatEnricher) Transform(payloads []transport.Payload) ([]transport.Payload, Mapper) {
-	// Composition described here:
 	// https://github.com/DataDog/instrumentation-telemetry-api-docs/blob/main/GeneratedDocumentation/ApiDocs/v2/producing-telemetry.md#app-extended-heartbeat
 	for _, payload := range payloads {
 		switch payload := payload.(type) {
@@ -78,7 +77,6 @@ func (t *heartbeatEnricher) Transform(payloads []transport.Payload) ([]transport
 				t.extendedHeartbeat.Dependencies = payload.Dependencies
 			}
 		case transport.AppIntegrationChange:
-			// The number of integrations should be small enough so we can just append to the list
 			t.extendedHeartbeat.Integrations = append(t.extendedHeartbeat.Integrations, payload.Integrations...)
 		}
 	}
@@ -94,6 +92,5 @@ func (t *heartbeatEnricher) Transform(payloads []transport.Payload) ([]transport
 		return append(payloads, t.heartbeat), t
 	}
 
-	// We don't send anything
 	return payloads, t
 }

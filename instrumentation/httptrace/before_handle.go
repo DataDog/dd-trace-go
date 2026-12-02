@@ -149,8 +149,6 @@ func HTTPEndpointTag(route string, r *http.Request) tracer.StartSpanOption {
 // DD_TRACE_RESOURCE_RENAMING_ALWAYS_SIMPLIFIED_ENDPOINT is enabled. The boolean
 // is false when endpoint resource renaming is disabled.
 func HTTPEndpoint(route string, r *http.Request) (string, bool) {
-	// This feature is currently disabled by default, except when AppSec is enabled at startup. It can be explicitly
-	// enabled or disabled for all requests by setting the value of DD_TRACE_RESOURCE_RENAMING_ENABLED.
 	if (cfg.resourceRenamingEnabled != nil && !*cfg.resourceRenamingEnabled) || (cfg.resourceRenamingEnabled == nil && !cfg.appsecEnabledMode()) {
 		return "", false
 	}

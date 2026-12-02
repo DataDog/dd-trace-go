@@ -75,8 +75,6 @@ func TestDogstatsdAddrResolution(t *testing.T) {
 			socketPath: socketPath,
 			expected:   "unix://" + socketPath,
 		},
-		// DD_AGENT_HOST alone should not trigger the env var path;
-		// it falls through to auto-discovery.
 		{
 			name:       "agent-host-env-only+socket",
 			env:        map[string]string{"DD_AGENT_HOST": "222.222.2.2"},
@@ -94,7 +92,6 @@ func TestDogstatsdAddrResolution(t *testing.T) {
 			agentStatsdPort: 9876,
 			expected:        "222.222.2.2:9876",
 		},
-		// userAddr (priority 1) wins over everything.
 		{
 			name:     "user-addr",
 			userAddr: "custom:9999",
@@ -123,40 +120,34 @@ func TestDogstatsdAddrResolution(t *testing.T) {
 			userAddr: "udp://custom:9999",
 			expected: "custom:9999",
 		},
-		// Agent-reported port used as fallback when env host is set but no env port.
 		{
 			name:            "host-env+agent-port",
 			env:             map[string]string{"DD_DOGSTATSD_HOST": "111.111.1.1"},
 			agentStatsdPort: 9876,
 			expected:        "111.111.1.1:9876",
 		},
-		// Env port wins over agent-reported port.
 		{
 			name:            "host-env+port-env+agent-port",
 			env:             map[string]string{"DD_DOGSTATSD_HOST": "111.111.1.1", "DD_DOGSTATSD_PORT": "8111"},
 			agentStatsdPort: 9876,
 			expected:        "111.111.1.1:8111",
 		},
-		// Auto-discovery: agent-reported port when no env and no socket.
 		{
 			name:            "agent-port",
 			agentStatsdPort: 9876,
 			expected:        "localhost:9876",
 		},
-		// Auto-discovery: socket wins over agent-reported port.
 		{
 			name:            "socket+agent-port",
 			agentStatsdPort: 9876,
 			socketPath:      socketPath,
 			expected:        "unix://" + socketPath,
 		},
-		// DD_DOGSTATSD_URL: UDP host:port form.
 		{
 			name:     "url-env-host-port",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "myhost:9999"},
 			expected: "myhost:9999",
 		},
-		// DD_DOGSTATSD_URL: udp:// form, as documented by datadog-go.
 		{
 			name:     "url-env-udp",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "udp://myhost:9999"},
@@ -177,47 +168,38 @@ func TestDogstatsdAddrResolution(t *testing.T) {
 			env:      map[string]string{"DD_DOGSTATSD_URL": "udp://[2001:db8::1]"},
 			expected: "[2001:db8::1]:8125",
 		},
-		// A udp:// address without a host falls back to localhost.
 		{
 			name:     "url-env-udp-no-host",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "udp://:9999"},
 			expected: "localhost:9999",
 		},
-		// An unparseable udp:// address loses only its scheme, so the statsd
-		// client reports the bad address.
 		{
 			name:     "url-env-udp-invalid",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "udp://myhost:port"},
 			expected: "myhost:port",
 		},
-		// DD_DOGSTATSD_URL: unix socket form.
 		{
 			name:     "url-env-unix",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "unix://" + socketPath},
 			expected: "unix://" + socketPath,
 		},
-		// DD_DOGSTATSD_URL wins over DD_DOGSTATSD_HOST/PORT.
 		{
 			name:     "url-env+host-port-env",
 			env:      map[string]string{"DD_DOGSTATSD_URL": "myhost:9999", "DD_DOGSTATSD_HOST": "111.111.1.1", "DD_DOGSTATSD_PORT": "8111"},
 			expected: "myhost:9999",
 		},
-		// DD_DOGSTATSD_URL (unix) blocks agent-reported port override.
 		{
 			name:            "url-env-unix+agent-port",
 			env:             map[string]string{"DD_DOGSTATSD_URL": "unix://" + socketPath},
 			agentStatsdPort: 9876,
 			expected:        "unix://" + socketPath,
 		},
-		// DD_DOGSTATSD_URL (host:port) blocks agent-reported port override.
 		{
 			name:            "url-env-host-port+agent-port",
 			env:             map[string]string{"DD_DOGSTATSD_URL": "myhost:9999"},
 			agentStatsdPort: 9876,
 			expected:        "myhost:9999",
 		},
-		// DD_DOGSTATSD_URL (udp) blocks agent-reported port override, even
-		// when the port was defaulted.
 		{
 			name:            "url-env-udp+agent-port",
 			env:             map[string]string{"DD_DOGSTATSD_URL": "udp://myhost:9999"},

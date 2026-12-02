@@ -165,10 +165,6 @@ func Start(t testing.TB, opts ...Option) *TestTracer {
 		coll.TracerOption(),
 	}, cfg.TracerStartOpts...)
 
-	// Install the test logger before Bootstrap so startup logs forward to the
-	// test output. The undo restores the previous process-wide logger; without
-	// it, later tests would log on this test's completed testing.TB and panic,
-	// and parallel tests would replace one another's logger.
 	undo := log.UseLogger(&testLogger{T: t})
 	t.Cleanup(undo)
 
@@ -182,8 +178,6 @@ func Start(t testing.TB, opts ...Option) *TestTracer {
 		agent:      agent,
 		collector:  coll,
 	}
-	// Registered after the Bootstrap cleanups, so LIFO runs it before the
-	// tracer stops: the worker is then still alive to serve the pending flush.
 	t.Cleanup(tt.flushWg.Wait)
 	return tt
 }
@@ -292,20 +286,10 @@ func (tt *TestTracer) WaitFor(t testing.TB, timeout time.Duration, cond WaitCond
 	defer ticker.Stop()
 	deadline := time.Now().Add(timeout)
 
-	// inFlight is closed by the current flush goroutine; nil means no flush
-	// is running, so the next iteration starts one. flushed reports that a
-	// flush finished since WaitFor began; a start error leaves no tracer to
-	// flush, so flushed starts true then.
 	var inFlight chan struct{}
 	flushed := tt.tracer == nil
 	for {
 		p := tt.snapshot()
-		// Accept only after a flush finished: the old API flushed
-		// synchronously before its first check, and accepting an earlier
-		// snapshot could drop spans the test created before the call.
-		// A wall-clock deadline is safe here where a timer channel is not:
-		// cond or the flush can run past the timeout, and a drained timer
-		// would then read as not fired and admit a late condition as success.
 		if flushed && cond(p) && time.Now().Before(deadline) {
 			return p
 		}
@@ -317,8 +301,6 @@ func (tt *TestTracer) WaitFor(t testing.TB, timeout time.Duration, cond WaitCond
 		if tt.tracer != nil && inFlight == nil {
 			inFlight = make(chan struct{})
 			done := inFlight
-			// The cleanup that Start registered waits for this goroutine before
-			// the tracer stops, so the worker is still alive to serve it.
 			tt.flushWg.Go(func() {
 				defer close(done)
 				tt.tracer.Flush()

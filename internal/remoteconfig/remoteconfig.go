@@ -299,19 +299,15 @@ func Stop() {
 	clientMux.Lock()
 	client := clientSingleton.Load()
 	if client == nil {
-		// In case Stop() is called before Start()
 		clientMux.Unlock()
 		return
 	}
 	if !started {
-		// Return early if already stopped.
 		clientMux.Unlock()
 		return
 	}
 	log.Debug("remoteconfig: gracefully stopping the client")
 	client.stopOnce.Do(func() { close(client.stop) })
-	// Clear the singleton before draining so new callers see a stopped client.
-	// Poll callbacks can still finish using their captured client.
 	clientSingleton.Store(nil)
 	started = false
 	activeEnv.Store(nil)
@@ -319,8 +315,6 @@ func Stop() {
 
 	// Wait for the goroutine, up to the HTTP timeout (+1s grace so done wins) since
 	// a poll may be in flight. Floored at 1s; bounded so we don't block forever.
-	// A Start() during this window overlaps the draining poll until it exits,
-	// the same brief overlap the wait-timeout path has always allowed.
 	wait := time.Second
 	if client.HTTP != nil && client.HTTP.Timeout > 0 {
 		wait = client.HTTP.Timeout + time.Second
@@ -395,16 +389,6 @@ func (c *Client) updateState() {
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		// Not reported to Error Tracking: the response headers already arrived
-		// with a 200 OK, so this failure means the body transfer itself broke
-		// mid-stream (connection reset, truncated chunked encoding, a proxy or
-		// client timeout) - a transport/network condition indistinguishable in
-		// kind from the c.HTTP.Do(req) failure a few lines above (already
-		// local-log-only), not a defect in how dd-trace-go built the request.
-		// Contrast with the json.Unmarshal failure just below: that response body
-		// DID fully arrive, so a parse failure there is evidence of an actual
-		// protocol mismatch between this client and the agent - our defect, or at
-		// least actionable, unlike a mid-transfer network failure.
 		log.Debug("remoteconfig: http request error: could not read the response body: %s", err.Error())
 		return
 	}
@@ -419,9 +403,6 @@ func (c *Client) updateState() {
 		return
 	}
 
-	// Skip update if there's no new TUF metadata to prevent targets_version from being reset to 0.
-	// When the Remote Config server sends a response with no new TUF targets, calling repository.Update() with
-	// empty targets must not cause the targets version to reset.
 	if len(update.Targets) == 0 {
 		log.Debug("remoteconfig: skipping update with no TUF metadata (empty targets)")
 		return
@@ -454,8 +435,6 @@ type SubscriptionToken int
 // Subscribe should be preferred over RegisterProduct and RegisterCallback if
 // your callback only handles a single product.
 func Subscribe(product string, callback ProductCallback, capabilities ...Capability) (SubscriptionToken, error) {
-	// Capture the singleton once so a concurrent Stop/Reset (which nils the
-	// global) can't cause a nil deref mid-function.
 	c := clientSingleton.Load()
 	if c == nil {
 		return 0, ErrClientNotStarted
@@ -483,9 +462,6 @@ func Subscribe(product string, callback ProductCallback, capabilities ...Capabil
 	for _, cap := range capabilities {
 		c.capabilities[cap] = struct{}{}
 	}
-	// Poll now: Subscribe registers product+callback+capabilities atomically, so
-	// the poll can't arrive before the callback. (RegisterProduct/RegisterCapability
-	// don't — they're used before a callback exists; see those.)
 	c.requestPoll()
 	return SubscriptionToken(id), nil
 }
@@ -733,9 +709,6 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 		return m
 	}
 
-	// Check the repository state before and after the update to detect which configs are not being sent anymore.
-	// This is needed because some products can stop sending configurations, and we want to make sure that the subscribers
-	// are provided with this information in this case
 	stateBefore, err := c.repository.CurrentState()
 	if err != nil {
 		return fmt.Errorf("repository current state error: %s", err)
@@ -754,7 +727,6 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 		return fmt.Errorf("repository current state error after update: %s", err)
 	}
 
-	// Save the config states after successful update for use in error reporting
 	configStates := make([]*configState, 0, len(stateAfter.Configs))
 	for _, f := range stateAfter.Configs {
 		configStates = append(configStates, &configState{
@@ -767,14 +739,11 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 	}
 	c.lastConfigStates = configStates
 
-	// Create a config files diff between before/after the update to see which config files are missing
 	mBefore := mapify(&stateBefore)
 	for k := range mapify(&stateAfter) {
 		delete(mBefore, k)
 	}
 
-	// Set the payload data to nil for missing config files. The callbacks then can handle the nil config case to detect
-	// that this config will not be updated anymore.
 	updatedProducts := make(map[string]struct{})
 	for path, product := range mBefore {
 		if productUpdates[product] == nil {
@@ -783,7 +752,6 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 		productUpdates[product][path] = nil
 		updatedProducts[product] = struct{}{}
 	}
-	// Aggregate updated products and missing products so that callbacks get called for both
 	for _, p := range products {
 		updatedProducts[p] = struct{}{}
 	}
@@ -791,12 +759,6 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 	if len(updatedProducts) == 0 {
 		return nil
 	}
-	// Performs the callbacks registered and update the application status in the repository (RCTE2)
-	// In case of several callbacks handling the same config, statuses take precedence in this order:
-	// 1 - ApplyStateError
-	// 2 - ApplyStateUnacknowledged
-	// 3 - ApplyStateAcknowledged
-	// This makes sure that any product that would need to re-receive the config in a subsequent update will be allowed to
 	statuses := make(map[string]rc.ApplyStatus)
 	for _, cb := range c.globalCallbacks() {
 		for path, status := range cb(productUpdates) {
@@ -806,7 +768,6 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 			}
 		}
 	}
-	// Call the product-specific callbacks registered via Subscribe
 	productCallbacks := c.productCallbacks()
 	for product, update := range productUpdates {
 		if fn, ok := productCallbacks[product]; ok {
@@ -825,7 +786,6 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 	if err != nil {
 		return bytes.Buffer{}, err
 	}
-	// Temporary check while using untrusted repo, for which no initial root file is provided
 	if state.RootsVersion < 1 {
 		state.RootsVersion = 1
 	}
@@ -852,14 +812,10 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 		errMsg = c.lastError.Error()
 	}
 
-	// When there's an error, use the last known good config states
-	// Otherwise, use the current state and also update lastConfigStates
 	var pbConfigState []*configState
 	if hasError && c.lastConfigStates != nil {
-		// Use the last successfully retrieved config states during error state
 		pbConfigState = c.lastConfigStates
 	} else {
-		// No error, build config states from current repository state
 		pbConfigState = make([]*configState, 0, len(state.Configs))
 		for _, f := range state.Configs {
 			pbConfigState = append(pbConfigState, &configState{
@@ -870,7 +826,6 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 				ApplyError: f.ApplyStatus.Error,
 			})
 		}
-		// Also update lastConfigStates for future use
 		c.lastConfigStates = pbConfigState
 	}
 

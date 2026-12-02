@@ -417,32 +417,27 @@ func TestCIVisibilityMockTracer_StartSpan_Routing(t *testing.T) {
 	cmt, ok := mt.(*civisibilitymocktracer)
 	require.True(t, ok)
 
-	// 1. Regular span (should go to internal mock)
 	regSpan := cmt.StartSpan("regular.op")
 	require.NotNil(t, regSpan)
 	regSpan.Finish()
 
-	// 2. CI Visibility span (should go to the CI tracer)
 	ciSpan := cmt.StartSpan("ci.test.op", tracer.SpanType(constants.SpanTypeTest))
 	require.NotNil(t, ciSpan)
 	ciSpan.Finish()
 
-	// Verification
-	mockedSpans := cmt.mock.FinishedSpans() // Access internal mock directly for verification
+	mockedSpans := cmt.mock.FinishedSpans()
 	assert.Len(t, mockedSpans, 1, "Only the regular span should be in the internal mock tracer")
 	if len(mockedSpans) == 1 {
 		assert.Equal(t, "regular.op", mockedSpans[0].OperationName())
 		assert.NotEqual(t, "ci.test.op", mockedSpans[0].OperationName())
 	}
 
-	// Check the public FinishedSpans() method also reflects the internal mock
 	publicFinished := cmt.FinishedSpans()
 	assert.Len(t, publicFinished, 1, "Public FinishedSpans should match internal mock")
 	if len(publicFinished) == 1 {
 		assert.Equal(t, "regular.op", publicFinished[0].OperationName())
 	}
 
-	// Check OpenSpans - should be empty now
 	assert.Empty(t, cmt.OpenSpans(), "OpenSpans should be empty after finishing")
 	requireTestCycleRequest(t, server)
 }
@@ -538,12 +533,10 @@ func TestCIVisibilityMockTracer_Stop(t *testing.T) {
 	cmt := newCIVisibilityMockTracer()
 	internal.StoreGlobalTracer[Tracer, tracer.Tracer](cmt)
 
-	cmt.Stop() // Stop the tracer
+	cmt.Stop()
 
-	// Verify isnoop is set (internal check, not strictly necessary but good for understanding)
 	assert.True(t, cmt.isnoop.Load(), "isnoop flag should be true after Stop")
 
-	// Verify methods become no-op
 	assert.Nil(t, cmt.StartSpan("op.after.stop"), "StartSpan should return nil after Stop")
 
 	ctx, err := cmt.Extract(http.Header{})
@@ -556,7 +549,6 @@ func TestCIVisibilityMockTracer_Stop(t *testing.T) {
 	assert.Nil(t, cmt.GetDataStreamsProcessor(), "GetDataStreamsProcessor should return nil after Stop")
 	assert.Nil(t, cmt.SentDSMBacklogs(), "SentDSMBacklogs should return nil after Stop")
 
-	// Check span lists are not affected (though Reset would clear them)
 	assert.Empty(t, cmt.FinishedSpans(), "FinishedSpans should remain empty")
 	assert.Empty(t, cmt.OpenSpans(), "OpenSpans should remain empty")
 }
@@ -686,20 +678,16 @@ func TestCIVisibilityMockTracer_Flush(t *testing.T) {
 	cmt := newCIVisibilityMockTracer()
 	internal.StoreGlobalTracer[Tracer, tracer.Tracer](cmt)
 
-	// Start a regular span (handled by internal mock) but don't finish it
 	s := cmt.StartSpan("span.to.flush")
 	require.NotNil(t, s)
 
-	// Verify it's in OpenSpans
 	open := cmt.OpenSpans()
 	require.Len(t, open, 1)
 	assert.Equal(t, s.Context().SpanID(), open[0].Context().SpanID())
 	assert.Empty(t, cmt.FinishedSpans())
 
-	// Call Flush
-	cmt.Flush() // Should flush both mock and real (though we only check mock here)
+	cmt.Flush()
 
-	// Verify the span moved from Open to Finished in the mock tracer
 	assert.Empty(t, cmt.OpenSpans(), "OpenSpans should be empty after Flush")
 	finished := cmt.FinishedSpans()
 	require.Len(t, finished, 1)
@@ -724,20 +712,14 @@ func TestCIVisibilityMockTracer_SentDSMBacklogs(t *testing.T) {
 	cmt := newCIVisibilityMockTracer()
 	defer cmt.Stop()
 
-	// Initially, no backlogs
 	backlogs := cmt.SentDSMBacklogs()
 	assert.Empty(t, backlogs)
 
-	// Simulate some DSM activity (indirectly, as direct simulation is complex)
-	// For now, we know the mockDSMTransport starts empty, and flushing doesn't add
-	// without pathway activity, so this test mainly ensures the method doesn't panic
-	// and returns the expected (empty) list from the internal mock transport.
-	cmt.Flush() // Flush includes DSM flush
+	cmt.Flush()
 
-	backlogs = cmt.SentDSMBacklogs() // Flushes again internally
-	assert.Empty(t, backlogs)        // Still expect empty unless DSM was used
+	backlogs = cmt.SentDSMBacklogs()
+	assert.Empty(t, backlogs)
 
-	// Test after stop
 	cmt.Stop()
 	assert.Nil(t, cmt.SentDSMBacklogs(), "Should return nil after stop")
 }

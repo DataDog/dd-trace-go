@@ -62,14 +62,9 @@ func init() {
 // Called only from StartHook after the tracer has already verified that metrics
 // should be enabled — no further enablement checks are needed here.
 func installGlobal(opts ...Option) (bool, error) {
-	// Already installed by us.
 	if installedProvider != nil {
 		return true, nil
 	}
-	// Don't replace a real OTel SDK MeterProvider the user installed themselves.
-	// The OTel global defaults to a delegating provider (not a real SDK) that
-	// silently drops metrics; we only skip installation if a real SDK provider
-	// is already in place.
 	if _, ok := otel.GetMeterProvider().(*metric.MeterProvider); ok {
 		return false, nil
 	}
@@ -85,7 +80,6 @@ func installGlobal(opts ...Option) (bool, error) {
 	}
 	sdkMP, ok := mp.(*metric.MeterProvider)
 	if !ok {
-		// metrics were disabled by the time NewMeterProvider ran; nothing to install.
 		return false, nil
 	}
 	otel.SetMeterProvider(sdkMP)
@@ -112,32 +106,22 @@ func NewMeterProviderWithContext(ctx context.Context, opts ...Option) (otelmetri
 	}
 
 	if !metricsEnabled(cfg.ddConfig) {
-		// Report to telemetry that metrics are disabled
 		registerNoopTelemetry()
-		// Return a no-op MeterProvider that doesn't export metrics
 		return noop.NewMeterProvider(), nil
 	}
 
-	// Report configuration to telemetry
 	registerTelemetry(cfg)
 
-	// Build Datadog-specific resource
 	res, err := buildDatadogResource(ctx, cfg.resourceOptions...)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create OTLP exporter with DD defaults (supports both HTTP and gRPC).
-	// A caller-configured temporality selector (WithDeltaTemporality,
-	// WithCumulativeTemporality, WithTemporalitySelector) overrides the delta default.
 	exporter, err := newDatadogOTLPExporter(ctx, cfg.httpExporterOptions, cfg.grpcExporterOptions, cfg.temporalitySelector)
 	if err != nil {
 		return nil, err
 	}
 
-	// Build metric reader with DD defaults
-	// Note: Temporality is configured via the exporter's TemporalitySelector option
-	// The default OTLP exporter uses cumulative, but we configure delta via exporter options
 	readerOpts := []metric.PeriodicReaderOption{
 		metric.WithInterval(cfg.exportInterval),
 		metric.WithTimeout(cfg.exportTimeout),
@@ -147,7 +131,6 @@ func NewMeterProviderWithContext(ctx context.Context, opts ...Option) (otelmetri
 	}
 	reader := metric.NewPeriodicReader(exporter, readerOpts...)
 
-	// Create the MeterProvider
 	return metric.NewMeterProvider(
 		metric.WithResource(res),
 		metric.WithReader(reader),
@@ -216,20 +199,16 @@ func deltaTemporalitySelector() metric.TemporalitySelector {
 	temporalityPref := internalconfig.Get().RuntimeMetricsTemporalityPreference()
 
 	return func(kind metric.InstrumentKind) metricdata.Temporality {
-		// UpDownCounter and Gauge ALWAYS use cumulative, regardless of preference
-		// They represent current state, not monotonic changes
 		if kind == metric.InstrumentKindUpDownCounter ||
 			kind == metric.InstrumentKindObservableUpDownCounter ||
 			kind == metric.InstrumentKindObservableGauge {
 			return metricdata.CumulativeTemporality
 		}
 
-		// For monotonic instruments, respect the user's preference if set
 		if temporalityPref == "cumulative" {
 			return metricdata.CumulativeTemporality
 		}
 
-		// Default behavior for monotonic instruments: Delta
 		return metricdata.DeltaTemporality
 	}
 }

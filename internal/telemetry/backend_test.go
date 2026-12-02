@@ -143,16 +143,14 @@ func TestLoggerBackend_Add(t *testing.T) {
 
 		backend.Add(record1)
 		backend.Add(record2)
-		backend.Add(record3) // Should be dropped due to limit
+		backend.Add(record3)
 
 		payload := backend.Payload()
 		require.NotNil(t, payload)
 
 		logs := payload.(transport.Logs)
-		// Should have 2 regular messages + 1 warning about exceeding limit
 		require.Len(t, logs.Logs, 3)
 
-		// Check that the warning message is present
 		foundWarning := false
 		for _, log := range logs.Logs {
 			if log.Message == "telemetry: log count exceeded maximum, dropping log" {
@@ -196,8 +194,6 @@ func TestLoggerBackend_StackTrace(t *testing.T) {
 	})
 
 	t.Run("telemetry skip value correctly excludes internal frames", func(t *testing.T) {
-		// This test verifies that telemetryStackSkip=4 correctly skips the internal telemetry frames
-		// Call chain: this test -> backend.Add -> backend.add -> CaptureWithRedaction -> capture
 		record := NewRecord(LogError, "test telemetry skip")
 		backend.Add(record, WithStacktrace())
 
@@ -215,17 +211,11 @@ func TestLoggerBackend_StackTrace(t *testing.T) {
 		assert.NotContains(t, stackTrace, "github.com/puzpuzpuz/xsync", "Should not capture map implementation frames")
 		assert.NotContains(t, stackTrace, "CaptureRaw", "Should skip CaptureRaw frame")
 
-		// Should contain this test function
 		assert.Contains(t, stackTrace, "TestLoggerBackend_StackTrace", "Should contain calling test function")
 		assert.Contains(t, stackTrace, "backend_test.go", "Should show test file location")
 	})
 
 	t.Run("pre-captured stack from WithCaptureStacktraceNow is not overwritten by add", func(t *testing.T) {
-		// Capture the option in this test function, but only apply it to the
-		// backend from inside a nested helper - simulating what replay does:
-		// add() runs far from (and long after) the original call site. If
-		// add() re-captured here, the resulting stack would show
-		// addFarFromCallSite, not this test function.
 		opt := WithCaptureStacktraceNow()
 
 		addFarFromCallSite := func(b *loggerBackend, record Record, opt LogOption) {
@@ -486,7 +476,7 @@ func TestLoggerBackend_Tags(t *testing.T) {
 		record := NewRecord(LogDebug, "dedup tags message")
 		backend.Add(record,
 			WithTags([]string{"product:appsec", "env:prod"}),
-			WithTags([]string{"version:1.0", "product:appsec"}), // product:appsec is duplicated
+			WithTags([]string{"version:1.0", "product:appsec"}),
 		)
 
 		payload := backend.Payload()
@@ -495,7 +485,6 @@ func TestLoggerBackend_Tags(t *testing.T) {
 		logs := payload.(transport.Logs)
 		require.Len(t, logs.Logs, 1)
 
-		// Tags should be deduplicated - product:appsec should appear only once
 		assert.Equal(t, "product:appsec,env:prod,version:1.0", logs.Logs[0].Tags)
 	})
 

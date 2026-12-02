@@ -112,10 +112,6 @@ func TestReportError_DedupCollapsesByConstantMessageOnly(t *testing.T) {
 	defer func() { sendLog = orig }()
 	sendLog = client.Log
 
-	// Same constant message, different error types: the dedup key is
-	// (message, level, tags) computed from the pre-format record.Message, so
-	// these collapse into a single entry whose attrs are frozen from whichever
-	// call wins the race to create the entry — never both.
 	ReportError("dogfood test: dedup case", errors.New("first"))
 	ReportError("dogfood test: dedup case", &net.OpError{Op: "dial", Err: errors.New("second")})
 	client.Flush()
