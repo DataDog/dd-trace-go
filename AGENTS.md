@@ -25,3 +25,12 @@ Put docs and comments about one product or feature in the most specific place th
 3. The `AGENTS.md` of that package, for rules that only apply there.
 
 Don't add product- or feature-specific content to shared files such as the root `README.md`, `CONTRIBUTING.md`, this file, or `ddtrace/tracer/doc.go`. These files grow with every feature, and they must stay short.
+
+## Comments
+
+Keep clear godoc comments on exported symbols and packages to guide users. Inside function bodies, let names, types, and control flow speak for themselves:
+
+* Do not narrate what the code does line by line or restate symbol names.
+* Add a body comment only for facts the code cannot express: non-obvious invariants, protocol or spec quirks, external constraints, concurrency contracts, or bug workarounds.
+* Stay within `make lint/comments` limits (`func.body-lines=5`, `func.ratio=8` for functions with at least 10 code lines).
+* Do not add `//nolint:maxcomments` to bypass the check unless a function genuinely requires extra lines for unavoidable invariants, and always state why.

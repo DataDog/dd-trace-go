@@ -114,7 +114,6 @@ func TestOTelBorrowStatusState(t *testing.T) {
 	_, sc := borrowSpanFromContext(ctx, nil)
 	require.NotNil(t, sc)
 
-	// An Error without a description sets the error state and does not write error.message.
 	setBorrowedStatus(sc, false, "")
 	assert.Equal(t, uint32(bridgePinned), sc.bridgeState.Load())
 	s.mu.RLock()
@@ -123,7 +122,6 @@ func TestOTelBorrowStatusState(t *testing.T) {
 	s.mu.RUnlock()
 	assert.False(t, hasMsg, "an Error without a description must not set error.message")
 
-	// An error sets the error state and records the message. The span context stays pinned.
 	setBorrowedStatus(sc, false, "boom")
 	assert.Equal(t, uint32(bridgePinned), sc.bridgeState.Load())
 	s.mu.RLock()
@@ -132,18 +130,15 @@ func TestOTelBorrowStatusState(t *testing.T) {
 	s.mu.RUnlock()
 	assert.Equal(t, "boom", v)
 
-	// Ok has the highest precedence: it clears the error and records the Ok state.
 	setBorrowedStatus(sc, true, "")
 	assert.Equal(t, uint32(bridgePinnedOK), sc.bridgeState.Load())
 	s.mu.RLock()
 	assert.Equal(t, int32(0), s.error)
 	s.mu.RUnlock()
 
-	// A new view can still borrow a span context that has the Ok state.
 	got2, _ := borrowSpanFromContext(ctx, nil)
 	require.Same(t, s, got2)
 
-	// A later Error does not change a span context that already has Ok.
 	setBorrowedStatus(sc, false, "again")
 	assert.Equal(t, uint32(bridgePinnedOK), sc.bridgeState.Load())
 	s.mu.RLock()
@@ -154,13 +149,11 @@ func TestOTelBorrowStatusState(t *testing.T) {
 
 	s.Finish()
 
-	// A finished span changes nothing, also when its span context has the Ok state.
 	setBorrowedStatus(sc, false, "late")
 	s.mu.RLock()
 	assert.Equal(t, int32(0), s.error)
 	s.mu.RUnlock()
 
-	// A span context that is not pinned changes nothing.
 	other := StartSpan("op")
 	defer other.Finish()
 	spanContextWithOwner(other.Context(), other)

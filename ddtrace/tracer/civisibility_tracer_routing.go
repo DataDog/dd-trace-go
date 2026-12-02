@@ -99,8 +99,6 @@ func stopGlobalTracerPreservingCIVisibility() {
 	if state == civisibility.StateInitializing || state == civisibility.StateInitialized {
 		current := getGlobalTracer()
 		if setter, ok := current.(interface{ SetApplicationTracer(Tracer) bool }); ok && setter.SetApplicationTracer(nil) {
-			// The router must stay alive if a new mock adopts it while the
-			// application drains. Only stop the captured public mock handle.
 			if _, isRouter := current.(*ciVisibilityTracerRouter); !isRouter {
 				current.Stop()
 			}

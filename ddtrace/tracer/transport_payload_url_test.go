@@ -39,12 +39,9 @@ func TestSendURLMatchesPayloadEvenAfterConfigChanges(t *testing.T) {
 	w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "payload created while v1 was in effect must be v1")
 
-	// Encode a trace while v1 is still in effect, so the payload is no longer
-	// empty by the time the config changes below.
 	w.add([]*Span{makeSpan(1)})
 	require.Equal(t, traceProtocolV1, w.payload.protocol(), "sanity check: the payload must still be v1 after encoding")
 
-	// Change the configured protocol out from under the already-encoded payload.
 	tr.config.internalConfig.SetTraceProtocol(traceProtocolV04, internalconfig.OriginCalculated)
 	require.Equal(t, traceProtocolV04, tr.config.internalConfig.RequestedTraceProtocol(), "sanity check: config did change")
 

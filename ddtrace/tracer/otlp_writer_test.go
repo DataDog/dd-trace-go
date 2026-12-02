@@ -506,10 +506,6 @@ func TestOTLPWriterConcurrency(t *testing.T) {
 // panics with "Add called concurrently with Wait" once a Wait call observes a
 // zero counter at the same instant a new flush starts one.
 func TestOTLPWriterConcurrentAddAndWait(t *testing.T) {
-	// This test was a memory bomb under -tags=deadlock: peak RSS ranged from
-	// 0.50GB to 13.70GB across identical runs. Retaining every payload, allowing
-	// 100 in-flight sends, and letting adders run until the waits finished made
-	// the amount of work depend on how slowly the test ran.
 	srv := newTestOTLPServer()
 	srv.discard.Store(true)
 	defer srv.Close()
@@ -517,7 +513,6 @@ func TestOTLPWriterConcurrentAddAndWait(t *testing.T) {
 	w.climit = make(chan struct{}, 4)
 
 	const numAdders = 20
-	// Reuse the source string; each flush still serializes a full-sized payload.
 	bigData := strings.Repeat("X", payloadSizeLimit/4)
 	jobs := make(chan struct{})
 	var adders sync.WaitGroup
@@ -531,8 +526,6 @@ func TestOTLPWriterConcurrentAddAndWait(t *testing.T) {
 		})
 	}
 
-	// Pace bounded work through the waits, rather than letting adders exhaust
-	// their iteration budget before the first wait starts.
 	for range 200 {
 		jobs <- struct{}{}
 		w.wait()

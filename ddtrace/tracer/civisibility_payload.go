@@ -74,16 +74,13 @@ func (p *ciVisibilityPayload) getBuffer(config *config) (*bytes.Buffer, error) {
 	startTime := time.Now()
 	log.Debug("ciVisibilityPayload: .getBuffer (count: %d)", p.payload.stats().itemCount)
 
-	// Create a buffer to read the current payload
 	payloadBuf := new(bytes.Buffer)
 	if _, err := payloadBuf.ReadFrom(p.payload); err != nil {
 		return nil, err
 	}
 
-	// Create the visibility payload
 	visibilityPayload := p.writeEnvelope(config.internalConfig.Env(), payloadBuf.Bytes())
 
-	// Create a new buffer to encode the visibility payload in MessagePack format
 	encodedBuf := new(bytes.Buffer)
 	if err := msgp.Encode(encodedBuf, visibilityPayload); err != nil {
 		return nil, err
@@ -97,27 +94,6 @@ func (p *ciVisibilityPayload) getBuffer(config *config) (*bytes.Buffer, error) {
 
 func (p *ciVisibilityPayload) writeEnvelope(env string, events []byte) *ciTestCyclePayload {
 
-	/*
-			The Payload format in the CI Visibility protocol is like this:
-			{
-			    "version": 1,
-			    "metadata": {
-			      "*": {
-			        "runtime-id": "...",
-			        "language": "...",
-			        "library_version": "...",
-			        "env": "..."
-			      }
-			    },
-			    "events": [
-			      // ...
-			    ]
-			}
-
-		The event format can be found in the `civisibility_tslv.go` file in the ciVisibilityEvent documentation
-	*/
-
-	// Create the metadata map
 	allMetadata := map[string]string{
 		"language":        "go",
 		"runtime-id":      globalconfig.RuntimeID(),
@@ -127,7 +103,6 @@ func (p *ciVisibilityPayload) writeEnvelope(env string, events []byte) *ciTestCy
 		allMetadata["env"] = env
 	}
 
-	// Create the visibility payload
 	visibilityPayload := &ciTestCyclePayload{
 		Version: 1,
 		Metadata: map[string]map[string]string{
@@ -136,7 +111,6 @@ func (p *ciVisibilityPayload) writeEnvelope(env string, events []byte) *ciTestCy
 		Events: events,
 	}
 
-	// Check for the test session name and append the tag at the metadata level
 	if testSessionName, ok := utils.GetCITags()[constants.TestSessionName]; ok {
 		testSessionMap := map[string]string{
 			constants.TestSessionName: testSessionName,

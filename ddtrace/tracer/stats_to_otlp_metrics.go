@@ -173,8 +173,6 @@ func decodeAndBuildDataPoint(gs *pb.ClientGroupedStats, sketchBytes []byte, star
 func buildDataPointAttributes(gs *pb.ClientGroupedStats, isError bool) []*otlpcommon.KeyValue {
 	var attrs []*otlpcommon.KeyValue
 
-	// OTel semantic-convention attributes.
-	// Resource (e.g. "GET /users/{id}") maps to span.name.
 	if gs.Resource != "" {
 		attrs = append(attrs, otlpKeyValue("span.name", otlpStringValue(gs.Resource)))
 	}
@@ -213,7 +211,6 @@ func buildDataPointAttributes(gs *pb.ClientGroupedStats, isError bool) []*otlpco
 
 	attrs = append(attrs, otlpKeyValue("service.name", otlpStringValue(gs.Service)))
 
-	// additional_metric_tags support is still evolving/TBD across most SDKs.
 	for _, tag := range gs.AdditionalMetricTags {
 		key, value, ok := strings.Cut(tag, ":")
 		if !ok || key == "" || value == "" {
@@ -242,9 +239,6 @@ func buildDataPointAttributes(gs *pb.ClientGroupedStats, isError bool) []*otlpco
 	if gs.ServiceSource != "" {
 		attrs = append(attrs, otlpKeyValue("datadog.svc_src", otlpStringValue(gs.ServiceSource)))
 	}
-	// ClientGroupedStats carries only a boolean Synthetics field; finer-grained
-	// origin values (synthetics-browser, rum, ciapp-test, lambda) are not available
-	// at the stats aggregation layer and require a proto change upstream to support.
 	if gs.Synthetics {
 		attrs = append(attrs, otlpKeyValue("datadog.origin", otlpStringValue("synthetics")))
 	}

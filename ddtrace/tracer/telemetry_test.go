@@ -181,9 +181,6 @@ func TestTelemetryEnabled(t *testing.T) {
 		telemetrytest.CheckConfig(t, telemetryClient.Configuration, "service", "test-serv")
 	})
 	t.Run("orchestrion telemetry", func(t *testing.T) {
-		// orchestrion.Enabled() / orchestrion.Version are build-time linker values
-		// with no in-process override, so assertions track the actual build value.
-		// The enabled=true branch is exercised by internal/orchestrion/_integration/.
 		telemetryClient := new(telemetrytest.RecordClient)
 		defer telemetry.MockClient(telemetryClient)()
 
@@ -210,14 +207,8 @@ func TestTelemetryEnabled(t *testing.T) {
 // client is already registered, so the pre-existing client (not the
 // discarded new one) must still receive and retain the submission.
 func TestRepeatStartRecordsEnvDiffOnActiveClient(t *testing.T) {
-	// AppSec also calls RecordProductStart unless ForcedOff, which would
-	// overwrite previous_product with "appsec" and make the assertion below
-	// depend on the appsec build tag; force it off to isolate the tracer.
 	t.Setenv("DD_APPSEC_ENABLED", "false")
 
-	// Establish a baseline Start/env pair with the real telemetry client so
-	// the test is independent of whatever product-start state earlier tests
-	// left behind.
 	Start()
 	Stop()
 
@@ -274,26 +265,18 @@ func TestTracerStopDoesNotStopForeignTelemetry(t *testing.T) {
 	Start()
 	defer globalconfig.SetServiceName("")
 
-	// StartApp was a no-op because the foreign client already owns the global
-	// slot, so the tracer holds a leftover client that Stop must Close.
 	leftover := new(telemetrytest.RecordClient)
 	tr, ok := getGlobalTracer().(*tracer)
 	require.True(t, ok, "expected concrete *tracer after Start")
 	if discarded := tr.telemetry; discarded != nil {
-		// Close the real unused client now so its ticker does not leak; Stop
-		// will Close the RecordClient stand-in so we can assert that path.
 		_ = discarded.Close()
 	}
 	tr.telemetry = leftover
 
 	Stop()
 
-	// Profiler or another product already owns the global client. Stop must
-	// not call StopApp on it.
 	assert.False(t, telemetryClient.Stopped)
 	assert.Equal(t, telemetry.Client(telemetryClient), telemetry.GlobalClient())
-	// ProductStopped(tracers) must still propagate to the foreign client
-	// (ProductStarted set it true during Start; Stop sets it back to false).
 	assert.False(t, telemetryClient.Products[telemetry.NamespaceTracers])
 	assert.True(t, leftover.Closed)
 	assert.Equal(t, 0, leftover.Flushes)
@@ -330,12 +313,10 @@ func TestTracerStopStopsTelemetryAfterProfilerStopped(t *testing.T) {
 	rec := replaceTracerTelemetry(t)
 	wasEnabled := traceprof.SetProfilerEnabled(true)
 	defer traceprof.SetProfilerEnabled(wasEnabled)
-	// The profiler started after the tracer, then stopped before tracer.Stop().
 	traceprof.SetProfilerEnabled(false)
 
 	Stop()
 
-	// Nobody else needs the client anymore, so Stop must fully stop the app.
 	assert.Nil(t, telemetry.GlobalClient())
 	assert.True(t, rec.Stopped)
 	assert.GreaterOrEqual(t, rec.Flushes, 1)

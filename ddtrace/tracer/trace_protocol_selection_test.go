@@ -156,11 +156,6 @@ func TestPinTestTracerToV04RotatesWriterPayload(t *testing.T) {
 	w.mu.Lock()
 	w.payload = newPayload(traceProtocolV1)
 	w.mu.Unlock()
-	// A real v1-capable Agent at the default address isn't reproducible in CI
-	// (startTestTracer's own pinTestTracerToV04 call has already forced this
-	// tracer's protocol state to protoV04, the lattice's terminal value), so
-	// force the precondition directly rather than trying to drive it through
-	// a poll.
 	setTraceProtocolStateForTest(tr.config, protoV1)
 	af := tr.config.agent.load()
 	tr.config.internalConfig.SetTraceProtocol(traceProtocolV1, internalconfig.OriginCode)
@@ -185,11 +180,11 @@ func TestPinTestTracerToV04RotatesWriterPayload(t *testing.T) {
 func TestV1StatsWorkaroundForcesStatsAndP0Dropping(t *testing.T) {
 	cases := []struct {
 		name              string
-		agentVersion      string // "" omits the "version" field from /info entirely
+		agentVersion      string
 		v1Advertised      bool
 		statsAdvertised   bool
 		dropP0sAdvertised bool
-		envProtocol       string // DD_TRACE_AGENT_PROTOCOL_VERSION, "" leaves it unset
+		envProtocol       string
 		wantStats         bool
 		wantProtocol      float64
 	}{
@@ -239,11 +234,6 @@ func TestV1StatsWorkaroundForcesStatsAndP0Dropping(t *testing.T) {
 			wantStats: false, wantProtocol: traceProtocolV04,
 		},
 		{
-			// Also stands in for a real 7.76.9 agent, which never advertises
-			// /v1.0/traces (gated behind apm_config.enable_v1_trace_endpoint,
-			// default off through 7.76.x) — the protocol guard alone excludes
-			// it in practice, so a dedicated lower-bound row would pin nothing
-			// beyond this one.
 			name: "agent doesn't advertise v1.0: no override (v0.4 anyway)", agentVersion: "7.77.0",
 			v1Advertised: false, statsAdvertised: true, dropP0sAdvertised: true,
 			wantStats: false, wantProtocol: traceProtocolV04,
@@ -314,18 +304,9 @@ const v1StatsWorkaroundAffectedInfo = `{"endpoints":["/v0.4/traces","/v1.0/trace
 // stats override, never the protocol.
 func TestV1StatsWorkaroundExclusions(t *testing.T) {
 	cases := []struct {
-		name string
-		// env is applied before the tracer is built, for exclusions whose
-		// config is resolved during newConfig.
-		env map[string]string
-		// startOpt is applied before the agent snapshot is taken, matching a
-		// real deployment where the flag is already set at startup.
-		startOpt StartOption
-		// afterStart is applied to the live config once the tracer is built.
-		// The OTLP flags use this because setting them up front would swap the
-		// trace writer and stats concentrator for real OTLP exporters (see
-		// newTracer), which this test has no endpoint for. forcesStatsForV1Agent
-		// reads both flags live, so the exclusion is exercised either way.
+		name       string
+		env        map[string]string
+		startOpt   StartOption
 		afterStart func(*config)
 	}{
 		{
@@ -370,13 +351,6 @@ func TestV1StatsWorkaroundExclusions(t *testing.T) {
 				tc.afterStart(tr.config)
 			}
 
-			// Guard against a vacuous pass: every agent-side gate must still be
-			// open, so canComputeStats can only be false because of the
-			// exclusion under test, not because the agent-capability gate in
-			// canComputeStatsWithAgent tripped first. Setting
-			// AWS_LAMBDA_FUNCTION_NAME instead of isLambdaFunction, for
-			// instance, would also set logToStdout and disable the agent
-			// outright — which these guards would catch.
 			af := tr.config.agent.load()
 			require.True(t, af.Stats, "guard: agent must advertise /v0.6/stats")
 			require.True(t, af.DropP0s, "guard: agent must advertise client_drop_p0s")
@@ -412,9 +386,6 @@ func TestV1StatsWorkaroundStartupOrderVsTracingAsTransport(t *testing.T) {
 	require.False(t, tr.config.canComputeStats(),
 		"guard: the tracing-as-transport exclusion must suppress the override")
 
-	// The structural assertion: nothing was ever reported, because the override
-	// never applied. effectiveStatsReports is shared with
-	// TestPollAgentInfoSurfacesV1StatsWorkaroundTransitions.
 	assert.Empty(t, effectiveStatsReports(rec),
 		"an override suppressed by an exclusion must not reach config telemetry")
 	assert.NotContains(t, strings.Join(logs.Logs(), "\n"), "have been enabled because",

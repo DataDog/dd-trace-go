@@ -92,17 +92,14 @@ var (
 func TestMain(m *testing.M) {
 	internalconfig.SetUseFreshConfig(true)
 	if internal.BoolEnv("DD_APPSEC_ENABLED", false) {
-		// things are slower with AppSec; double wait times
 		timeMultiplicator = time.Duration(2)
 	}
 	_, integration = os.LookupEnv("INTEGRATION")
 
-	// Run the tests and exit on failure
 	if code := m.Run(); code != 0 {
 		os.Exit(code)
 	}
 
-	// If the tests pass, check for goroutine leaks:
 	if err := goleak.Find(); err != nil {
 		fmt.Fprintf(os.Stderr, "goleak: Errors on successful test run: %v\n\n", err)
 		fmt.Fprintf(os.Stderr, "See Goroutine Leak section in CONTRIBUTING.md for more information on how to fix this.\n")
@@ -116,9 +113,6 @@ func TestMain(m *testing.M) {
 type noopRoundTripper struct{}
 
 func (noopRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	// A real transport always drains and closes the request body. The telemetry
-	// writer streams the body into a pipe while it holds bodyMu, so a body that
-	// no transport reads blocks that goroutine forever.
 	if req.Body != nil {
 		_, _ = io.Copy(io.Discard, req.Body)
 		_ = req.Body.Close()
@@ -272,17 +266,15 @@ func TestTracerStart(t *testing.T) {
 		tr, _, _, stop, err := startTestTracer(t)
 		assert.Nil(t, err)
 		defer stop()
-		tr.pushChunk(&chunk{spans: []*Span{}}) // blocks until worker is started
+		tr.pushChunk(&chunk{spans: []*Span{}})
 		select {
 		case <-tr.stop:
 			t.Fatal("stopped channel should be open")
 		default:
-			// OK
 		}
 		tr.Stop()
 		select {
 		case <-tr.stop:
-			// OK
 		default:
 			t.Fatal("stopped channel should be closed")
 		}
@@ -434,8 +426,6 @@ func TestSamplingDecision(t *testing.T) {
 	})
 
 	t.Run("dropped_sent", func(t *testing.T) {
-		// Even if DropP0s is enabled, spans should always be kept unless
-		// client-side stats are also enabled.
 		tracer, _, _, stop, err := startTestTracer(t, WithStatsComputation(false), WithService("test_service"))
 		assert.Nil(t, err)
 		testPrioritySampler(tracer).defaultRate = 0
@@ -444,7 +434,6 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		span.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(2), tracerstats.Count(tracerstats.DroppedP0Spans))
 		assert.Equal(t, float64(ext.PriorityAutoReject), span.metrics[keySamplingPriority])
@@ -501,20 +490,15 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		span.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(1), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(2), tracerstats.Count(tracerstats.DroppedP0Spans))
 		assert.Equal(t, float64(ext.PriorityAutoReject), span.metrics[keySamplingPriority])
-		// this trace won't be sent to the agent,
-		// therefore not necessary to populate keyDecisionMaker
 		assert.Equal(t, "", span.context.trace.propagatingTag(keyDecisionMaker))
 		assert.Equal(t, decisionDrop, span.context.trace.samplingDecision)
 	})
 
 	t.Run("client_dropped_with_single_spans:stats_enabled", func(t *testing.T) {
 		t.Setenv("DD_SPAN_SAMPLING_RULES", `[{"service": "test_*","name":"*_1", "sample_rate": 1.0, "max_per_second": 15.0}]`)
-		// Stats are enabled, rules are available. Trace sample rate equals 0.
-		// Span sample rate equals 1. The trace should be dropped. One single span is extracted.
 		tracer, _, _, stop, err := startTestTracer(t, WithService("test_service"))
 		assert.Nil(t, err)
 		tracer.config.internalConfig.SetFeatureFlags([]string{"discovery"}, internalconfig.OriginCode)
@@ -525,7 +509,6 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		parent.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(1), tracerstats.Count(tracerstats.DroppedP0Spans))
 		assert.Equal(t, float64(ext.PriorityAutoReject), parent.metrics[keySamplingPriority])
@@ -537,8 +520,6 @@ func TestSamplingDecision(t *testing.T) {
 
 	t.Run("client_dropped_with_single_spans:stats_disabled", func(t *testing.T) {
 		t.Setenv("DD_SPAN_SAMPLING_RULES", `[{"service": "test_*","name":"*_1", "sample_rate": 1.0, "max_per_second": 15.0}]`)
-		// Stats are disabled, rules are available. Trace sample rate equals 0.
-		// Span sample rate equals 1. The trace should be dropped. One span has single span tags set.
 		tracer, _, _, stop, err := startTestTracer(t, WithService("test_service"))
 		assert.Nil(t, err)
 		tracer.config.sampler = NewRateSampler(0)
@@ -548,7 +529,6 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		parent.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(1), tracerstats.Count(tracerstats.DroppedP0Spans))
 		assert.Equal(t, float64(ext.PriorityAutoReject), parent.metrics[keySamplingPriority])
@@ -560,8 +540,6 @@ func TestSamplingDecision(t *testing.T) {
 
 	t.Run("client_dropped_with_single_span_rules", func(t *testing.T) {
 		t.Setenv("DD_SPAN_SAMPLING_RULES", `[{"service": "match","name":"nothing", "sample_rate": 1.0, "max_per_second": 15.0}]`)
-		// Rules are available, but match nothing. Trace sample rate equals 0.
-		// The trace should be dropped. No single spans extracted.
 		tracer, _, _, stop, err := startTestTracer(t, WithService("test_service"))
 		assert.Nil(t, err)
 		tracer.config.sampler = NewRateSampler(0)
@@ -571,7 +549,6 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		parent.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(1), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(2), tracerstats.Count(tracerstats.DroppedP0Spans))
 		assert.Equal(t, float64(ext.PriorityAutoReject), parent.metrics[keySamplingPriority])
@@ -583,8 +560,6 @@ func TestSamplingDecision(t *testing.T) {
 
 	t.Run("client_kept_with_single_spans", func(t *testing.T) {
 		t.Setenv("DD_SPAN_SAMPLING_RULES", `[{"service": "test_*","name":"*", "sample_rate": 1.0}]`)
-		// Rules are available. Trace sample rate equals 1. Span sample rate equals 1.
-		// The trace should be kept. No single spans extracted.
 		tracer, _, _, stop, err := startTestTracer(t, WithService("test_service"))
 		assert.Nil(t, err)
 		tracer.config.sampler = NewRateSampler(1)
@@ -594,10 +569,8 @@ func TestSamplingDecision(t *testing.T) {
 		child.Finish()
 		parent.Finish()
 		stop()
-		// Must check these after tracer is stopped to avoid flakiness
 		assert.Equal(t, uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
 		assert.Equal(t, uint32(0), tracerstats.Count(tracerstats.DroppedP0Spans))
-		// single span sampling should only run on dropped traces
 		assert.Equal(t, float64(ext.PriorityAutoKeep), parent.metrics[keySamplingPriority])
 		assert.Equal(t, decisionKeep, parent.context.trace.samplingDecision)
 		assert.NotContains(t, parent.metrics, keySpanSamplingMechanism)
@@ -718,15 +691,9 @@ func TestSamplingDecision(t *testing.T) {
 				}
 			}
 		}
-		// Assert singleSpans/denom ≈ 0.5 ± 0.15, i.e. the ratio falls in [0.35, 0.65].
-		// Rewritten as integer inequalities to avoid IEEE 754 precision issues: when the
-		// ratio lands exactly on the boundary (e.g. 35/100 = 0.35), float64 division can
-		// produce a value like 0.35000000000000003 that exceeds the tolerance by a ULP,
-		// causing spurious failures. Multiplying through by 20 clears the denominator and
-		// yields 7/20 = 0.35 and 13/20 = 0.65 as exact integer bounds.
 		denom := 900 - keptChildren
-		assert.GreaterOrEqual(t, 20*singleSpans, 7*denom) // singleSpans/denom >= 0.35
-		assert.LessOrEqual(t, 20*singleSpans, 13*denom)   // singleSpans/denom <= 0.65
+		assert.GreaterOrEqual(t, 20*singleSpans, 7*denom)
+		assert.LessOrEqual(t, 20*singleSpans, 13*denom)
 		assert.InDelta(t, 800, keptTotal, 150)
 		assert.Equal(t, uint32(100-len(keptTraces)), tracerstats.Count(tracerstats.DroppedP0Traces))
 	})
@@ -774,13 +741,11 @@ func TestTracerRuntimeMetrics(t *testing.T) {
 	})
 
 	t.Run("override-chain", func(t *testing.T) {
-		// dd env overrides otel env
 		t.Setenv("OTEL_METRICS_EXPORTER", "none")
 		t.Setenv("DD_RUNTIME_METRICS_ENABLED", "true")
 		c, err := newTestConfig()
 		assert.NoError(t, err)
 		assert.True(t, c.internalConfig.RuntimeMetricsEnabled())
-		// tracer option overrides dd env
 		t.Setenv("DD_RUNTIME_METRICS_ENABLED", "false")
 		c, err = newTestConfig(WithRuntimeMetrics())
 		assert.NoError(t, err)
@@ -838,7 +803,6 @@ func TestTracerStartSpanOptions128(t *testing.T) {
 	})
 	t.Run("128-bit-trace-id", func(t *testing.T) {
 		assert := assert.New(t)
-		// 128-bit trace ids are enabled by default.
 		opts128 := []StartSpanOption{
 			WithSpanID(987654),
 			StartTime(time.Unix(123456, 0)),
@@ -847,8 +811,6 @@ func TestTracerStartSpanOptions128(t *testing.T) {
 		assert.Equal(uint64(987654), s.spanID)
 		assert.Equal(uint64(987654), s.traceID)
 		id := id128FromSpan(assert, s.Context())
-		// hex_encoded(<32-bit unix seconds> <32 bits of zero> <64 random bits>)
-		// 0001e240 (123456) + 00000000 (zeros) + 00000000000f1206 (987654)
 		assert.Equal("0001e2400000000000000000000f1206", id)
 		s.Finish()
 		v, _ := s.meta.Get(keyTraceID128)
@@ -898,9 +860,6 @@ func TestTracerStartChildSpan(t *testing.T) {
 
 func TestSpanTopLevelServiceResolution(t *testing.T) {
 	t.Run("empty-service", func(t *testing.T) {
-		// A child span started with an explicitly empty service name gets the
-		// tracer's default service, the same service as its parent. It must
-		// not be marked top-level and must keep _dd.measured.
 		tracer, err := newTracer(WithService("connect.test"))
 		require.NoError(t, err)
 		defer tracer.Stop()
@@ -920,9 +879,6 @@ func TestSpanTopLevelServiceResolution(t *testing.T) {
 	})
 
 	t.Run("empty-service-other-parent-service", func(t *testing.T) {
-		// When the parent runs a different service than the tracer default, a
-		// child with an empty service name ends up in the default service. It
-		// is the entry point of that service and must be top-level.
 		tracer, err := newTracer(WithService("default-service"))
 		require.NoError(t, err)
 		defer tracer.Stop()
@@ -942,9 +898,6 @@ func TestSpanTopLevelServiceResolution(t *testing.T) {
 	})
 
 	t.Run("service-mapping", func(t *testing.T) {
-		// A child explicitly started with a service name that the tracer maps
-		// to the parent's (already mapped) service ends up in the same service
-		// as its parent. It must not be marked top-level.
 		tracer, err := newTracer(
 			WithService("connect.test"),
 			WithServiceMapping("map.me", "mapped-service"),
@@ -968,10 +921,6 @@ func TestSpanTopLevelServiceResolution(t *testing.T) {
 	})
 
 	t.Run("reentrant-sampler", func(t *testing.T) {
-		// A custom sampler may synchronously start a child span while the
-		// parent is still being started. The child must read the parent's
-		// resolved service, not the empty service from the parent's
-		// not-yet-published snapshot.
 		sampler := &childStartingSampler{}
 		tracer, err := newTracer(WithService("connect.test"), WithSampler(sampler))
 		require.NoError(t, err)
@@ -1160,18 +1109,15 @@ func TestPropagationStyleOnlyBaggage(t *testing.T) {
 	ctx := root.Context()
 	headers := http.Header{}
 
-	// inject the spanContext
 	carrier := HTTPHeadersCarrier(headers)
 	err = tracer.Inject(ctx, carrier)
 	assert.Nil(err)
 
 	assert.Equal(headers.Get(DefaultBaggageHeader), "foo=bar")
 
-	// retrieve the spanContext
 	propagated, err := tracer.Extract(carrier)
 	assert.Nil(err)
 
-	// compare if there is a Context match
 	assert.Equal(ctx.baggage, propagated.baggage)
 }
 
@@ -1449,7 +1395,7 @@ func TestNewChildHasNoPid(t *testing.T) {
 func TestTracerSampler(t *testing.T) {
 	assert := assert.New(t)
 
-	sampler := NewRateSampler(0.9999) // high probability of sampling
+	sampler := NewRateSampler(0.9999)
 	tracer, err := newTracer(
 		withTransport(newDefaultTransport()),
 	)
@@ -1460,9 +1406,8 @@ func TestTracerSampler(t *testing.T) {
 	span := tracer.newRootSpan("pylons.request", "pylons", "/")
 
 	if !sampler.Sample(span) {
-		t.Skip("wasn't sampled") // no flaky tests
+		t.Skip("wasn't sampled")
 	}
-	// only run test if span was sampled to avoid flaky tests
 	_, ok := span.metrics[sampleRateMetricKey]
 	assert.True(ok)
 }
@@ -1537,21 +1482,17 @@ func TestTracerEdgeSampler(t *testing.T) {
 	agent, err := startAgentTest(t)
 	assert.Nil(err)
 
-	// a sample rate of 0 should sample nothing
 	tracer0, err := startInspectableTracer(t,
 		agent,
 		WithSamplerRate(0),
 	)
 	assert.Nil(err)
-	// a sample rate of 1 should sample everything
 	tracer1, err := startInspectableTracer(t,
 		agent,
 		WithSamplerRate(1),
 	)
 	assert.Nil(err)
 
-	// Set tracer1 as global. span.Finish() submits chunks through the global
-	// tracer, so all spans from both tracers end up on tracer1's worker.
 	setGlobalTracer(tracer1)
 
 	count := internalconfig.DefaultPayloadQueueSize / 3
@@ -1925,8 +1866,6 @@ func TestOTLPExportModeProcessTags(t *testing.T) {
 }
 
 func TestOTLPExportModeSpanEvents(t *testing.T) {
-	// OTLP mode must mark spans supportsEvents so serializeSpanEvents doesn't
-	// string-tag events into a "events" meta tag (which convertEvents can't read).
 	assert := assert.New(t)
 	tr, err := newUnstartedTracer(func(c *config) { c.internalConfig.SetOTLPExportMode(true, internalconfig.OriginCode) })
 	assert.NoError(err)
@@ -1940,12 +1879,10 @@ func TestOTLPExportModeSpanEvents(t *testing.T) {
 	}))
 	s.Finish()
 
-	// Events are preserved on the span (not string-tagged away).
 	assert.NotEmpty(s.spanEvents, "span events should be preserved for native OTLP export")
 	_, hasEventsTag := s.meta.Get("events")
 	assert.False(hasEventsTag, "span events must not be string-tagged in OTLP export mode")
 
-	// convertSpan emits a native OTLP event carrying its attributes.
 	otlp := convertSpan(s, "svc", false, nil)
 	assert.Len(otlp.Events, 1)
 	assert.Equal("exception", otlp.Events[0].Name)
@@ -2307,7 +2244,7 @@ func TestWorker(t *testing.T) {
 		assert.Nil(t, err)
 		defer stop()
 
-		n := cap(tracer.out) * 10 // put more traces than the chan size, on purpose
+		n := cap(tracer.out) * 10
 		for range n {
 			root := tracer.newRootSpan("pylons.request", "pylons", "/")
 			child := tracer.newChildSpan("redis.command", root)
@@ -2316,7 +2253,7 @@ func TestWorker(t *testing.T) {
 		}
 
 		flush(-1)
-		synctest.Wait() // wait for writer to process the tick and flush queued traces
+		synctest.Wait()
 		assert.GreaterOrEqual(t, transport.Len(), cap(tracer.out))
 	})
 }
@@ -2866,7 +2803,6 @@ func genBigTraces(b *testing.B, opts ...StartOption) {
 		}
 	}()
 
-	// Don't use b.Loop() here because it'll cause measurement artifacts.
 	b.ResetTimer()
 	for range b.N {
 		for range 10 {
@@ -2877,11 +2813,6 @@ func genBigTraces(b *testing.B, opts ...StartOption) {
 				sp.Finish()
 			}
 			parent.Finish()
-			// TODO(fg): This test has historically not waited for the flush
-			// goroutine below to finish. This was causing test failures when
-			// goroutine leak checks were added to TestMain. However, looking at
-			// the code, perhaps these goroutines should be required to finish
-			// before b.StopTimer() is called?
 			wg.Go(func() {
 				flush(-1) // act like a ticker
 			})
@@ -3028,24 +2959,15 @@ func startTestTracer(t testing.TB, opts ...StartOption) (trc *tracer, transport 
 	o := append([]StartOption{
 		withTransport(transport),
 		withTickChan(tick),
-		// disable keep-alives to avoid goroutine leaks between tests
 		WithHTTPClient(internal.DefaultHTTPClient(defaultHTTPTimeout, true)),
 	}, opts...)
 	tracer, err := newTracer(o...)
 	if err != nil {
 		return tracer, transport, nil, nil, err
 	}
-	// These settings are always enabled on the trace-agent.
 	af := tracer.config.agent.load()
 	af.Stats = true
 	af.DropP0s = true
-	// Only force v0.4 when the caller did not pick an agent: at the default
-	// address a developer machine may have a real v1-capable Agent listening,
-	// which would flip the protocol under tests that assert on it. A caller that
-	// points the tracer at a specific agent (a mock, a UDS, a real one) is opting
-	// into that agent's advertised capabilities, so leave those alone —
-	// otherwise benchmarks that stand up a /v1.0/traces mock would silently
-	// measure the v0.4 encoder instead.
 	if u := tracer.config.internalConfig.AgentURL(); u == nil || u.String() == defaultURL {
 		af = pinTestTracerToV04(tracer, af)
 	} else {
@@ -3810,10 +3732,6 @@ type publishingSampler struct {
 // goroutine. StartSpan invokes it after the span context is built, so the
 // reader it starts overlaps with the remainder of StartSpan.
 func (s *publishingSampler) Sample(span *Span) bool {
-	// The pprof labels must already be applied here. StartSpan calls
-	// applyPPROFLabels before the sampler precisely so that a custom Sampler
-	// cannot observe (or publish) a span whose labels are still missing. This
-	// fails if those two calls are ever reordered.
 	if ctx := span.pprofCtxActive; ctx == nil {
 		s.t.Error("pprof labels were not applied before sampling")
 	} else if got, ok := pprof.Label(ctx, traceprof.TraceID); !ok {
@@ -3821,8 +3739,6 @@ func (s *publishingSampler) Sample(span *Span) bool {
 	} else if want := span.context.traceID.HexEncoded(); got != want {
 		s.t.Errorf(`"trace id" pprof label = %q, want %q`, got, want)
 	}
-	// The hex cache must already be finalized here: everything after this point
-	// runs concurrently with the reader below, so a later write would race.
 	if got := span.context.traceID.hexEncoded; len(got) != 32 {
 		s.t.Errorf("hex cache = %q at sampler time, want it finalized to 32 characters", got)
 	}
@@ -3946,16 +3862,12 @@ func TestEmptyChunksNotSent(t *testing.T) {
 // the trace and the payload should be sent to the agent.
 func TestOTelBridgeP0StatsAndErrorRescue(t *testing.T) {
 	t.Run("p0_dropped_stats_computed", func(t *testing.T) {
-		// Unsampled OTel parent, no errors: the trace payload should be
-		// dropped (P0 + canDropP0s), but stats should still be computed
-		// by the concentrator from the finished spans.
 		trc, transport, _, stop, err := startTestTracer(t,
 			WithStatsComputation(true),
 			WithService("test_service"),
 		)
 		require.NoError(t, err)
 
-		// Build a SpanContext that simulates an unsampled OTel parent.
 		dropPri := float64(ext.PriorityAutoReject)
 		otelParent := FromGenericCtx(&otelBridgeCtx{
 			decision: uint32(decisionDrop),
@@ -3966,11 +3878,9 @@ func TestOTelBridgeP0StatsAndErrorRescue(t *testing.T) {
 		span.Finish()
 		stop()
 
-		// Trace payload should be empty: P0 with no error rescue.
 		traces := transport.Traces()
 		assert.Empty(t, traces, "P0 trace without errors should not be sent as a payload")
 
-		// Stats should have been computed by the concentrator.
 		stats := transport.Stats()
 		require.NotEmpty(t, stats, "concentrator should have produced stats from the P0 span")
 		found := false
@@ -4016,11 +3926,6 @@ func TestOTelBridgeP0StatsAndErrorRescue(t *testing.T) {
 	})
 
 	t.Run("p0_sent_when_stats_disabled", func(t *testing.T) {
-		// When client-side stats are disabled (DD_TRACE_STATS_COMPUTATION_ENABLED=false),
-		// canDropP0s() returns false and P0 traces must be sent to the agent so
-		// it can compute stats from them. This is the path that broke for OTel
-		// bridge spans before the fix: samplingDecision was hard-set to
-		// decisionDrop, so the trace was never sent regardless of canDropP0s.
 		trc, transport, flush, stop, err := startTestTracer(t,
 			WithStatsComputation(false),
 			WithService("test_service"),
@@ -4038,8 +3943,6 @@ func TestOTelBridgeP0StatsAndErrorRescue(t *testing.T) {
 		flush(1)
 		stop()
 
-		// With stats disabled the tracer must keep all traces (even P0) so
-		// the agent can compute stats server-side.
 		traces := transport.Traces()
 		require.Len(t, traces, 1,
 			"P0 trace should be sent when client-side stats are disabled")
@@ -4095,8 +3998,6 @@ func TestExecTraceLargeTaskNameRegression(t *testing.T) {
 	Start()
 	defer Stop()
 
-	// Create a string big enough that in practice the execution tracer will
-	// crash if we try to use it as a task name
 	var b strings.Builder
 	for range 160000 {
 		b.WriteByte('a')
@@ -4130,8 +4031,6 @@ func TestNewUnstartedTracerDDAgentHostNotFound(t *testing.T) {
 }
 
 func TestTracerTwiceStartRuntimeMetrics(t *testing.T) {
-	// This checks that starting the tracer twice properly shuts down the
-	// previous tracer, specifically the runtime metrics emitter.
 	tp := new(log.RecordLogger)
 	err := Start(WithLogger(tp))
 	require.NoError(t, err)
@@ -4139,11 +4038,8 @@ func TestTracerTwiceStartRuntimeMetrics(t *testing.T) {
 	require.NoError(t, err)
 	Stop()
 
-	// log.Error output is buffered until flushed; without this the assertion
-	// below could never observe the message.
 	log.Flush()
 
-	// Check that runtime metrics emitters lifetimes did not overlap.
 	for _, logMsg := range tp.Logs() {
 		assert.NotContains(t, logMsg, "runtimemetrics has already been started")
 	}
@@ -4211,48 +4107,38 @@ func TestTracerConcurrentStartStop(t *testing.T) {
 	const iterations = 100
 	var wg sync.WaitGroup
 
-	t.Setenv("DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS", "0.01") // Set aggresive poll interval
-	rcOpt := withAgentRemoteConfig(t)                          // create mock server once, reuse in loop
+	t.Setenv("DD_REMOTE_CONFIG_POLL_INTERVAL_SECONDS", "0.01")
+	rcOpt := withAgentRemoteConfig(t)
 	defer Stop()
 
-	// Goroutine 1: Continuously start the tracer
 	wg.Go(func() {
 		for range iterations {
 			Start(rcOpt)
 		}
 	})
 
-	// Goroutine 2: Continuously stop the tracer
 	wg.Go(func() {
 		for range iterations {
 			Stop()
 		}
 	})
 
-	// Wait for both goroutines to complete
 	wg.Wait()
 
-	// Ensure the tracer is stopped before proceeding
 	Stop()
 
-	// Now verify that starting the tracer enables remote config
 	err := Start(rcOpt)
 	require.NoError(t, err)
 
-	// Register a remote config product
 	err = remoteconfig.RegisterProduct("testing")
 	require.NoError(t, err)
 
-	// Verify that remote config is active and product is registered
 	got, err := remoteconfig.HasProduct("testing")
 	require.NoError(t, err)
 	require.True(t, got, "remote config should be active after Start()")
 
-	// Now stop the tracer and verify remote config is disabled
 	Stop()
 
-	// After Stop(), remote config should be disabled
-	// Attempting to check for the product should indicate it's not available
 	got, err = remoteconfig.HasProduct("testing")
 	require.ErrorIs(t, err, remoteconfig.ErrClientNotStarted)
 	require.False(t, got, "remote config should be disabled after Stop()")

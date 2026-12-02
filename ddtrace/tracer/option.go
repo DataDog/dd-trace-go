@@ -247,34 +247,19 @@ func newConfig(opts ...StartOption) (*config, error) {
 	instrumented := orchestrion.Enabled() || otelc.Enabled()
 	if c.httpClient == nil || instrumented {
 		if instrumented && c.httpClient != nil {
-			// Make sure we don't create http client traces from inside the tracer by using our http client
-			// TODO(eliott.bouhana): remove once dd:no-span is implemented
 			log.Debug("Compile-time instrumentation is enabled, but a custom HTTP client was provided to tracer.Start. This is not supported and will be ignored.")
 		}
 		if rawAgentURL != nil && rawAgentURL.Scheme == "unix" {
-			// If we're connecting over UDS we can just rely on the agent to provide the hostname
 			log.Debug("connecting to agent over unix, do not set hostname on any traces")
 			c.httpClient = internal.UDSClient(rawAgentURL.Path, cmp.Or(c.internalConfig.AgentTimeout(), defaultHTTPTimeout))
 		} else {
 			c.httpClient = internal.DefaultHTTPClient(c.internalConfig.AgentTimeout(), false)
 		}
 	}
-	// Allow test helpers to inject an in-process transport so that tracer
-	// bootstrap (e.g. /info discovery) never touches the real network even
-	// when orchestrion would otherwise override the HTTP client above.
-	// We cannot use WithHTTPClient for this because orchestrion unconditionally
-	// replaces c.httpClient to avoid self-tracing. agentTransport is applied
-	// last so it always wins. For testing only — see config.agentTransport.
 	if c.agentTransport != nil {
 		c.httpClient = &http.Client{Transport: c.agentTransport}
 	}
 	WithGlobalTag(ext.RuntimeID, globalconfig.RuntimeID())(c)
-	// TODO: env/version/service fall back to global tags when unset. This runs
-	// here (after options) rather than in loadConfig because programmatic
-	// WithGlobalTag tags — which outrank DD_TAGS — are only applied once the
-	// StartOptions have run. Once env/version/service carry origin information
-	// through internal/config, this fallback can move into loadConfig and resolve
-	// precedence without the tracer's involvement.
 	globalTags := c.internalConfig.GlobalTags()
 	_, globalTagsOrigin := c.internalConfig.GlobalTagsConfig().Baseline()
 	if c.internalConfig.Env() == "" {
@@ -299,7 +284,6 @@ func newConfig(opts ...StartOption) (*config, error) {
 				globalconfig.SetServiceName(s)
 			}
 		} else {
-			// There is not an explicit service set, default to binary name.
 			// In this case, don't set a global service name so the contribs continue using their defaults.
 			c.internalConfig.SetServiceName(filepath.Base(os.Args[0]), internalconfig.OriginDefault, internalconfig.ProductTracer)
 			svcIsUserDefined = false
@@ -328,25 +312,18 @@ func newConfig(opts ...StartOption) (*config, error) {
 	}
 	// Always apply the level, so that restarting without one restores the default.
 	log.SetLevel(c.internalConfig.LogLevel())
-	// Check if CI Visibility mode is enabled
 	if c.internalConfig.CIVisibilityEnabled() {
-		// Increase timeout up to 45 seconds (same as other tracers in CIVis mode)
 		c.internalConfig.SetAgentTimeout(time.Second*45, internalconfig.OriginCalculated)
-		c.internalConfig.SetLogStartup(false, internalconfig.OriginCalculated) // If we are in CI Visibility mode we don't want to log the startup to stdout to avoid polluting the output
-		ciTransport := newCiVisibilityTransport(c)                             // Create a default CI Visibility Transport
-		c.ddTransport = ciTransport                                            // Replace the default transport with the CI Visibility transport
+		c.internalConfig.SetLogStartup(false, internalconfig.OriginCalculated)
+		ciTransport := newCiVisibilityTransport(c)
+		c.ddTransport = ciTransport
 	}
 
-	// if using stdout or traces are disabled or we are in ci visibility agentless mode, agent is disabled
 	agentDisabled := c.internalConfig.LogToStdout() || !c.internalConfig.TracingEnabled() || c.internalConfig.CIVisibilityAgentlessActive()
 	agentURL := c.internalConfig.AgentURL()
 	af, protoState := loadAgentFeatures(agentDisabled, agentURL, c.httpClient)
 	c.agent.store(af)
 	c.advanceTraceProtocolState(protoState)
-	// The wire protocol is derived per-use from the requested protocol and the
-	// resolved protocol state (see (*config).effectiveTraceProtocol); nothing
-	// is baked into the transport or downgraded in config here. Report the
-	// resolved value to config telemetry so it reflects what is on the wire.
 	c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
 
 	info, ok := debug.ReadBuildInfo()
@@ -356,22 +333,13 @@ func newConfig(opts ...StartOption) (*config, error) {
 		c.loadContribIntegrations(info.Deps)
 	}
 	if c.statsdClient == nil {
-		// Push the agent-reported StatsdPort into internal/config so it can
-		// fill in the resolved port if no other source provided one. Then
-		// mirror the resolved value into globalconfig for contrib readers.
 		c.internalConfig.ApplyAgentReportedStatsdPort(af.StatsdPort)
 		globalconfig.SetDogstatsdAddr(c.internalConfig.DogstatsdAddr())
 	}
 	if tracingEnabled, _, _ := stableconfig.Bool("DD_APM_TRACING_ENABLED", true); !tracingEnabled {
 		apmTracingDisabled(c)
 	}
-	// An override the user did not ask for must never be silent. This sits after
-	// apmTracingDisabled deliberately: tracingAsTransport is one of the
-	// exclusions in forcesStatsForV1Agent and is not set until just above, so
-	// surfacing any earlier announces an override that does not actually apply.
-	// Every other input to the predicate is resolved before this point.
 	c.surfaceStatsOverride(af)
-	// Set global 128-bits trace ID generation variable
 	traceID128BitEnabled.Store(c.internalConfig.TraceID128BitEnabled())
 
 	c.otelRuntimeMetricsShouldBeEnabled = computeOtelRuntimeMetricsShouldBeEnabled(c)
@@ -389,10 +357,6 @@ func computeOtelRuntimeMetricsShouldBeEnabled(c *config) bool {
 }
 
 func apmTracingDisabled(c *config) {
-	// Enable tracing as transport layer mode
-	// This means to stop sending trace metrics, send one trace per minute and those force-kept by other products
-	// using the tracer as transport layer for their data. And finally adding the _dd.apm.enabled=0 tag to all traces
-	// to let the backend know that it needs to keep APM UI disabled.
 	c.internalConfig.SetGlobalSampleRate(1.0, internalconfig.OriginCalculated)
 	c.internalConfig.SetTraceRateLimitPerSecond(1.0/60, internalconfig.OriginCalculated)
 	c.tracingAsTransport = true
@@ -629,9 +593,6 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 	// (connection reset, truncated response, cancellation), and those failures
 	// are transport errors, not malformed agent responses — they must stay
 	// local-only rather than reach Error Tracking as agentFeaturesDecodeError.
-	// One byte is read beyond the limit so an oversized body is rejected here
-	// as a capacity failure; a clean EOF at exactly the limit would otherwise
-	// hand the decoder truncated JSON and produce a false decode error.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, agentInfoBodyLimit+1))
 	if err != nil {
 		return agentFeatures{}, fmt.Errorf("reading features: %w", err)
@@ -771,15 +732,6 @@ func (c *config) canComputeStats() bool {
 
 func (c *config) canComputeStatsWithAgent(a agentFeatures) bool {
 	if !a.Stats || !a.DropP0s {
-		// Agent capability gates. forcesStatsForV1Agent sits deliberately
-		// inside them: it relaxes the tracer's intent, never the agent's
-		// advertised capabilities. An agent that does not accept /v0.6/stats
-		// cannot receive client-computed stats at all (POSTing anyway would
-		// 404-loop), and one with the probabilistic sampler enabled
-		// (client_drop_p0s=false) must keep owning the sampling decision. On
-		// such an agent the empty-`lang` aggregation key is accepted as-is:
-		// it is a data-quality defect, not data loss, and is not worth
-		// overriding an agent capability for.
 		return false
 	}
 	return c.statsComputationRequested() || c.forcesStatsForV1Agent(a)
@@ -793,38 +745,18 @@ func (c *config) forcesStatsForV1Agent(a agentFeatures) bool {
 	if !a.v1StatsLangUnfixed {
 		return false
 	}
-	// Reads only (RequestedTraceProtocol, protocolState) — effectiveTraceProtocol
-	// must stay a pure function of those and never consult a
-	// client-side-stats predicate, or this and canComputeStatsWithAgent would
-	// become circular.
 	if c.effectiveTraceProtocol() != traceProtocolV1 {
 		return false
 	}
-	// A no-op when Datadog-Client-Computed-Stats is already sent for another
-	// reason (see traceTransportHeaders and transport.go's per-request header
-	// logic): the agent then never enters its v1.0 concentrator path, so
-	// there is nothing to work around.
 	if c.tracingAsTransport || c.internalConfig.OTLPSpanMetricsEnabled() {
 		return false
 	}
-	// In OTLP export mode the stats concentrator is a noopConcentrator (see
-	// newTracer), so forcing the override on would enable P0 trace dropping
-	// with nothing computing stats to compensate.
 	if c.internalConfig.OTLPExportMode() {
 		return false
 	}
-	// CI Visibility cannot use client-computed stats through this workaround
-	// at all: even in agent mode (not agentless), ciVisibilityTransport.sendStats
-	// is an unconditional no-op, so the agent's buggy v1.0 concentrator is never
-	// reached either way. Forcing the override on here would only waste CPU
-	// building stats that get discarded, and would wrongly start dropping P0
-	// spans for a product whose customers expect full test-span retention.
 	if c.internalConfig.CIVisibilityEnabled() {
 		return false
 	}
-	// The Datadog Lambda extension computes trace stats server-side, and
-	// contrib/aws/datadog-lambda-go starts the tracer with
-	// WithStatsComputation(false) on purpose. Never reverse that.
 	return !c.internalConfig.IsLambdaFunction()
 }
 
@@ -860,7 +792,7 @@ func (c *config) surfaceStatsOverride(a agentFeatures) {
 	}
 	prev := c.v1StatsOverrideState.Swap(next)
 	switch {
-	case prev == next: // steady state: nothing to say
+	case prev == next:
 	case next == 2:
 		c.internalConfig.ReportEffectiveStatsComputation(true)
 		log.Warn("client-side stats computation and P0 trace dropping have been enabled because the "+
@@ -870,10 +802,6 @@ func (c *config) surfaceStatsOverride(a agentFeatures) {
 			"set DD_TRACE_AGENT_PROTOCOL_VERSION=0.4, to restore the configured behavior.",
 			a.AgentVersion) //errtrack:ignore expected agent compatibility warning
 	case prev == 2:
-		// Report only on the way back down. Reporting the effective value
-		// unconditionally would shadow the user's own origin for
-		// DD_TRACE_STATS_COMPUTATION_ENABLED with OriginCalculated at a higher
-		// seqID, for every tracer that never hits this workaround.
 		c.internalConfig.ReportEffectiveStatsComputation(c.canComputeStatsWithAgent(a))
 		log.Info("the v1.0 trace-protocol stats workaround no longer applies (trace-agent version %q); "+
 			"client-side stats computation and P0 trace dropping have returned to the configured behavior.",
@@ -1464,10 +1392,6 @@ func WithDynamicInstrumentationEnabled(enabled bool) StartOption {
 func Tag(k string, v any) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {
-			// Go maps preallocate group storage only for a hint above 8,
-			// the runtime's group width. At or below 8, an unsized make is
-			// allocation-identical and keeps the compiler's makemap_small
-			// fast path, so presizing would only add call overhead.
 			if cfg.tagsHint > 8 {
 				cfg.Tags = make(map[string]any, cfg.tagsHint)
 			} else {
@@ -1491,20 +1415,10 @@ func Tag(k string, v any) StartSpanOption {
 // aliases the base config's Tags map when no per-call tags have been set
 // yet, so a tag write after it would mutate the shared base config's map.
 func WithTags(tags map[string]any) StartSpanOption {
-	// Snapshot immediately, never nil even for a nil/empty input, so a
-	// later WithStartSpanConfig(base) in the same option list always sees a
-	// non-nil, distinct Tags map and merges into it (copy) instead of
-	// aliasing base's map — see
-	// TestWithStartSpanConfigAliasesCachedBaseWhenCalledFirst.
 	snapshot := make(map[string]any, len(tags))
 	maps.Copy(snapshot, tags)
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {
-			// Copy out of snapshot rather than aliasing it: the returned
-			// option is meant to be cached and applied to many spans, and
-			// cfg.Tags = snapshot would hand every span whose cfg.Tags
-			// started nil the same map, so a later Tag() on one span
-			// would leak into the others.
 			cfg.Tags = make(map[string]any, len(snapshot))
 		}
 		maps.Copy(cfg.Tags, snapshot)
@@ -1614,8 +1528,6 @@ func AnalyticsRate(rate float64) StartSpanOption {
 // It is useful when you want to set a common base config, reducing the number of function calls in hot loops.
 func WithStartSpanConfig(cfg *StartSpanConfig) StartSpanOption {
 	return func(c *StartSpanConfig) {
-		// copy cfg into c only if cfg fields are not zero values
-		// c fields have precedence, as they may have been set up before running this option
 		if c.SpanID == 0 {
 			c.SpanID = cfg.SpanID
 		}
@@ -1631,9 +1543,7 @@ func WithStartSpanConfig(cfg *StartSpanConfig) StartSpanOption {
 		if c.StartTime.IsZero() {
 			c.StartTime = cfg.StartTime
 		}
-		// tags are a special case, as we need to merge them
 		if c.Tags == nil {
-			// if cfg.Tags is nil, this is a no-op
 			c.Tags = cfg.Tags
 		} else if cfg.Tags != nil {
 			maps.Copy(c.Tags, cfg.Tags)
