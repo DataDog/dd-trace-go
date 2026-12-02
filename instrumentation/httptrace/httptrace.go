@@ -75,10 +75,11 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 	var inferredProxySpan *tracer.Span
 	otelSemanticsEnabled := cfg.otelSemanticsEnabled
 
+	requestContext := r.Context()
 	if cfg.inferredProxyServicesEnabled {
 		inferredProxySpanCreated := false
 
-		if created, ok := r.Context().Value(inferredSpanCreatedCtxKey{}).(bool); ok {
+		if created, ok := requestContext.Value(inferredSpanCreatedCtxKey{}).(bool); ok {
 			inferredProxySpanCreated = created
 		}
 
@@ -89,15 +90,20 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 
 	parentCtx, extractErr := tracer.Extract(tracer.HTTPHeadersCarrier(r.Header))
 	if extractErr == nil && parentCtx != nil {
-		items := make(map[string]string)
+		var items map[string]string
 		parentCtx.ForeachBaggageItem(func(k, v string) bool {
+			if items == nil {
+				items = make(map[string]string)
+			}
 			items[k] = v
 			return true
 		})
-		r = r.WithContext(baggage.SetAll(r.Context(), items))
+		if len(items) > 0 {
+			requestContext = baggage.SetAll(requestContext, items)
+		}
 	}
 
-	nopts := make([]tracer.StartSpanOption, 0, len(opts)+1+len(ipTags))
+	nopts := make([]tracer.StartSpanOption, 0, len(opts)+1)
 	nopts = append(nopts,
 		func(ssCfg *tracer.StartSpanConfig) {
 			if ssCfg.Tags == nil {
@@ -121,12 +127,12 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 			appsechttpsec.SetSecurityTestingHeaderTags(ssCfg.Tags, r.Header)
 
 			if inferredProxySpan != nil {
-				tracer.ChildOf(inferredProxySpan.Context())(ssCfg)
+				ssCfg.Parent = inferredProxySpan.Context()
 			} else if extractErr == nil && parentCtx != nil {
-				if links := parentCtx.SpanLinks(); links != nil {
-					tracer.WithSpanLinks(links)(ssCfg)
+				if links := parentCtx.SpanLinks(); len(links) > 0 {
+					ssCfg.SpanLinks = append(ssCfg.SpanLinks, links...)
 				}
-				tracer.ChildOf(parentCtx)(ssCfg)
+				ssCfg.Parent = parentCtx
 			}
 
 			parentCtx.ForeachBaggageItem(func(k, v string) bool {
@@ -139,7 +145,6 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 		})
 	nopts = append(nopts, opts...)
 
-	requestContext := r.Context()
 	if inferredProxySpan != nil {
 		requestContext = context.WithValue(requestContext, inferredSpanCreatedCtxKey{}, true)
 	}
@@ -160,6 +165,47 @@ func FinishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, opts 
 	finishRequestSpan(s, status, errorFn, cfg.otelSemanticsEnabled, opts...)
 }
 
+func formatHTTPStatus(status int) string {
+	switch status {
+	case http.StatusOK:
+		return "200"
+	case http.StatusCreated:
+		return "201"
+	case http.StatusAccepted:
+		return "202"
+	case http.StatusNoContent:
+		return "204"
+	case http.StatusMovedPermanently:
+		return "301"
+	case http.StatusFound:
+		return "302"
+	case http.StatusNotModified:
+		return "304"
+	case http.StatusBadRequest:
+		return "400"
+	case http.StatusUnauthorized:
+		return "401"
+	case http.StatusForbidden:
+		return "403"
+	case http.StatusNotFound:
+		return "404"
+	case http.StatusConflict:
+		return "409"
+	case http.StatusTooManyRequests:
+		return "429"
+	case http.StatusInternalServerError:
+		return "500"
+	case http.StatusBadGateway:
+		return "502"
+	case http.StatusServiceUnavailable:
+		return "503"
+	case http.StatusGatewayTimeout:
+		return "504"
+	default:
+		return strconv.Itoa(status)
+	}
+}
+
 func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelSemanticsEnabled bool, opts ...tracer.FinishOption) {
 	var statusStr string
 	if errorFn == nil {
@@ -175,10 +221,22 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 			statusStr = "200"
 		}
 	} else {
-		statusStr = strconv.Itoa(status)
+		statusStr = formatHTTPStatus(status)
 		if statusError {
 			s.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%s: %s", statusStr, http.StatusText(status)))
 		}
+	}
+	if len(opts) == 0 {
+		if otelSemanticsEnabled {
+			s.SetTag(ext.HTTPResponseStatusCode, statusStr)
+			if statusError {
+				s.SetTag(ext.ErrorType, statusStr)
+			}
+		} else {
+			s.SetTag(ext.HTTPCode, statusStr)
+		}
+		s.Finish()
+		return
 	}
 	fc := &tracer.FinishConfig{}
 	for _, opt := range opts {

@@ -62,6 +62,11 @@ type ServeConfig struct {
 	IsStatusError func(int) bool
 }
 
+var (
+	serverSpanKindOpt   = tracer.Tag(ext.SpanKind, ext.SpanKindServer)
+	netHTTPComponentOpt = tracer.Tag(ext.Component, "net/http")
+)
+
 // BeforeHandle contains functionality that should be executed before a http.Handler runs.
 // It returns the "traced" http.ResponseWriter and http.Request, an additional afterHandle function
 // that should be executed after the Handler runs, and a handled bool that instructs if the request has been handled
@@ -84,8 +89,8 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	}
 	opts := options.Expand(cfg.SpanOpts, 2, 3)
 	// Pre-append span.kind, component and http.route tags to the options so that they can be overridden.
-	opts[0] = tracer.Tag(ext.SpanKind, ext.SpanKindServer)
-	opts[1] = tracer.Tag(ext.Component, "net/http")
+	opts[0] = serverSpanKindOpt
+	opts[1] = netHTTPComponentOpt
 	if cfg.Service != "" {
 		opts = append(opts, tracer.Tag(ext.KeyServiceSource, internal.ServiceOverride{Name: cfg.Service, Source: cfg.ServiceSource}))
 	}
