@@ -220,8 +220,9 @@ func WithUntracedMethods(ms ...string) OptionFn {
 // when a server registers a service with a nil implementation that has bidi
 // stream methods.
 //
-// The function is called on each such call, after the server is built, so it
-// can read the server through a closure:
+// The function runs once on the first such call, after the server is built.
+// The interceptor caches the result for its lifetime. The function can read the
+// server through a closure:
 //
 //	var srv *grpc.Server
 //	srv = grpc.NewServer(

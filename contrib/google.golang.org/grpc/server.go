@@ -8,6 +8,7 @@ package grpc
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -95,40 +96,19 @@ const (
 	tagMethodOriginal     = "rpc.method_original"
 )
 
-// isUnknownServiceCall reports whether the call is served by
-// grpc.UnknownServiceHandler. grpc invokes that handler with a nil server and
-// a bidi stream, but a registered method with a nil implementation looks the
-// same, so the registered services are checked when they are known.
-func isUnknownServiceCall(cfg *config, srv any, info *grpc.StreamServerInfo) bool {
+// isUnknownServiceCall reports whether grpc.UnknownServiceHandler serves the
+// call. gRPC invokes that handler with a nil server and a bidi stream. A
+// registered method with a nil implementation looks the same, so this function
+// checks registeredMethods when available.
+func isUnknownServiceCall(registeredMethods func() map[string]struct{}, srv any, info *grpc.StreamServerInfo) bool {
 	if srv != nil || !info.IsClientStream || !info.IsServerStream {
 		return false
 	}
-	if cfg.serviceInfo == nil {
+	if registeredMethods == nil {
 		return true
 	}
-	svc, name, ok := splitFullMethod(info.FullMethod)
-	if !ok {
-		return true
-	}
-	si, ok := cfg.serviceInfo()[svc]
-	if !ok {
-		return true
-	}
-	for _, m := range si.Methods {
-		if m.Name == name {
-			return false
-		}
-	}
-	return true
-}
-
-// splitFullMethod splits "/pkg.Service/Method" into service and method.
-func splitFullMethod(fm string) (service, method string, ok bool) {
-	fm, ok = strings.CutPrefix(fm, "/")
-	if !ok {
-		return "", "", false
-	}
-	return strings.Cut(fm, "/")
+	_, ok := registeredMethods()[info.FullMethod]
+	return !ok
 }
 
 // StreamServerInterceptor will trace streaming requests to the given gRPC server.
@@ -146,13 +126,28 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 		fn.apply(cfg)
 	}
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring StreamServerInterceptor: %#v", cfg)
+	var registeredMethods func() map[string]struct{}
+	if cfg.serviceInfo != nil {
+		// gRPC forbids RegisterService after Serve starts. Build the set of
+		// registered full method names once on the first nil-server bidi call.
+		registeredMethods = sync.OnceValue(func() map[string]struct{} {
+			info := cfg.serviceInfo()
+			methods := make(map[string]struct{})
+			for svc, si := range info {
+				for _, m := range si.Methods {
+					methods["/"+svc+"/"+m.Name] = struct{}{}
+				}
+			}
+			return methods
+		})
+	}
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 		ctx := ss.Context()
 		// grpc invokes the UnknownServiceHandler with a nil server and a
 		// bidi stream. The method there is chosen by the client, so it must
 		// not become the resource name (#5813).
 		resource := info.FullMethod
-		unknown := isUnknownServiceCall(cfg, srv, info)
+		unknown := isUnknownServiceCall(registeredMethods, srv, info)
 		if unknown {
 			resource = resourceUnknownMethod
 		}

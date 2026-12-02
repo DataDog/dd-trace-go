@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1679,19 +1680,24 @@ func TestUnknownServiceHandlerResourceName(t *testing.T) {
 	}
 }
 
-// TestUnknownServiceDetectionWithServiceInfo checks that, with WithServiceInfo,
-// a registered bidi method with a nil implementation keeps its own resource
-// on call and message spans, while unregistered methods still use "_OTHER".
+// TestUnknownServiceDetectionWithServiceInfo checks WithServiceInfo behavior.
+// A registered bidi method with a nil implementation keeps its own resource
+// on call and message spans, while unregistered methods use "_OTHER". The
+// WithServiceInfo callback runs once across multiple calls.
 func TestUnknownServiceDetectionWithServiceInfo(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
 	const registered = "/test.Echo/Chat"
+	var calls atomic.Int32
 	var server *grpc.Server
 	server = grpc.NewServer(
 		grpc.StreamInterceptor(StreamServerInterceptor(
 			WithStreamMessages(true),
-			WithServiceInfo(func() map[string]grpc.ServiceInfo { return server.GetServiceInfo() }),
+			WithServiceInfo(func() map[string]grpc.ServiceInfo {
+				calls.Add(1)
+				return server.GetServiceInfo()
+			}),
 		)),
 		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 			return status.Error(codes.Unimplemented, "catch-all")
@@ -1723,11 +1729,16 @@ func TestUnknownServiceDetectionWithServiceInfo(t *testing.T) {
 	defer conn.Close()
 
 	desc := &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}
-	cs, err := conn.NewStream(context.Background(), desc, registered)
-	require.NoError(t, err)
-	require.NoError(t, cs.SendMsg(&fixturepb.FixtureRequest{}))
-	require.NoError(t, cs.RecvMsg(&fixturepb.FixtureReply{}))
-	_ = conn.Invoke(context.Background(), "/junk.A/One", &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	for range 2 {
+		cs, err := conn.NewStream(context.Background(), desc, registered)
+		require.NoError(t, err)
+		require.NoError(t, cs.SendMsg(&fixturepb.FixtureRequest{}))
+		require.NoError(t, cs.RecvMsg(&fixturepb.FixtureReply{}))
+	}
+	unknownMethods := []string{"/junk.A/One", "/junk.B/Two"}
+	for _, m := range unknownMethods {
+		_ = conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	}
 
 	require.Eventually(t, func() bool {
 		n := 0
@@ -1736,24 +1747,25 @@ func TestUnknownServiceDetectionWithServiceInfo(t *testing.T) {
 				n++
 			}
 		}
-		return n == 2
+		return n == 4
 	}, 5*time.Second, 10*time.Millisecond)
 
-	var known, unknown, knownMsgs int
+	var known, knownMsgs int
+	var unknown []any
 	for _, s := range mt.FinishedSpans() {
 		switch {
 		case s.OperationName() == "grpc.server" && s.Tag(ext.ResourceName) == registered:
 			known++
 		case s.OperationName() == "grpc.server" && s.Tag(ext.ResourceName) == resourceUnknownMethod:
-			assert.Equal(t, "/junk.A/One", s.Tag(tagMethodOriginal))
-			unknown++
+			unknown = append(unknown, s.Tag(tagMethodOriginal))
 		case s.OperationName() == "grpc.message" && s.Tag(ext.ResourceName) == registered:
 			knownMsgs++
 		}
 	}
-	assert.Equal(t, 1, known)
-	assert.Equal(t, 1, unknown)
+	assert.Equal(t, 2, known)
+	assert.ElementsMatch(t, unknownMethods, unknown)
 	assert.Positive(t, knownMsgs)
+	assert.Equal(t, int32(1), calls.Load())
 }
 
 // TestUnknownServiceHandlerMessageSpans checks that call and message spans of
