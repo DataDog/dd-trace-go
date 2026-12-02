@@ -226,6 +226,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
@@ -265,6 +266,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
 
       # Move only GOCACHE to the Dev Drive.
       # This job restores GOMODCACHE into the workspace below.
@@ -506,6 +508,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true

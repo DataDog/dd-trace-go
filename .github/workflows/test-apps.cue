@@ -153,6 +153,7 @@ jobs: {
                             with: {
                                 org_uuid: "${{ secrets.DATADOG_ORG_UUID }}",
                                 site: "\(env.site)",
+                                exchange_retries: 5,
                             },
                         },
                         if env.name != "prod" {

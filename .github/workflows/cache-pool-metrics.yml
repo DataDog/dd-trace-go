@@ -59,6 +59,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
 
       # Best-effort like the per-job cache-metrics action: a rejected or
       # failed submission is a warning, never a failed workflow, because

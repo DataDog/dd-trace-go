@@ -93,8 +93,8 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The dd-wif step below needs an OIDC token to mint a short-lived
-    # Datadog API key. Nothing else in this job needs more than read access.
+    # The dd-wif step below needs an OIDC token to obtain a managed Datadog
+    # intake API key. Nothing else in this job needs more than read access.
     permissions:
       contents: read
       id-token: write
@@ -140,6 +140,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true

@@ -85,6 +85,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:
@@ -150,6 +151,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:
@@ -215,6 +217,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:
@@ -280,6 +283,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:
@@ -345,6 +349,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:
@@ -410,6 +415,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Start Agent
         uses: datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a # v1.3.1
         with:

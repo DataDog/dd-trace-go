@@ -242,6 +242,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
@@ -334,6 +335,7 @@ jobs:
         with:
           org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
           site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
