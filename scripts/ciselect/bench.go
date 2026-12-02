@@ -981,7 +981,7 @@ func checkBenchResults(root, results, manifests, pipeline string, w io.Writer) e
 		}
 		return err
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 
