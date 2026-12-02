@@ -111,10 +111,6 @@ func TestRenderTable_EscapesControlCharacters(t *testing.T) {
 }
 
 func TestRenderTable_EscapesTabwriterTerminators(t *testing.T) {
-	// text/tabwriter treats \v as a cell terminator, \f as a line
-	// terminator, and \xff as its escape-sequence start, so a message
-	// carrying any of them must be escaped like \t and \n: one site stays
-	// one row.
 	co := mustLoadCodeowners(t, "/internal/ @DataDog/guild\n")
 	rep := buildReport([]Site{{
 		File: "internal/example.go", Line: 1, Package: "internal", Func: "f",
@@ -130,9 +126,6 @@ func TestRenderTable_EscapesTabwriterTerminators(t *testing.T) {
 }
 
 func TestBuildReport_EmptyGroupsEmitEmptyArrays(t *testing.T) {
-	// A group whose backlog is fully worked keeps Sites == Ignored with an
-	// empty site list, and an empty audit has no owner groups; both must
-	// serialize as [] rather than null so JSON consumers can iterate them.
 	co := mustLoadCodeowners(t, "/internal/ @DataDog/guild\n")
 	rep := buildReport([]Site{
 		{File: "internal/done.go", Line: 1, Package: "internal", Func: "f", Level: levelError, Message: "x", Ignored: true},

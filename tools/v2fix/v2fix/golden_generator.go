@@ -34,7 +34,6 @@ func applyEdits(src []byte, edits []diffEdit) ([]byte, error) {
 		return src, nil
 	}
 
-	// Sort edits by start position
 	slices.SortStableFunc(edits, func(a, b diffEdit) int {
 		if a.Start != b.Start {
 			return int(a.Start - b.Start)
@@ -51,13 +50,10 @@ func applyEdits(src []byte, edits []diffEdit) ([]byte, error) {
 		if edit.Start > len(src) || edit.End > len(src) {
 			return nil, fmt.Errorf("edit out of bounds: start=%d end=%d len=%d", edit.Start, edit.End, len(src))
 		}
-		// Copy bytes before this edit
 		out.Write(src[pos:edit.Start])
-		// Write the new text
 		out.WriteString(edit.New)
 		pos = edit.End
 	}
-	// Copy remaining bytes
 	out.Write(src[pos:])
 
 	return out.Bytes(), nil
@@ -68,15 +64,11 @@ func applyEdits(src []byte, edits []diffEdit) ([]byte, error) {
 func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer, patterns ...string) {
 	t.Helper()
 
-	// Run the analyzer using the standard analysistest.Run
 	results := analysistest.Run(t, dir, a, patterns...)
 
-	// Process results to generate golden files
 	for _, result := range results {
 		act := result.Action
 
-		// Collect edits per file and per message
-		// file path -> message -> edits
 		fileEdits := make(map[string]map[string][]diffEdit)
 		fileContents := make(map[string][]byte)
 
@@ -119,13 +111,10 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 			}
 		}
 
-		// Generate golden files
 		for fileName, fixes := range fileEdits {
 			orig := fileContents[fileName]
 			goldenPath := fileName + ".golden"
 
-			// Check if we have multiple different messages (requires txtar format)
-			// or a single message (simpler format)
 			messages := make([]string, 0, len(fixes))
 			for msg := range fixes {
 				messages = append(messages, msg)
@@ -158,7 +147,6 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 				}
 			}
 
-			// Ensure the golden content ends with a newline
 			content := golden.Bytes()
 			if len(content) > 0 && content[len(content)-1] != '\n' {
 				content = append(content, '\n')
@@ -169,7 +157,6 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 				continue
 			}
 
-			// Get relative path for cleaner output
 			relPath := goldenPath
 			if rel, err := filepath.Rel(dir, goldenPath); err == nil {
 				relPath = rel
@@ -177,23 +164,18 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 			t.Logf("Updated golden file: %s", relPath)
 		}
 
-		// Handle files that have diagnostics but no suggested fixes
-		// (e.g., warnings without auto-fix)
 		for _, diag := range act.Diagnostics {
 			if len(diag.SuggestedFixes) == 0 {
-				// Find the file for this diagnostic
 				file := act.Package.Fset.File(diag.Pos)
 				if file == nil {
 					continue
 				}
 
 				fileName := file.Name()
-				// Skip if we already processed this file with fixes
 				if _, ok := fileEdits[fileName]; ok {
 					continue
 				}
 
-				// Read file contents if not already cached
 				if _, ok := fileContents[fileName]; !ok {
 					contents, err := os.ReadFile(fileName)
 					if err != nil {
@@ -204,14 +186,10 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 
 				goldenPath := fileName + ".golden"
 
-				// Check if golden file already exists - don't overwrite
-				// if there's nothing to fix
 				if _, err := os.Stat(goldenPath); err == nil {
-					// Golden file exists, skip
 					continue
 				}
 
-				// Create a golden file with just the message header and original content
 				var golden bytes.Buffer
 				golden.WriteString("-- ")
 				golden.WriteString(diag.Message)
@@ -234,7 +212,6 @@ func runWithSuggestedFixesUpdate(t *testing.T, dir string, a *analysis.Analyzer,
 				}
 				t.Logf("Updated golden file (no fixes): %s", relPath)
 
-				// Mark as processed
 				fileEdits[fileName] = make(map[string][]diffEdit)
 			}
 		}

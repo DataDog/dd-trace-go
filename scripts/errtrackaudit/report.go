@@ -58,9 +58,6 @@ func buildReport(sites []Site, co *codeowners) Report {
 		key := strings.Join(co.ownersFor(s.File), " ")
 		g := groups[key]
 		if g == nil {
-			// Each group's Sites starts as empty, not nil, so a fully
-			// worked group serializes as [] rather than null in JSON —
-			// consumers that iterate the arrays would otherwise see nil.
 			g = &OwnerGroup{Owner: key, Sites: []SiteRow{}}
 			groups[key] = g
 		}
@@ -138,8 +135,6 @@ func filterByPackage(sites []Site, prefix string) []Site {
 	if prefix == "" {
 		return sites
 	}
-	// Build a new slice rather than filtering in place: the input is shared
-	// with the caller and slices.DeleteFunc zeroes the discarded tail.
 	var out []Site
 	for _, s := range sites {
 		if strings.HasPrefix(s.Package, prefix) {

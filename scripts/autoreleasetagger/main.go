@@ -278,7 +278,6 @@ func main() {
 func run(dryRun bool, remote string, disablePush bool, root, version string, excludedModules, untaggedModules, excludedDirs []string) error {
 	slog.Info("Using version", "version", version)
 
-	// Validate version format and branch consistency.
 	if err := validateVersionAndBranch(root, version); err != nil {
 		return err
 	}
@@ -294,14 +293,12 @@ func run(dryRun bool, remote string, disablePush bool, root, version string, exc
 	}
 	slog.Debug("Found modules", "modules", moduleKeys)
 
-	// Assumption: There is a go module in the root directory.
 	rootModule, err := readModule(filepath.Join(root, "go.mod"))
 	if err != nil {
 		return fmt.Errorf("failed to read root module: %w", err)
 	}
 	slog.Info("Root module", "module", rootModule.Module.Path)
 
-	// Filter modules to only include those that depend on the root module.
 	filteredModules := filterModules(modules, rootModule.Module.Path, excludedModules)
 	slog.Info("Filtered modules:", "count", len(filteredModules))
 	filteredKeys := make([]string, 0, len(filteredModules))
@@ -315,16 +312,8 @@ func run(dryRun bool, remote string, disablePush bool, root, version string, exc
 		return fmt.Errorf("failed to topologically sort modules: %w", err)
 	}
 
-	// Build the complete expected tag list now (root + every contrib) so we can
-	// use it for both the idempotency check and the pre-mutation guard below.
-	// allTags is also used in Phase 3; computing it once avoids a second walk.
 	allTags := buildTagList(root, rootModule, filteredModules, sortedModules, version, untaggedModules)
 
-	// Idempotency check: if the version file already matches AND every expected
-	// tag already points at HEAD, the tool has fully run — treat as a no-op.
-	// Checking all tags (not just the root) prevents silently leaving a partial
-	// tag set when a previous run was interrupted after the root tag was created
-	// but before all contrib tags were written.
 	if alreadyDone, err := isAlreadyTagged(root, version, allTags); err != nil {
 		return fmt.Errorf("idempotency check failed: %w", err)
 	} else if alreadyDone {
@@ -332,41 +321,20 @@ func run(dryRun bool, remote string, disablePush bool, root, version string, exc
 		return nil
 	}
 
-	// Safety guard 1: refuse to run on a dirty working tree.
 	if err := checkDirtyTree(root); err != nil {
 		return err
 	}
 
-	// Safety guard 2: refuse if any of the target tags already exist on a
-	// different commit (locally or on the remote). The idempotency path above
-	// handles the "all tags already point at HEAD" case; this guard catches
-	// tags that point somewhere else — including tags that were pushed from a
-	// different run and are only visible via the remote.
-	//
-	// allTags (computed above) is the exact set of tags this run will create;
-	// it already respects excludedModules, untaggedModules, and the
-	// dependency-graph filter. Using it directly avoids the false-positive
-	// that the old allWouldBeTags approximation caused: that function had no
-	// knowledge of excludedModules, so it included tags for explicitly
-	// excluded modules — causing a spurious tags_exist failure when one of
-	// those modules carried an old tag on a different commit.
 	if err := checkTagsExist(root, remote, allTags); err != nil {
 		return err
 	}
 
-	// Record HEAD before any mutation so we can assert the single-commit
-	// invariant afterwards.
 	preHead, err := runCommandWithOutput(root, "git", "rev-parse", "HEAD")
 	if err != nil {
 		return fmt.Errorf("failed to read HEAD: %w", err)
 	}
 	preHead = strings.TrimSpace(preHead)
 
-	// Phase 1: stage all file mutations without committing.
-	// Skip if the version was already committed (repair path: the release commit
-	// exists but one or more tags are missing). Re-running go mod edit/tidy
-	// when the files are already correct risks a spurious second commit if the
-	// tools rewrite go.mod with cosmetically different content.
 	slog.Info("Phase 1: staging all mutations")
 
 	if versionAlreadyCommitted(root, version) {
@@ -385,26 +353,17 @@ func run(dryRun bool, remote string, disablePush bool, root, version string, exc
 		}
 	}
 
-	// Phase 2: one single commit for all mutations.
 	slog.Info("Phase 2: committing all changes")
 	if err := commitAll(dryRun, root, version); err != nil {
 		return fmt.Errorf("failed to commit: %w", err)
 	}
 
-	// Safety guard 3: paranoia check — assert that exactly one commit was
-	// added. If this ever fires it means a future refactor reintroduced
-	// multi-commit behaviour; fail loudly so it is caught immediately.
 	if !dryRun {
 		if err := assertSingleCommit(root, preHead); err != nil {
 			return err
 		}
 	}
 
-	// Phase 3: push the branch first so the remote has the release commit,
-	// then create each tag and push it immediately before creating the next.
-	// Pushing the branch first means tag pushes carry no commit objects and
-	// update exactly one ref each, which complies with GitHub's rule that
-	// forbids updating more than 5 refs per push.
 	slog.Info("Phase 3: tagging and pushing all modules")
 	if !disablePush && !dryRun {
 		branch, err := currentBranch(root)
@@ -567,18 +526,16 @@ func checkTagsExist(root, remote string, tags []string) error {
 	type conflict struct {
 		Tag    string `json:"tag"`
 		Commit string `json:"commit"`
-		Source string `json:"source"` // "local" or "remote"
+		Source string `json:"source"`
 	}
 	var conflicts []conflict
-	seen := make(map[string]bool) // deduplicate across local + remote
+	seen := make(map[string]bool)
 
-	// --- local tags ---
 	for _, tag := range tags {
 		out, err := runCommandWithOutput(root, "git", "tag", "--list", tag)
 		if err != nil || strings.TrimSpace(out) == "" {
-			continue // tag does not exist locally
+			continue
 		}
-		// Resolve the tag to the commit it points at (dereferences annotated tags).
 		commit, err := runCommandWithOutput(root, "git", "rev-list", "-n1", tag)
 		if err != nil {
 			continue
@@ -590,17 +547,10 @@ func checkTagsExist(root, remote string, tags []string) error {
 		}
 	}
 
-	// --- remote tags ---
-	// Query the remote for all matching tags in one ls-remote call. Skip if the
-	// remote is empty (e.g. in tests that pass "test-remote" with no actual remote).
 	if remote != "" {
 		remoteRefs, err := runCommandWithOutput(root, "git", "ls-remote", "--tags", remote)
 		if err == nil && strings.TrimSpace(remoteRefs) != "" {
-			// Build a map of refname -> commit from the ls-remote output.
-			// Each line is: "<commit>\trefs/tags/<tag>" or "<commit>\trefs/tags/<tag>^{}"
-			// The "^{}" suffix is the peeled (dereferenced) commit for annotated tags;
-			// we prefer the peeled entry when present.
-			peeledCommit := make(map[string]string) // tag -> commit (peeled preferred)
+			peeledCommit := make(map[string]string)
 			for _, line := range strings.Split(remoteRefs, "\n") {
 				parts := strings.SplitN(line, "\t", 2)
 				if len(parts) != 2 {
@@ -616,26 +566,23 @@ func checkTagsExist(root, remote string, tags []string) error {
 				if peeled {
 					tagName = strings.TrimSuffix(tagName, "^{}")
 				}
-				// Prefer the peeled (dereferenced) commit; only set if not already set.
 				if peeled || peeledCommit[tagName] == "" {
 					peeledCommit[tagName] = commit
 				}
 			}
 			for _, tag := range tags {
 				if seen[tag] {
-					continue // already reported from local
+					continue
 				}
 				commit, exists := peeledCommit[tag]
 				if !exists {
-					continue // not on remote
+					continue
 				}
 				if commit != head {
 					conflicts = append(conflicts, conflict{Tag: tag, Commit: commit, Source: "remote"})
 				}
 			}
 		}
-		// If ls-remote fails (e.g. no network, test remote), skip the remote
-		// check silently — the local check still applies.
 	}
 
 	if len(conflicts) == 0 {
@@ -807,11 +754,6 @@ func commitAll(dryRun bool, root, version string) error {
 		return nil
 	}
 
-	// Check if there is anything to commit, counting only tracked changes.
-	// Untracked files ("??") and ignored files ("+!!") are skipped — the same
-	// logic as checkDirtyTree — so that stray editor/build artefacts present
-	// during a repair run (version already committed, some tags missing) do not
-	// cause a spurious "nothing to commit" decision or a failed git commit.
 	status, err := runCommandWithOutput(root, "git", "status", "--porcelain")
 	if err != nil {
 		return fmt.Errorf("git status failed: %w", err)
@@ -833,11 +775,6 @@ func commitAll(dryRun bool, root, version string) error {
 		return nil
 	}
 
-	// Stage only modifications to already-tracked files (and deletions).
-	// Using --update instead of --all ensures that untracked files (editor
-	// swap files, stray build artefacts) are never swept into the release
-	// commit. The dirty-tree guard already rejected any tracked dirt before
-	// mutations ran, so only the files the tool itself wrote are staged here.
 	if err := runCommand(root, "git", "add", "--update"); err != nil {
 		return fmt.Errorf("git add failed: %w", err)
 	}
@@ -970,11 +907,9 @@ func filterModules(modules map[string]GoMod, rootModulePath string, excludedModu
 	filtered := make(map[string]GoMod)
 
 	for path, mod := range modules {
-		// Skip if directory name or module path is excluded.
 		if containsPath(excludedModules, path) {
 			continue
 		}
-		// Include only if it depends on the root module.
 		for _, req := range mod.Require {
 			if req.Path == rootModulePath {
 				filtered[path] = mod
@@ -999,9 +934,6 @@ func findModules(root string, excludedDirs []string) (map[string]GoMod, error) {
 			return filepath.SkipDir
 		}
 
-		// A .git entry below the root marks a separate checkout — a nested git
-		// worktree (gitlink file) or a submodule. Its modules are not part of this
-		// release, and rewriting their go.mod mutates someone else's branch.
 		if entry.IsDir() && path != root {
 			if _, err := os.Stat(filepath.Join(path, ".git")); err == nil {
 				slog.Debug("Skipping nested checkout", "path", path)
@@ -1046,11 +978,9 @@ func readModule(path string) (GoMod, error) {
 // buildDependencyGraph parses each GoMod's Require field to link module paths that depend on each other.
 func buildDependencyGraph(modules map[string]GoMod) map[string][]string {
 	graph := make(map[string][]string)
-	// Ensure every module is a key, even if it has no edges.
 	for path := range modules {
 		graph[path] = []string{}
 	}
-	// Invert edges: if module A depends on B, store B -> A.
 	for path, mod := range modules {
 		for _, req := range mod.Require {
 			if _, ok := modules[req.Path]; ok {

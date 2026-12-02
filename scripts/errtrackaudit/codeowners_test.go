@@ -40,19 +40,13 @@ func TestCodeowners_Matching(t *testing.T) {
 		path string
 		want []string
 	}{
-		// A narrower later directory entry wins over the broader earlier one.
 		{"internal/log/log.go", []string{"@DataDog/log-team"}},
 		{"internal/env/config.go", []string{"@DataDog/guild"}},
-		// Exact file and suffix patterns use repository-relative paths.
 		{"LICENSE", []string{"@DataDog/root"}},
 		{"appsec/listener_appsec.go", []string{"@DataDog/asm-go"}},
-		// A file pattern owns matching files, not files inside a directory
-		// whose name matches it.
 		{"docs/README.md", []string{"@DataDog/docs"}},
 		{"docs.md/tool.go", []string{unownedPlaceholder}},
-		// Multiple owners are preserved as a group.
 		{"ddtrace/tracer/tracer.go", []string{"@DataDog/apm-go", "@DataDog/apm-idm-go"}},
-		// Files owned by nobody fall in a placeholder group.
 		{"orphan/thing.go", []string{unownedPlaceholder}},
 	}
 	for _, tc := range cases {

@@ -98,13 +98,13 @@ func TestEveryWorkflowIsRegistered(t *testing.T) {
 func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	root, _ := workflowPaths(t)
 	seedLiterals := map[string]int{
-		"appsec.yml":                 1, // The macOS matrix job; the other jobs keep the module-only cache.
+		"appsec.yml":                 1,
 		"multios-unit-tests.yml":     1,
 		"smoke-tests.yml":            4,
 		"unit-integration-tests.yml": 3,
-		"orchestrion.yml":            1, // The integration-test job; gated on a non-Windows runner.
-		"otelc.yml":                  1, // The integration-test job; gated on a non-Windows runner.
-		"dynamic-checks.yml":         1, // test-locking-package matrix; the nightly seeds it
+		"orchestrion.yml":            1,
+		"otelc.yml":                  1,
+		"dynamic-checks.yml":         1,
 	}
 	for name, want := range seedLiterals {
 		body := readText(t, filepath.Join(root, workflowDir), name)
@@ -115,8 +115,8 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	cacheFalse := map[string]int{
 		"static-checks.yml":     5,
 		"orchestrion.yml":       1,
-		"otelc.yml":             1, // Matrix computation; both instrumented workloads keep caches on.
-		"main-branch-tests.yml": 1, // ci-components-depgraph bootstrap; no caches for a go list walk.
+		"otelc.yml":             1,
+		"main-branch-tests.yml": 1,
 	}
 	for name, want := range cacheFalse {
 		body := readText(t, filepath.Join(root, workflowDir), name)
@@ -124,11 +124,6 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 			t.Errorf("%s has %d cache-disabled literals, want %d", name, got, want)
 		}
 	}
-	// Manual re-seeding path: main-branch-tests.yml must keep its
-	// workflow_dispatch trigger so seeds can be re-made by hand, for
-	// example after a cache-key scheme change (cx1 → cx2) or a scheme
-	// migration where waiting for the nightly would leave pull requests
-	// cold for hours.
 	_, on := parseWorkflow(t, filepath.Join(root, workflowDir, "main-branch-tests.yml"))
 	if _, ok := on["workflow_dispatch"]; !ok {
 		t.Error("main-branch-tests.yml lacks the workflow_dispatch trigger")
@@ -179,11 +174,6 @@ func TestGoCachePolicyPerOS(t *testing.T) {
 		return filepath.Join(root, workflowDir, name)
 	}
 
-	// Lanes whose Windows matrix strata skip the Go caches. The runner
-	// exclusion keys on what the matrix defines: matrix.runs-on for the
-	// integration lanes, runner.os for the multios caller. The seed
-	// gates carry each lane's extra bounds (stable alias, DRIVER mode,
-	// pinned tool version).
 	lanes := []struct{ name, jobID, cacheWant, seedWant string }{
 		{
 			name: "orchestrion.yml", jobID: "integration-test",
@@ -214,8 +204,6 @@ func TestGoCachePolicyPerOS(t *testing.T) {
 		}
 	}
 
-	// cache: false without quotes decodes as a boolean, so a string-only
-	// check can be silently bypassed.
 	cacheDisabled := func(v any) bool {
 		switch c := v.(type) {
 		case bool:
@@ -226,13 +214,6 @@ func TestGoCachePolicyPerOS(t *testing.T) {
 		return false
 	}
 
-	// The AppSec macOS matrix job seeds the isolated caches: the setup-go
-	// step must keep the default (cloudx) provider and an unconditional
-	// seed literal, or the strata silently stop saving on the nightly
-	// run. It must also drop the restored test-result entries (go clean
-	// -testcache): Go caches -v output and coverage profiles in GOCACHE,
-	// so without the clean a package unchanged since the nightly seed
-	// can pass without executing on the pull request's runner.
 	with := setupGoStep(t, join("appsec.yml"), "macos")
 	if got, _ := with["seed"].(string); got != "true" {
 		t.Errorf("appsec.yml job macos: setup-go seed = %q, want the literal true", got)
@@ -298,10 +279,6 @@ func TestMultiosWindowsKeepsAModuleCache(t *testing.T) {
 		if got, _ := with["key"].(string); got != wantKey {
 			t.Errorf("multios module-cache %s key = %q, want %q", step.name, got, wantKey)
 		}
-		// The archive must live outside the workspace: extracted module
-		// trees under the workspace are swept up by the test step's
-		// `go list ./...`, and their go.sum files re-key hashFiles between
-		// the restore and the save.
 		if got, _ := with["path"].(string); got != "${{ runner.temp }}/go_pkg_mod_cache" {
 			t.Errorf("multios module-cache %s path = %q, want the RUNNER_TEMP path outside the workspace", step.name, got)
 		}
@@ -310,10 +287,6 @@ func TestMultiosWindowsKeepsAModuleCache(t *testing.T) {
 			t.Errorf("multios module-cache %s gate %q must target the Windows stratum", step.name, ifCond)
 		}
 	}
-	// The restore must exist on every event and never write: only the
-	// save step writes, and only on the seeding events (the nightly
-	// schedule through the main-branch-tests caller, or a dispatch on
-	// the default branch).
 	if got, _ := restore["if"].(string); strings.Contains(got, "github.event_name") {
 		t.Errorf("multios module-cache restore gate %q must not exclude events: every run restores", got)
 	}
@@ -327,14 +300,9 @@ func TestMultiosWindowsKeepsAModuleCache(t *testing.T) {
 			t.Errorf("multios module-cache save gate %q lacks %q: only seeding events may write", saveIf, want)
 		}
 	}
-	// The save must not carry always(): a failed or cancelled run must not
-	// publish a partial archive under an immutable key.
 	if strings.Contains(saveIf, "always()") {
 		t.Errorf("multios module-cache save gate %q must not force the save on failed runs", saveIf)
 	}
-	// The job must export GOMODCACHE at the restored directory through
-	// GITHUB_ENV (an env var beats a `go env -w` default), before any go
-	// command runs, or the restore is decoration.
 	hasModcacheExport := false
 	for _, s := range steps {
 		step, _ := s.(map[string]any)
@@ -1069,17 +1037,14 @@ func TestOTelcWorkflowUsesCiselectDiscoveryFlags(t *testing.T) {
 	_, _, root := testTable(t)
 	body := readText(t, root, workflowDir+"/otelc.yml")
 
-	// -list-otelc-modules must appear in both integration-test and external-app.
 	if count := strings.Count(body, "-list-otelc-modules"); count < 2 {
 		t.Errorf("otelc.yml contains -list-otelc-modules %d time(s), want at least 2 "+
 			"(one in integration-test, one in external-app)", count)
 	}
-	// -list-otelc-suites must appear in integration-test.
 	if !strings.Contains(body, "-list-otelc-suites") {
 		t.Error("otelc.yml does not contain -list-otelc-suites")
 	}
 
-	// Both flags must succeed when ciselect is invoked directly.
 	for _, flag := range []string{"-list-otelc-modules", "-list-otelc-suites"} {
 		var stdout strings.Builder
 		if err := run([]string{flag}, strings.NewReader(""), &stdout); err != nil {
@@ -1116,9 +1081,6 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 	_, _, root := testTable(t)
 	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
 
-	// parseWorkflow handles the decoder's boolean-key rules for the "on"
-	// mapping, but the event list ("on: [push, schedule]") and the single
-	// event ("on: push") shapes need the raw value.
 	var onVal any
 	for _, key := range []any{"on", true} {
 		if v, ok := doc[fmt.Sprint(key)]; ok {
@@ -1130,10 +1092,10 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 			"the queue's. The OTelc lane is deliberately excluded from the merge "+
 			"queue (see .github/AGENTS.md).", why)
 	}
-	var patterns []string // on.push.branches entries, if the push event is filtered
+	var patterns []string
 	switch on := onVal.(type) {
 	case nil:
-		return // no event triggers: nothing runs on merge-queue branches
+		return
 	case string:
 		if on == "push" {
 			unfiltered(`on: push carries no branch filter`)
@@ -1150,7 +1112,7 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 	case map[string]any:
 		pushRaw, has := on["push"]
 		if !has {
-			return // no push trigger: nothing runs on merge-queue pushes
+			return
 		}
 		push, ok := pushRaw.(map[string]any)
 		if !ok {
@@ -1159,12 +1121,6 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 		}
 		raw, has := push["branches"]
 		if !has || raw == nil {
-			// A branchless push event still never runs on a queue branch when
-			// branches-ignore excludes the whole queue namespace, or - only
-			// without a branches-ignore - when its tags filter keeps it to tag
-			// pushes (GitHub: tags or tags-ignore alone suppresses branch pushes;
-			// with branches-ignore also defined, branch pushes follow the
-			// branches-ignore list instead).
 			if ignored := push["branches-ignore"]; ignored != nil {
 				for _, pat := range patternList(ignored) {
 					wide, err := queueWideBranchFilter(pat)
@@ -1184,7 +1140,7 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 				return
 			}
 			if push["tags"] != nil || push["tags-ignore"] != nil {
-				return // tag-only: branch pushes never trigger this workflow
+				return
 			}
 			unfiltered("on.push has no branches filter")
 			return
@@ -1355,10 +1311,6 @@ func matchesAnyQueueBranch(pat string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	// Forward reachability over (token index, queue position) states, each
-	// step consuming zero or one character. Iterating instead of recursing
-	// keeps the inTarget→inTarget and inHash→inHash loops from exhausting
-	// the stack.
 	seen := map[[2]int]bool{{0, 0}: true}
 	frontier := [][2]int{{0, 0}}
 	for len(frontier) > 0 {
@@ -1366,7 +1318,6 @@ func matchesAnyQueueBranch(pat string) (bool, error) {
 		frontier = frontier[1:]
 		j, s := st[0], st[1]
 		if j == len(toks) {
-			// The branch may end only once a hash character is consumed.
 			if s == inHash {
 				return true, nil
 			}
@@ -1381,15 +1332,13 @@ func matchesAnyQueueBranch(pat string) (bool, error) {
 		t := toks[j]
 		switch {
 		case t.star || t.dstar:
-			// A wildcard may match zero characters, one and stop, or one
-			// and keep consuming.
 			push(j+1, s)
 			for _, ns := range queueStep(s, 0, true) {
 				push(j+1, ns)
 				push(j, ns)
 			}
 		case t.opt:
-			push(j+1, s) // the optional literal matches nothing
+			push(j+1, s)
 			for _, ns := range queueStep(s, t.lit, false) {
 				push(j+1, ns)
 			}
@@ -1537,34 +1486,25 @@ func TestMatchesAnyQueueBranch(t *testing.T) {
 		pattern string
 		want    bool
 	}{
-		// Patterns are anchored, so anything not naming the queue prefix
-		// matches no queue branch.
 		{"release-v*", false},
 		{"main-*", false},
 		{"**", true},
-		{"*", true}, // queue branches contain no "/"
+		{"*", true},
 		{"mq-*", true},
 		{"mq-working-branch-**", true},
 		{"mq-working-branch-main-*", true},
-		// A single sample branch cannot stand in for the namespace: some hash
-		// ends in "e" or "cd", and GitHub's "?" keeps the last "d" optional.
 		{"mq-working-branch-main-*e", true},
 		{"mq-working-branch-main-*cd", true},
 		{"mq-working-branch-main-**d?", true},
 		{"mq-working-branch-release-v*-**", true},
-		// Targets may contain "/" (a target such as release/1.x names the
-		// branch mq-working-branch-release/1.x-<hash>); "*" cannot cross it,
-		// "**" can, and a target never starts or ends with a hash.
 		{"mq-working-branch-release/**-*", true},
 		{"mq-working-branch-release/1.x-*", true},
 		{"mq-working-branch-release/1.x", false},
-		{"mq-working-branch-/x-*", false},    // a ref name cannot start with "/"
-		{"mq-working-branch-main~-*", false}, // "~" is invalid in ref names
-		// Neither the target nor the hash has a length bound.
+		{"mq-working-branch-/x-*", false},
+		{"mq-working-branch-main~-*", false},
 		{"mq-working-branch-" + strings.Repeat("a", 40) + "-*", true},
 		{"mq-working-branch-main-" + strings.Repeat("0", 45), true},
-		{"mq-working-branch-" + strings.Repeat("b", 60), false}, // never reaches "-<hash>"
-		// The queue always appends "-<hash>", so the bare target never matches.
+		{"mq-working-branch-" + strings.Repeat("b", 60), false},
 		{"mq-working-branch-main", false},
 	} {
 		got, err := matchesAnyQueueBranch(tt.pattern)
@@ -1819,44 +1759,26 @@ func genericRefNameChar(lits map[byte]bool) (byte, error) {
 func TestBranchListRunsQueueBranch(t *testing.T) {
 	for _, tt := range []struct {
 		patterns []string
-		want     string // the entry that runs the lane on a queue branch, "" when none does
+		want     string
 		wantErr  bool
 	}{
-		// A list of positive entries alone: the entry that can match a queue
-		// branch runs the lane on it.
 		{patterns: []string{"release-v*"}},
 		{patterns: []string{"mq-working-branch-**"}, want: "mq-working-branch-**"},
-		{patterns: []string{"mq-*"}, want: "mq-*"}, // a target without "/" lets a single "*" match
-		// An ordered "!mq-working-branch-**" entry keeps every queue branch out;
-		// a "!mq-*" entry does not, because a single "*" cannot cross the "/" of
-		// a target such as release/1.x.
+		{patterns: []string{"mq-*"}, want: "mq-*"},
 		{patterns: []string{"**", "!mq-working-branch-**"}},
 		{patterns: []string{"**", "!mq-*"}, want: "**"},
 		{patterns: []string{"**", "!**"}},
-		// The entries evaluate in order: a negative entry excludes only the
-		// branches of earlier positive entries, and a later positive entry
-		// re-includes.
 		{patterns: []string{"!mq-**", "**"}, want: "**"},
 		{patterns: []string{"**", "!mq-working-branch-**", "mq-**"}, want: "mq-**"},
 		{patterns: []string{"mq-working-branch-main-**", "!mq-working-branch-main-**"}},
-		// A hash that does not end in "e" escapes the negative entry.
 		{patterns: []string{"mq-working-branch-main-*", "!mq-working-branch-main-*e"}, want: "mq-working-branch-main-*"},
-		// The negative entries together cover the main and release targets
-		// only; every other target survives.
 		{patterns: []string{"**", "!mq-working-branch-main-**", "!mq-working-branch-release-**"}, want: "**"},
 		{patterns: []string{"**", "!mq-working-branch-release/1.x-**"}, want: "**"},
-		// A trailing "?" keeps its literal optional, so "mq-**d?" still matches
-		// every queue branch: with "d" absent, "**" swallows the rest.
 		{patterns: []string{"**", "!mq-**d?"}},
-		// No positive entry: no branch runs at all (GitHub requires a positive
-		// entry before a negative one).
 		{patterns: []string{"!**", "!mq-**"}},
-		// Unsupported syntax fails the check rather than guess: "!" only at
-		// the front, and the rest of the syntax rules still hold.
 		{patterns: []string{"**", "!mq-["}, wantErr: true},
 		{patterns: []string{"**", "mq!x"}, wantErr: true},
 		{patterns: []string{"!"}, wantErr: true},
-		// More tokens than the witness search tracks.
 		{patterns: []string{"**", "!" + strings.Repeat("a", 64)}, wantErr: true},
 	} {
 		got, err := branchListRunsQueueBranch(tt.patterns)

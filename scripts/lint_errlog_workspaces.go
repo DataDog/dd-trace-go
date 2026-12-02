@@ -71,14 +71,9 @@ var stdLogAllowedPathSegments = []string{"/scripts/", "/tools/", "/orchestrion/"
 // (e.g. "./internal/traceprof/traceproftest"), whose declared module path is
 // modPath, can plausibly trigger a diagnostic.
 func isRelevantWorkspaceModule(relPath, modPath, rootModPath string) bool {
-	// Modules beneath the root module path can import the root's internal
-	// packages — internal visibility is keyed on import path, not module
-	// boundaries — so they are always in scope, regardless of directory name.
 	if modPath != "" && (modPath == rootModPath || strings.HasPrefix(modPath, rootModPath+"/")) {
 		return true
 	}
-	// Anything else can only match via the standard-library-log check's
-	// directory-level scoping.
 	p := "/" + filepath.ToSlash(strings.TrimPrefix(relPath, "./")) + "/"
 	for _, segment := range stdLogAllowedPathSegments {
 		if strings.Contains(p, segment) {
@@ -113,10 +108,6 @@ func main() {
 	}
 	rootModPath := rootModFile.Module.Mod.Path
 
-	// Build the analyzer once and reuse the binary via `go vet -vettool=`,
-	// rather than `go run`-ing the analyzer's own source once per module —
-	// this is also the tool's own documented usage (see
-	// internal/telemetry/log/analyzer/cmd/main.go).
 	binary := filepath.Join(os.TempDir(), "dd-trace-go-errlog-vet")
 	build := exec.Command("go", "build", "-o", binary, "./internal/telemetry/log/analyzer/cmd")
 	build.Stdout = os.Stdout
@@ -128,11 +119,9 @@ func main() {
 	var failed bool
 	for _, use := range workFile.Use {
 		if use.Path == "." {
-			continue // the root module is checked by lint/errlog's own ./... pass
+			continue
 		}
 
-		// A missing or unparsable go.mod for a workspace module is a real
-		// problem, not something to silently narrow the sweep around.
 		modData, err := os.ReadFile(filepath.Join(root, use.Path, "go.mod"))
 		if err != nil {
 			log.Fatalf("reading %s/go.mod: %v", use.Path, err)
@@ -151,15 +140,6 @@ func main() {
 		}
 		dir := filepath.Join(root, use.Path)
 
-		// `go vet ./...` exits non-zero when a module's root has no
-		// packages of its own (e.g. its code all lives in a nested,
-		// separately-mod'd subdirectory) — that's not a lint failure, just
-		// nothing to check here, so skip vet entirely rather than let that
-		// exit code masquerade as a real diagnostic below. But a `go list`
-		// failure (a missing dependency, a malformed package) is a real
-		// problem with the module, not an empty one — treating it the same
-		// as "nothing to check" would let a broken module in this tool's own
-		// scope pass silently instead of failing the sweep.
 		list := exec.Command("go", "list", "./...")
 		list.Dir = dir
 		list.Stderr = os.Stderr

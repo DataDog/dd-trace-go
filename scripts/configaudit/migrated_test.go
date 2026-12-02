@@ -42,8 +42,6 @@ func TestLoadMigrated_ResolvesPackageConstants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// CIVisibilityEnabledEnvironmentVariable is a constant from internal/civisibility/constants.
-	// We require the walker to resolve at least one such cross-package constant.
 	if _, ok := got["DD_CIVISIBILITY_ENABLED"]; !ok {
 		t.Errorf("expected DD_CIVISIBILITY_ENABLED (resolved from constant) in migrated set")
 	}

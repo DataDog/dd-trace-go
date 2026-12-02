@@ -165,10 +165,7 @@ func runDevDriveScript(t *testing.T, env map[string]string) (string, string, str
 // what lets workflows invoke the step unconditionally.
 func TestDevDriveSkipsOffWindows(t *testing.T) {
 	for name, env := range map[string]map[string]string{
-		"linux": {"RUNNER_OS": "Linux"},
-		// The runner always sets RUNNER_OS, so CI cannot reach the unset
-		// case on its own; the contract promises it behaves like a non-
-		// Windows value.
+		"linux":           {"RUNNER_OS": "Linux"},
 		"unset runner_os": {},
 	} {
 		t.Run(name, func(t *testing.T) {

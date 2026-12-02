@@ -73,9 +73,6 @@ func TestHasIgnoreDirective(t *testing.T) {
 }
 
 func TestScan_RealRepoFindsUnmigratedReads(t *testing.T) {
-	// Smoke test: DD_APPSEC_ENABLED is read directly in internal/appsec/config
-	// and is outside the tracer migration scope, so it should always appear as
-	// an unmigrated call site.
 	root := filepath.Join("..", "..")
 	got, err := scan(root, defaultRecognizers(), defaultExcludes())
 	if err != nil {

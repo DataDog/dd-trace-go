@@ -39,34 +39,27 @@ func TestCodeownersOwnersOf(t *testing.T) {
 		{"internal/appsec/rules/rules.go", nil},
 		{"contrib/net/http/http.go", []string{"DataDog/apm-go", "DataDog/apm-idm-go"}},
 
-		// The last matching rule wins.
 		{"contrib/database/sql/conn.go", []string{"DataDog/database-monitoring", "DataDog/apm-go"}},
 		{"contrib/database/sql/go.mod", []string{"DataDog/apm-go"}},
 		{"ddtrace/tracer/sqlcomment.go", []string{"DataDog/database-monitoring"}},
 
-		// A directory pattern covers files below it but not a file of the same name.
 		{"appsec", nil},
 		{"appsecurity/x.go", nil},
 
-		// Suffix patterns match at any depth.
 		{"a/b/c/go.mod", []string{"DataDog/apm-go"}},
 		{"x/foo-go.mod", []string{"DataDog/apm-go"}},
 		{"x/go.mod.bak", nil},
 
-		// Prefix pattern.
 		{"docs/prefix.txt", []string{"alice"}},
 		{"docs/prefix-dir/file.txt", []string{"alice"}},
 		{"docs/other.txt", nil},
 
-		// Unanchored directory pattern with a leading **/.
 		{"generated/x.go", []string{"DataDog/generators"}},
 		{"pkg/deep/generated/x.go", []string{"DataDog/generators"}},
 
-		// Negation clears the owners of earlier matches.
 		{"vendor/lib/lib.go", []string{"DataDog/vendors"}},
 		{"vendor/keep/lib.go", nil},
 
-		// Single character wildcard.
 		{"exact1.txt", []string{"bob"}},
 		{"exact12.txt", nil},
 		{"exact/.txt", nil},

@@ -146,13 +146,6 @@ func main() {
 		targets = append(targets, fixModules[modPath])
 	}
 
-	// Pass 1: sync the local replace directives of every target go.mod before
-	// any go mod tidy runs. A new local module is then wired everywhere at once,
-	// and go.mod files are rewritten through modfile instead of go mod edit,
-	// which appends standalone replace lines at the end of the file. Keeping
-	// all replaces of a module in one sorted replace block makes concurrent
-	// otelc PRs change different lines of the block instead of appending to the
-	// same trailing lines.
 	for _, mod := range targets {
 		want := deps.replaces(mod.Module.Path)
 		debugLog("syncing module replaces %s\n", mod.Module.Path)
@@ -164,11 +157,6 @@ func main() {
 		}
 	}
 
-	// Pass 2: tidy each module bottom-up, dependencies before dependents.
-	// Alphabetical order fails here: example.com/otelcexternalapp sorts before
-	// github.com/DataDog/dd-trace-go/otelc/all/v2, but it needs the requirement
-	// lines that only otelc/all's own tidy adds. Re-sync replaces after tidy to
-	// drop replaces for unused requirements and keep the replace block last.
 	for _, modPath := range topoSortModules(modulePaths(targets), deps.direct) {
 		debugLog("tidying module %s\n", modPath)
 		mod := fixModules[modPath]
@@ -779,10 +767,6 @@ func findModules(root string) (map[string]GoMod, error) {
 func getModGoFiles(mod GoMod) ([]string, error) {
 	var goFiles []string
 	var nestedMods []string
-	// The walk starts at mod.dir and reports the module's own go.mod at
-	// exactly this path. Comparing the path instead of relying on walk order
-	// matters: a nested module directory (e.g. "aaa/") can sort before the
-	// parent's go.mod, so the walk may meet a nested go.mod first.
 	ownGoMod := filepath.Join(mod.dir, "go.mod")
 
 	err := filepath.WalkDir(mod.dir, func(path string, f fs.DirEntry, err error) error {
@@ -793,9 +777,6 @@ func getModGoFiles(mod GoMod) ([]string, error) {
 			if path == ownGoMod {
 				return nil
 			}
-			// A nested module. SkipDir on a file skips the remaining entries
-			// of its directory, and the walk continues with the next sibling,
-			// so every nested module is recorded and no parent file is dropped.
 			nestedMods = append(nestedMods, filepath.Dir(path))
 			return fs.SkipDir
 		}
@@ -808,11 +789,6 @@ func getModGoFiles(mod GoMod) ([]string, error) {
 		return nil, err
 	}
 
-	// A nested module's .go files that sort before its go.mod are collected
-	// before the module is discovered, so filter them out by path here. The
-	// separator keeps a merely similarly-named sibling directory (e.g.
-	// "testdata/broken" vs "testdata/brokenimport") distinguishable from the
-	// nested module's own files.
 	shouldInclude := func(path string) bool {
 		for _, nm := range nestedMods {
 			if strings.HasPrefix(path, nm+string(filepath.Separator)) {

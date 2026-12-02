@@ -151,7 +151,6 @@ func TestSingleCommitMultiTag(t *testing.T) {
 		t.Fatalf("autoreleasetagger failed: %v", err)
 	}
 
-	// Exactly one new commit on top of the initial commit.
 	commits, err := runGitCommandWithOutput(tmpDir, "log", "--oneline")
 	if err != nil {
 		t.Fatalf("failed to read commits: %v", err)
@@ -161,24 +160,20 @@ func TestSingleCommitMultiTag(t *testing.T) {
 		t.Errorf("expected 2 commits (initial + release), got %d:\n%s", len(commitLines), commits)
 	}
 
-	// The release commit message must follow the required format.
 	expectedMsg := fmt.Sprintf("internal/version: %s", version)
 	if !strings.Contains(commitLines[0], expectedMsg) {
 		t.Errorf("release commit message %q does not contain %q", commitLines[0], expectedMsg)
 	}
 
-	// Collect tags that point at HEAD.
 	tagsAtHead, err := runGitCommandWithOutput(tmpDir, "tag", "--points-at", "HEAD")
 	if err != nil {
 		t.Fatalf("failed to list tags at HEAD: %v", err)
 	}
 
-	// Root tag must be present.
 	if !containsLine(tagsAtHead, version) {
 		t.Errorf("root tag %q not found in tags at HEAD:\n%s", version, tagsAtHead)
 	}
 
-	// Contrib tags must be present and all point at the same (single) commit.
 	for _, sub := range []string{"moduleA", "moduleB", "moduleC"} {
 		tag := fmt.Sprintf("%s/%s", sub, version)
 		if !containsLine(tagsAtHead, tag) {
@@ -186,7 +181,6 @@ func TestSingleCommitMultiTag(t *testing.T) {
 		}
 	}
 
-	// Confirm version file was updated.
 	assertVersionFile(t, tmpDir, version)
 }
 
@@ -612,12 +606,10 @@ func TestTagsExistAtHEADAllowed(t *testing.T) {
 
 	tmpDir := scaffoldRepo(t, branch)
 
-	// Tag HEAD itself.
 	if err := runGitCommand(tmpDir, "tag", "-am", version, version); err != nil {
 		t.Fatalf("failed to create tag: %v", err)
 	}
 
-	// Should not be flagged as a conflict.
 	if err := checkTagsExist(tmpDir, "", []string{version}); err != nil {
 		t.Errorf("tag at HEAD should not trigger tags_exist, got: %v", err)
 	}
@@ -697,22 +689,18 @@ func TestPartialIdempotency(t *testing.T) {
 
 	tmpDir := scaffoldRepo(t, branch)
 
-	// Full first run.
 	if err := run(false, "test-remote", true, tmpDir, version, []string{}, []string{}, []string{}); err != nil {
 		t.Fatalf("first run failed: %v", err)
 	}
 
-	// Manually delete one contrib tag to simulate a partial run.
 	if err := runGitCommand(tmpDir, "tag", "-d", "moduleC/"+version); err != nil {
 		t.Fatalf("failed to delete contrib tag: %v", err)
 	}
 
-	// Second run: must NOT exit as a no-op — it must repair the missing tag.
 	if err := run(false, "test-remote", true, tmpDir, version, []string{}, []string{}, []string{}); err != nil {
 		t.Fatalf("repair run failed: %v", err)
 	}
 
-	// All tags must now exist at HEAD.
 	tagsAtHead, err := runGitCommandWithOutput(tmpDir, "tag", "--points-at", "HEAD")
 	if err != nil {
 		t.Fatalf("failed to list tags at HEAD: %v", err)
@@ -724,7 +712,6 @@ func TestPartialIdempotency(t *testing.T) {
 		}
 	}
 
-	// Still exactly one release commit (repair must not add a second commit).
 	commits, err := runGitCommandWithOutput(tmpDir, "log", "--oneline")
 	if err != nil {
 		t.Fatalf("failed to read commits: %v", err)
@@ -746,7 +733,6 @@ func TestTagsExistOnRemote(t *testing.T) {
 		version = "v2.9.9-rc.1"
 	)
 
-	// Create two repos: "remote" (bare) and "local" (clone of remote).
 	remoteDir := t.TempDir()
 	if err := runGitCommand(remoteDir, "init", "--bare"); err != nil {
 		t.Fatalf("git init --bare failed: %v", err)
@@ -757,19 +743,16 @@ func TestTagsExistOnRemote(t *testing.T) {
 		t.Fatalf("git remote add failed: %v", err)
 	}
 
-	// Push the initial commit to the remote so the remote is not empty.
 	if err := runGitCommand(localDir, "push", "origin", branch); err != nil {
 		t.Fatalf("git push failed: %v", err)
 	}
 
-	// Add a second commit locally so the initial commit is no longer HEAD.
 	if err := os.WriteFile(filepath.Join(localDir, "extra.txt"), []byte("x"), 0o644); err != nil {
 		t.Fatalf("write failed: %v", err)
 	}
 	runGitCommand(localDir, "add", ".")                      //nolint:errcheck
 	runGitCommand(localDir, "commit", "-m", "second commit") //nolint:errcheck
 
-	// Create a tag on the first commit (HEAD~1) and push it to the remote.
 	if err := runGitCommand(localDir, "tag", "-am", version, version, "HEAD~1"); err != nil {
 		t.Fatalf("tag create failed: %v", err)
 	}
@@ -777,17 +760,14 @@ func TestTagsExistOnRemote(t *testing.T) {
 		t.Fatalf("tag push failed: %v", err)
 	}
 
-	// Delete the local tag so it is only on the remote.
 	if err := runGitCommand(localDir, "tag", "-d", version); err != nil {
 		t.Fatalf("local tag delete failed: %v", err)
 	}
 
-	// A local-only check must NOT detect the conflict (local tag is gone).
 	if err := checkTagsExist(localDir, "", []string{version}); err != nil {
 		t.Errorf("local-only check should not see remote tag, got: %v", err)
 	}
 
-	// A check that includes the remote MUST detect the conflict.
 	gotErr := checkTagsExist(localDir, "origin", []string{version})
 	if gotErr == nil {
 		t.Fatal("expected tags_exist error for remote tag, got nil")
@@ -1268,10 +1248,6 @@ func TestExcludeModulesTagConflictGuard(t *testing.T) {
 
 	tmpDir := scaffoldRepo(t, branch)
 
-	// Add an extra commit so the initial commit is no longer HEAD.
-	// The moduleC tag will be placed on this older commit, not on HEAD,
-	// which is exactly the condition that triggered the spurious tags_exist
-	// failure in the old allWouldBeTags code path.
 	if err := os.WriteFile(filepath.Join(tmpDir, "bump.txt"), []byte("bump"), 0o644); err != nil {
 		t.Fatalf("write bump.txt failed: %v", err)
 	}
@@ -1282,33 +1258,23 @@ func TestExcludeModulesTagConflictGuard(t *testing.T) {
 		t.Fatalf("git commit failed: %v", err)
 	}
 
-	// Record the current HEAD so we can assert it advances after the release.
 	head, err := runGitCommandWithOutput(tmpDir, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatalf("rev-parse HEAD failed: %v", err)
 	}
 	head = strings.TrimSpace(head)
 
-	// Place moduleC's tag on the commit BEFORE the bump (HEAD~1), simulating
-	// a tag that exists on a different commit than the one this run will produce.
-	// Without the fix, checkTagsExist would see this tag in its input set and
-	// return a spurious tags_exist error even though moduleC is excluded.
 	moduleCTag := "moduleC/" + version
 	if err := runGitCommand(tmpDir, "tag", "-am", moduleCTag, moduleCTag, "HEAD~1"); err != nil {
 		t.Fatalf("failed to create moduleC tag on HEAD~1: %v", err)
 	}
 
-	// Run with moduleC excluded. Must succeed despite moduleC's tag existing on
-	// a different commit: allTags (derived from filteredModules, which already
-	// excludes moduleC) is what gets passed to checkTagsExist, so moduleC's
-	// tag is never in the conflict-guard's input set.
 	excludedModule := "example.com/root/moduleC/v2"
 	if err := run(false, "test-remote", true, tmpDir, version, []string{excludedModule}, []string{}, []string{}); err != nil {
 		t.Fatalf("run with --exclude-modules failed unexpectedly: %v\n"+
 			"(regression: the tag-conflict guard must not flag tags for excluded modules)", err)
 	}
 
-	// Three commits: initial + bump + release.
 	commits, err := runGitCommandWithOutput(tmpDir, "log", "--oneline")
 	if err != nil {
 		t.Fatalf("failed to read commits: %v", err)
@@ -1317,7 +1283,6 @@ func TestExcludeModulesTagConflictGuard(t *testing.T) {
 		t.Errorf("expected 3 commits (initial + bump + release), got %d:\n%s", got, commits)
 	}
 
-	// HEAD must have advanced past the pre-bump commit.
 	newHead, err := runGitCommandWithOutput(tmpDir, "rev-parse", "HEAD")
 	if err != nil {
 		t.Fatalf("rev-parse HEAD failed: %v", err)
@@ -1331,15 +1296,12 @@ func TestExcludeModulesTagConflictGuard(t *testing.T) {
 		t.Fatalf("failed to list tags at HEAD: %v", err)
 	}
 
-	// Root tag and non-excluded contrib tags must be present at the new HEAD.
 	for _, tag := range []string{version, "moduleA/" + version, "moduleB/" + version} {
 		if !containsLine(tagsAtHead, tag) {
 			t.Errorf("expected tag %q at HEAD, not found in:\n%s", tag, tagsAtHead)
 		}
 	}
 
-	// moduleC must NOT have been re-tagged — it must still point at HEAD~1.
-	// This confirms excludedModules is respected all the way through to Phase 3.
 	if containsLine(tagsAtHead, moduleCTag) {
 		t.Errorf("excluded moduleC tag %q must not appear at the new HEAD", moduleCTag)
 	}
@@ -1419,10 +1381,6 @@ func TestNestedCheckoutIgnored(t *testing.T) {
 
 	tmpDir := scaffoldRepo(t, branch)
 
-	// Simulate a nested git worktree/submodule checkout containing its own
-	// module, with no replace directive back to root — the shape that made the
-	// real failure loud (go mod tidy tries to resolve the release tag from the
-	// proxy) rather than silent.
 	nestedDir := filepath.Join(tmpDir, "nested-checkout")
 	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
 		t.Fatalf("failed to create nested checkout dir: %v", err)
@@ -1432,8 +1390,6 @@ func TestNestedCheckoutIgnored(t *testing.T) {
 	if err := os.WriteFile(nestedGoModPath, []byte(nestedGoMod), 0o644); err != nil {
 		t.Fatalf("failed to write nested go.mod: %v", err)
 	}
-	// A .git file (not directory) marks this as a separate checkout, matching
-	// the gitlink shape of a real linked git worktree.
 	if err := os.WriteFile(filepath.Join(nestedDir, ".git"), []byte("gitdir: /elsewhere/.git/worktrees/nested\n"), 0o644); err != nil {
 		t.Fatalf("failed to write nested .git file: %v", err)
 	}

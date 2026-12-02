@@ -68,8 +68,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 		return err
 	}
 
-	// -list-otelc-modules and -list-otelc-suites are discovery flags: they do
-	// not read a change set and return before the classifier runs.
 	if *asListOtelcModules {
 		mods, err := discoverOtelcModules(root)
 		if err != nil {
@@ -118,8 +116,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	// Every mode needs the suite verdicts: they propagate the lanes' gates,
-	// so -github-output, -json and -explain must all see them.
 	if err := t.selectSuites(root, res); err != nil {
 		return err
 	}
@@ -151,8 +147,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			fmt.Fprintf(stdout, "%s=%t\n", gate, res.Gates[gate])
 		}
 		fmt.Fprintf(stdout, "run-all=%t\n", res.RunAll)
-		// Convenience for the static-checks tool cache, which is needed if any
-		// single static job runs.
 		fmt.Fprintf(stdout, "static-any=%t\n", res.anyGateWithPrefix("static-"))
 	default:
 		for _, gate := range t.allGates() {

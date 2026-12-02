@@ -156,16 +156,10 @@ func attrValue(attrs []xml.Attr, name string) string {
 }
 
 func relativePathFromPackageName(name string) string {
-	// "/v2" appears in the package name but not the path in the repository
 	s := strings.ReplaceAll(name, "/v2", "")
 	_, after, found := strings.Cut(s, "dd-trace-go/")
 	if !found {
 		return ""
 	}
-	// A package name is always a directory, never a file, and CODEOWNERS
-	// directory rules are matched by prefix against a trailing slash. Without
-	// it, a rule for a package's own root directory (e.g. "/profiler/") never
-	// matches this value, silently orphaning every test directly in that
-	// directory once there is no catch-all owner to fall back on.
 	return "/" + after + "/"
 }

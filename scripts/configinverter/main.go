@@ -163,7 +163,6 @@ func check(input string) error {
 
 	var failures []string
 
-	// --- SupportedConfigurations: JSON ↔ generated ---
 	jsonKeys := sortSupportedConfigurationsKeys(cfg)
 	jsonKeySet := make(map[string]struct{}, len(jsonKeys))
 	for _, k := range jsonKeys {
@@ -180,7 +179,6 @@ func check(input string) error {
 		}
 	}
 
-	// --- SensitiveConfigurations: JSON ↔ generated ---
 	sensitiveKeys := sensitiveConfigurationKeys(cfg)
 	sensitiveKeySet := make(map[string]struct{}, len(sensitiveKeys))
 	for _, k := range sensitiveKeys {
@@ -197,7 +195,6 @@ func check(input string) error {
 		}
 	}
 
-	// --- keyAliases: JSON ↔ generated ---
 	jsonAliases := collectAliasMap(cfg)
 	genAliases := env.KeyAliases
 	for k, jsonList := range jsonAliases {
@@ -233,9 +230,6 @@ func check(input string) error {
 		}
 	}
 
-	// --- JSON sort and format ---
-	// Re-encode the parsed config with the canonical settings used by generate/add.
-	// If the file was not sorted or was otherwise modified by hand, the bytes will differ.
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -245,8 +239,6 @@ func check(input string) error {
 	}
 	normalized := bytes.TrimRight(buf.Bytes(), "\n")
 	// Normalize CRLF to LF before comparing: on Windows the file may be checked out
-	// with CRLF line endings (git core.autocrlf), but the canonical encoding always
-	// uses LF. We validate content and sort order, not platform-specific line endings.
 	rawNormalized := bytes.ReplaceAll(rawJSON, []byte("\r\n"), []byte("\n"))
 	if !bytes.Equal(bytes.TrimRight(rawNormalized, "\n"), normalized) {
 		failures = append(failures, "JSON is not sorted or not in canonical format; run `go run ./scripts/configinverter/main.go generate` to fix")
@@ -392,9 +384,6 @@ func addSupportedConfigurationsKeys(input string, cfg *supportedConfiguration, n
 		}
 	}
 
-	// Write the JSON file. We explicitly disable HTML escaping so strings like "&"
-	// remain readable (and stable across test runs) instead of being rendered as
-	// "\u0026". Map keys are still deterministically sorted by encoding/json.
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)

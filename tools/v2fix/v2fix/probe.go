@@ -184,13 +184,11 @@ func IsImport(ctx context.Context, n ast.Node, pass *analysis.Pass) (context.Con
 	if !ok {
 		return ctx, false
 	}
-	// Use strconv.Unquote to properly handle both regular and raw string imports
 	path, err := strconv.Unquote(imp.Path.Value)
 	if err != nil {
 		return ctx, false
 	}
 	ctx = context.WithValue(ctx, pkgPathKey, path)
-	// Set pos/end to the import path literal position so V1ImportURL edits only the string literal
 	ctx = context.WithValue(ctx, posKey, imp.Path.Pos())
 	ctx = context.WithValue(ctx, endKey, imp.Path.End())
 	return ctx, true
@@ -220,14 +218,11 @@ func ImportedFrom(pkgPath string) Probe {
 			return ctx, false
 		}
 
-		// Set pos/end to the type expression position for accurate fix targeting
 		if typDecl != nil {
 			ctx = context.WithValue(ctx, posKey, typDecl.Pos())
 			ctx = context.WithValue(ctx, endKey, typDecl.End())
 		}
 
-		// Unwrap composite types (pointer, slice, array) to get the base type
-		// and store the prefix for use in fixes
 		var typePrefix string
 		var prefixValid bool
 		baseTypDecl := typDecl
@@ -235,25 +230,17 @@ func ImportedFrom(pkgPath string) Probe {
 			baseTypDecl, typePrefix, prefixValid = unwrapTypeExpr(typDecl)
 			if typePrefix != "" {
 				if !prefixValid {
-					// Array length couldn't be rendered; skip this fix to avoid
-					// corrupting the type (e.g., turning [N+1]T into []T)
 					ctx = context.WithValue(ctx, skipFixKey, true)
 				}
 				ctx = context.WithValue(ctx, typePrefixKey, typePrefix)
-				// Also get the base type from the unwrapped expression
 				varType = typeFromTypeExpr(baseTypDecl, pass)
 			}
 		}
 
-		// Store the resolved type in context for use by later probes
-		// Support both *types.Named and *types.Alias (Go 1.22+)
 		if varType != nil && typeNameFromType(varType) != nil {
 			ctx = context.WithValue(ctx, declaredTypeKey, varType)
 		}
 
-		// For type aliases, the resolved type may be from a different package.
-		// Check the AST type expression's import path first (more reliable for aliases).
-		// Use the unwrapped base type expression for the lookup.
 		if baseTypDecl != nil {
 			if importPath := importPathFromTypeExpr(baseTypDecl, pass, n); importPath != "" {
 				if strings.HasPrefix(importPath, pkgPath) {
@@ -262,7 +249,6 @@ func ImportedFrom(pkgPath string) Probe {
 			}
 		}
 
-		// Then check the resolved type's package path
 		if t, ok := varType.(*types.Named); ok {
 			if pkg := t.Obj().Pkg(); pkg != nil && strings.HasPrefix(pkg.Path(), pkgPath) {
 				return ctx, true
@@ -287,16 +273,12 @@ func unwrapTypeExpr(typDecl ast.Expr) (ast.Expr, string, bool) {
 			typDecl = t.X
 		case *ast.ArrayType:
 			if t.Len == nil {
-				// Slice type - safe to render
 				prefix.WriteString("[]")
 			} else if lit, isLit := t.Len.(*ast.BasicLit); isLit {
-				// Literal array length (e.g., [5]) - safe to include in fix
 				prefix.WriteByte('[')
 				prefix.WriteString(lit.Value)
 				prefix.WriteByte(']')
 			} else {
-				// Non-literal array length (identifier, expression, etc.)
-				// Skip fix to preserve original formatting, but continue to detect type
 				prefix.WriteString("[?]")
 				valid = false
 			}
@@ -310,23 +292,18 @@ func unwrapTypeExpr(typDecl ast.Expr) (ast.Expr, string, bool) {
 // typeFromTypeExpr extracts the type from a type expression.
 // This handles various cases including blank identifiers and type aliases.
 func typeFromTypeExpr(typDecl ast.Expr, pass *analysis.Pass) types.Type {
-	// Try TypeOf first (works for value expressions)
 	if t := pass.TypesInfo.TypeOf(typDecl); t != nil {
 		return t
 	}
-	// Try Types map (works for type expressions)
 	if tv, ok := pass.TypesInfo.Types[typDecl]; ok && tv.Type != nil {
 		return tv.Type
 	}
-	// For SelectorExpr like pkg.Type, look up the type directly
 	if sel, ok := typDecl.(*ast.SelectorExpr); ok {
-		// Look up the selector (the type name) in Uses
 		if obj := pass.TypesInfo.Uses[sel.Sel]; obj != nil {
 			if tn, ok := obj.(*types.TypeName); ok {
 				return tn.Type()
 			}
 		}
-		// Fallback: check ObjectOf
 		if obj := pass.TypesInfo.ObjectOf(sel.Sel); obj != nil {
 			if tn, ok := obj.(*types.TypeName); ok {
 				return tn.Type()
@@ -347,21 +324,16 @@ func importPathFromTypeExpr(typDecl ast.Expr, pass *analysis.Pass, n ast.Node) s
 	if !ok {
 		return ""
 	}
-	// Look up the identifier to find the package it refers to.
-	// Uses maps identifiers to the objects they denote.
 	if obj, ok := pass.TypesInfo.Uses[ident]; ok {
 		if pkgName, ok := obj.(*types.PkgName); ok {
 			return pkgName.Imported().Path()
 		}
 	}
-	// Fallback: for package identifiers, ObjectOf might work
 	if obj := pass.TypesInfo.ObjectOf(ident); obj != nil {
 		if pkgName, ok := obj.(*types.PkgName); ok {
 			return pkgName.Imported().Path()
 		}
 	}
-	// Last resort: search the current file's imports for a matching name.
-	// Find the file that contains this node.
 	nodePos := n.Pos()
 	for _, file := range pass.Files {
 		if file.Pos() <= nodePos && nodePos < file.End() {
@@ -374,7 +346,6 @@ func importPathFromTypeExpr(typDecl ast.Expr, pass *analysis.Pass, n ast.Node) s
 				if imp.Name != nil {
 					name = imp.Name.Name
 				} else {
-					// Use the last part of the path as the default name
 					parts := strings.Split(path, "/")
 					name = parts[len(parts)-1]
 				}
@@ -382,7 +353,7 @@ func importPathFromTypeExpr(typDecl ast.Expr, pass *analysis.Pass, n ast.Node) s
 					return path
 				}
 			}
-			break // Found the file, no need to continue
+			break
 		}
 	}
 	return ""
@@ -493,7 +464,6 @@ func HasChildOfOption(ctx context.Context, n ast.Node, pass *analysis.Pass) (con
 		return sel.Sel.Name == "ChildOf"
 	}
 
-	// Check all args after the first one (operation name) for ChildOf calls
 	for _, arg := range args[1:] {
 		call, ok := arg.(*ast.CallExpr)
 		if !ok {
@@ -507,13 +477,9 @@ func HasChildOfOption(ctx context.Context, n ast.Node, pass *analysis.Pass) (con
 			continue
 		}
 
-		// Verify this is dd-trace-go v1 tracer.ChildOf, not a different package's ChildOf
 		if callee := typeutil.Callee(pass.TypesInfo, call); callee != nil {
 			if fn, ok := callee.(*types.Func); ok {
 				if pkg := fn.Pkg(); pkg == nil || !strings.HasPrefix(pkg.Path(), "gopkg.in/DataDog/dd-trace-go.v1") {
-					// Not a v1 tracer ChildOf; suppress autofix because a
-					// non-v1 ChildOf helper may wrap parent selection and
-					// StartChild would override it with its own parent.
 					skipFix = true
 					collectOpt(arg)
 					continue
@@ -521,10 +487,8 @@ func HasChildOfOption(ctx context.Context, n ast.Node, pass *analysis.Pass) (con
 			}
 		}
 		foundChildOf = true
-		// Extract the parent expression from ChildOf(parent.Context()) or ChildOf(parentCtx)
 		if len(call.Args) > 0 {
 			parentArg := call.Args[0]
-			// Check if it's a parent.Context() call - we want to use just "parent"
 			if callExpr, ok := parentArg.(*ast.CallExpr); ok {
 				if selExpr, ok := callExpr.Fun.(*ast.SelectorExpr); ok {
 					if selExpr.Sel.Name == "Context" {
@@ -536,7 +500,6 @@ func HasChildOfOption(ctx context.Context, n ast.Node, pass *analysis.Pass) (con
 					}
 				}
 			}
-			// Otherwise use the full expression (ChildOf with SpanContext, not a Span)
 			skipFix = true
 			parentExpr = exprToString(parentArg)
 		}
@@ -545,13 +508,9 @@ func HasChildOfOption(ctx context.Context, n ast.Node, pass *analysis.Pass) (con
 	if !foundChildOf || parentExpr == "" {
 		return ctx, false
 	}
-	// When variadic opts are present, the slice contents are unknown at
-	// static analysis time and may contain ChildOf(...) that would change
-	// parent selection. Suppress the autofix but keep the diagnostic.
 	if hasEllipsis {
 		lastArg := args[len(args)-1]
 		if isChildOfCall(lastArg) {
-			// Cannot preserve ellipsis if it applies to ChildOf itself.
 			return ctx, false
 		}
 		if len(otherOpts) == 0 {

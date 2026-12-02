@@ -180,8 +180,6 @@ func (d defaultKnownChange) pkgPrefix() string {
 }
 
 func eval(k KnownChange, n ast.Node, pass *analysis.Pass) bool {
-	// Reset context for each node evaluation to prevent data races
-	// when multiple goroutines analyze different packages concurrently.
 	k.SetContext(context.Background())
 	for _, p := range k.Probes() {
 		ctx, ok := p(k.Context(), n, pass)
@@ -276,13 +274,10 @@ func (DDTraceTypes) Clone() KnownChange {
 }
 
 func (c DDTraceTypes) Fixes() []analysis.SuggestedFix {
-	// Skip fix if array length couldn't be rendered (avoid corrupting types)
 	if skip, _ := c.ctx.Value(skipFixKey).(bool); skip {
 		return nil
 	}
 
-	// Get the type name from declaredTypeKey, handling both *types.Named and *types.Alias
-	// Guard against nil or wrong type to avoid panic on ill-typed code
 	typ, ok := c.ctx.Value(declaredTypeKey).(types.Type)
 	if !ok || typ == nil {
 		return nil
@@ -292,7 +287,6 @@ func (c DDTraceTypes) Fixes() []analysis.SuggestedFix {
 		return nil
 	}
 
-	// Get the type prefix (*, [], [N]) if the original type was a composite type
 	typePrefix, _ := c.ctx.Value(typePrefixKey).(string)
 
 	pkg := c.pkgPrefix()
@@ -316,13 +310,10 @@ func (c DDTraceTypes) Fixes() []analysis.SuggestedFix {
 func (DDTraceTypes) Probes() []Probe {
 	return []Probe{
 		Or(
-			// TODO: add this in a types registration function used to
-			// filter by, reduce iterations, and drop some probes.
 			Is[*ast.ValueSpec],
 			Is[*ast.Field],
 		),
 		ImportedFrom("gopkg.in/DataDog/dd-trace-go.v1"),
-		// Use HasBaseType to also exclude composite types like *SpanContext, []SpanContext
 		Not(HasBaseType[ddtrace.SpanContext]()),
 	}
 }

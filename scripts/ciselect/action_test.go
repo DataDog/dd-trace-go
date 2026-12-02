@@ -75,8 +75,6 @@ func TestActionFailOpenEmitsSuiteTokens(t *testing.T) {
 	_, _, root := testTable(t)
 
 	body := readText(t, root, actionPath)
-	// strings.Contains scans the whole file, so a stray token in the success
-	// path would keep this green; slice from the else branch.
 	elseBody := body[strings.Index(body, "\n        else\n"):]
 	for _, token := range []string{"contrib-modules=ALL", "otelc-suites=ALL", "orchestrion-suites=ALL"} {
 		if !strings.Contains(elseBody, token) {

@@ -169,7 +169,6 @@ func classifyPoolKey(key string) (kind, workload, osPlatform, variant string) {
 	switch {
 	case strings.HasPrefix(key, "go-cache-"):
 		if m := goBuildKeyRe.FindStringSubmatch(key); m != nil {
-			// Group 3 is the family; group 4 is the 16-hex digest.
 			return "go_build", m[3], poolOS(m[1]), m[4]
 		}
 		return "go_build", poolNA, "unknown", ""
@@ -185,19 +184,12 @@ func classifyPoolKey(key string) (kind, workload, osPlatform, variant string) {
 			os = poolOS(m[1])
 		}
 		return "tools", poolNA, os, ""
-	// build-metrics.yml saves its own module cache under a
-	// go-pkg-mod-build-metrics- prefix; it is not the AppSec module cache.
 	case strings.HasPrefix(key, "go-pkg-mod-build-metrics-"):
 		return "other", poolNA, "unknown", ""
-	// The multios Windows module archive gets its own kind and cell: the
-	// generic go-pkg-mod- prefix would merge its bytes and seed presence
-	// with the AppSec archive, so a surviving AppSec entry could mask the
-	// eviction of the Windows seed (and the other way around).
 	case strings.HasPrefix(key, "go-pkg-mod-multios-"):
 		return "go_modules", "multi-os", "windows", ""
 	case strings.HasPrefix(key, "go-pkg-mod-"):
 		return "appsec_modules", poolNA, "unknown", ""
-	// system-tests.yml caches the npm-installed datadog-ci CLI.
 	case strings.HasPrefix(key, "npm-datadog-ci"), strings.HasPrefix(key, "datadog-ci"):
 		return "datadog_ci", poolNA, "unknown", ""
 	case strings.HasPrefix(key, "gitdb"):
@@ -218,8 +210,6 @@ func classifyPoolRef(ref, defaultBranch string) string {
 		return "pr"
 	case strings.HasPrefix(ref, "refs/heads/mq-working-branch-"):
 		return "mq"
-	// The release workflows run on release-v* branches; their entries
-	// are release scope just like tag refs.
 	case strings.HasPrefix(ref, "refs/heads/release-v"), strings.HasPrefix(ref, "refs/tags/"):
 		return "release"
 	default:
@@ -507,9 +497,6 @@ func cmdPool(args []string) error {
 	if err != nil {
 		return err
 	}
-	// Stamp the report AFTER collection: an entry created while the
-	// snapshot paged through the API would otherwise carry a negative
-	// age in the gauges.
 	at := timeNow().UTC()
 	defaultBranch, err := fetchDefaultBranch(c)
 	if err != nil {
@@ -524,9 +511,6 @@ func cmdPool(args []string) error {
 		fmt.Fprintf(os.Stderr, "  ! storage limit unavailable: %v\n", err)
 	}
 	if *payloadFile != "" {
-		// Written before (or instead of) the text output and always from
-		// the same report, so the payload file and the logged text
-		// describe one snapshot.
 		data, err := json.MarshalIndent(buildPoolPayload(report, *repo), "", "  ")
 		if err != nil {
 			return err

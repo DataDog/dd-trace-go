@@ -98,8 +98,6 @@ func enclosingModule(byDir map[string]repoModule, file string) (repoModule, bool
 		}
 		dir = dir[:idx]
 	}
-	// Nothing along the way owns it, so it belongs to the root module. The
-	// second return value is what callers act on: false means "do not narrow".
 	return byDir["."], false
 }
 
