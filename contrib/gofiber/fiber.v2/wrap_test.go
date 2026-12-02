@@ -298,9 +298,6 @@ func TestWrapRepeatedSetup(t *testing.T) {
 	app.Get("/params/:value", func(c *fiber.Ctx) error { return c.SendString("allowed") })
 	handlers := app.HandlersCount()
 	routes := len(app.GetRoutes())
-	// The registry holds the config weakly. A garbage collection between the
-	// calls must not drop it while the app is alive, or the next call panics
-	// as a late setup.
 	runtime.GC()
 	runtime.GC()
 	Wrap(app, WithService("custom"))

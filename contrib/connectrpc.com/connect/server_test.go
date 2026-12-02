@@ -366,13 +366,9 @@ func TestStreamingHandlerMetadataTags(t *testing.T) {
 		return sendMessage(ctx, conn)
 	}
 	for _, test := range []struct {
-		name string
-		opts []Option
-		// wantTagged is the finish-order index of the one span with the metadata tags: the
-		// call span finishes last, so -1 is the call span.
-		wantTagged int
-		// wantHeaderReads counts RequestHeader calls: Send and Receive must not make any, as the
-		// handler may modify the headers concurrently.
+		name            string
+		opts            []Option
+		wantTagged      int
 		wantHeaderReads int32
 	}{
 		{name: "tags the call span", wantTagged: -1, wantHeaderReads: 2},
@@ -400,8 +396,6 @@ func TestStreamingHandlerMetadataTags(t *testing.T) {
 		})
 	}
 
-	// Under -race, this fails if Send reads the request headers while the handler's receiving
-	// goroutine modifies them.
 	t.Run("headers modified while sending", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()

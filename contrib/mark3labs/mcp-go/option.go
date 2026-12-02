@@ -82,7 +82,6 @@ func WithMCPServerTracing(options *TracingConfig) server.ServerOption {
 
 		hooks := options.Hooks
 
-		// Append hooks (hooks is a private field)
 		if hooks == nil {
 			hooks = &server.Hooks{}
 		}
@@ -90,17 +89,12 @@ func WithMCPServerTracing(options *TracingConfig) server.ServerOption {
 
 		server.WithHooks(hooks)(s)
 
-		// mcp-go runs middleware in registration order (first registered runs first).
-		// Intent capture runs first so the span records the request without the
-		// telemetry parameter, and toolHandlerMiddleware annotates the intent from ctx.
 		predicate := intentCapturePredicate(options)
 		if predicate != nil {
 			hooks.AddAfterListTools(injectTelemetryListToolsHookFor(predicate))
 			server.WithToolHandlerMiddleware(processAndRemoveTelemetryToolMiddlewareFor(predicate))(s)
 		}
 
-		// The redaction middleware sets its ctx flag before toolHandlerMiddleware
-		// annotates the LLMObs span.
 		if options.RedactToolOutput {
 			server.WithToolHandlerMiddleware(redactToolOutputMiddleware)(s)
 		}

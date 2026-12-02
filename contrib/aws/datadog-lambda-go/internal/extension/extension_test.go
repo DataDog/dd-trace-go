@@ -306,18 +306,15 @@ func TestExtensionEndInvocationError(t *testing.T) {
 }
 
 func TestExtensionEndInvocationSamplingPriority(t *testing.T) {
-	// Start the tracer to ensure proper sampling priority handling
 	err := tracer.Start()
 	if err != nil {
 		t.Fatalf("Failed to start tracer: %v", err)
 	}
 	defer tracer.Stop()
 
-	// Create a real span and set its sampling priority to -1 using ManualDrop
 	span := tracer.StartSpan("test")
 	defer span.Finish()
 
-	// When priority in context, use that value
 	headers1 := http.Header{}
 	em1 := &ExtensionManager{httpClient: &capturingClient{hdr: headers1}}
 	ctx := context.WithValue(context.Background(), DdTraceId, "123")
@@ -325,8 +322,6 @@ func TestExtensionEndInvocationSamplingPriority(t *testing.T) {
 	em1.SendEndInvocationRequest(ctx, span, tracer.FinishConfig{})
 	assert.Equal(t, "2", headers1.Get("X-Datadog-Sampling-Priority"))
 
-	// When no context, get priority from span
-	// Set sampling priority to -1 using ManualDrop tag
 	span.SetTag(ext.ManualDrop, true)
 	headers2 := http.Header{}
 	em2 := &ExtensionManager{httpClient: &capturingClient{hdr: headers2}}

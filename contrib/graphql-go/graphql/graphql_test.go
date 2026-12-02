@@ -250,9 +250,8 @@ func TestSpanHierarchy(t *testing.T) {
 	require.Empty(t, resp.Errors)
 
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 5) // parse, validate, execute, resolve, server
+	require.Len(t, spans, 5)
 
-	// Find spans by operation name
 	spansByOp := make(map[string]*mocktracer.Span)
 	for _, s := range spans {
 		spansByOp[s.OperationName()] = s
@@ -272,13 +271,9 @@ func TestSpanHierarchy(t *testing.T) {
 
 	serverID := serverSpan.SpanID()
 
-	// parse is a direct child of server
 	assert.Equal(t, serverID, parseSpan.ParentID(), "graphql.parse should be a direct child of graphql.server")
-	// validate is a child of parse (context is propagated between phases)
 	assert.Equal(t, parseSpan.SpanID(), validateSpan.ParentID(), "graphql.validate should be a direct child of graphql.parse")
-	// execute is a child of validate (context is propagated between phases)
 	assert.Equal(t, validateSpan.SpanID(), executeSpan.ParentID(), "graphql.execute should be a direct child of graphql.validate")
-	// resolve is a child of execute
 	assert.Equal(t, executeSpan.SpanID(), resolveSpan.ParentID(), "graphql.resolve should be a direct child of graphql.execute")
 }
 

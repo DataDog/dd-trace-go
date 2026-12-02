@@ -147,7 +147,6 @@ func ClientStatusErrorCheck(otelSemantics bool) func(int) bool {
 	}
 
 	if otelSemantics {
-		// See:
 		// https://github.com/open-telemetry/semantic-conventions/blob/7f3c3bfc300cc090871692219af6a2495aa67915/docs/http/http-spans.md?plain=1#L82-L105
 		return func(statusCode int) bool {
 			return statusCode < http.StatusContinue || statusCode >= http.StatusBadRequest

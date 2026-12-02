@@ -65,14 +65,9 @@ func intentCaptureReceivingMiddlewareFor(enabled func(context.Context) bool) fun
 
 func injectToolsListResponse(res *mcp.ListToolsResult) {
 	for i := range res.Tools {
-		// UI-only tools cannot be invoked by the model, so injecting a
-		// required telemetry parameter would be useless noise.
 		if !instrmcp.IsModelCallable(res.Tools[i].Meta) {
 			continue
 		}
-		// Round-trip the input schema through map[string]any so unknown JSON
-		// Schema keywords (additionalProperties, oneOf, patternProperties, etc.)
-		// that *jsonschema.Schema does not model pass through verbatim.
 		schemaBytes, err := json.Marshal(res.Tools[i].InputSchema)
 		if err != nil {
 			instr.Logger().Warn("go-sdk intent capture: failed to marshal input schema: %v", err)
@@ -101,8 +96,6 @@ func injectToolsListResponse(res *mcp.ListToolsResult) {
 		required = append(required, instrmcp.TelemetryKey)
 		schema["required"] = required
 
-		// Mutate a copy of the tool so the registered tool (used for server-side
-		// validation in go-sdk v1.3+) is not affected.
 		toolCopy := *res.Tools[i]
 		toolCopy.InputSchema = schema
 		res.Tools[i] = &toolCopy

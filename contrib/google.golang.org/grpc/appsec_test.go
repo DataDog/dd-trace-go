@@ -48,47 +48,39 @@ func TestAppSec(t *testing.T) {
 		client, mt, cleanup := setup(t)
 		defer cleanup()
 
-		// Send a XSS attack in the payload along with the canary value in the RPC metadata
 		ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("dd-canary", "dd-test-scanner-log"))
 		res, err := client.Ping(ctx, &fixturepb.FixtureRequest{Name: "<script>window.location;</script>"})
-		// Check that the handler was properly called
 		require.NoError(t, err)
 		require.Equal(t, "passed", res.Message)
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// The request should have the attack attempts
 		event, _ := finished[0].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
-		require.Contains(t, event, "crs-941-180") // XSS attack attempt
-		require.Contains(t, event, "ua0-600-55x") // canary rule attack attempt
+		require.Contains(t, event, "crs-941-180")
+		require.Contains(t, event, "ua0-600-55x")
 	})
 
 	t.Run("stream", func(t *testing.T) {
 		client, mt, cleanup := setup(t)
 		defer cleanup()
 
-		// Send a XSS attack in the payload along with the canary value in the RPC metadata
 		ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("dd-canary", "dd-test-scanner-log"))
 		stream, err := client.StreamPing(ctx)
 		require.NoError(t, err)
 
-		// Send a XSS attack
 		err = stream.Send(&fixturepb.FixtureRequest{Name: "<script>window.location;</script>"})
 		require.NoError(t, err)
 
-		// Check that the handler was properly called
 		res, err := stream.Recv()
 		require.Equal(t, "passed", res.Message)
 		require.NoError(t, err)
 
-		for i := 0; i < 5; i++ { // Fire multiple times, each time should result in a detected event
-			// Send a SQLi attack
+		for i := range 5 {
 			err = stream.Send(&fixturepb.FixtureRequest{Name: fmt.Sprintf("-%[1]d' and %[1]d=%[1]d union select * from users--", i)})
 			require.NoError(t, err)
 
-			// Check that the handler was properly called
 			res, err = stream.Recv()
 			require.Equal(t, "passed", res.Message)
 			require.NoError(t, err)
@@ -96,13 +88,11 @@ func TestAppSec(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		// to flush the spans
 		stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 14)
 
-		// The request should have the attack attempts
 		event := finished[len(finished)-1].Tag("_dd.appsec.json")
 		require.NotNil(t, event, "the _dd.appsec.json tag was not found")
 
@@ -123,9 +113,9 @@ func TestAppSec(t *testing.T) {
 			histogram[tr.Rule.ID]++
 		}
 
-		assert.EqualValues(t, 1, histogram["crs-941-180"]) // XSS attack attempt
-		assert.EqualValues(t, 5, histogram["crs-942-270"]) // SQL-injection attack attempt
-		assert.EqualValues(t, 1, histogram["ua0-600-55x"]) // canary rule attack attempt
+		assert.EqualValues(t, 1, histogram["crs-941-180"])
+		assert.EqualValues(t, 5, histogram["crs-942-270"])
+		assert.EqualValues(t, 1, histogram["ua0-600-55x"])
 
 		require.Len(t, histogram, 3)
 	})
@@ -152,7 +142,6 @@ func TestBlocking(t *testing.T) {
 		client, mt, cleanup := setup()
 		defer cleanup()
 
-		// Send a XSS attack in the payload along with the canary value in the RPC metadata
 		ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("dd-canary", "dd-test-scanner-log", "x-client-ip", "1.2.3.4"))
 		reply, err := client.Ping(ctx, &fixturepb.FixtureRequest{Name: "<script>alert('xss');</script>"})
 
@@ -161,7 +150,6 @@ func TestBlocking(t *testing.T) {
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
-		// The request should have the attack attempts
 		event, _ := finished[0].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
 		require.True(t, strings.Contains(event, "blk-001-001"))
@@ -250,22 +238,22 @@ func TestUserBlocking(t *testing.T) {
 				name:                    "ip blocking",
 				md:                      metadata.Pairs("m1", "v1", "x-client-ip", "1.2.3.4", "user-id", "blocked-user-1"),
 				message:                 "$globals",
-				expectedMatchedRules:    []string{"blk-001-001"},                      // ip blocking alone as it comes first
-				expectedNotMatchedRules: []string{"crs-933-130-block", "blk-001-002"}, // no user blocking or message blocking
+				expectedMatchedRules:    []string{"blk-001-001"},
+				expectedNotMatchedRules: []string{"crs-933-130-block", "blk-001-002"},
 			},
 			{
 				name:                    "message blocking",
 				md:                      metadata.Pairs("m1", "v1", "x-client-ip", "1.2.3.5", "user-id", "legit-user-1"),
 				message:                 "$globals",
-				expectedMatchedRules:    []string{"crs-933-130-block"}, // message blocking alone as it comes before user blocking
-				expectedNotMatchedRules: []string{"blk-001-002"},       // no user blocking
+				expectedMatchedRules:    []string{"crs-933-130-block"},
+				expectedNotMatchedRules: []string{"blk-001-002"},
 			},
 			{
 				name:                    "user blocking",
 				md:                      metadata.Pairs("m1", "v1", "x-client-ip", "1.2.3.5", "user-id", "blocked-user-1"),
 				message:                 "<script>alert('xss');</script>",
-				expectedMatchedRules:    []string{"blk-001-002"},       // user blocking alone as it comes first in our test handler
-				expectedNotMatchedRules: []string{"crs-933-130-block"}, // message blocking alone as it comes before user blocking
+				expectedMatchedRules:    []string{"blk-001-002"},
+				expectedNotMatchedRules: []string{"crs-933-130-block"},
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -277,10 +265,9 @@ func TestUserBlocking(t *testing.T) {
 					do(client)
 
 					finished := mt.FinishedSpans()
-					require.True(t, len(finished) >= 1) // streaming RPCs will have two spans, unary RPCs will have one
+					require.True(t, len(finished) >= 1)
 
-					// The request should have the security events
-					events, _ := finished[len(finished)-1 /* root span */].Tag("_dd.appsec.json").(string)
+					events, _ := finished[len(finished)-1].Tag("_dd.appsec.json").(string)
 					require.NotEmpty(t, events)
 					for _, rule := range tc.expectedMatchedRules {
 						require.Contains(t, events, rule)
@@ -303,17 +290,14 @@ func TestUserBlocking(t *testing.T) {
 					withClient(t, func(client fixturepb.FixtureClient) {
 						ctx := metadata.NewOutgoingContext(context.Background(), tc.md)
 
-						// Open the stream
 						stream, err := client.StreamPing(ctx)
 						require.NoError(t, err)
 						defer func() { assert.NoError(t, stream.CloseSend()) }()
 
-						// Send a message
 						if err := stream.Send(&fixturepb.FixtureRequest{Name: tc.message}); err != io.EOF {
 							require.NoError(t, err)
 						}
 
-						// Receive a message
 						reply, err := stream.Recv()
 						require.Equal(t, codes.Aborted, status.Code(err))
 						require.Nil(t, reply)
@@ -350,40 +334,34 @@ func TestPasslist(t *testing.T) {
 		client, mt, cleanup := setup(t)
 		defer cleanup()
 
-		// Send the payload triggering the sec event thanks to the "zouzou" value in the RPC metadata
 		ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("dd-canary", "zouzou"))
 		res, err := client.Ping(ctx, &fixturepb.FixtureRequest{Name: "hello"})
 
-		// Check that the handler was properly called
 		require.NoError(t, err)
 		require.Equal(t, "passed", res.Message)
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// The service entry span must include the sec event
 		event, _ := finished[0].Tag("_dd.appsec.json").(string)
 		require.NotNil(t, event)
-		require.NotContains(t, event, "custom-1") // custom-1 is in the passlist of this gRPC method
-		require.Contains(t, event, "custom-2")    // custom-2 is not passlisted and must trigger an event
+		require.NotContains(t, event, "custom-1")
+		require.Contains(t, event, "custom-2")
 	})
 
 	t.Run("stream", func(t *testing.T) {
 		client, mt, cleanup := setup(t)
 		defer cleanup()
 
-		// Open the steam triggering the sec event thanks to the "zouzou" value in the RPC metadata
 		ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("dd-canary", "zouzou"))
 		stream, err := client.StreamPing(ctx)
 		require.NoError(t, err)
 
-		// Send some messages
 		for i := 0; i < 5; i++ {
 			if err := stream.Send(&fixturepb.FixtureRequest{Name: "hello"}); err != io.EOF {
 				require.NoError(t, err)
 			}
 
-			// Check that the handler was properly called
 			res, err := stream.Recv()
 			require.Equal(t, "passed", res.Message)
 			require.NoError(t, err)
@@ -391,17 +369,15 @@ func TestPasslist(t *testing.T) {
 
 		err = stream.CloseSend()
 		require.NoError(t, err)
-		// Flush the spans
 		stream.Recv()
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 12)
 
-		// The service entry span must include the sec event
 		event := finished[len(finished)-1].Tag("_dd.appsec.json")
 		require.NotNil(t, event, "the _dd.appsec.json tag was not found")
-		require.NotContains(t, event, "custom-1") // custom-1 is in the passlist of this gRPC method
-		require.Contains(t, event, "custom-2")    // custom-2 is not passlisted and must trigger an event
+		require.NotContains(t, event, "custom-1")
+		require.Contains(t, event, "custom-2")
 	})
 }
 

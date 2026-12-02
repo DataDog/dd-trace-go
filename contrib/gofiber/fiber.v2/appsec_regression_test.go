@@ -99,16 +99,10 @@ func TestAppSecRequestArgs(t *testing.T) {
 	for setupName, newApp := range setups {
 		for _, tc := range []struct {
 			name, target, header string
-			// rule is the rule that must block when fasthttp gives a token
-			// value that contains "evil". It is empty for benign requests.
-			rule string
-			// versionDependent tells that some fasthttp versions drop the
-			// value. All other cases with a rule must block.
-			versionDependent bool
+			rule                 string
+			versionDependent     bool
 		}{
 			{"cookie-control", "/users/1", "Cookie: token=evil\r\n", "fiber-block-cookie", false},
-			// Some fasthttp versions drop a cookie value with a backslash. Then
-			// the handler does not see the value, and the request is benign.
 			{"cookie-backslash", "/users/1", "Cookie: token=evil\\value\r\n", "fiber-block-cookie", true},
 			{"cookie-quoted-space", "/users/1", "Cookie: token=\"evil value\"\r\n", "fiber-block-cookie", false},
 			{"cookie-non-ascii", "/users/1", "Cookie: token=evil\xc2\xa0\r\n", "fiber-block-cookie", false},
@@ -515,11 +509,6 @@ func TestAppSecUnrecoveredPanic(t *testing.T) {
 		blocked                    bool
 	}{
 		{"request-rule", "", "crs-930-110", "server.request.uri.raw", false},
-		// On a panic, the deferred finish still reports the response. The
-		// response status is then fasthttp's default 200. A response-status
-		// rule blocks, and httpsec reports the block as applied, although the
-		// panic stops the server and the client receives nothing. This case
-		// pins that known limitation.
 		{"response-status-block", "testdata/unrecovered-panic-blocking.json", "fiber-block-unrecovered-panic", "server.response.status", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

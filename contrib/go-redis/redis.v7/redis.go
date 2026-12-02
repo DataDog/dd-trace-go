@@ -185,11 +185,6 @@ func (ddh *datadogHook) BeforeProcessPipeline(ctx context.Context, cmds []redis.
 	parts := strings.Split(raw, " ")
 	length := len(parts) - 1
 	p := ddh.params
-	// The final resource name is raw (the joined pipeline), not parts[0]:
-	// the original code set tracer.ResourceName(parts[0]) and then
-	// unconditionally overwrote it with tracer.Tag(ext.ResourceName, raw)
-	// later in the same option list, so only the raw value ever reached the
-	// span. Preserve that by assigning the tag its final value directly.
 	tags := map[string]any{
 		ext.ResourceName:        raw,
 		"redis.args_length":     strconv.Itoa(length),

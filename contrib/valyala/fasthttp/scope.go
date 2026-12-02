@@ -170,10 +170,6 @@ func (s *handlerScope) finish() {
 	defer s.restore()
 	defer s.finishSpan(&s.ctx.Response)
 	defer s.finishAppSec(&s.ctx.Response)
-	// A completed timeout layer can have set a resource before the handler
-	// ran. Its worker has exited, so set the resource again from the final
-	// context.
-	// The deferred calls run before the namer panic continues.
 	s.raiseNamerPanic(s.setFinalResource())
 }
 

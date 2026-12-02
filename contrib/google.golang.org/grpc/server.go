@@ -163,14 +163,12 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 
 func withMetadataTags(ctx context.Context, cfg *config, span *tracer.Span) {
 	if cfg.withMetadataTags {
-		md, _ := metadata.FromIncomingContext(ctx) // nil is ok
+		md, _ := metadata.FromIncomingContext(ctx)
 		for k, v := range md {
 			if _, ok := cfg.ignoredMetadata[k]; ok {
 				continue
 			}
 
-			// gRPC binary metadata keys end in "-bin"; their values are
-			// arbitrary bytes and must not be stored as string span tags.
 			if strings.HasSuffix(k, "-bin") {
 				continue
 			}

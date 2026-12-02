@@ -316,20 +316,15 @@ func TestBatchQuerySpanDurations(t *testing.T) {
 	require.NoError(t, err)
 	defer pool.Close()
 
-	// The second query streams a large result set, so reading its rows takes
-	// meaningfully longer than reading the first query's result. pgx reports each
-	// batch query only once its result is consumed, so the read time must be
-	// attributed to the slow query's own span rather than to the fast query queued
-	// before it.
 	const slowQuery = `SELECT * FROM generate_series(1, 3000000)`
 	batch := &pgx.Batch{}
 	batch.Queue(`SELECT 1`)
 	batch.Queue(slowQuery)
 
 	br := pool.SendBatch(ctx, batch)
-	_, err = br.Exec() // SELECT 1: its result is available at the first flush
+	_, err = br.Exec()
 	require.NoError(t, err)
-	rows, err := br.Query() // large result: reading the rows streams for a while
+	rows, err := br.Query()
 	require.NoError(t, err)
 	for rows.Next() {
 	}
@@ -661,16 +656,12 @@ func TestPoolBeforeConnectTags(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(pool.Close)
 
-		// The rewritten database does not exist, so the connection fails. The spans are
-		// still emitted, and they are what this test asserts on.
 		_, err = pool.Acquire(context.Background())
 		require.Error(t, err)
 
 		connect := findSpan(t, mt.FinishedSpans(), "pgx.connect")
 		assert.Equal(t, "rewritten_by_before_connect", connect.Tag(ext.DBName))
 
-		// Acquire is scoped to the pool, not to a single connection, so it keeps
-		// reporting the pool's base config as it did before.
 		acquire := findSpan(t, mt.FinishedSpans(), "pgx.pool.acquire")
 		assert.Equal(t, "postgres", acquire.Tag(ext.DBName))
 	})
@@ -681,8 +672,6 @@ func TestPoolBeforeConnectTags(t *testing.T) {
 
 		cfg, err := pgxpool.ParseConfig(postgresDSN)
 		require.NoError(t, err)
-		// template1 always exists and accepts connections, so the rewrite diverges from
-		// the pool's base config while still yielding a usable connection.
 		cfg.BeforeConnect = func(_ context.Context, connConfig *pgx.ConnConfig) error {
 			connConfig.Database = "template1"
 			return nil
@@ -699,7 +688,6 @@ func TestPoolBeforeConnectTags(t *testing.T) {
 
 		query := findSpan(t, mt.FinishedSpans(), "pgx.query")
 		assert.Equal(t, "template1", query.Tag(ext.DBName))
-		// Fields the hook left alone still match the base config.
 		assert.Equal(t, "127.0.0.1", query.Tag(ext.NetworkDestinationName))
 		assert.Equal(t, float64(5432), query.Tag(ext.NetworkDestinationPort))
 		assert.Equal(t, "postgres", query.Tag(ext.DBUser))
@@ -1073,7 +1061,6 @@ func TestRASPSQLMonitoringCheckedOperation(t *testing.T) {
 	require.NoError(t, err)
 	defer conn.Close(context.Background())
 	span := sqlRequest(t, func(ctx context.Context) {
-		// Model an outer integration that checked SQL before adding DBM comments.
 		require.NoError(t, sqlsec.ProtectSQLOperation(ctx, "SELECT 1", "pgx"))
 		checked := sqlsec.WithSQLOperationChecked(ctx)
 		_, err := conn.Exec(checked, "/* dbm */ SELECT 1")
@@ -1084,7 +1071,6 @@ func TestRASPSQLMonitoringCheckedOperation(t *testing.T) {
 		require.NoError(t, err)
 		rows.Close()
 		require.NoError(t, rows.Err())
-		// The marker must not suppress another call with the original context.
 		_, err = conn.Exec(ctx, "SELECT 1")
 		require.NoError(t, err)
 	}, http.StatusOK)

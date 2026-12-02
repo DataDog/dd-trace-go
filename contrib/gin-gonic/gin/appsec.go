@@ -38,7 +38,6 @@ func (b AppsecBinding) Bind(req *http.Request, obj any) error {
 	err = appsec.MonitorParsedHTTPBody(req.Context(), obj)
 	if events.IsSecurityError(err) {
 		// Write the blocking response NOW instead of waiting for the end of the request
-		// because the function just on top of us will write a 400 Bad Request "Could not parse request body"
 		op, ok := dyngo.FindOperation[httpsec.HandlerOperation](req.Context())
 		if !ok {
 			instr.Logger().Debug("Unknown operation in context, cannot block")
@@ -62,8 +61,6 @@ func init() {
 
 // useAppSec executes the AppSec logic related to the operation start
 func useAppSec(c *gin.Context, span trace.TagSetter) {
-	// gin binds every parameter of its route: an empty map tells the route that
-	// it has none.
 	params := make(map[string]string, len(c.Params))
 	for _, p := range c.Params {
 		params[p.Key] = p.Value
@@ -73,10 +70,9 @@ func useAppSec(c *gin.Context, span trace.TagSetter) {
 		c.Next()
 	})
 	httpsec.WrapHandler(httpWrapper, span, &httpsec.Config{
-		Framework: "github.com/gin-gonic/gin",
-		OnBlock:   []func(){func() { c.Abort() }},
-		Route:     c.FullPath(),
-		// The route is still the API Security sampling key.
+		Framework:     "github.com/gin-gonic/gin",
+		OnBlock:       []func(){func() { c.Abort() }},
+		Route:         c.FullPath(),
 		RouteInferred: hidesEscapedColon(c.FullPath(), c.Params),
 		RouteParams:   params,
 	}).ServeHTTP(c.Writer, c.Request)

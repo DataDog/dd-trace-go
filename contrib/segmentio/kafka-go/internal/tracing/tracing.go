@@ -45,11 +45,6 @@ func newConsumerSpanConfig(tr *Tracer) *tracer.StartSpanConfig {
 }
 
 func (tr *Tracer) StartConsumeSpan(ctx context.Context, msg Message) *tracer.Span {
-	// Partition, offset, topic, and the Kafka cluster ID (fetched
-	// asynchronously in the background after the Tracer is created, see
-	// startFetchClusterID in the calling kafka-go package) are genuinely
-	// per-message/mutable, so they stay dynamic instead of moving into the
-	// static consumerSpanCfg base.
 	tags := map[string]any{
 		ext.ResourceName:             "Consume Topic " + msg.GetTopic(),
 		ext.MessagingKafkaPartition:  msg.GetPartition(),
@@ -63,13 +58,11 @@ func (tr *Tracer) StartConsumeSpan(ctx context.Context, msg Message) *tracer.Spa
 		tracer.WithTags(tags),
 		tracer.WithStartSpanConfig(tr.consumerSpanCfg),
 	}
-	// kafka supports headers, so try to extract a span context
 	carrier := NewMessageCarrier(msg)
 	if spanctx, err := tracer.Extract(carrier); err == nil {
 		opts = append(opts, tracer.ChildOf(spanctx))
 	}
 	span, _ := tracer.StartSpanFromContext(ctx, tr.consumerSpanName, opts...)
-	// reinject the span context so consumers can pick it up
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		instr.Logger().Debug("contrib/segmentio/kafka-go: Failed to inject span context into carrier in reader, %s", err.Error())
 	}
@@ -101,10 +94,6 @@ func (tr *Tracer) StartProduceSpan(ctx context.Context, writer Writer, msg Messa
 	if topic == "" {
 		topic = msg.GetTopic()
 	}
-	// Topic and the Kafka cluster ID (fetched asynchronously in the
-	// background after the Tracer is created, see startFetchClusterID in the
-	// calling kafka-go package) are genuinely per-message/mutable, so they
-	// stay dynamic instead of moving into the static producerSpanCfg base.
 	tags := map[string]any{
 		ext.ResourceName:             "Produce Topic " + topic,
 		ext.MessagingDestinationName: topic,
@@ -116,8 +105,6 @@ func (tr *Tracer) StartProduceSpan(ctx context.Context, writer Writer, msg Messa
 		tracer.WithTags(tags),
 		tracer.WithStartSpanConfig(tr.producerSpanCfg),
 	}
-	// spanOpts is caller-supplied and must run last so it can override any
-	// tag above, exactly as it did in the pre-migration option list.
 	opts = append(opts, spanOpts...)
 	carrier := NewMessageCarrier(msg)
 	span, _ := tracer.StartSpanFromContext(ctx, tr.producerSpanName, opts...)

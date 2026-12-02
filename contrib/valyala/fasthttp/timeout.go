@@ -370,10 +370,6 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				}
 				scope.setResource()
 				if scope.wroteBlock() && l.blockedResponse == nil {
-					// The worker is paused here. Preserve an early block before
-					// application code can change the live response again. A
-					// block that failed (because the application selected a
-					// timeout response before) wrote no response to keep.
 					l.blockedResponse = new(fasthttp.Response)
 					l.ctx.Response.CopyTo(l.blockedResponse)
 				}
@@ -384,11 +380,8 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 					event.scope.panicked = true
 				}
 				if event.scope != l.rootWorker {
-					// The worker waits for this reply, so the resource namer
-					// can read what the handler stored in the context.
 					namerPanic := event.scope.setFinalResource()
 					l.finishScope(event.scope, &l.ctx.Response, true)
-					// Finished nested scopes must not accumulate in a long request.
 					for i, scope := range l.scopes {
 						if scope == event.scope {
 							copy(l.scopes[i:], l.scopes[i+1:])
@@ -397,9 +390,6 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 							break
 						}
 					}
-					// The scope is finished. A namer panic now aborts the
-					// request, as other owner callback panics do. If the
-					// handler panicked, its panic continues in the worker.
 					event.scope.raiseNamerPanic(namerPanic)
 				}
 				event.reply <- struct{}{}
@@ -410,11 +400,8 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 		case <-l.workerDone:
 			l.workerPanicHandled = true
 			var namerPanic any
-			// No application code can now access the live response or values.
 			if l.rootWorker != nil {
 				if l.panicked {
-					// The root scope covers the whole worker. Code after its
-					// handler can panic, so its status is not the result.
 					l.rootWorker.panicked = true
 				}
 				namerPanic = l.rootWorker.setFinalResource()
@@ -425,8 +412,6 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 			if l.rootWorker != nil {
 				l.rootWorker.finishSpan(&l.ctx.Response)
 			}
-			// A later timeout call may adopt these same outer scopes. This
-			// layer must leave no pending span or ownership behind.
 			for _, scope := range l.scopes[:l.outerCount] {
 				scope.layer = nil
 			}
@@ -434,9 +419,6 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 			if l.panicked {
 				panic(l.panicValue)
 			}
-			// The worker has exited, so the namer panic does not need abort.
-			// If application code in the worker recovered a panic of the
-			// root handler, discard the namer panic, as WrapHandler does.
 			if l.rootWorker != nil {
 				l.rootWorker.raiseNamerPanic(namerPanic)
 			}

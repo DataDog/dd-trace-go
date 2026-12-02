@@ -46,18 +46,12 @@ func ParseDSN(driverName, dsn string) (meta map[string]string, err error) {
 			return
 		}
 	default:
-		// Try to parse the DSN and see if the scheme contains a known driver name.
 		u, e := parseSafe(dsn)
 		if e != nil {
-			// dsn is not a valid URL, so just ignore
 			instr.Logger().Debug("Error parsing driver name from DSN: %v", e)
 			return
 		}
 		if driverName != u.Scheme {
-			// In some cases the driver is registered under a non-official name.
-			// For example, "Test" may be the registered name with a DSN of "postgres://postgres:postgres@127.0.0.1:5432/fakepreparedb"
-			// for the purposes of testing/mocking.
-			// In these cases, we try to parse the DSN based upon the DSN itself, instead of the registered driver name
 			return ParseDSN(u.Scheme, dsn)
 		}
 	}
@@ -104,7 +98,6 @@ func parseMySQLDSN(dsn string) (map[string]string, error) {
 func parsePostgresDSN(dsn string) (map[string]string, error) {
 	var err error
 	if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
-		// url form, convert to opts
 		dsn, err = parseURL(dsn)
 		if err != nil {
 			return nil, err
@@ -114,7 +107,6 @@ func parsePostgresDSN(dsn string) (map[string]string, error) {
 	if err := parseOpts(dsn, meta); err != nil {
 		return nil, err
 	}
-	// remove sensitive information
 	delete(meta, "password")
 	return meta, nil
 }
@@ -174,13 +166,11 @@ func sanitizeError(err error) error {
 		return nil
 	}
 
-	// Check if it's a URL error and use the existing sanitizer.
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		return sanitizeURLError(ue)
 	}
 
-	// For other errors, sanitize the error message.
 	return fmt.Errorf("%s", sanitize(err.Error()))
 }
 
@@ -208,25 +198,20 @@ func sanitizeKeyValuePasswords(msg string) string {
 
 // sanitizeURLPasswords sanitizes passwords in URL format (user:pass@host).
 func sanitizeURLPasswords(msg string) string {
-	// Look for URL patterns and manually handle them to avoid issues with @ in passwords.
 	urlStart := strings.Index(msg, "://")
 	if urlStart == -1 {
 		return msg
 	}
 
-	// Find the start of the credentials section
 	credStart := urlStart + 3
 
-	// Look for the rightmost @ that separates credentials from host
 	hostStart := -1
 	for i := len(msg) - 1; i >= credStart; i-- {
 		if msg[i] == '@' {
-			// Check if this @ is followed by what looks like a hostname
 			remaining := msg[i+1:]
 			if hostIdx := strings.IndexAny(remaining, " /\"?"); hostIdx != -1 {
 				remaining = remaining[:hostIdx]
 			}
-			// Simple hostname validation: starts with alphanumeric, contains valid hostname chars
 			if len(remaining) > 0 && isValidHostnameStart(remaining) {
 				hostStart = i
 				break
@@ -238,14 +223,12 @@ func sanitizeURLPasswords(msg string) string {
 		return msg
 	}
 
-	// Find the colon that separates username from password
 	credSection := msg[credStart:hostStart]
 	colonIdx := strings.Index(credSection, ":")
 	if colonIdx == -1 {
 		return msg
 	}
 
-	// Replace the password
 	absoluteColonIdx := credStart + colonIdx
 	result := msg[:absoluteColonIdx+1] + "xxxxx" + msg[hostStart:]
 	return result
@@ -256,33 +239,27 @@ func isValidHostnameStart(s string) bool {
 	if len(s) == 0 {
 		return false
 	}
-	// Must start with alphanumeric
 	first := s[0]
 	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')) {
 		return false
 	}
-	// Should contain hostname-like patterns
 	return strings.Contains(s, ".") || strings.Contains(s, ":") ||
 		strings.Contains(s, "/") || s == strings.TrimSpace(s)
 }
 
 // sanitizeMySQLPasswords sanitizes passwords in MySQL DSN format (user:pass@tcp...).
 func sanitizeMySQLPasswords(msg string) string {
-	// Find @tcp( and work backwards to find the username:password pattern.
 	tcpIndex := strings.Index(msg, "@tcp(")
 	if tcpIndex == -1 {
 		return msg
 	}
 
-	// Work backwards from @tcp( to find the start of username:password.
 	start := tcpIndex - 1
 	for start >= 0 && msg[start] != ' ' && msg[start] != '\t' && msg[start] != ':' {
 		start--
 	}
 
-	// If we stopped at a colon, we need to find the username before it.
 	if start >= 0 && msg[start] == ':' {
-		// Continue backwards to find the start of the username.
 		userStart := start - 1
 		for userStart >= 0 && (msg[userStart] >= 'a' && msg[userStart] <= 'z' ||
 			msg[userStart] >= 'A' && msg[userStart] <= 'Z' ||
@@ -290,9 +267,8 @@ func sanitizeMySQLPasswords(msg string) string {
 			msg[userStart] == '_') {
 			userStart--
 		}
-		userStart++ // Move to the first character of the username.
+		userStart++
 
-		// Replace the password part.
 		username := msg[userStart:start]
 		result := msg[:userStart] + username + ":xxxxx@tcp(" + msg[tcpIndex+5:]
 		return result

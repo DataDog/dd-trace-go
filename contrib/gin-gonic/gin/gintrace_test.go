@@ -328,15 +328,12 @@ func TestHTML(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
-	// setup
 	router := gin.New()
 	router.Use(Middleware("foobar"))
 
-	// add a template
 	tmpl := template.Must(template.New("hello").Parse("hello {{.}}"))
 	router.SetHTMLTemplate(tmpl)
 
-	// a handler with an error and make the requests
 	router.GET("/hello", func(c *gin.Context) {
 		HTML(c, 200, "hello", "world")
 	})
@@ -348,7 +345,6 @@ func TestHTML(t *testing.T) {
 	assert.Equal(response.StatusCode, 200)
 	assert.Equal("hello world", w.Body.String())
 
-	// verify the errors and status are correct
 	spans := mt.FinishedSpans()
 	assert.Len(spans, 2)
 	for _, s := range spans {
@@ -359,8 +355,6 @@ func TestHTML(t *testing.T) {
 
 	var tspan *mocktracer.Span
 	for _, s := range spans {
-		// we need to pick up the span we're searching for, as the
-		// order is not garanteed within the buffer
 		if s.OperationName() == "gin.render.html" {
 			tspan = s
 		}

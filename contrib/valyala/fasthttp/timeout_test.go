@@ -761,14 +761,11 @@ func TestTimeoutExchangeKeepsQueuedReply(t *testing.T) {
 		var started *handlerScope
 		result := make(chan bool, 1)
 		go func() { result <- layer.exchange(timeoutEvent{started: &started}) }()
-		// Let the worker block on its send before the owner receives it.
 		runtime.Gosched()
 		event := <-layer.events
 		want := &handlerScope{handled: true}
 		*event.started = want
 		event.reply <- struct{}{}
-		// With one processor, the owner closes stopped before the worker
-		// resumes. Both channels are then ready, but the reply must win.
 		layer.stop()
 		require.True(t, <-result)
 		require.Same(t, want, started)

@@ -49,7 +49,6 @@ import (
 // if the response is sent.
 func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mounts *sync.Map) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// A copy for each request: httpsec.BeforeHandle writes in the config.
 		appsecCfg := cfg.appsecConfig
 
 		tw := w
@@ -67,8 +66,6 @@ func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mou
 			tc.tracker().rctx = rctx
 		}
 
-		// What chi knows now (for example with r.With(Middleware())): the input of
-		// AppSec before the route was reported.
 		route, params := cfg.modifyResourceName(rctx.RoutePattern()), knownParams(rctx)
 		appsecCfg.Route, appsecCfg.RouteParams = route, params
 
@@ -78,14 +75,10 @@ func withAppsec(next http.Handler, span trace.TagSetter, cfg *config, cache, mou
 		if handled {
 			return
 		}
-		// Deferred, so that the normalized route of a request whose handler panics
-		// is the route that chi selected.
 		defer func() { reportDeclaredRoute(tr.Context(), rctx, cfg, mounts, routedPath(tracked, rctx)) }()
 		next.ServeHTTP(tw, tr)
 
 		if finalRoute := reportedRoute(rctx, cfg, cache); finalRoute != route {
-			// The error is ignored: afterHandle applies the stored action, and the
-			// commitTracker tells if the response can still be replaced.
 			_ = httpsec.RouteMatched(tr.Context(), finalRoute, nil)
 		}
 	})
@@ -115,9 +108,6 @@ func declaredRoute(rctx *chi.Context) string {
 	if n == 0 {
 		return ""
 	}
-	// A mount matches the patterns of the mounted router with its "*", from the
-	// "/" that starts them: /api/* and /users/{id} are /api/users/{id}, and
-	// /api/ and /* are /api/*.
 	var route string
 	for _, pattern := range rctx.RoutePatterns {
 		route = strings.TrimSuffix(strings.TrimSuffix(route, "*"), "/") + pattern
@@ -193,7 +183,6 @@ func servedMount(rctx *chi.Context, mounts *sync.Map) mountServed {
 	if n == 0 || !strings.HasSuffix(rctx.RoutePatterns[n-1], "*") && rctx.RoutePath != "/" {
 		return mountServed{}
 	}
-	// NUL is never in a method or a pattern.
 	key := rctx.RouteMethod + "\x00" + strings.Join(rctx.RoutePatterns, "\x00")
 	if served, ok := mounts.Load(key); ok {
 		return served.(mountServed)
@@ -205,9 +194,6 @@ func servedMount(rctx *chi.Context, mounts *sync.Map) mountServed {
 		if !ok {
 			break
 		}
-		// The route table lists the route of an alias of a mount (/api for
-		// /api/*), but not the handlers of the alias: Mount's handler served it,
-		// as it left "/" in RoutePath.
 		if i == n-1 && (!strings.HasSuffix(pattern, "*") || isMountHandler(route.Handlers[rctx.RouteMethod])) {
 			served = mountServed{mount: true, router: route.SubRoutes != nil}
 		}

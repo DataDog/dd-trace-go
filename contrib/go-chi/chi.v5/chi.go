@@ -78,17 +78,13 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 				finishSpans(status, cfg.isStatusError)
 			}()
 
-			// pass the span through the request context
 			r = r.WithContext(ctx)
 
-			next := next // avoid modifying the value of next in the outer closure scope
+			next := next
 			if instr.AppSecEnabled() && !cfg.appsecDisabled {
 				next = withAppsec(next, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled), cfg, &subrouterCache, &mountCache)
-				// Note that the following response writer passed to the handler
-				// implements the `interface { Status() int }` expected by httpsec.
 			}
 
-			// pass the span through the request context and serve the request to the next middleware
 			next.ServeHTTP(ww, r)
 
 			routePattern := reportedRoute(chi.RouteContext(r.Context()), cfg, &subrouterCache)
@@ -96,8 +92,6 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 				span.SetTag(ext.HTTPRoute, routePattern)
 			}
 			if cfg.otelEnabled {
-				// Chi exposes the final route pattern only after dispatch, so endpoint tagging
-				// must happen here rather than when the span starts.
 				if endpoint, ok := httptrace.HTTPEndpoint(routePattern, r); ok {
 					span.SetTag(ext.HTTPEndpoint, endpoint)
 				}
@@ -142,15 +136,9 @@ func unmatchedSubrouter(rctx *chi.Context, cache *sync.Map) bool {
 		return false
 	}
 	last := rctx.RoutePatterns[len(rctx.RoutePatterns)-1]
-	// Mount registers /prefix, /prefix/, and /prefix/*. Ordinary endpoints
-	// cannot be incomplete mounts and need no further lookup.
 	if !strings.HasSuffix(last, "/*") && rctx.RoutePath != "/" {
 		return false
 	}
-	// Key on the entire chain, joining the individual patterns with NUL
-	// (which route patterns never contain) to distinguish between an otherwise
-	// identical pattern with different chains.
-	// E.g. ["/api", "/*"] and ["/api/*"]
 	const patternSep = "\x00"
 	key := strings.Join(rctx.RoutePatterns, patternSep)
 	if unmatched, ok := cache.Load(key); ok {
@@ -165,7 +153,6 @@ func unmatchedSubrouter(rctx *chi.Context, cache *sync.Map) bool {
 				subroutes = route.SubRoutes
 				break
 			}
-			// Chi omits a mount's /prefix and /prefix/ aliases from Routes().
 			if strings.HasSuffix(route.Pattern, "/*") && strings.TrimSuffix(route.Pattern, "/*") == strings.TrimSuffix(pattern, "/") {
 				subroutes = route.SubRoutes
 			}

@@ -41,7 +41,6 @@ type config struct {
 func (c *config) checkStatsdRequired() {
 	if c.dbStats && c.statsdClient == nil {
 		// contrib/database/sql's statsdclient should always inherit its address from the tracer's statsdclient via the globalconfig
-		// destination is not user-configurable
 		sc, err := instr.StatsdClient(c.statsdExtraTags())
 		if err == nil {
 			c.statsdClient = sc
@@ -72,7 +71,6 @@ func dbmFullModeUnsupported(driverName string, driver driver.Driver, dsn string)
 		sqlServer = "SQL Server"
 		oracle    = "Oracle"
 	)
-	// check if the driver package path is one of the unsupported ones.
 	if tp := reflect.TypeOf(driver); tp != nil && (tp.Kind() == reflect.Pointer || tp.Kind() == reflect.Struct) {
 		pkgPath := ""
 		switch tp.Kind() {
@@ -89,16 +87,12 @@ func dbmFullModeUnsupported(driverName string, driver driver.Driver, dsn string)
 		for _, dp := range driverPkgs {
 			prefix, pkgName, dbSystem := dp[0], dp[1], dp[2]
 
-			// compare without the prefix to make it work for vendoring.
-			// also, compare only the prefix to make the comparison work when using major versions
-			// of the libraries or subpackages.
 			if strings.HasPrefix(strings.TrimPrefix(pkgPath, prefix+"/"), pkgName) {
 				return dbSystem, true
 			}
 		}
 	}
 
-	// check the DSN if provided.
 	if dsn != "" {
 		prefixes := [][2]string{
 			{"oracle://", oracle},
@@ -112,7 +106,6 @@ func dbmFullModeUnsupported(driverName string, driver driver.Driver, dsn string)
 		}
 	}
 
-	// lastly, check if the registered driver name is one of the unsupported ones.
 	driverNames := [][2]string{
 		{"sqlserver", sqlServer},
 		{"mssql", sqlServer},

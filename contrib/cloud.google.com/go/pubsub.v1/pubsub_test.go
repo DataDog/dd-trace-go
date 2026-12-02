@@ -289,13 +289,11 @@ func TestPropagationAsSpanLinksOption(t *testing.T) {
 	assert := assert.New(t)
 	ctx, cancel, mt, topic, sub := setup(t)
 
-	// Publisher
 	span, pctx := tracer.StartSpanFromContext(ctx, "propagation-test")
 	_, err := Publish(pctx, topic, &pubsub.Message{Data: []byte("hello")}).Get(pctx)
 	assert.NoError(err)
 	span.Finish()
 
-	// Subscriber with WithPropagationAsSpanLinks option
 	var called bool
 	err = sub.Receive(ctx, WrapReceiveHandler(sub, func(ctx context.Context, msg *pubsub.Message) {
 		assert.False(called, "callback called twice")
@@ -315,11 +313,9 @@ func TestPropagationAsSpanLinksOption(t *testing.T) {
 	receiveSpan := spans[2]
 	assert.Equal("pubsub.receive", receiveSpan.OperationName())
 
-	// Receive span must NOT share the producer trace — traces stay separate.
 	assert.NotEqual(publishSpan.TraceID(), receiveSpan.TraceID(), "receive span should start a new trace")
 	assert.Equal(uint64(0), receiveSpan.ParentID(), "receive span should have no parent")
 
-	// The pubsub.publish span must appear as a span link on the receive span.
 	links := receiveSpan.Links()
 	require.Len(t, links, 1, "expected exactly one span link")
 	assert.Equal(publishSpan.SpanID(), links[0].SpanID, "span link should point to publish span")

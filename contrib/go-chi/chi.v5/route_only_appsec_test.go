@@ -166,8 +166,6 @@ func TestEnclosingIntegrationInput(t *testing.T) {
 		assert.Equal(t, []string{"rule"}, roRuleIDs(tag))
 	})
 	t.Run("routematched", func(t *testing.T) {
-		// The enclosing integration gives id=alpha with RouteMatched, as the
-		// dd-trace-go ServeMux does.
 		roStart(t, "1s", roRule("rule", "block", roCondition(roResponseHeaders, "x-stage", "ready"), roCondition(roPathParams, "id", "alpha")))
 		var ran bool
 		var tag string

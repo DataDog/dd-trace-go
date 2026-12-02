@@ -74,11 +74,6 @@ func (w *wrappedDispatcher) Run() {
 	var prev *tracer.Span
 
 	for msg := range msgs {
-		// create the next span from the message. Partition/offset/topic and
-		// the cluster ID (fetched asynchronously in the background after the
-		// dispatcher is created, see startClusterIDFetch) are genuinely
-		// per-message/mutable, so they stay dynamic instead of moving into
-		// the static spanCfg base.
 		tags := map[string]any{
 			ext.ResourceName:             "Consume Topic " + msg.Topic,
 			ext.MessagingKafkaPartition:  msg.Partition,
@@ -97,34 +92,25 @@ func (w *wrappedDispatcher) Run() {
 			for tag, tagValueFn := range w.cfg.consumerCustomTags {
 				customTags[tag] = tagValueFn(msg)
 			}
-			// Applied last so a custom tag wins over both the cached
-			// static base and the tags above on key collision, matching
-			// pre-migration behavior where custom-tag options were
-			// appended last.
 			opts = append(opts, tracer.WithTags(customTags))
 		}
-		// kafka supports headers, so try to extract a span context
 		carrier := NewConsumerMessageCarrier(msg)
 		if spanctx, err := tracer.Extract(carrier); err == nil {
-			// If there are span links as a result of context extraction, add them as a StartSpanOption
 			if spanctx != nil && spanctx.SpanLinks() != nil {
 				opts = append(opts, tracer.WithSpanLinks(spanctx.SpanLinks()))
 			}
 			opts = append(opts, tracer.ChildOf(spanctx))
 		}
 		next := tracer.StartSpan(w.cfg.consumerSpanName, opts...)
-		// reinject the span context so consumers can pick it up
 		tracer.Inject(next.Context(), carrier)
 		setConsumeCheckpoint(w.cfg.dataStreamsEnabled, w.cfg.groupID, w.cfg.ClusterID(), msg)
 		w.messages <- msg
 
-		// if the next message was received, finish the previous span
 		if prev != nil {
 			prev.Finish()
 		}
 		prev = next
 	}
-	// finish any remaining span
 	if prev != nil {
 		prev.Finish()
 	}

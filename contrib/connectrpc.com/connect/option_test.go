@@ -137,8 +137,6 @@ func TestService(t *testing.T) {
 		}
 	})
 
-	// With the mock tracer, which does not mark the tracer as started, the default is resolved for
-	// every span.
 	for _, test := range []struct {
 		name        string
 		configFirst bool
@@ -168,13 +166,9 @@ func TestService(t *testing.T) {
 		})
 	}
 
-	// An empty service on a message span would make the tracer mark it top-level, as the tracer
-	// only then fills in its default service. Call spans, and server message spans without a call
-	// span, get the empty service regardless, so that they don't inherit their parent's.
 	for _, test := range []struct {
-		name string
-		opts []Option
-		// wantReset is the set of spans that don't inherit the parent's service.
+		name      string
+		opts      []Option
 		wantReset map[string]bool
 	}{
 		{
@@ -220,8 +214,6 @@ func TestService(t *testing.T) {
 		})
 	}
 
-	// With the real tracer and no DD_SERVICE, the spans have the tracer's default service and no
-	// service source.
 	t.Run("empty default reports no service source", func(t *testing.T) {
 		testutils.SetGlobalServiceName(t, "") // restored after the tracer, which sets it, stops
 		tr, agent, err := tracertest.Bootstrap(t, tracer.WithLogger(testutils.DiscardLogger()))
@@ -239,8 +231,6 @@ func TestService(t *testing.T) {
 		})))
 	})
 
-	// Orchestrion starts the tracer after package-level clients and handlers are built. This needs
-	// the real tracer: the mock tracer never marks the tracer as started.
 	t.Run("default is cached once the tracer has started", func(t *testing.T) {
 		testutils.SetGlobalServiceName(t, "") // restored after the tracer, which sets it, stops
 		rig := newTestRig(t, []Option{WithCustomTag("side", "server")}, nil)

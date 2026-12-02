@@ -62,8 +62,6 @@ func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.
 			tc.tracker().rctx = rctx
 		}
 
-		// What chi knows now (for example with r.With(Middleware())): the input of
-		// AppSec before the route was reported.
 		route, params := rctx.RoutePattern(), knownParams(rctx)
 		cfg.Route, cfg.RouteParams = route, params
 
@@ -73,14 +71,10 @@ func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.
 		if handled {
 			return
 		}
-		// Deferred, so that the normalized route of a request whose handler panics
-		// is the route that chi selected.
 		defer func() { reportDeclaredRoute(tr.Context(), rctx, mounts, routedPath(tracked, rctx)) }()
 		next.ServeHTTP(tw, tr)
 
 		if finalRoute := rctx.RoutePattern(); finalRoute != route {
-			// The error is ignored: afterHandle applies the stored action, and the
-			// commitTracker tells if the response can still be replaced.
 			_ = httpsec.RouteMatched(tr.Context(), finalRoute, nil)
 		}
 	})
@@ -103,9 +97,6 @@ func declaredRoute(rctx *chi.Context) string {
 	if n == 0 {
 		return ""
 	}
-	// A mount matches the patterns of the mounted router with its "*", from the
-	// "/" that starts them: /api/* and /users/{id} are /api/users/{id}, and
-	// /api/ and /* are /api/*.
 	var route string
 	for _, pattern := range rctx.RoutePatterns {
 		route = strings.TrimSuffix(strings.TrimSuffix(route, "*"), "/") + pattern

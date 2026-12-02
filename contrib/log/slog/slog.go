@@ -70,8 +70,6 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 
 	// We need to ensure the trace id and span id keys are set at the root level:
 	// https://docs.datadoghq.com/tracing/other_telemetry/connect_logs_and_traces/
-	// In case the user has created group loggers, we ignore those and
-	// set them at the root level.
 	span, ok := tracer.SpanFromContext(ctx)
 	if ok && span.Context().TraceID() != tracer.TraceIDZero && !h.correlatedByOuter(ctx) {
 		var traceID string

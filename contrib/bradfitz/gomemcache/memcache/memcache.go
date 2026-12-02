@@ -55,8 +55,6 @@ type Client struct {
 
 // WithContext creates a copy of the Client with the given context.
 func (c *Client) WithContext(ctx context.Context) *Client {
-	// the existing memcache client doesn't support context, but may in the
-	// future, so we do a runtime check to detect this
 	mc := c.Client
 	if wc, ok := (interface{})(c.Client).(interface {
 		WithContext(context.Context) *memcache.Client

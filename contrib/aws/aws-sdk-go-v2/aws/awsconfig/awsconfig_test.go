@@ -124,10 +124,8 @@ func TestWithDataDogTracer_ReusedLoadOptionsFunc(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Build the LoadOptionsFunc exactly once, as a caller storing it for reuse would.
 	loadOpt := WithDataDogTracer()
 
-	// First LoadDefaultConfig call: analytics enabled via the global env var.
 	t.Setenv("DD_TRACE_AWS_ANALYTICS_ENABLED", "true")
 	cfg1, err := awsconfigsdk.LoadDefaultConfig(context.Background(),
 		awsconfigsdk.WithRegion("eu-west-1"),
@@ -138,8 +136,6 @@ func TestWithDataDogTracer_ReusedLoadOptionsFunc(t *testing.T) {
 	require.NoError(t, err)
 	sendMessage(cfg1)
 
-	// Flip the global env var, then build a second, independent aws.Config by reusing the SAME
-	// stored LoadOptionsFunc (WithDataDogTracer is deliberately not called again).
 	t.Setenv("DD_TRACE_AWS_ANALYTICS_ENABLED", "false")
 	cfg2, err := awsconfigsdk.LoadDefaultConfig(context.Background(),
 		awsconfigsdk.WithRegion("eu-west-1"),
@@ -153,8 +149,6 @@ func TestWithDataDogTracer_ReusedLoadOptionsFunc(t *testing.T) {
 	spans := mt.FinishedSpans()
 	require.Len(t, spans, 2)
 
-	// If prepConfig had run only once (the pre-fix bug), both spans would report the same
-	// (first-observed) rate instead of tracking the env var change between calls.
 	assert.Equal(t, 1.0, spans[0].Tag(ext.EventSampleRate))
 	assert.Nil(t, spans[1].Tag(ext.EventSampleRate))
 }

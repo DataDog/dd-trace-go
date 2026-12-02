@@ -81,9 +81,6 @@ func replaceHook(client redis.UniversalClient, h *datadogHook) {
 	if !otelcEnabled() {
 		return
 	}
-	// weak.Make needs a pointer to a concrete type, so each client type has its
-	// own case. They are the types that the otelc rules build: a rule for
-	// another client type must add it here.
 	switch c := client.(type) {
 	case *redis.Client:
 		swapHook(c, h)

@@ -17,20 +17,17 @@ func TestMDCarrierSet(t *testing.T) {
 	md := metadata.MD{}
 	mdc := MDCarrier(md)
 
-	// add one item
 	mdc.Set("k1", "v1")
 	assert.Len(md, 1)
 	assert.Len(md["k1"], 1)
 	assert.Equal("v1", md["k1"][0])
 
-	// add a second value
 	mdc.Set("k1", "v2")
 	assert.Len(md, 1)
 	assert.Len(md["k1"], 2)
 	assert.Equal("v1", md["k1"][0])
 	assert.Equal("v2", md["k1"][1])
 
-	// add a second item
 	mdc.Set("k2", "v21")
 	assert.Len(md, 2)
 	assert.Len(md["k2"], 1)

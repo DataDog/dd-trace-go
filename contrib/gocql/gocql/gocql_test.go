@@ -250,10 +250,6 @@ func TestErrNotFound(t *testing.T) {
 	t.Run("WithErrorCheck", func(t *testing.T) {
 		tq := wrapQuery(q, nil,
 			WithService("TestServiceName"),
-			// Typical use of WithErrorCheck -> do not return errors when the error is
-			// gocql.ErrNotFound, most of the time this is fine, there is just zero rows
-			// of data, but this can be perfectly acceptable. The gocql API returns this
-			// as it's a way to figure out when scanning of data should be stopped.
 			WithErrorCheck(func(err error) bool { return err != gocql.ErrNotFound }))
 		err = tq.Scan(&name, &age)
 		assert.Equal(gocql.ErrNotFound, err, "expected error: there is no data")
@@ -276,20 +272,17 @@ func TestAnalyticsSettings(t *testing.T) {
 		session, err := cluster.CreateSession()
 		assert.Nil(t, err)
 
-		// Create a query for testing Iter spans
 		q := session.Query("CREATE KEYSPACE trace WITH REPLICATION = { 'class' : 'NetworkTopologyStrategy', 'datacenter1' : 1 };")
 		iter := wrapQuery(q, nil, opts...).Iter()
-		iter.Close() // this will error, we're inspecting the trace not the error
+		iter.Close()
 
-		// Create a query for testing Scanner spans
 		q2 := session.Query("CREATE KEYSPACE trace WITH REPLICATION = { 'class' : 'NetworkTopologyStrategy', 'datacenter1' : 1 };")
 		scanner := wrapQuery(q2, nil, opts...).Iter().Scanner()
-		scanner.Err() // this will error, we're inspecting the trace not the error
+		scanner.Err()
 
-		// Create a batch query for testing Batch spans
 		b := wrapBatch(session.NewBatch(gocql.UnloggedBatch), nil, opts...)
 		b.Query("CREATE KEYSPACE trace WITH REPLICATION = { 'class' : 'NetworkTopologyStrategy', 'datacenter1' : 1 };")
-		b.ExecuteBatch(session) // this will error, we're inspecting the trace not the error
+		b.ExecuteBatch(session)
 
 		spans := mt.FinishedSpans()
 		assert.Len(t, spans, 3)

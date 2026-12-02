@@ -66,8 +66,6 @@ func Wrap(app *fiber.App, opts ...Option) *fiber.App {
 	wrappedApps.Store(key, weak.Make(cfg))
 	runtime.AddCleanup(app, func(key weak.Pointer[fiber.App]) { wrappedApps.Delete(key) }, key)
 
-	// The app holds this handler, and the handler holds cfg. This keeps the
-	// weak config value in wrappedApps alive as long as the app is alive.
 	handler := middleware(cfg)
 	app.Use(func(c *fiber.Ctx) error {
 		if c.Locals(wrappedRequestKey{}) != nil {
@@ -78,10 +76,6 @@ func Wrap(app *fiber.App, opts ...Option) *fiber.App {
 		return handler(c)
 	})
 
-	// Fiber calls OnRoute under its setup lock, after appending or merging the
-	// route. The hook's copy may refer to a different handler slice, and its
-	// method may still be USE after a middleware merge. Inspect the actual last
-	// route of each method stack; only newly appended handlers need guards.
 	guarded := make(map[*fiber.Route]int)
 	app.Hooks().OnRoute(func(fiber.Route) error {
 		for _, stack := range app.Stack() {

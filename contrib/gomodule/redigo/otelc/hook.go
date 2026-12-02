@@ -50,8 +50,6 @@ func AfterDialContext(ictx hook.HookContext, _ redis.Conn, _ error) {
 	if !ok {
 		return
 	}
-	// Skipping the call zeroed both return values, so only the non-nil one needs
-	// writing back.
 	if res.conn != nil {
 		ictx.SetReturnVal(0, res.conn)
 	}

@@ -73,17 +73,13 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 				finishSpans(status, cfg.isStatusError)
 			}()
 
-			// pass the span through the request context
 			r = r.WithContext(ctx)
 
-			next := next // avoid modifying the value of next in the outer closure scope
+			next := next
 			if instr.AppSecEnabled() {
 				next = withAppsec(next, span, &mountCache)
-				// Note that the following response writer passed to the handler
-				// implements the `interface { Status() int }` expected by httpsec.
 			}
 
-			// pass the span through the request context and serve the request to the next middleware
 			next.ServeHTTP(ww, r)
 			span.SetTag(ext.HTTPRoute, chi.RouteContext(r.Context()).RoutePattern())
 			span.SetTag(ext.ResourceName, cfg.resourceNamer(r))

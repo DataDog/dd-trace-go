@@ -89,9 +89,7 @@ func TestReceiveSubscriptionName(t *testing.T) {
 			require.Len(t, spans, 1)
 			s := spans[0]
 			assert.Equal(t, tc.want, s.Tag(ext.PubsubSubscriptionName))
-			// The topic of a subscription is not known to the consumer.
 			assert.Nil(t, s.Tag(ext.PubsubTopicName))
-			// The existing tags are unchanged.
 			assert.Equal(t, tc.subscription, s.Tag(ext.ResourceName))
 			assert.Equal(t, tc.subscription, s.Tag(ext.MessagingDestinationName))
 			assert.Equal(t, tc.project, s.Tag(ext.GCPProjectID))

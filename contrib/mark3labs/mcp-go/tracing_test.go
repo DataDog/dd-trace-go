@@ -261,20 +261,15 @@ func TestIntegrationToolCallStructuredError(t *testing.T) {
 		mcp.WithDescription("A tool that returns structured error information"))
 
 	srv.AddTool(validationTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		// Simulate validation or business logic error by returning structured error
 		name, err := request.RequireString("name")
 		if err != nil {
-			// Return structured error result using helper function
 			return mcp.NewToolResultError(fmt.Sprintf("Validation failed: %v", err)), nil
 		}
 
-		// Additional validation check
 		if name == "invalid" {
-			// Return structured error result with custom message
 			return mcp.NewToolResultError("invalid input: name cannot be 'invalid'"), nil
 		}
 
-		// Success case (not reached in this test)
 		return mcp.NewToolResultText(fmt.Sprintf("Hello, %s!", name)), nil
 	})
 

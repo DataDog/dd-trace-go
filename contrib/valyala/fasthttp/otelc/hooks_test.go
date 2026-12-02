@@ -47,8 +47,6 @@ func TestBeforeServeConcurrent(t *testing.T) {
 	}
 	wg.Wait()
 
-	// A handler wrapped more than once would report more than one span per
-	// request.
 	assert.Len(t, mt.FinishedSpans(), 8)
 }
 

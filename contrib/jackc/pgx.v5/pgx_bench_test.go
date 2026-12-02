@@ -64,9 +64,6 @@ func BenchmarkPgxTracerHooks(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		// A BeforeConnect hook can rewrite host, port, database or user per
-		// connection, so it forces every connection-scoped span to read the
-		// connection's actual config instead of a cached snapshot.
 		cfg.BeforeConnect = func(context.Context, *pgx.ConnConfig) error { return nil }
 
 		opts := append(tracingAllDisabled(), WithTraceQuery(true))

@@ -42,7 +42,6 @@ func defaultConfig() *config {
 func (c *config) checkStatsdRequired() {
 	if c.poolStats && c.statsdClient == nil {
 		// contrib/jackc/pgx's statsdclient should always inherit its address from the tracer's statsdclient via the globalconfig
-		// destination is not user-configurable
 		sc, err := instr.StatsdClient(statsTags(c))
 		if err == nil {
 			c.statsdClient = sc

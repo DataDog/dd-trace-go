@@ -265,8 +265,7 @@ const (
 
 func TestCgroupMemoryLimit(t *testing.T) {
 	tests := []struct {
-		name string
-		// files maps a path relative to the fixture root to its contents.
+		name      string
 		files     map[string]string
 		wantLimit int64
 		wantOK    bool
@@ -288,8 +287,7 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			wantOK:    true,
 		},
 		{
-			name: "cgroup-v1-unlimited-is-a-huge-sentinel",
-			// The value cgroup v1 reports when no limit is set.
+			name:  "cgroup-v1-unlimited-is-a-huge-sentinel",
 			files: map[string]string{fixtureV1Limit: "9223372036854771712"},
 		},
 		{
@@ -322,9 +320,6 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			files: map[string]string{fixtureV2Limit: "0"},
 		},
 		{
-			// Host cgroup namespace: the mount root is the host's cgroup and carries no
-			// limit, while the process's own cgroup below it does. Reading the root would
-			// silently skip the protection.
 			name: "host-namespace-reads-the-process-own-cgroup",
 			files: map[string]string{
 				fixtureSelfCgrp: "0::/kubepods/burstable/podabc/container123\n",
@@ -335,8 +330,6 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			wantOK:    true,
 		},
 		{
-			// The limit is frequently set on the pod rather than the container, so the
-			// walk up towards the root has to find it.
 			name: "walks-up-to-an-ancestor-cgroup",
 			files: map[string]string{
 				fixtureSelfCgrp: "0::/kubepods/burstable/podabc/container123\n",
@@ -346,8 +339,6 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			wantOK:    true,
 		},
 		{
-			// Private cgroup namespace, the common container case: the process reports "/"
-			// and the limit sits at the mount root.
 			name: "private-namespace-reports-root",
 			files: map[string]string{
 				fixtureSelfCgrp: "0::/\n",
@@ -357,7 +348,6 @@ func TestCgroupMemoryLimit(t *testing.T) {
 			wantOK:    true,
 		},
 		{
-			// cgroup v1 lists one hierarchy per line; only the memory controller matters.
 			name: "cgroup-v1-picks-the-memory-controller-line",
 			files: map[string]string{
 				fixtureSelfCgrp: "5:cpu,cpuacct:/some/cpu/path\n4:memory:/mem/path\n",

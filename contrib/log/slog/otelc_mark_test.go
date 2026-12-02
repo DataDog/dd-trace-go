@@ -93,8 +93,6 @@ func TestNestedHandlerInnerGroup(t *testing.T) {
 	inner := WrapHandler(slog.NewJSONHandler(&b, nil)).WithGroup("g")
 	slog.New(WrapHandler(passthrough{next: inner})).InfoContext(ctx, "nested", "key", "value")
 
-	// The outer handler's IDs go into the group the inner one has open, so the
-	// inner one still adds them at the root level.
 	var entry map[string]any
 	require.NoError(t, json.Unmarshal(b.Bytes(), &entry))
 	assert.Contains(t, entry, ext.LogKeyTraceID)
@@ -116,8 +114,6 @@ func TestNestedHandlerOuterGroup(t *testing.T) {
 			inner := WrapHandler(slog.NewJSONHandler(&b, nil))
 			slog.New(WrapHandler(wrap(inner))).WithGroup("g").InfoContext(ctx, "nested", "key", "value")
 
-			// The outer handler adds its IDs at the root level before it opens
-			// its groups on the inner one, which must not add them again.
 			assert.Equal(t, 1, strings.Count(b.String(), `"`+ext.LogKeyTraceID+`"`), b.String())
 			assert.Equal(t, 1, strings.Count(b.String(), `"`+ext.LogKeySpanID+`"`), b.String())
 			var entry map[string]any

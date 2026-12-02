@@ -187,13 +187,6 @@ func makeFakeServer(t *testing.T) net.Listener {
 			go func() {
 				defer c.Close()
 
-				// the memcache textual protocol is line-oriented with each
-				// command being space separated:
-				//
-				//    command1 arg1 arg2
-				//    command2 arg1 arg2
-				//    ...
-				//
 				s := bufio.NewScanner(c)
 				for s.Scan() {
 					args := strings.Split(s.Text(), " ")

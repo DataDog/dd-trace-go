@@ -49,8 +49,6 @@ func (p *syncProducer) SendMessage(msg *sarama.ProducerMessage) (partition int32
 
 // SendMessages calls sarama.SyncProducer.SendMessages and traces the requests.
 func (p *syncProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
-	// although there's only one call made to the SyncProducer, the messages are
-	// treated individually, so we create a span for each one
 	spans := make([]*tracer.Span, len(msgs))
 	for i, msg := range msgs {
 		setProduceCheckpoint(p.cfg.dataStreamsEnabled, p.cfg.ClusterID(), msg, p.version)
@@ -61,7 +59,6 @@ func (p *syncProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
 		finishProducerSpan(span, msgs[i].Partition, msgs[i].Offset, err)
 	}
 	if err == nil && p.cfg.dataStreamsEnabled {
-		// we only track Kafka lag if messages have been sent successfully. Otherwise, we have no way to know to which partition data was sent to.
 		for _, msg := range msgs {
 			tracer.TrackKafkaProduceOffsetWithCluster(p.cfg.ClusterID(), msg.Topic, msg.Partition, msg.Offset)
 		}
@@ -183,8 +180,6 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 		for {
 			var inputFromCaller <-chan *sarama.ProducerMessage
 			var inputToSarama chan<- *sarama.ProducerMessage
-			// Nil channels disable select cases. Keep pending sends in this select so
-			// result handling can unblock Sarama instead of deadlocking the wrapper.
 			if pendingMsg == nil {
 				inputFromCaller = wrapped.input
 			} else {
@@ -192,7 +187,6 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 			}
 			select {
 			case msg := <-inputFromCaller:
-				// Sarama ignores a nil message.
 				if msg == nil {
 					continue
 				}
@@ -207,23 +201,18 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 			// Send the pending message without blocking result handling.
 			case inputToSarama <- pendingMsg:
 				if !saramaConfig.Producer.Return.Successes {
-					// if returning successes isn't enabled, we just finish the
-					// span right away because there's no way to know when it will
-					// be done
 					pendingSpan.Finish()
 				}
 				pendingMsg = nil
 				pendingSpan = nil
 			case msg, ok := <-p.Successes():
 				if !ok {
-					// The producer closed before it accepted the pending message.
 					if pendingSpan != nil {
 						pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
 					}
 					return
 				}
 				if cfg.dataStreamsEnabled {
-					// we only track Kafka lag if returning successes is enabled. Otherwise, we have no way to know to which partition data was sent to.
 					tracer.TrackKafkaProduceOffsetWithCluster(cfg.ClusterID(), msg.Topic, msg.Partition, msg.Offset)
 				}
 				if spanctx, spanFound := getProducerSpanContext(msg); spanFound {
@@ -236,7 +225,6 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 				wrapped.successes <- msg
 			case err, ok := <-p.Errors():
 				if !ok {
-					// The producer closed before it accepted the pending message.
 					if pendingSpan != nil {
 						pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
 					}
@@ -283,10 +271,6 @@ func newProducerSpanConfig(cfg *config) *tracer.StartSpanConfig {
 
 func startProducerSpan(cfg *config, spanCfg *tracer.StartSpanConfig, version sarama.KafkaVersion, msg *sarama.ProducerMessage) *tracer.Span {
 	carrier := NewProducerMessageCarrier(msg)
-	// Topic and the cluster ID (fetched asynchronously in the background
-	// after the producer is wrapped, see startClusterIDFetch) are genuinely
-	// per-message/mutable, so they stay dynamic instead of moving into the
-	// static spanCfg base.
 	tags := map[string]any{
 		ext.ResourceName:             "Produce Topic " + msg.Topic,
 		ext.MessagingDestinationName: msg.Topic,
@@ -303,14 +287,9 @@ func startProducerSpan(cfg *config, spanCfg *tracer.StartSpanConfig, version sar
 		for tag, tagValueFn := range cfg.producerCustomTags {
 			customTags[tag] = tagValueFn(msg)
 		}
-		// Applied last so a custom tag wins over both the cached static
-		// base and the tags above on key collision, matching pre-migration
-		// behavior where custom-tag options were appended last.
 		opts = append(opts, tracer.WithTags(customTags))
 	}
-	// if there's a span context in the headers, use that as the parent
 	if spanctx, err := tracer.Extract(carrier); err == nil {
-		// If there are span links as a result of context extraction, add them as a StartSpanOption
 		if spanctx != nil && spanctx.SpanLinks() != nil {
 			opts = append(opts, tracer.WithSpanLinks(spanctx.SpanLinks()))
 		}
@@ -318,7 +297,6 @@ func startProducerSpan(cfg *config, spanCfg *tracer.StartSpanConfig, version sar
 	}
 	span := tracer.StartSpan(cfg.producerSpanName, opts...)
 	if version.IsAtLeast(sarama.V0_11_0_0) {
-		// re-inject the span context so consumers can pick it up
 		tracer.Inject(span.Context(), carrier)
 	}
 	return span

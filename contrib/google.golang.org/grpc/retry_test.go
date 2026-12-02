@@ -162,16 +162,10 @@ func TestStreamRetries(t *testing.T) {
 		grpc.WithStreamInterceptor(StreamClientInterceptor(WithStreamCalls(false))),
 	}
 
-	// killWhileQuotaHeld kills the client transport while a second stream is
-	// blocked on the stream quota. gRPC treats a stream that never reached the
-	// server as unprocessed and replays it on a new attempt, so the RPC
-	// succeeds through a transparent retry.
 	killWhileQuotaHeld := func(t *testing.T, rig *retryRig) fixturepb.Fixture_StreamPingClient {
 		release, cancel := rig.holdQuota(t)
 		defer cancel()
 
-		// The second stream blocks its creation on the quota, so it never
-		// reaches the server and gRPC may replay it.
 		type streamRes struct {
 			stream fixturepb.Fixture_StreamPingClient
 			err    error
@@ -181,9 +175,6 @@ func TestStreamRetries(t *testing.T) {
 			stream, err := rig.client.StreamPing(context.Background())
 			res <- streamRes{stream, err}
 		}()
-		// Give the second stream time to block on the quota. Either way it
-		// must succeed: it is replayed on a new attempt if it was already
-		// waiting, or created on the reconnected transport otherwise.
 		time.Sleep(200 * time.Millisecond)
 
 		rig.listener.closeFirstConn()
@@ -216,16 +207,11 @@ func TestStreamRetries(t *testing.T) {
 		rig := newRetryRig(t, clientOpts)
 
 		stream := killWhileQuotaHeld(t, rig)
-		// The caller did not close the retry window, so the send must not read
-		// the transport context, even though the first attempt already failed.
 		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
 		reply, err := stream.Recv()
 		require.NoError(t, err, "the RPC must survive the transport failure through a transparent retry")
 		assert.Equal(t, "passed", reply.GetMessage())
 
-		// The spans finish in order: hold-stream send, retried send, retried
-		// receive. The send spans carry no peer tags because the retry window
-		// was still open, while the receive span does because RecvMsg closed it.
 		var msgSpans []*mocktracer.Span
 		for _, s := range mt.FinishedSpans() {
 			if s.OperationName() == "grpc.message" {
@@ -239,10 +225,6 @@ func TestStreamRetries(t *testing.T) {
 		assert.Equal(t, "127.0.0.1", msgSpans[2].Tag(ext.TargetHost), "the receive must read the transport context after the window closed")
 	})
 
-	// Calling Context before Header or RecvMsg commits the stream attempt,
-	// which disables transparent retries. The transport failure must then
-	// surface to the caller instead of being replayed, exactly like with an
-	// untraced stream.
 	t.Run("caller commits through Context", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -251,8 +233,6 @@ func TestStreamRetries(t *testing.T) {
 
 		stream, err := rig.client.StreamPing(context.Background())
 		require.NoError(t, err)
-		// The commit happens in gRPC itself, but the wrapper records it so
-		// that message spans know the retry window is closed.
 		_ = stream.Context()
 		require.NoError(t, stream.Send(&fixturepb.FixtureRequest{Name: "pass"}))
 		rig.listener.closeFirstConn()
@@ -261,8 +241,6 @@ func TestStreamRetries(t *testing.T) {
 		require.Error(t, err, "the RPC must fail once the caller committed the attempt")
 		assert.Equal(t, codes.Unavailable, status.Code(err))
 
-		// The send span carries the peer tags because Context already closed
-		// the retry window when it was written.
 		var sendSpan *mocktracer.Span
 		for _, s := range mt.FinishedSpans() {
 			if s.OperationName() == "grpc.message" {

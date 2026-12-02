@@ -524,14 +524,12 @@ func TestIgnoreRequestFunc(t *testing.T) {
 	defer mt.Stop()
 	var called, traced bool
 
-	// setup
 	ignoreRequestFunc := func(_ echo.Context) bool {
 		return true
 	}
 	router := echo.New()
 	router.Use(Middleware(WithIgnoreRequest(ignoreRequestFunc)))
 
-	// a handler with an error and make the requests
 	router.GET("/err", func(c echo.Context) error {
 		_, traced = tracer.SpanFromContext(c.Request().Context())
 		called = true
@@ -541,7 +539,6 @@ func TestIgnoreRequestFunc(t *testing.T) {
 	w := httptest.NewRecorder()
 	router.ServeHTTP(w, r)
 
-	// verify the error is correct and the stacktrace is disabled
 	assert.True(called)
 	assert.False(traced)
 

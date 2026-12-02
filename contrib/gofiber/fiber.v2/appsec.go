@@ -93,22 +93,12 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 
 	w := &responseWriter{fctx: fctx}
 	_, tr, afterHandle, handled := httpsec.BeforeHandle(w, req, span, &httpsec.Config{
-		Framework: appsecFramework,
-		// Give the WAF all the cookie and query pairs that fasthttp parses.
-		// Fiber reads its values (c.Cookies, c.Query) from them. net/http drops some values that
-		// fasthttp accepts, such as a cookie value with non-ASCII bytes.
-		Cookies:     collectArgs(fctx.Request.Header.Cookies()),
-		QueryParams: collectArgs(fctx.QueryArgs().All()),
-		OnBlock:     []func(){w.discardHandlerResponse},
-		// The fiber handler chain writes to the fasthttp response directly
-		// rather than through w, so the headers AppSec reports have to be read
-		// back from there instead of from w.
+		Framework:            appsecFramework,
+		Cookies:              collectArgs(fctx.Request.Header.Cookies()),
+		QueryParams:          collectArgs(fctx.QueryArgs().All()),
+		OnBlock:              []func(){w.discardHandlerResponse},
 		ResponseHeaderCopier: func(http.ResponseWriter) http.Header { return responseHeaders(fctx) },
 	})
-	// afterHandle reports the response to the WAF and writes any pending
-	// blocking response. The defer also releases monitoring state on an
-	// unrecovered panic. Recovery must run inside next for the WAF to inspect
-	// the rendered error response before finishing.
 	finish := sync.OnceFunc(afterHandle)
 	defer finish()
 
@@ -116,8 +106,6 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 		return nil, true
 	}
 
-	// Make the operation reachable from the handler chain so that the AppSec
-	// SDK (appsec.MonitorParsedHTTPBody and friends) can find it.
 	ctx := tr.Context()
 	c.SetUserContext(ctx)
 
@@ -135,9 +123,6 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	reportRoute(ctx, c, request, err)
 
 	if err != nil && !request.blocked.Load() {
-		// Fiber normally renders errors after middleware returns. Render here
-		// so the WAF can inspect the final status and headers, then prevent a
-		// second call to the error handler in Fiber's outer request handler.
 		if c.App().ErrorHandler(c, err) != nil {
 			_ = c.SendStatus(http.StatusInternalServerError)
 		}
@@ -174,14 +159,6 @@ func reportRoute(ctx context.Context, c *fiber.Ctx, request *appsecRequest, err 
 		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
 		return
 	}
-	// fiber matches c.Path(), the unescaped path with UnescapePath, where the %
-	// of the route is static text. Without StrictRouting, it matches a prefix
-	// route also without its trailing "/". The rest of the path of a prefix
-	// route and its "/" come from the path that fiber matched: the guard of the
-	// route records it. A route without a guard (Middleware without Wrap) was
-	// matched on the path at entry or at return, the path at return if a
-	// middleware routed the request again, the path at entry if the handler
-	// changed it: when they differ, a prefix route gets no route.
 	cfg := c.App().Config()
 	middleware := isMiddlewareRoute(c.App(), route)
 	path := c.Path()
@@ -262,16 +239,8 @@ func answeredByRootMiddleware(c *fiber.Ctx, route *fiber.Route, err error, block
 // one. The body is deliberately left out: the WAF entry point never reads it,
 // and copying it in would force the whole body to be buffered on every request.
 func convertRequest(ctx context.Context, fctx *fasthttp.RequestCtx) *http.Request {
-	// String conversions here are all copies of fasthttp's zero-copy views into
-	// the connection buffer, which is reused for a later request. AppSec puts
-	// these values on the span, which outlives the request, so aliasing them
-	// would let a subsequent request corrupt a reported attack.
 	requestURI := string(fctx.RequestURI())
 	uri := fctx.URI()
-	// Never reject the raw path here: doing so would let a malformed escape
-	// disable all monitoring. URL contains normalized values; raw-target
-	// inspection must use RequestURI. The WAF gets the query values from
-	// fasthttp through httpsec.Config.QueryParams, not from URL.
 	u := &url.URL{
 		Scheme:   string(uri.Scheme()),
 		Host:     string(uri.Host()),
@@ -344,8 +313,6 @@ func (w *responseWriter) WriteHeader(status int) {
 	if w.wroteHeader || w.blockDone {
 		return
 	}
-	// Request-phase blocks are written before OnBlock runs. Clear any response
-	// prepared by earlier middleware before copying the block's headers/body.
 	w.discardHandlerResponse()
 	w.wroteHeader = true
 	for k, values := range w.header {

@@ -50,14 +50,10 @@ func TestWrapConsumerGroupHandler(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for {
-			// `Consume` should be called inside an infinite loop, when a
-			// server-side rebalance happens, the consumer session will need to be
-			// recreated to get the new claims
 			if err := cg.Consume(ctx, []string{topic}, tracedHandler); err != nil {
 				assert.ErrorIs(t, err, sarama.ErrClosedConsumerGroup)
 				return
 			}
-			// check if context was cancelled, signaling that the consumer should stop
 			if ctx.Err() != nil {
 				return
 			}
@@ -154,9 +150,6 @@ func (t *testConsumerGroupHandler) ConsumeClaim(session sarama.ConsumerGroupSess
 			session.MarkMessage(msg, "")
 			t.rcvMessages <- msg
 
-		// Should return when `session.Context()` is done.
-		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
-		// https://github.com/IBM/sarama/issues/1192
 		case <-session.Context().Done():
 			return nil
 		}

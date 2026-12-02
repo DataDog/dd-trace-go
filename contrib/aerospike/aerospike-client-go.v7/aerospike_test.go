@@ -410,8 +410,6 @@ func TestQueryAggregate(t *testing.T) {
 	defer client.Close()
 
 	stmt := as.NewStatement(testNamespace, testSet)
-	// QueryAggregate requires a registered UDF package; the call will error
-	// without one, but a span must still be created.
 	rs, _ := client.QueryAggregate(nil, stmt, "no-such-pkg", "no-such-fn")
 	if rs != nil {
 		rs.Close()

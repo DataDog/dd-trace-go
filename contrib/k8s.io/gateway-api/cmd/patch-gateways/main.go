@@ -50,7 +50,6 @@ func main() {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(*timeout))
 	defer cancel()
 
-	// Load kubeconfig
 	kubeconfig := env.Get("KUBECONFIG")
 	if kubeconfig == "" {
 		kubeconfig = clientcmd.RecommendedHomeFile
@@ -77,14 +76,12 @@ func main() {
 
 	log.Printf("Adding access to namespace %s to gateway.networking.k8s.io/v1/Gateway...\n", *namespace)
 
-	// List all Gateways across all namespaces
 	gatewayList, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{LabelSelector: *selector})
 	if err != nil {
 		log.Fatalf("Failed to list Gateways: %s", err.Error())
 	}
 
 	for _, gw := range gatewayList.Items {
-		// Marshal and unmarshal to Gateway struct
 		data, err := json.Marshal(gw.Object)
 		if err != nil {
 			log.Printf("Failed to marshal Gateway %s/%s: %v", gw.GetNamespace(), gw.GetName(), err)
@@ -102,10 +99,8 @@ func main() {
 			continue
 		}
 
-		// Flag to determine if patch is needed
 		needsPatch := false
 
-		// Iterate over listeners
 		for i := range gateway.Spec.Listeners {
 			if mayPatchListener(gw.GetNamespace(), &gateway.Spec.Listeners[i]) {
 				needsPatch = true
@@ -117,7 +112,6 @@ func main() {
 			continue
 		}
 
-		// Prepare the patch
 		var output bytes.Buffer
 		encoder := json.NewEncoder(&output)
 		encoder.SetIndent("", "  ")
@@ -132,7 +126,6 @@ func main() {
 
 		patchData := output.Bytes()
 
-		// Prompt the user if needed
 		if *prompt {
 			fmt.Printf("Found Gateway %s/%s that needs patching\n", gw.GetNamespace(), gw.GetName())
 			fmt.Printf("Patch is as follows:\n")
@@ -148,7 +141,6 @@ func main() {
 			}
 		}
 
-		// Apply the patch
 		_, err = dynClient.Resource(gvr).Namespace(gw.GetNamespace()).Patch(
 			ctx,
 			gw.GetName(),

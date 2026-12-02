@@ -58,7 +58,6 @@ func TestAppSec(t *testing.T) {
 	t.Run("request-uri", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
-		// Send an LFI attack (according to appsec rule id crs-930-110)
 		req, err := http.NewRequest("POST", srv.URL+"/../../../secret.txt", nil)
 		if err != nil {
 			panic(err)
@@ -66,9 +65,7 @@ func TestAppSec(t *testing.T) {
 		res, err := srv.Client().Do(req)
 		require.NoError(t, err)
 		defer res.Body.Close()
-		// Check that the server behaved as intended (no 301 but 404 directly)
 		require.Equal(t, http.StatusNotFound, res.StatusCode)
-		// The span should contain the security event
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 		event := finished[0].Tag("_dd.appsec.json").(string)
@@ -82,7 +79,6 @@ func TestAppSec(t *testing.T) {
 		t.Run("regular", func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
-			// Send a security scanner attack (according to appsec rule id crs-913-120)
 			req, err := http.NewRequest("POST", srv.URL+"/path0.0/param0/path0.1/param1/path0.2/appscan_fingerprint/path0.3/param3", nil)
 			if err != nil {
 				panic(err)
@@ -90,12 +86,10 @@ func TestAppSec(t *testing.T) {
 			res, err := srv.Client().Do(req)
 			require.NoError(t, err)
 			defer res.Body.Close()
-			// Check that the handler was properly called
 			b, err := io.ReadAll(res.Body)
 			require.NoError(t, err)
 			require.Equal(t, "Hello World!\n", string(b))
 			require.Equal(t, http.StatusOK, res.StatusCode)
-			// The span should contain the security event
 			finished := mt.FinishedSpans()
 			require.Len(t, finished, 1)
 			event := finished[0].Tag("_dd.appsec.json").(string)
@@ -108,7 +102,6 @@ func TestAppSec(t *testing.T) {
 		t.Run("wildcard", func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
-			// Send a security scanner attack (according to appsec rule id crs-913-120)
 			req, err := http.NewRequest("POST", srv.URL+"/path0.0/param0/path0.1/param1/path0.2/param2/path0.3/appscan_fingerprint", nil)
 			if err != nil {
 				panic(err)
@@ -116,12 +109,10 @@ func TestAppSec(t *testing.T) {
 			res, err := srv.Client().Do(req)
 			require.NoError(t, err)
 			defer res.Body.Close()
-			// Check that the handler was properly called
 			b, err := io.ReadAll(res.Body)
 			require.NoError(t, err)
 			require.Equal(t, "Hello World!\n", string(b))
 			require.Equal(t, http.StatusOK, res.StatusCode)
-			// The span should contain the security event
 			finished := mt.FinishedSpans()
 			require.Len(t, finished, 1)
 			event, ok := finished[0].Tag("_dd.appsec.json").(string)
@@ -248,8 +239,6 @@ func TestControlFlow(t *testing.T) {
 		test        func(t *testing.T, rec *httptest.ResponseRecorder, mt mocktracer.Tracer, err error)
 	}{
 		{
-			// In this case the middleware we wrap aborts before the handler gets called.
-			// We must check that the status code we retrieve is the one set by the middleware when erroring out.
 			name: "middleware-first/middleware-aborts-before-handler",
 			middlewares: []echo.MiddlewareFunc{
 				Middleware(),
@@ -278,8 +267,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// In this case the handler errors out.
-			// We check that the status code read is the one set by said handler.
 			name: "middleware-first/handler-aborts",
 			middlewares: []echo.MiddlewareFunc{
 				Middleware(),
@@ -310,7 +297,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// In this case no errors occur, and we check that the retrieved status code is correct.
 			name: "middleware-first/no-aborts",
 			middlewares: []echo.MiddlewareFunc{
 				Middleware(),
@@ -341,8 +327,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// In this case the middleware we wrap errors out after calling the handler.
-			// We check that the status code we read is the one set by the middleware when erroring out.
 			name: "middleware-first/middleware-aborts-after-handler",
 			middlewares: []echo.MiddlewareFunc{
 				Middleware(),
@@ -374,8 +358,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// This is the corner case where another middleware wraps ours meaning we can't control the status code
-			// because it can be overwritten after our middleware.
 			name: "middleware-after/middleware-aborts-after-next-handler",
 			middlewares: []echo.MiddlewareFunc{
 				func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -406,8 +388,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// In this case the middleware that wraps ours errors out before calling it.
-			// Check that no span is generated.
 			name: "middleware-after/middleware-aborts-before-next-handler",
 			middlewares: []echo.MiddlewareFunc{
 				func(echo.HandlerFunc) echo.HandlerFunc {
@@ -445,8 +425,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// This is a special case where our middleware is wrapped but the error happens in the
-			// handler and the status code doesn't change past our execution.
 			name: "middleware-after/handler-aborts",
 			middlewares: []echo.MiddlewareFunc{
 				func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -478,8 +456,6 @@ func TestControlFlow(t *testing.T) {
 			},
 		},
 		{
-			// This is a special case where our middleware is wrapped but no error occurs
-			// and the status code doesn't change past our execution.
 			name: "middleware-after/no-aborts",
 			middlewares: []echo.MiddlewareFunc{
 				func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -516,14 +492,10 @@ func TestControlFlow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
-			// Create a echo router
 			router := echo.New()
-			// Setup the middleware
 			router.Use(tc.middlewares...)
-			// Add the endpoint
 			router.GET("/", tc.handler)
 
-			// Perform the request and record the output
 			rec := httptest.NewRecorder()
 			req, _ := http.NewRequest("GET", "/", nil)
 			var err error
@@ -531,7 +503,6 @@ func TestControlFlow(t *testing.T) {
 				err = e
 			}
 			router.ServeHTTP(rec, req)
-			// Check the request was performed as expected
 			tc.test(t, rec, mt, err)
 		})
 	}
@@ -663,7 +634,7 @@ func TestOnAddRoute(t *testing.T) {
 	})
 
 	t.Run("DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED=true", func(t *testing.T) {
-		t.Setenv("DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED", "true") // Default value
+		t.Setenv("DD_API_SECURITY_ENDPOINT_COLLECTION_ENABLED", "true")
 
 		e := Wrap(echo.New())
 
@@ -672,8 +643,6 @@ func TestOnAddRoute(t *testing.T) {
 		e.Any("/ping", func(c *echo.Context) error { return errors.ErrUnsupported })
 		e.Group("/test").GET("/:id", func(c *echo.Context) error { return errors.ErrUnsupported })
 
-		// In echo v5, Any() registers a single route with the special method "echo_route_any"
-		// instead of individual routes per HTTP method like in v4.
 		expectedRoutes := make(map[string][]instrumentation.AppEndpointAttributes, 2)
 		expectedRoutes[echo.RouteAny+" /ping"] = []instrumentation.AppEndpointAttributes{{
 			Kind:     "REST",
@@ -776,15 +745,11 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	e.GET("/jobs/:id", ok)
 	e.GET("/tasks/:id", ok)
 	e.PUT("/tasks/:taskID", ok)
-	// echo adds the "/" that the route lacks, but lists the route as written.
 	e.GET("relative/:old", ok)
 	e.PUT("/relative/:id", ok)
-	// echo reads "\f" as part of the parameter name.
 	e.GET("/names/:old\\field", ok)
 	e.PUT("/names/:id", ok)
 	e.GET("/a/:id/b/:id", ok)
-	// An escaped ":" is static text, and a static route can match the text of a
-	// parameter route.
 	e.GET("/jobs\\:queue/:id", ok)
 	e.GET("/sib/:id", ok)
 	e.GET("/sib/\\:id", ok)
@@ -794,7 +759,7 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	for _, tc := range []struct {
 		method, target string
 		status         int
-		want           string // empty: no tag
+		want           string
 	}{
 		{http.MethodGet, "/jobs/7", http.StatusOK, "/jobs/{id}"},
 		{http.MethodPost, "/jobs/7", http.StatusMethodNotAllowed, "/jobs/{id}"},
@@ -827,8 +792,6 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 		}
 	}
 
-	// A route removed after the router answered the request: its method no longer
-	// finds the path, which cannot be confirmed.
 	removed := echo.New()
 	removed.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c *echo.Context) error {
@@ -849,8 +812,6 @@ func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"))
 
-	// A middleware changes the path of the request after routing: the router
-	// checks the path of the route.
 	stripped := echo.New()
 	stripped.Use(echo.WrapMiddleware(func(next http.Handler) http.Handler { return http.StripPrefix("/api", next) }), Middleware())
 	stripped.GET("/api/jobs/:id", func(c *echo.Context) error { return c.String(http.StatusOK, "ok") })

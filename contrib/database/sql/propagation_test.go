@@ -602,9 +602,6 @@ func TestDBMFullModeUnsupported(t *testing.T) {
 }
 
 func TestDBMDynamicServicePropagatedHashTag(t *testing.T) {
-	// Start real tracer first to populate service/env config used by computeBaseHash.
-	// Register its cleanup before mocktracer so that t.Cleanup (LIFO) stops the mock
-	// first and the real tracer second — matching reverse start order.
 	err := tracer.Start(tracer.WithService("test-svc"), tracer.WithEnv("test-env"))
 	require.NoError(t, err)
 	t.Cleanup(tracer.Stop)

@@ -497,8 +497,6 @@ func simpleRouter(first func(http.Handler) http.Handler, late bool, h http.Handl
 }
 
 func TestAppSecWireSpecial(t *testing.T) {
-	// With Use before routing, chi knows no path parameter when the middleware starts:
-	// no block before the handler (the result before the route was reported).
 	t.Run("E: no early block", func(t *testing.T) {
 		res := wireOnce(t, []string{rulePathBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			r, target := simpleRouter(c.middleware, false, readyHandler(ran, nil))
@@ -516,8 +514,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		t.Run("route", func(t *testing.T) { assert.Equal(t, []string{"/items/{id}"}, res.routes) })
 	})
 
-	// With the middleware on the endpoint, chi knows the path parameters: block
-	// before the handler.
 	t.Run("E-with: early block", func(t *testing.T) {
 		res := wireOnce(t, []string{rulePathBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			r := chi.NewRouter()
@@ -536,10 +532,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		t.Run("route", func(t *testing.T) { assert.Equal(t, []string{"/items/{id}"}, res.routes) })
 	})
 
-	// A chain that can hijack only through Unwrap() and a chi writer that cannot: a
-	// controller hijack bypasses the tracker, so Committed() stays false (a limit that
-	// main has too). A rule on a response header then tries a late block on the
-	// hijacked connection.
 	t.Run("hijack-through-unwrap-header-rule", func(t *testing.T) {
 		rec := startAppSecRules(t, ruleHeaderBlock)
 		capture := newOpCapture()
@@ -592,17 +584,13 @@ func TestAppSecWireSpecial(t *testing.T) {
 		assert.Empty(t, res.log)
 	})
 
-	// A controller flush that reaches a writer that does not send it must not mark the
-	// response as sent: the block works as without the tracker (403).
 	for _, c := range []struct {
 		name string
 		wrap func(http.ResponseWriter) http.ResponseWriter
 	}{
-		// like gzhttp behind a writer that only has Unwrap(): the flush is ignored
 		{"ignored-flush-behind-unwrap", func(w http.ResponseWriter) http.ResponseWriter {
 			return unwrapOnly{&ignoreFlushWriter{ResponseWriter: w}}
 		}},
-		// a writer that has FlushError only and keeps the flush
 		{"ignored-flusherror", func(w http.ResponseWriter) http.ResponseWriter { return bufferedFlushErrorWriter{w} }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -619,9 +607,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		})
 	}
 
-	// A direct Flush() through the tracker (no unwrapOnly): a writer below chi that
-	// ignores the flush must not mark the response as sent. The result is the result
-	// of main: 200 (chi's status after a flush) and the block body.
 	for _, h2 := range []bool{false, true} {
 		for _, kind := range []string{"flusher", "controller"} {
 			name := "direct-ignored-flush-" + kind
@@ -648,8 +633,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		}
 	}
 
-	// A direct Flush() that reaches a known server writer is on the wire: no block
-	// body follows it.
 	for _, h2 := range []bool{false, true} {
 		name := "direct-known-writer"
 		if h2 {
@@ -669,9 +652,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		})
 	}
 
-	// An Unwrap() method that returns another writer after the flush: the writer
-	// that got the flush is classified, not the writer that Unwrap() returns later.
-	// The empty stage gets exactly 1 flush call, sends nothing, and leaves the chain.
 	for _, h2 := range []bool{false, true} {
 		name := "flush-target-changes"
 		if h2 {
@@ -698,11 +678,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		})
 	}
 
-	// The flush walk has 1 more step than newCommitTracker: the chi writer. With 15
-	// Unwrap()-only wrappers above the server writer, the walk reaches it and the
-	// flush is marked: no block body follows the sent response. With 1 more wrapper,
-	// the walk ends before the server writer: the flush is not tracked, as on main
-	// (the sent response is followed by the block body, and the server logs it).
 	for _, c := range []struct {
 		name     string
 		wrappers int
@@ -737,8 +712,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		})
 	}
 
-	// A controller flush that reaches a known server writer is on the wire: the
-	// block cannot replace the response, and no block body follows it.
 	for _, h2 := range []bool{false, true} {
 		name := "known-writer-behind-unwrap"
 		if h2 {
@@ -759,9 +732,6 @@ func TestAppSecWireSpecial(t *testing.T) {
 		})
 	}
 
-	// An output buffer for the outer part, the real writer for the inner part, the
-	// same request context: the inner tracker must not take the state of the
-	// buffer. This block works before this change.
 	t.Run("buffer", func(t *testing.T) {
 		type realWriterKey struct{}
 		res := wireOnce(t, []string{ruleHeaderBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
@@ -813,9 +783,6 @@ func hideWriter(next http.Handler) http.Handler {
 // parameters does not match. The documented limits are the rows with a flush and a
 // rule on response data.
 func TestAppSecWireHiddenParent(t *testing.T) {
-	// mounted: root Use(tracer, [flush], hide), Mount("/api", child), child
-	// Use(tracer, [StripSlashes]). The trailing slash only changes when chi selects the
-	// route of the child.
 	mounted := func(c *opCapture, ran *bool, flush, trailingSlash bool) (wireServer, string) {
 		r := chi.NewRouter()
 		r.Use(c.middleware, Middleware())
@@ -842,8 +809,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		t.Run("route", func(t *testing.T) {
 			assert.Equal(t, []string{"/api/items/{id}", "/api/items/{id}"}, res.routes, "the AppSec route of each operation")
 		})
-		// The WAF never gets "id": the same result as before this change (no match, no
-		// event, no block).
 		assert.Equal(t, 200, res.status)
 		assert.Empty(t, res.body)
 		assert.Empty(t, res.log)
@@ -867,8 +832,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		assert.Zero(t, res.blockFailure())
 	})
 
-	// The inner tracer starts after chi routed the mount, so the path parameters
-	// that it knows are {"*": ""}: the WAF never gets "id".
 	t.Run("hidden-parent-early", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleMixedBlockHeaderFirst}, func(c *opCapture, ran *bool) (wireServer, string) {
 			return mounted(c, ran, true, false)
@@ -884,7 +847,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		assert.Zero(t, res.blockFailure())
 	})
 
-	// With the path parameter first, the WAF still never gets "id": no match.
 	t.Run("hidden-parent-early-path-first", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleMixedBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			return mounted(c, ran, true, false)
@@ -899,9 +861,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		assert.Zero(t, res.blockFailure())
 	})
 
-	// The same existing failure as before this change: a rule on a response header
-	// adds the block body after a flushed response, because the inner tracker does
-	// not see the flush. The WAF has no path parameters in this rule.
 	t.Run("hidden-parent-early-H", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleHeaderBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			return mounted(c, ran, true, false)
@@ -914,9 +873,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		assert.EqualValues(t, 1, res.requestBlocked(), "a false report")
 	})
 
-	// The remaining risk: 2 tracers before routing on the same router, a flush and a
-	// hidden writer between them, and a rule on response data: a block adds its body
-	// after the flushed response (this exists without this change).
 	t.Run("hidden-parent-adjacent", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleHeaderBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			r := chi.NewRouter()
@@ -934,10 +890,6 @@ func TestAppSecWireHiddenParent(t *testing.T) {
 		assert.EqualValues(t, 1, res.requestBlocked(), "a false report")
 	})
 
-	// The context is replaced after the tracer (the chi route context is kept) and
-	// the writer chain is hidden: the inner tracker finds no outer tracker. A block on
-	// response data adds its body after the flushed response (this exists without
-	// this change).
 	t.Run("hidden-parent-reset-context", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleHeaderBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			r := chi.NewRouter()
@@ -998,10 +950,6 @@ func TestAppSecWireCompress(t *testing.T) {
 		return wireServer{router: r}, target
 	}
 
-	// No newly discovered path parameter reaches the WAF (the root has none when it
-	// starts, and it reports only its route), so the rule on "id" cannot match, as
-	// before this change. The writer without Unwrap() (Compress) hides the root
-	// tracker from the inner one.
 	t.Run("hidden-parent", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleMixedBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			return mounted(c, ran, true)
@@ -1014,7 +962,6 @@ func TestAppSecWireCompress(t *testing.T) {
 		assert.Zero(t, res.blockFailure())
 	})
 
-	// A rule on a response header only: the same failure as before this change.
 	t.Run("hidden-parent-early-H", func(t *testing.T) {
 		res := wireOnce(t, []string{ruleHeaderBlock}, func(c *opCapture, ran *bool) (wireServer, string) {
 			return mounted(c, ran, false)

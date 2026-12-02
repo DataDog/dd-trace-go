@@ -120,34 +120,25 @@ func getRoute(router *httptreemux.TreeMux, w http.ResponseWriter, req *http.Requ
 	routeLen := len(route)
 	trailingSlash := route[routeLen-1] == '/' && routeLen > 1
 
-	// Retry the population of lookup result parameters.
-	// If the initial attempt to populate the parameters fails, clone the request and modify the URI and URL Path.
-	// Depending on whether the route has a trailing slash or not, it will either add or remove the trailing slash and retry the lookup.
 	if routerRedirectEnabled(router) && isSupportedRedirectStatus(lr.StatusCode) && lr.Params == nil {
 		rReq := req.Clone(req.Context())
 		if trailingSlash {
-			// if the route has a trailing slash, remove it
 			rReq.RequestURI = strings.TrimSuffix(rReq.RequestURI, "/")
 			rReq.URL.Path = strings.TrimSuffix(rReq.URL.Path, "/")
 		} else {
-			// if the route does not have a trailing slash, add one
 			rReq.RequestURI = rReq.RequestURI + "/"
 			rReq.URL.Path = rReq.URL.Path + "/"
 		}
-		// no need to check found again
-		// we already matched a route and we are only trying to populate the lookup result params
 		lr, _ = router.Lookup(w, rReq)
 	}
 
 	for k, v := range lr.Params {
-		// replace parameter surrounded by a set of "/", i.e. ".../:param/..."
 		oldP := "/" + v + "/"
 		newP := "/:" + k + "/"
 		if strings.Contains(route, oldP) {
 			route = strings.Replace(route, oldP, newP, 1)
 			continue
 		}
-		// replace parameter at end of the path, i.e. "../:param"
 		oldP = "/" + v
 		newP = "/:" + k
 		if strings.HasSuffix(route, oldP) {

@@ -72,25 +72,21 @@ func testLogger(t *testing.T, createLogger func(b io.Writer) *slog.Logger, asser
 	)
 	defer tracer.Stop()
 
-	// create the application logger
 	var b bytes.Buffer
 	logger := createLogger(&b)
 
-	// start a new span
 	span, ctx := tracer.StartSpanFromContext(context.Background(), "test")
 	defer span.Finish()
 
 	var traceID string
 	spanID := strconv.FormatUint(span.Context().SpanID(), 10)
 	if os.Getenv("DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED") == "false" {
-		// Re-initialize to account for race condition between setting env var in the test and reading it in the contrib
 		cfg = newConfig()
 		traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
 	} else {
 		traceID = span.Context().TraceID()
 	}
 
-	// log a message using the context containing span information
 	logger.Log(ctx, slog.LevelInfo, "this is an info log with tracing information")
 	logger.Log(ctx, slog.LevelError, "this is an error log with tracing information")
 
@@ -98,7 +94,6 @@ func testLogger(t *testing.T, createLogger func(b io.Writer) *slog.Logger, asser
 		strings.TrimRight(b.String(), "\n"),
 		"\n",
 	)
-	// assert log entries contain trace information
 	require.Len(t, logs, 2)
 	assertLogEntry(t, logs[0], "this is an info log with tracing information", "INFO", traceID, spanID, assertExtra)
 	assertLogEntry(t, logs[1], "this is an error log with tracing information", "ERROR", traceID, spanID, assertExtra)
@@ -111,15 +106,12 @@ func testLoggerNoTrace(t *testing.T, createLogger func(b io.Writer) *slog.Logger
 	)
 	defer tracer.Stop()
 
-	// create the application logger
 	var b bytes.Buffer
 	logger := createLogger(&b)
 
-	// start a new span
 	span, ctx := tracer.StartSpanFromContext(context.Background(), "test")
 	defer span.Finish()
 
-	// log a message using the context containing span information
 	logger.Log(ctx, slog.LevelInfo, "this is an info log with tracing information")
 	logger.Log(ctx, slog.LevelError, "this is an error log with tracing information")
 
@@ -127,7 +119,6 @@ func testLoggerNoTrace(t *testing.T, createLogger func(b io.Writer) *slog.Logger
 		strings.TrimRight(b.String(), "\n"),
 		"\n",
 	)
-	// assert log entries contain trace information
 	require.Len(t, logs, 2)
 	assertLogEntryNoTrace(t, logs[0], "this is an info log with tracing information", "INFO")
 	assertLogEntryNoTrace(t, logs[1], "this is an error log with tracing information", "ERROR")
@@ -233,7 +224,6 @@ func TestHandlerWithGroup(t *testing.T) {
 
 // TestRecordClone is a regression test for https://github.com/DataDog/dd-trace-go/issues/2918.
 func TestRecordClone(t *testing.T) {
-	// start a new span
 	span, ctx := tracer.StartSpanFromContext(context.Background(), "test")
 	defer span.Finish()
 
@@ -243,8 +233,6 @@ func TestRecordClone(t *testing.T) {
 		r.Add("sentinel-key", "sentinel-value")
 	}
 	h := handlerGate{gate, WrapHandler(slog.NewJSONHandler(io.Discard, nil))}
-	// Up to slog.nAttrsInline (5) attributes are stored in the front array of
-	// the record. Make sure to add more records than that to trigger the bug.
 	for i := 0; i < 5*10; i++ {
 		r.Add("i", i)
 	}

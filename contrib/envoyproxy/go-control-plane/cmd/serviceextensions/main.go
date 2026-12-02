@@ -168,10 +168,6 @@ const (
 // An explicitly configured GOMEMLIMIT always wins, and an unreadable or unlimited
 // cgroup leaves the runtime default untouched.
 func configureGoMemoryLimit() {
-	// An empty value is not an opt-out: the runtime treats GOMEMLIMIT="" exactly like an
-	// unset variable and keeps math.MaxInt64, so a manifest that templates the variable
-	// to an empty string would otherwise silently disable this. A non-empty value,
-	// including "off", is a deliberate choice and is left alone.
 	if value, ok := os.LookupEnv("GOMEMLIMIT"); ok && value != "" {
 		return
 	}
@@ -203,8 +199,6 @@ func configureGoMemoryLimit() {
 func cgroupMemoryLimit(root string) (int64, bool) {
 	for _, limitFile := range []string{cgroupV2MemoryLimit, cgroupV1MemoryLimit} {
 		mount := filepath.Join(root, cgroupMountPath)
-		// The v1 memory controller is mounted in its own subdirectory, which the relative
-		// cgroup path is expressed underneath.
 		base := filepath.Join(mount, filepath.Dir(limitFile))
 		name := filepath.Base(limitFile)
 
@@ -227,15 +221,12 @@ func cgroupSelfPaths(root string) []string {
 		return []string{"/"}
 	}
 
-	// Lines are "hierarchy:controllers:path"; cgroup v2 uses the single "0::<path>".
 	var self string
 	for _, line := range strings.Split(string(content), "\n") {
 		fields := strings.SplitN(strings.TrimSpace(line), ":", 3)
 		if len(fields) != 3 || fields[2] == "" {
 			continue
 		}
-		// Prefer the v2 unified entry or the v1 memory controller; anything else describes
-		// a hierarchy that does not carry the memory limit.
 		if fields[0] == "0" || strings.Contains(fields[1], "memory") {
 			self = fields[2]
 			break

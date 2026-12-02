@@ -50,8 +50,6 @@ func (c *earlyConnector) Close() error {
 	if t := c.traced.Load(); t != nil {
 		target = *t
 	}
-	// The connector's Close is application code, which can close another
-	// early database and take mu again.
 	mu.Unlock()
 	if cl, ok := target.(io.Closer); ok {
 		return cl.Close()
@@ -66,8 +64,6 @@ func (c *earlyConnector) trace() {
 	}
 	traced, wrapped := wrapConnector(c.Connector, c.dsn)
 	if !wrapped {
-		// The contrib's own OpenDB, called before init, passed a connector it
-		// already traces and collects DB stats for.
 		return
 	}
 	c.traced.Store(&traced)

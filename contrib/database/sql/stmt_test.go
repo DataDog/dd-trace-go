@@ -19,14 +19,12 @@ func TestUseStatementContext(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 
-	// Prepare using ctx1
 	ctx1, cancel := context.WithCancel(context.Background())
 	stmt, err := db.PrepareContext(ctx1, "SELECT 1")
 	require.NoError(t, err)
 	defer stmt.Close()
 	cancel()
 
-	// Query stmt using ctx2
 	ctx2 := context.Background()
 	var result int
 	require.NoError(t, stmt.QueryRowContext(ctx2).Scan(&result))

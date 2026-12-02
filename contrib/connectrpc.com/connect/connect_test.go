@@ -1024,7 +1024,6 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		})
 	}
 
-	// An outer interceptor that traces a stream without a call span still handles it.
 	t.Run("chained interceptors without call spans/bidi", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -1037,13 +1036,10 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		assert.Len(t, spans, 6)
 	})
 
-	// An RPC that an interceptor makes with the context of the call it intercepts is another call,
-	// which is traced and propagated.
 	for _, test := range []struct {
-		name      string
-		call      func(*testing.T, connectrpc.HTTPClient, string, ...connectrpc.ClientOption)
-		procedure string
-		// sideStream makes the side call a bidi stream, rather than a unary call to sideProcedure.
+		name         string
+		call         func(*testing.T, connectrpc.HTTPClient, string, ...connectrpc.ClientOption)
+		procedure    string
 		sideStream   bool
 		interceptors func(side connectrpc.Interceptor) []connectrpc.Interceptor
 	}{
@@ -1066,7 +1062,6 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 			},
 		},
 		{
-			// Orchestrion weaves an interceptor into every connect.WithClientOptions call.
 			name: "woven chain/unary", call: callUnary, procedure: unaryProcedure,
 			interceptors: func(side connectrpc.Interceptor) []connectrpc.Interceptor {
 				return []connectrpc.Interceptor{NewClientInterceptor(), side, NewClientInterceptor()}
@@ -1115,8 +1110,7 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 	}
 
 	for _, test := range []struct {
-		name string
-		// innerClientTraced adds a client interceptor to the client that the outer handler uses.
+		name              string
 		innerClientTraced bool
 	}{
 		{name: "in-memory transport and outbound call from handler", innerClientTraced: true},
@@ -1161,13 +1155,9 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		})
 	}
 
-	// A call to the same procedure through another client, as failover or mirroring interceptors
-	// make, is a unary call of its own. A stream has no per-call identity, so it is passed through,
-	// but it stays in the trace.
 	for _, test := range []struct {
-		name   string
-		stream bool
-		// ownSpan makes the failover interceptor start a span of its own around its call.
+		name    string
+		stream  bool
 		ownSpan bool
 	}{
 		{name: "same procedure through another client/unary"},
@@ -1278,17 +1268,15 @@ func TestFinishSpan(t *testing.T) {
 	unaryGETPanic := unaryGET
 	unaryGETPanic.isPanic = true
 	for _, test := range []struct {
-		name     string
-		err      error
-		protocol string // connectrpc.ProtocolConnect if empty
-		mode     finishMode
-		opts     []Option
-		// wantCode is the protocol's status tag, or nil if the tag must be absent.
-		wantCode any
-		// wantError is a substring of the recorded error; empty if no error may be recorded.
+		name      string
+		err       error
+		protocol  string
+		mode      finishMode
+		opts      []Option
+		wantCode  any
 		wantError string
 		want304   bool
-		wantTags  map[string]any // a nil value means the tag is absent
+		wantTags  map[string]any
 	}{
 		{name: "nil error", mode: call},
 		{name: "nil error over gRPC", protocol: connectrpc.ProtocolGRPC, mode: call, wantCode: 0},
@@ -1305,7 +1293,6 @@ func TestFinishSpan(t *testing.T) {
 			wantTags: map[string]any{ext.ErrorHandlingStack: nil, ext.ErrorStack: nil},
 		},
 
-		// End of stream.
 		{name: "EOF ends a message stream", err: io.EOF, mode: message},
 		{name: "EOF ends a gRPC message stream", err: io.EOF, protocol: connectrpc.ProtocolGRPC, mode: message, wantCode: 0},
 		{name: "connect end-of-stream sentinel", err: connectrpc.NewError(connectrpc.CodeUnknown, io.EOF), mode: message},
@@ -1313,7 +1300,6 @@ func TestFinishSpan(t *testing.T) {
 		{name: "coded EOF is a message error", err: connectrpc.NewError(connectrpc.CodeInternal, io.EOF), mode: message, wantCode: "internal", wantError: "EOF"},
 		{name: "EOF is a call error", err: io.EOF, mode: call, wantCode: "unknown", wantError: "EOF"},
 
-		// Not modified.
 		{name: "not modified GET", err: connectrpc.NewNotModifiedError(nil), mode: unaryGET, want304: true},
 		{name: "not modified POST", err: connectrpc.NewNotModifiedError(nil), mode: unaryFinishMode(&connectProtocol, http.MethodPost), wantCode: "unknown", wantError: "not modified"},
 		{
@@ -1325,7 +1311,6 @@ func TestFinishSpan(t *testing.T) {
 			mode: unaryFinishMode(protocolTagsFor(connectrpc.ProtocolGRPCWeb), http.MethodGet), wantCode: uint32(connectrpc.CodeUnknown), wantError: "not modified",
 		},
 
-		// Suppression.
 		{name: "uncoded cancellation is never an error", err: context.Canceled, mode: call, opts: []Option{NonErrorCodes()}, wantCode: "canceled"},
 		{name: "coded cancellation is suppressed by default", err: connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled), mode: call, wantCode: "canceled"},
 		{
@@ -1339,7 +1324,6 @@ func TestFinishSpan(t *testing.T) {
 			opts: []Option{WithErrorCheck(func(procedure string, err error) bool { return procedure != unaryProcedure || !errors.Is(err, boom) })},
 		},
 
-		// Panics are always recorded.
 		{name: "panic with a cancellation", err: context.Canceled, mode: panicked, wantCode: "canceled", wantError: "canceled"},
 		{name: "panic with a suppressed code", err: connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled), mode: panicked, wantCode: "canceled", wantError: "canceled"},
 		{name: "panic with not modified", err: connectrpc.NewNotModifiedError(nil), mode: unaryGETPanic, wantCode: "unknown", wantError: "not modified"},
@@ -1351,7 +1335,6 @@ func TestFinishSpan(t *testing.T) {
 			wantCode: "not_found", wantError: "boom",
 		},
 
-		// Errors that panic when inspected.
 		{name: "typed nil connect error", err: typedNilConnectErr, mode: call, wantCode: "unknown", wantError: "unsafe to inspect"},
 		{name: "typed nil custom error", err: (*derefError)(nil), mode: call, wantCode: "unknown", wantError: "unsafe to inspect"},
 		{
@@ -1362,7 +1345,6 @@ func TestFinishSpan(t *testing.T) {
 		{name: "typed nil message error", err: typedNilConnectErr, mode: message, wantCode: "unknown", wantError: "unsafe to inspect"},
 		{name: "wrapped typed nil custom error", err: wrappedDerefError, mode: message, wantCode: "unknown", wantError: "unsafe to inspect"},
 
-		// Error details.
 		{
 			name: "error details", err: errorWithDetails(connectrpc.CodeInternal), mode: call, opts: []Option{WithErrorDetailTags()},
 			wantCode: "internal", wantError: "internal error", wantTags: map[string]any{"connect.status_details._0": "seconds:1"},

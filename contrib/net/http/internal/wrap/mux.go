@@ -37,15 +37,10 @@ func NewServeMux(opts ...internal.Option) *ServeMux {
 	cfg.SpanOpts = append(cfg.SpanOpts, tracer.Tag(ext.Component, internal.ComponentName))
 	instr.Logger().Debug("contrib/net/http: Configuring ServeMux: %#v", cfg)
 
-	// wrap the provided ServeMux, if any, otherwise create a new one
 	mux := cfg.Mux
 	if mux == nil {
 		mux = http.NewServeMux()
 	} else if internal.Instrumentation.AppSecEnabled() {
-		// Routes registered directly on a caller-provided *http.ServeMux (e.g. before it
-		// was passed to WithServeMux) never go through this package's Handle/HandleFunc,
-		// so they never call httpsec.RouteMatched: the WAF never sees the resolved path
-		// parameters for those routes, and can't block on rules that key off of them.
 		instr.Logger().Warn("contrib/net/http: WithServeMux was used while AppSec is enabled; " +
 			"path-parameter WAF rules only apply to routes registered via ServeMux.Handle or " +
 			"ServeMux.HandleFunc, not to routes already registered on the wrapped *http.ServeMux")
@@ -61,11 +56,6 @@ func NewServeMux(opts ...internal.Option) *ServeMux {
 func (mux *ServeMux) Handle(pttrn string, inner http.Handler) {
 	handlerFunc := inner
 	if internal.Instrumentation.AppSecEnabled() {
-		// Calling TraceAndServe before `http.ServeMux.ServeHTTP` does not give enough information
-		// about routing for AppSec to work properly when using the ServeMux tracing wrapper.
-		// Therefore, we need to wrap the handlerFunc with a handler that finished the job here
-		// after pattern data and matches are available
-		// This also means stopping the handle from being called if security rules disallow it
 		handlerFunc = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if httpsec.RouteMatched(r.Context(), pattern.Route(r.Pattern), pattern.PathParameters(r.Pattern, r)) != nil {
 				return

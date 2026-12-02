@@ -152,12 +152,10 @@ func TestError(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// setup
 		router := chi.NewRouter()
 		router.Use(Middleware(WithService("foobar")))
 		code := 500
 
-		// a handler with an error and make the requests
 		router.Get("/err", func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, fmt.Sprintf("%d!", code), code)
 		})
@@ -168,7 +166,6 @@ func TestError(t *testing.T) {
 		defer response.Body.Close()
 		assert.Equal(response.StatusCode, code)
 
-		// verify the errors and status are correct
 		spans := mt.FinishedSpans()
 		assert.Len(spans, 1)
 		span := spans[0]
@@ -785,17 +782,11 @@ func TestSubrouterRoutePatterns(t *testing.T) {
 			defer mt.Stop()
 
 			for _, tt := range []struct {
-				// Request: method defaults to GET, mws are registered after Middleware.
 				name   string
 				method string
 				target string
 				mws    chi.Middlewares
 
-				// Expectations. wantRouteMatch reports whether Chi resolved a concrete
-				// endpoint rather than stopping at a mount, which is what OTel semantics
-				// requires before tagging http.route; Datadog semantics tags wantRoute
-				// either way. wantEndpoint defaults to target and only applies when
-				// there is no route match.
 				wantStatus     int
 				wantRoute      string
 				wantRouteMatch bool

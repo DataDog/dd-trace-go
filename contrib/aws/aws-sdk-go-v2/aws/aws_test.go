@@ -2073,9 +2073,9 @@ var queryStringEnv = []string{
 // after the test.
 func setQueryStringEnv(t *testing.T, env map[string]string) {
 	t.Helper()
-	t.Cleanup(httptrace.ResetCfg) // Runs after the environment is restored.
+	t.Cleanup(httptrace.ResetCfg)
 	for _, k := range queryStringEnv {
-		t.Setenv(k, "") // Restores the original value at the end of the test.
+		t.Setenv(k, "")
 		if v, ok := env[k]; ok {
 			t.Setenv(k, v)
 		} else {

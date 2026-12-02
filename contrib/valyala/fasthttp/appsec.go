@@ -32,10 +32,7 @@ func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter) (*appsecHandl
 	req := convertRequest(fctx)
 	w := &responseWriter{ctx: fctx, response: &fctx.Response}
 	_, req, finish, handled := httpsec.BeforeHandle(w, req, span, &httpsec.Config{
-		Framework: appsecFramework,
-		// net/http parses cookies and queries differently from fasthttp. It
-		// rejects some that fasthttp gives to the handler, so the WAF would
-		// not see them.
+		Framework:            appsecFramework,
 		Cookies:              collectArgs(fctx.Request.Header.Cookies()),
 		QueryParams:          collectArgs(fctx.QueryArgs().All()),
 		OnBlock:              []func(){w.discardHandlerResponse},
@@ -64,10 +61,6 @@ func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter) (*appsecHandl
 // such as "/%GG". If it were used, AppSec would not inspect such a request
 // while the handler still runs.
 func convertRequest(fctx *fasthttp.RequestCtx) *http.Request {
-	// String conversions here are all copies of fasthttp's zero-copy views into
-	// the connection buffer, which is reused for a later request. AppSec puts
-	// these values on the span, which outlives the request, so aliasing them
-	// would let a subsequent request corrupt a reported attack.
 	uri := fctx.URI()
 	header := make(http.Header, fctx.Request.Header.Len())
 	for k, v := range fctx.Request.Header.All() {

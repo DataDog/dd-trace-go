@@ -395,14 +395,12 @@ func TestTraceAndServe(t *testing.T) {
 		assert := assert.New(t)
 		defer mt.Stop()
 
-		// Set environment variable to treat 500 as an error
 		t.Setenv("DD_TRACE_HTTP_SERVER_ERROR_STATUSES", "500")
 
 		cfg := &ServeConfig{
 			IsStatusError: func(i int) bool { return i == 400 },
 		}
 
-		// Test a 400 response, which should be reported as an error
 		handler400 := func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusBadRequest) // 400
 		}
@@ -417,11 +415,8 @@ func TestTraceAndServe(t *testing.T) {
 		assert.Equal("400", spans[0].Tag(ext.HTTPCode))
 		assert.Equal("400: Bad Request", spans[0].Tag(ext.ErrorMsg))
 
-		// Reset the tracer
 		mt.Reset()
 
-		// Test a 500 response, which should NOT be reported as an error,
-		// even though the environment variable says 500 is an error.
 		handler500 := func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusInternalServerError) // 500
 		}
@@ -434,7 +429,6 @@ func TestTraceAndServe(t *testing.T) {
 		spans = mt.FinishedSpans()
 		assert.Len(spans, 1)
 		assert.Equal("500", spans[0].Tag(ext.HTTPCode))
-		// Confirm that the span is NOT marked as an error.
 		assert.Nil(spans[0].Tag(ext.ErrorMsg))
 	})
 }

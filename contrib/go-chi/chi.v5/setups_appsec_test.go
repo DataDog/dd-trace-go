@@ -105,16 +105,16 @@ func TestAppSecRouteSetups(t *testing.T) {
 	capture := newOpCapture()
 
 	type clean struct {
-		routes  []string // op.Route() of each operation
+		routes  []string
 		events  []string
 		missing float64
 	}
 	type attack struct {
-		early       bool     // blocked before the handler
-		route       string   // op.Route()
-		events      []string // rule ids
-		spanRoute   string   // http.route of the outer span, when the request is blocked early
-		earlyRoute  string   // the route that the first operation started with
+		early       bool
+		route       string
+		events      []string
+		spanRoute   string
+		earlyRoute  string
 		earlyParams map[string]string
 	}
 	pp := func(kv ...string) map[string]string {
@@ -130,18 +130,12 @@ func TestAppSecRouteSetups(t *testing.T) {
 		clean  clean
 		attack attack
 	}{
-		// With Use before routing, chi knows no path parameter when the middleware
-		// starts: the WAF gets none, and a rule on a path parameter does not match (the
-		// result before the route was reported). The route is the route that chi
-		// selected.
 		{fixtureRootUse(),
 			clean{[]string{"/users/{id}"}, nil, 0},
 			attack{route: "/users/{id}"}},
-		// chi knows the "*" of the mount when the sub-router middleware starts.
 		{fixtureSubRouterUse(),
 			clean{[]string{"/api/users/{id}"}, nil, 0},
 			attack{route: "/api/users/{id}", earlyRoute: "/api/*", earlyParams: pp("*", "")}},
-		// With the middleware on the endpoint, chi knows the parameters: an early block.
 		{fixtureWith(),
 			clean{[]string{"/users/{id}"}, nil, 0},
 			attack{early: true, route: "/users/{id}", events: pathBlock, spanRoute: "/users/{id}",
@@ -167,9 +161,6 @@ func TestAppSecRouteSetups(t *testing.T) {
 		{fixtureTwoTracers(),
 			clean{[]string{"/api/users/{id}", "/api/users/{id}"}, nil, 0},
 			attack{route: "/api/users/{id}"}},
-		// The tracer wraps the mount handler: chi has not reset the "*" of the mount
-		// yet, so the WAF gets the "*" that chi knows (a rule on "*" matches, as before
-		// the route was reported). The route is the route that chi selected.
 		{fixtureWithMount(),
 			clean{[]string{"/api/users/{id}"}, []string{"wildcard-value"}, 0},
 			attack{route: "/api/users/{id}", events: []string{"wildcard-value"},
@@ -180,17 +171,13 @@ func TestAppSecRouteSetups(t *testing.T) {
 		{fixtureReplacedContext(),
 			clean{[]string{"/users/{id}"}, nil, 0},
 			attack{route: "/users/{id}"}},
-		// chi matched "/api/*" (the parent rewrote the route path).
 		{fixtureParentRewrite(),
 			clean{[]string{"/api/files/{id}"}, nil, 0},
 			attack{route: "/api/files/{id}", earlyRoute: "/api/*", earlyParams: pp("*", "")}},
-		// chi matched "/api/{id}/*" with "id" (the parent routed the mount with a
-		// parameter): the request is blocked as before the route was reported.
 		{fixtureNamedMountRewrite(),
 			clean{[]string{"/api/{id}/items/{item}"}, nil, 0},
 			attack{early: true, route: "/api/{id}/*", events: pathBlock, spanRoute: "/api/{id}/*",
 				earlyRoute: "/api/{id}/*", earlyParams: pp("*", "", "id", "attack-1")}},
-		// The same patterns, with another value for "id": chi matched "attack-1".
 		{fixtureSamePatternRewrite(false),
 			clean{[]string{"/api/{id}/items/{item}"}, nil, 0},
 			attack{early: true, route: "/api/{id}/*", events: pathBlock, spanRoute: "/api/{id}/*",
@@ -567,16 +554,13 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	api.Get("/users/{id}/*", okHandler)
 	api.Mount("/t/{tenant}", http.HandlerFunc(okHandler))
 	router.Mount("/api", api)
-	// Mounted with a trailing "/", chi serves the root route only with "/".
 	slash := chi.NewRouter()
 	slash.Get("/", okHandler)
 	router.Mount("/slash/", slash)
-	// A mounted handler that is not a chi router gets the rest of the path.
 	router.Mount("/opaque", http.HandlerFunc(okHandler))
 	wild := chi.NewRouter()
 	wild.Get("/*", okHandler)
 	router.Mount("/wild", wild)
-	// chi matches URL.RawPath, which net/http sets for this request target.
 	router.Get("/a%20/{id}", okHandler)
 	for target, want := range map[string]string{
 		"/users/1":         "/users/{id}",
@@ -596,14 +580,12 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		"/opaque/opaque/x": "/opaque/{param1}",
 		"/wild/":           "/wild/",
 		"/wild/a":          "/wild/{param1}",
-		// A mounted chi router without a route for the request: the mount.
-		"/api/nope":       "/api/{param1}",
-		"/a%20/caf\u00e9": "/a%20/{id}",
+		"/api/nope":        "/api/{param1}",
+		"/a%20/caf\u00e9":  "/a%20/{id}",
 	} {
 		assert.Equal(t, want, requestTags(t, router, target)["_dd.appsec.normalized_route"], target)
 	}
 
-	// A handler that is not a chi router mounted at the root.
 	root := chi.NewRouter()
 	root.Use(Middleware())
 	root.Mount("/", http.HandlerFunc(okHandler))
@@ -611,8 +593,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, want, requestTags(t, root, target)["_dd.appsec.normalized_route"], target)
 	}
 
-	// A middleware that rewrites the routing path: chi routes /files/.json as
-	// /files/, and gives the opaque mount the rewritten rest.
 	rewritten := chi.NewRouter()
 	rewritten.Use(Middleware(), middleware.URLFormat)
 	rewritten.Get("/files/*", okHandler)
@@ -628,7 +608,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, want, requestTags(t, rewritten, target)["_dd.appsec.normalized_route"], target)
 	}
 
-	// A middleware that rewrites the path that chi routes.
 	rewrite := func(from, to string) func(http.Handler) http.Handler {
 		return func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -653,9 +632,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, tc.want, requestTags(t, rerouted, tc.from)["_dd.appsec.normalized_route"], tc.from+" -> "+tc.to)
 	}
 
-	// A middleware that restores the routing path after the handler, and handlers
-	// that change it: the route table tells a mount from a route that ends with
-	// "*", and chi's match gives the rest of the path of the mount.
 	restore := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rctx := chi.RouteContext(r.Context())
@@ -694,8 +670,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	} {
 		assert.Equal(t, want, requestTags(t, restored, target)["_dd.appsec.normalized_route"], target)
 	}
-	// A middleware that sends 103 Early Hints before routing: the routing path is
-	// recorded when the final response starts.
 	earlyHints := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusEarlyHints)
@@ -708,7 +682,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	hintedSub.Get("/known", okHandler)
 	hinted.Mount("/sub", hintedSub)
 	assert.Equal(t, "/sub/{param1}", requestTags(t, hinted, "/sub/missing")["_dd.appsec.normalized_route"])
-	// A NotFound handler that only flushes: the flush starts the response.
 	flushedSub := chi.NewRouter()
 	flushedSub.Get("/known", okHandler)
 	flushedSub.NotFound(func(w http.ResponseWriter, _ *http.Request) { w.(http.Flusher).Flush() })
@@ -729,8 +702,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, want, requestTags(t, mutated, target)["_dd.appsec.normalized_route"], target)
 	}
 
-	// A chi router in the mounted handler routes the request again: without a route
-	// for it, the rest is the one that Mount gave it.
 	outer := chi.NewRouter()
 	outer.Use(Middleware())
 	inner := chi.NewRouter()
@@ -743,8 +714,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	} {
 		assert.Equal(t, want, requestTags(t, outer, target)["_dd.appsec.normalized_route"], target)
 	}
-	// A mount of that chi router, which the route table of the outer router does
-	// not show: chi's last match has its rest.
 	inner.Mount("/files", http.HandlerFunc(okHandler))
 	for target, want := range map[string]string{
 		"/outer/files/readme": "/outer/files/{param1}",
@@ -753,8 +722,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		assert.Equal(t, want, requestTags(t, outer, target)["_dd.appsec.normalized_route"], target)
 	}
 
-	// A mount in a group with middlewares: the route table has its handler in a
-	// ChainHandler.
 	grouped := chi.NewRouter()
 	grouped.Use(Middleware())
 	grouped.Group(func(r chi.Router) {
@@ -764,17 +731,12 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	assert.Equal(t, "/grouped/{param1}", requestTags(t, grouped, "/grouped/x")["_dd.appsec.normalized_route"])
 	assert.Equal(t, "/grouped/{param1}", requestTags(t, grouped, "/grouped/grouped/")["_dd.appsec.normalized_route"])
 
-	// An endpoint on the pattern of a mount serves its method instead of the
-	// mounted router.
 	shadowed := chi.NewRouter()
 	shadowed.Use(Middleware())
 	shadowed.Mount("/api", chi.NewRouter())
 	shadowed.Get("/api/*", okHandler)
 	assert.Equal(t, "/api/{param1}", requestTags(t, shadowed, "/api/x")["_dd.appsec.normalized_route"])
 
-	// WithModifyResourceName renames http.route, not the normalized route. A
-	// request that matches no route gets no tag, also when the renamed route is
-	// not empty.
 	renamed := chi.NewRouter()
 	renamed.Use(Middleware(WithModifyResourceName(func(string) string { return "/renamed" })))
 	renamed.Get("/users/{id}/", okHandler)
@@ -787,8 +749,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	assert.NotContains(t, requestTags(t, renamed, "/nope"), "_dd.appsec.normalized_route")
 	assert.Equal(t, "/api/{param1}", requestTags(t, renamed, "/api/nope")["_dd.appsec.normalized_route"])
 
-	// Middleware on an endpoint of a mounted router: the route is the same before
-	// and after the handler, but the first "*" is the mount's.
 	endpoint := chi.NewRouter()
 	child := chi.NewRouter()
 	child.With(Middleware()).Get("/files/*", okHandler)

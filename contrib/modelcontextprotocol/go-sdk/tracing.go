@@ -23,10 +23,8 @@ func AddTracing(server *mcp.Server, opts ...Option) {
 		opt(cfg)
 	}
 
-	// Middleware in run in the ordering in this slice.
 	middlewares := []mcp.Middleware{tracingMiddleware}
 
-	// Intent capture is added after tracing so that the intent can be annotated on the existing span.
 	if cfg.intentCapturePredicate != nil {
 		middlewares = append(middlewares, intentCaptureReceivingMiddlewareFor(cfg.intentCapturePredicate))
 	}

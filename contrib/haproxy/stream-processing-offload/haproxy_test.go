@@ -129,11 +129,9 @@ func TestAppSec(t *testing.T) {
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, "18.18.18.18", span.Tag("http.client_ip"))
 
-		// Appsec
 		require.Equal(t, 1.0, span.Tag("_dd.appsec.enabled"))
 	})
 
@@ -143,7 +141,6 @@ func TestAppSec(t *testing.T) {
 
 		_, _, _, blockedAct := sendProcessingRequestHeaders(t, handler, map[string]string{"User-Agent": "Mistake not...", "X-Forwarded-For": "111.222.111.222"}, "GET", "/")
 
-		// Handle the immediate response
 		require.Equal(t, 403, blockedAct.statusCode)
 		require.Equal(t, "application/json", blockedAct.headers["Content-Type"])
 
@@ -151,7 +148,6 @@ func TestAppSec(t *testing.T) {
 		require.Len(t, finished, 1)
 		checkForAppsecEvent(t, finished, map[string]int{"custom-001": 1, "blk-001-001": 1})
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, "111.222.111.222", span.Tag("http.client_ip"))
 		require.Equal(t, 1.0, span.Tag("_dd.appsec.enabled"))
@@ -228,18 +224,13 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 		require.False(t, requestedRequestBody)
 		require.Nil(t, blockedAct)
 
-		// Send a processing response headers with the information that it would be followed by a body, but don't send the body
-		// It is mimicking a scenario where the response headers are sent and a body is present, but response body processing is disabled in the HAProxy configuration
 		requestedResponseBody, blockedAct := sendProcessingResponseHeaders(t, handler, map[string]string{"test": "match-no-block-response-header", "Content-Type": "application/json"}, "200", spanId)
 		require.True(t, requestedResponseBody)
 		require.Nil(t, blockedAct)
 
-		// Not timed out yet, so no span finished
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 0)
 
-		// Will timeouts because a body was expected but not sent
-		// (wait for 2 seconds to ensure the timeout of 1s happens and the trace is closed)
 		time.Sleep(2 * time.Second)
 
 		finished = mt.FinishedSpans()
@@ -293,14 +284,12 @@ func TestAppSecBodyParsingEnabled(t *testing.T) {
 		handler, mt, cleanup := setup()
 		defer cleanup()
 
-		// Blocking on response body and not on response headers, because the afterHandle is not called when the processor is waiting for a body
 		end2EndStreamRequest(t, handler, "/", "OPTION", map[string]string{"User-Agent": "Chrome"}, map[string]string{"content-type": "application/json", "test": "match-response-header"}, false, true, "", "{ \"name\": \"test\" }")
 
 		finished := mt.FinishedSpans()
 		require.Len(t, finished, 1)
 		checkForAppsecEvent(t, finished, map[string]int{"headers-003": 1})
 
-		// Check for tags
 		span := finished[0]
 		require.Equal(t, 1.0, span.Tag("_dd.appsec.enabled"))
 		require.Equal(t, "true", span.Tag("appsec.event"))
@@ -919,21 +908,16 @@ func parseBlockedHeaders(s string) (map[string]string, error) {
 func end2EndStreamRequest(t *testing.T, handler func(*request.Request), path string, method string, requestHeaders map[string]string, responseHeaders map[string]string, blockOnResponseHeaders bool, blockOnResponseBody bool, requestBody string, responseBody string) {
 	t.Helper()
 
-	// First part: request
-	// 1- Send the headers
 	spanId, requestBodyRequested, _, blocked := sendProcessingRequestHeaders(t, handler, requestHeaders, method, path)
 	require.Nil(t, blocked, "expected no blocked action when sending request headers")
 
 	require.NotEmpty(t, spanId)
 
-	// 2- Send the body: send it if the processor requested the body for analysis
 	if requestBodyRequested && len(requestBody) > 0 {
 		blocked := sendProcessingRequestBody(t, handler, []byte(requestBody), spanId)
 		require.Nil(t, blocked, "expected no blocked action when sending request body")
 	}
 
-	// Second part: response
-	// 1- Send the response headers
 	responseBodyRequested, blocked := sendProcessingResponseHeaders(t, handler, responseHeaders, "200", spanId)
 	if blockOnResponseHeaders {
 		require.NotNil(t, blocked, "expected a blocked action when sending response headers")
@@ -942,7 +926,6 @@ func end2EndStreamRequest(t *testing.T, handler func(*request.Request), path str
 		require.Nil(t, blocked, "expected no blocked action when sending request headers")
 	}
 
-	// 2- Send the body: send it if the processor requested the body for analysis
 	if responseBodyRequested && len(responseBody) > 0 {
 		blocked := sendProcessingResponseBody(t, handler, []byte(responseBody), spanId)
 		if blockOnResponseBody {

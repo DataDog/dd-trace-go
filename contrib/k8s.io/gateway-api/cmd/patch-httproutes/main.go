@@ -51,7 +51,6 @@ func main() {
 	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(*timeout))
 	defer cancel()
 
-	// Load kubeconfig
 	kubeconfig := env.Get("KUBECONFIG")
 	if kubeconfig == "" {
 		kubeconfig = clientcmd.RecommendedHomeFile
@@ -71,7 +70,6 @@ func main() {
 		log.Fatalf("Failed to load kubeconfig: %s", err.Error())
 	}
 
-	// Create dynamic client
 	dynClient, err := dynamic.NewForConfig(config)
 	if err != nil {
 		log.Fatalf("Failed to create dynamic client: %s", err.Error())
@@ -79,7 +77,6 @@ func main() {
 
 	log.Println("Listing gateway.networking.k8s.io/v1/HTTPRoute...")
 
-	// List all HTTPRoute across all namespaces
 	routes, err := dynClient.Resource(gvr).List(ctx, metav1.ListOptions{
 		LabelSelector: *selector,
 	})
@@ -98,7 +95,6 @@ func main() {
 			continue
 		}
 
-		// Prepare the patch
 		var output bytes.Buffer
 		encoder := json.NewEncoder(&output)
 		encoder.SetIndent("", "  ")
@@ -113,13 +109,11 @@ func main() {
 
 		patchData := output.Bytes()
 
-		// Prompt the user if needed
 		if *prompt && !promptUser(route, patchData) {
 			log.Printf("Skipping HTTPRoute %s/%s\n", route.Namespace, route.Name)
 			continue
 		}
 
-		// Apply the patch
 		_, err = dynClient.Resource(gvr).Namespace(route.Namespace).Patch(
 			ctx,
 			route.Name,

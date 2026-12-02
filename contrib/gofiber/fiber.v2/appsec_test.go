@@ -38,8 +38,6 @@ func newAppSecRouter() *fiber.App {
 		if err := c.BodyParser(&body); err != nil {
 			return err
 		}
-		// The error is deliberately ignored so that the test also covers a
-		// blocking response replacing one the handler already produced.
 		appsec.MonitorParsedHTTPBody(c.UserContext(), body)
 		return c.SendString("Hello Body!\n")
 	})
@@ -52,7 +50,6 @@ func TestAppSec(t *testing.T) {
 
 	router := newAppSecRouter()
 
-	// An LFI attack in the request URI (appsec rule crs-930-110).
 	t.Run("request-uri", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -70,9 +67,6 @@ func TestAppSec(t *testing.T) {
 		require.Contains(t, event, "crs-930-110")
 	})
 
-	// A security scanner attack in a route parameter (appsec rule crs-913-120).
-	// Wrap installs a guard that reports parameters after route matching,
-	// before the user handler runs.
 	t.Run("path-params", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -92,8 +86,6 @@ func TestAppSec(t *testing.T) {
 		require.Contains(t, event, "myPathParam")
 	})
 
-	// The same attack with Middleware on the endpoint only, without Wrap's
-	// guards: the middleware reports the parameters of its endpoint.
 	t.Run("path-params endpoint middleware", func(t *testing.T) {
 		app := fiber.New()
 		app.Post("/params/:myPathParam", Middleware(), func(c *fiber.Ctx) error { return c.SendString("ok") })
@@ -113,8 +105,6 @@ func TestAppSec(t *testing.T) {
 		require.Contains(t, event, "myPathParam")
 	})
 
-	// A PHP injection attack in the parsed body, reported through the SDK,
-	// which is only reachable if the operation made it into the user context.
 	t.Run("SDK-body", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -254,8 +244,6 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	static := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(static, "app.css"), []byte("body{}"), 0o600))
 	routes := func(app *fiber.App) *fiber.App {
-		// A middleware that renders the router's 404 itself: its route is not the
-		// route of the request.
 		app.Use(func(c *fiber.Ctx) error {
 			err := c.Next()
 			if err != nil && strings.HasPrefix(c.Path(), "/handled") {
@@ -263,17 +251,13 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 			}
 			return err
 		})
-		// A middleware that only calls c.Next. On another path than the tracing
-		// middleware, fiber does not merge it into the same route.
 		app.Use("/nope", func(c *fiber.Ctx) error { return c.Next() })
 		app.Get("/users/:id", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Get("/missing/:id", func(*fiber.Ctx) error { return fiber.ErrNotFound })
-		// An endpoint that returns the 404 of fiber's router keeps its route.
 		app.Get("/fixed/:id", func(c *fiber.Ctx) error {
 			return fiber.NewError(fiber.StatusNotFound, "Cannot "+c.Method()+" "+c.Path())
 		})
 		app.Get("/item", func(c *fiber.Ctx) error { return c.SendString("ok") })
-		// A handler that returns the error of fiber's router keeps its route.
 		app.Get("/refused", func(c *fiber.Ctx) error {
 			c.Set(fiber.HeaderAllow, fiber.MethodPost)
 			return fiber.ErrMethodNotAllowed
@@ -285,18 +269,14 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		app.Get("/a%2Fb", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/p%25", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/w/*/fixed", func(c *fiber.Ctx) error { return c.SendString("ok") })
-		// A prefix handler that answers 405 itself keeps its route.
 		app.Use("/readonly", func(*fiber.Ctx) error { return fiber.ErrMethodNotAllowed })
 		app.Use("/api", func(c *fiber.Ctx) error { return c.SendString("ok") })
 		app.Use("/pre/", func(c *fiber.Ctx) error { return c.SendString("ok") })
-		// A middleware that routes the request on another path, before the route
-		// (fiber goes on with the routes of the same first three characters).
 		app.Use("/tpx", func(c *fiber.Ctx) error {
 			c.Path("/tp/item/")
 			return c.Next()
 		})
 		app.Use("/tp/:id/", func(c *fiber.Ctx) error { return c.SendString("ok") })
-		// Handlers that change the path without routing the request again.
 		app.Use("/mv/:id/", func(c *fiber.Ctx) error {
 			c.Path(c.Path() + "/")
 			return c.Next()
@@ -306,9 +286,7 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 			return c.SendString("ok")
 		})
 		app.Static("/static", static)
-		// fiber matches a Static prefix as written: ":" is text.
 		app.Static("/assets:v1", static)
-		// The Group middleware and the endpoint share one slice of handlers.
 		chain := []fiber.Handler{func(c *fiber.Ctx) error { return c.Next() }}
 		app.Group("/grp", chain...)
 		app.Get("/other", chain...)
@@ -318,22 +296,16 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	Wrap(wrapped)
 	middleware := fiber.New()
 	middleware.Use(Middleware())
-	// Middleware on an endpoint only: c.Route() is the endpoint before and after
-	// the handler.
 	endpoint := fiber.New()
 	endpoint.Get("/users/:id", Middleware(), func(c *fiber.Ctx) error { return c.SendString("ok") })
-	// UnescapePath: fiber matches the unescaped path, where the % of a route
-	// is static text.
 	unescaped := fiber.New(fiber.Config{UnescapePath: true})
 	unescaped.Use(Middleware())
-	// A root middleware after Wrap joins the route of Wrap's tracing middleware.
 	root := fiber.New()
 	Wrap(root)
 	root.Use(func(c *fiber.Ctx) error {
 		c.Path("/after")
 		return c.SendString("ok")
 	})
-	// A handler that routes the request again to its own route, on another path.
 	restart := fiber.New()
 	Wrap(restart)
 	restart.Use("/rr/:id/", func(c *fiber.Ctx) error {
@@ -345,11 +317,10 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	})
 	apps := map[string]*fiber.App{"Wrap": routes(wrapped), "Middleware": routes(middleware), "Endpoint": endpoint, "UnescapePath": routes(unescaped), "Root": root, "Restart": restart}
 
-	// Rows without apps run on Wrap, Middleware and UnescapePath.
 	for _, tc := range []struct {
 		method, target string
 		status         int
-		want           string // empty: no tag
+		want           string
 		apps           []string
 	}{
 		{"GET", "/nope/x", http.StatusNotFound, "", nil},
@@ -362,25 +333,19 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/refused", http.StatusMethodNotAllowed, "/refused", nil},
 		{"GET", "/color:blue", http.StatusOK, "/color%3A{color}", nil},
 		{"GET", "/files/report.txt", http.StatusOK, "/files/{param1}.txt", nil},
-		// An absent wildcard takes no number, and a repeated name keeps its name.
 		{"GET", "/stars//b/x", http.StatusOK, "/stars/b/{param1}", nil},
 		{"GET", "/d/1/2", http.StatusOK, "/d/{id}/{id}", nil},
-		// Without StrictRouting, fiber matches "/item" with "/item///".
 		{"GET", "/item///", http.StatusOK, "/item", nil},
 		{"GET", "/api/v1/x", http.StatusOK, "/api/{param1}", nil},
 		{"GET", "/pre//x", http.StatusOK, "/pre/{param1}", nil},
 		{"GET", "/pre/", http.StatusOK, "/pre/", nil},
 		{"GET", "/pre/x", http.StatusOK, "/pre/{param1}", nil},
 		{"GET", "/PRE/", http.StatusOK, "/pre/", nil},
-		// Without StrictRouting, fiber matches Use("/pre/") as "/pre".
 		{"GET", "/pre", http.StatusOK, "/pre", nil},
 		{"GET", "/prefix", http.StatusOK, "/pre{param1}", nil},
-		// The text that a prefix with a parameter matched decides its "/".
 		{"GET", "/tp/item/", http.StatusOK, "/tp/{id}/", nil},
 		{"GET", "/tp/item", http.StatusOK, "/tp/{id}", nil},
 		{"GET", "/tp/item/x", http.StatusOK, "/tp/{id}/{param1}", nil},
-		// The route guards of Wrap record the path that fiber matched. Without
-		// them, a prefix route whose path changed gets no route.
 		{"GET", "/MV/Item", http.StatusOK, "/mv/{id}", []string{"Wrap"}},
 		{"GET", "/MV/Item", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
 		{"GET", "/chg/1", http.StatusOK, "/chg/{id}", nil},
@@ -392,12 +357,9 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/grp/missing", http.StatusNotFound, "", nil},
 		{"GET", "/w/x/fixed/rest", http.StatusOK, "/w/{param1}/fixed/{param2}", nil},
 		{"GET", "/static/app.css", http.StatusOK, "/static/{param1}", nil},
-		// fiber matches the escaped path, or the unescaped path with UnescapePath.
 		{"GET", "/a%2Fb", http.StatusOK, "/a%2Fb", []string{"Wrap", "Middleware"}},
 		{"GET", "/a%252Fb", http.StatusOK, "/a%252Fb", []string{"UnescapePath"}},
 		{"GET", "/p%2525/x", http.StatusOK, "/p%2525/{param1}", []string{"UnescapePath"}},
-		// The rest of the path that fiber matched: %2F is text, and a literal
-		// %2F with UnescapePath.
 		{"GET", "/api/%2F", http.StatusOK, "/api/{param1}", []string{"Wrap", "Middleware"}},
 		{"GET", "/api/%252F", http.StatusOK, "/api/{param1}", []string{"UnescapePath"}},
 	} {

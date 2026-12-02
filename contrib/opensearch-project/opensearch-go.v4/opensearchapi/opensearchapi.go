@@ -32,7 +32,6 @@ func NewClient(config opensearchapi.Config, opts ...opensearchtrace.Option) (*op
 	if err != nil {
 		return nil, err
 	}
-	// Startup discovery may already be reading c.Client.Transport in another goroutine.
 	// Trace a copy so that goroutine keeps using the upstream client unchanged.
 	traced := *c.Client
 	opensearchtrace.TraceClient(&traced, opts...)

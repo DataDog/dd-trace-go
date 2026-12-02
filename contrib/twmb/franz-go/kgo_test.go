@@ -243,37 +243,30 @@ func TestConsumeSpansFinishedOnNextPoll(t *testing.T) {
 	require.NoError(t, err)
 	defer producerCl.Close()
 
-	// Produce first message
 	err = producerCl.ProduceSync(context.Background(), &kgo.Record{
 		Topic: topic,
 		Value: []byte("message1"),
 	}).FirstErr()
 	require.NoError(t, err)
 
-	// First poll - creates consume span but doesn't finish it yet
 	fetches := consumerCl.PollFetches(context.Background())
 	require.NoError(t, fetches.Err())
 	require.Len(t, fetches.Records(), 1)
 
-	// At this point, consume span is still active (not finished)
-	// Only the produce span should be finished
 	spans := mt.FinishedSpans()
 	require.Len(t, spans, 1)
 	assert.Equal(t, "kafka.produce", spans[0].OperationName())
 
-	// Produce second message
 	err = producerCl.ProduceSync(context.Background(), &kgo.Record{
 		Topic: topic,
 		Value: []byte("message2"),
 	}).FirstErr()
 	require.NoError(t, err)
 
-	// Second poll - should finish previous consume span and create new one
 	fetches = consumerCl.PollFetches(context.Background())
 	require.NoError(t, fetches.Err())
 	require.Len(t, fetches.Records(), 1)
 
-	// Now we should have: produce1, produce2, consume1 (finished by second poll)
 	spans = mt.FinishedSpans()
 	require.Len(t, spans, 3)
 	assert.Equal(t, "kafka.produce", spans[0].OperationName())

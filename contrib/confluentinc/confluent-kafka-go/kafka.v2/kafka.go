@@ -72,9 +72,6 @@ func WrapConsumer(c *kafka.Consumer, opts ...Option) *Consumer {
 		tracer:   newKafkaTracer(opts...),
 	}
 	instr.Logger().Debug("%s: Wrapping Consumer: %#v", pkgPath, wrapped.tracer)
-	// The cluster ID is fetched asynchronously for the span tags and data
-	// streams monitoring. Close cancels the fetch and waits for it, up to the
-	// 2s lookup timeout, because the librdkafka call ignores cancellation.
 	wrapped.clusterID = kafkatrace.NewClusterIDFetch(wrapped.tracer, func() (kafkatrace.ClusterIDClient, error) {
 		// The admin client is created from the consumer handle, so it reuses
 		// the consumer's connections and configuration.
@@ -90,8 +87,6 @@ func WrapConsumer(c *kafka.Consumer, opts ...Option) *Consumer {
 		}
 		return wrapEvent(evt)
 	})
-	// Data streams monitoring uses the cluster ID in its checkpoints and
-	// backlogs, so fetch it right away to have it as early as possible.
 	if wrapped.tracer.DSMEnabled() {
 		wrapped.clusterID.Start()
 	}
@@ -231,9 +226,6 @@ func WrapProducer(p *kafka.Producer, opts ...Option) *Producer {
 		events:   p.Events(),
 	}
 	instr.Logger().Debug("%s: Wrapping Producer: %#v", pkgPath, wrapped.tracer)
-	// The cluster ID is fetched asynchronously for the span tags and data
-	// streams monitoring. Close cancels the fetch and waits for it, up to the
-	// 2s lookup timeout, because the librdkafka call ignores cancellation.
 	wrapped.clusterID = kafkatrace.NewClusterIDFetch(wrapped.tracer, func() (kafkatrace.ClusterIDClient, error) {
 		// The admin client is created from the producer handle, so it reuses
 		// the producer's connections and configuration.
@@ -249,8 +241,6 @@ func WrapProducer(p *kafka.Producer, opts ...Option) *Producer {
 	})
 	if wrapped.tracer.DSMEnabled() {
 		wrapped.events = kafkatrace.WrapProduceEventsChannel(wrapped.tracer, p.Events(), wrapEvent)
-		// Data streams monitoring uses the cluster ID in its checkpoints and
-		// backlogs, so fetch it right away to have it as early as possible.
 		wrapped.clusterID.Start()
 	}
 	return wrapped

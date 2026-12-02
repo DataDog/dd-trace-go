@@ -135,8 +135,6 @@ func fetchClusterIDWithTimeout(ctx context.Context, r kmsg.Requestor) (string, e
 // TLS and SASL.
 func fetchClusterID(ctx context.Context, r kmsg.Requestor) (string, error) {
 	req := kmsg.NewPtrMetadataRequest()
-	// An empty, non-nil topic list requests no topic metadata: only the
-	// brokers, the controller and the cluster ID.
 	req.Topics = []kmsg.MetadataRequestTopic{}
 	resp, err := req.RequestWith(ctx, r)
 	if err != nil {
