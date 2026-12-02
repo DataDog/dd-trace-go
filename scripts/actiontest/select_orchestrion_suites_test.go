@@ -71,8 +71,6 @@ func splitSelection(t *testing.T, stdout string) (packages, civisibility string)
 // packages, and an empty match falls back to the full lane with a warning.
 func TestSelectOrchestrionSuites(t *testing.T) {
 	base := integrationPkgBase
-	// The module's own packages, in input order: the root package holds
-	// TestOrchestrionPresent, internal/ holds the shared helpers.
 	own := base + " " + base + "/internal/maintest"
 
 	tests := []struct {
@@ -114,33 +112,24 @@ func TestSelectOrchestrionSuites(t *testing.T) {
 			wantCiv: "",
 		},
 		{
-			// The dot in chi.v5 is matched literally.
 			name:         "a versioned suite name matches exactly",
 			suites:       "chi.v5",
 			wantPackages: base + " " + base + "/chi.v5 " + base + "/internal/maintest",
 			wantCiv:      "",
 		},
 		{
-			// civisibility runs separately; the gotestsum list keeps only
-			// the module's own packages.
 			name:         "a civisibility-only selection runs nothing extra",
 			suites:       "civisibility",
 			wantPackages: own,
 			wantCiv:      "./civisibility",
 		},
 		{
-			// Trailing whitespace in the classifier output must not break
-			// the token comparison.
 			name:         "surrounding whitespace is trimmed",
 			suites:       "  gin  ",
 			wantPackages: base + " " + base + "/gin " + base + "/internal/maintest",
 			wantCiv:      "",
 		},
 		{
-			// civisibility_failnow is excluded from the input list, so the
-			// selection matches nothing: fall back to the full lane rather
-			// than report a green no-op. The package list pins the fallback;
-			// the warning is what this row adds.
 			name:         "an unmatched selection falls back to the full lane",
 			suites:       "civisibility_failnow",
 			wantPackages: integrationPackagesLine,

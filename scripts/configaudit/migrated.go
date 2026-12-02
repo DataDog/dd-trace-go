@@ -72,12 +72,6 @@ func loadMigrated(pkgDir string) (map[string]struct{}, error) {
 					if len(call.Args) == 0 {
 						return true
 					}
-					// Match provider getters (p.GetString, p.GetBool, ...) by
-					// selector name, and additionally pick up any call whose
-					// first argument resolves to a DD_*-prefixed string
-					// constant (e.g. env.Get("DD_API_KEY"),
-					// env.Lookup("DD_TRACE_SOURCE_HOSTNAME")). A config is
-					// considered migrated if it is read inside loadConfig.
 					providerCall := false
 					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && isProviderGetter(sel.Sel.Name) {
 						providerCall = true

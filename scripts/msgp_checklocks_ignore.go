@@ -41,10 +41,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Match func declarations with pointer or value receiver of the target type.
-	// Examples:
-	//   func (z *Span) EncodeMsg(en *msgp.Writer) (err error) {
-	//   func (z Span) Msgsize() (s int) {
 	receiverPattern := regexp.MustCompile(
 		`^func\s+\(\w+\s+\*?` + regexp.QuoteMeta(*typeName) + `\)`,
 	)
@@ -64,7 +60,6 @@ func main() {
 	var out []string
 	annotation := "// +checklocksignore — Generated code: post-finish serialization or pre-share deserialization."
 	for i, line := range lines {
-		// Skip if annotation already present on the previous line.
 		if receiverPattern.MatchString(line) {
 			if i == 0 || !strings.HasPrefix(strings.TrimSpace(lines[i-1]), "// +checklocksignore") {
 				out = append(out, annotation)

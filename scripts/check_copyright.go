@@ -29,8 +29,6 @@ func main() {
 		if err != nil {
 			return err
 		}
-		// .otelc-build holds post-instrumentation copies of source that otelc
-		// writes during a build, including Go standard library files.
 		if info.IsDir() && info.Name() == ".otelc-build" {
 			return filepath.SkipDir
 		}
@@ -42,14 +40,12 @@ func main() {
 			return err
 		}
 		defer f.Close()
-		// read 1KB, header should be there
 		snip := make([]byte, 1024)
 		_, err = f.Read(snip)
 		if err != nil && err != io.EOF {
 			return err
 		}
 		if !copyrightRegexp.Match(snip) && !generatedRegexp.Match(snip) {
-			// report missing header
 			missing = true
 			log.Printf("Copyright header missing in %q.\n", path)
 		}

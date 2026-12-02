@@ -110,16 +110,12 @@ func TestSetupGoDeriveRestoreSource(t *testing.T) {
 			wantDepMatch: "false",
 		},
 		{
-			// A nightly run on main restoring its own earlier entry is a
-			// same-branch restore, not a fallback.
 			name:         "same-branch restore on the default branch",
 			env:          map[string]string{"MATCHED_KEY": matchedKeyFixture("1.27", "main"), "CURRENT_BRANCH": "main"},
 			wantSource:   "branch",
 			wantDepMatch: "true",
 		},
 		{
-			// Go prerelease versions carry one hyphen cluster in the key;
-			// the branch must still parse after it.
 			name: "prerelease Go version",
 			env: map[string]string{
 				"GO_VERSION":  "1.28.0-rc.1",
@@ -129,9 +125,6 @@ func TestSetupGoDeriveRestoreSource(t *testing.T) {
 			wantDepMatch: "true",
 		},
 		{
-			// A hyphenated branch whose last segment equals the default
-			// branch name must not lose its first segments to the version
-			// parse: feature-main is a same-branch restore on feature-main.
 			name: "hyphenated branch ending in the default branch name",
 			env: map[string]string{
 				"MATCHED_KEY":    matchedKeyFixture("1.27", "feature-main"),
@@ -141,10 +134,6 @@ func TestSetupGoDeriveRestoreSource(t *testing.T) {
 			wantDepMatch: "true",
 		},
 		{
-			// The reviewers' repro, in the cx2 shape: a prerelease version
-			// segment (the only version form with a hyphen now) must parse
-			// as version 1.28.0-rc.1 on branch fix-main, not as version
-			// 1.28.0-rc.1-fix with a bogus default-branch fallback.
 			name: "prerelease version with a fix-main branch",
 			env: map[string]string{
 				"GO_VERSION":     "1.28.0-rc.1",
@@ -155,8 +144,6 @@ func TestSetupGoDeriveRestoreSource(t *testing.T) {
 			wantDepMatch: "true",
 		},
 		{
-			// A hyphenated branch still counts as a fallback when the
-			// matched entry is the default branch's.
 			name: "hyphenated current branch restoring a default-branch entry",
 			env: map[string]string{
 				"MATCHED_KEY":    matchedKeyFixture("1.27", "main"),
@@ -439,16 +426,12 @@ func TestSetupGoSavePolicyFloorGuard(t *testing.T) {
 	if got := withGoMod(t, "1.28"); got != "false" {
 		t.Errorf("save below the floor = %q, want false", got)
 	}
-	// A directive with a patch (go 1.27.4) must compare as its minor.
 	if got := withGoMod(t, "1.27.4"); got != "true" {
 		t.Errorf("save against a patched directive = %q, want true", got)
 	}
-	// A go.mod without a go line skips the guard: it is not the seed
-	// policy's signal.
 	if got := withGoModBody(t, "module example.com/x\n\nrequire example.com/y v1.0.0\n"); got != "true" {
 		t.Errorf("save with no go directive = %q, want true (guard skipped)", got)
 	}
-	// A malformed directive skips the guard the same way.
 	if got := withGoModBody(t, "module example.com/x\n\ngo abc\n"); got != "true" {
 		t.Errorf("save with a malformed go directive = %q, want true (guard skipped)", got)
 	}

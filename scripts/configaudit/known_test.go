@@ -14,7 +14,6 @@ import (
 )
 
 func TestLoadKnown(t *testing.T) {
-	// Use the real supported_configurations.json so the test stays honest.
 	path := filepath.Join("..", "..", "internal", "env", "supported_configurations.json")
 	got, err := loadKnown(path)
 	if err != nil {
@@ -23,7 +22,6 @@ func TestLoadKnown(t *testing.T) {
 	if len(got) < 100 {
 		t.Fatalf("expected at least 100 known DD_* configs, got %d", len(got))
 	}
-	// Spot-check a few known entries.
 	for _, key := range []string{"DD_SERVICE", "DD_AGENT_HOST", "DD_TRACE_STARTUP_LOGS"} {
 		if _, ok := got[key]; !ok {
 			t.Errorf("expected %s in known set", key)
@@ -32,14 +30,12 @@ func TestLoadKnown(t *testing.T) {
 }
 
 func TestLoadKnown_AliasIncluded(t *testing.T) {
-	// DD_API_KEY has alias DD-API-KEY in the JSON; aliases should appear too.
 	path := filepath.Join("..", "..", "internal", "env", "supported_configurations.json")
 	got, err := loadKnown(path)
 	if err != nil {
 		t.Fatalf("loadKnown: %v", err)
 	}
 	if _, ok := got["DD-API-KEY"]; !ok {
-		// list a few keys to aid debugging if this fails
 		keys := make([]string, 0, len(got))
 		for k := range got {
 			keys = append(keys, k)

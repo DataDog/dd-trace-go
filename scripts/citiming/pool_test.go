@@ -41,9 +41,6 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 		key                          string
 		kind, workload, osX, variant string
 	}{
-		// go_build in the ddtg-cx1 layout: the family carries dashes and
-		// the branch carries slashes, so only the fixed-length segments
-		// can anchor the split.
 		{
 			key: "go-cache-Linux-X64-ddtg-cx1-otelc-external-app-c3177be3f8c1532f-1.26.4-eliottness/appsec-disable-features-" +
 				"60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380-38403036804",
@@ -55,9 +52,6 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 			kind: "go_build", workload: "multi-os", osX: "windows", variant: "314198ec86eada43",
 		},
 		{
-			// The integration lanes key on the go-version alias, not a
-			// resolved version, so the pool must classify alias keys and
-			// report their seed presence like any other stratum.
 			key: "go-cache-macOS-ARM64-ddtg-cx1-otelc-integration-9deb6d42dc405b6d-stable-main-" +
 				"60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380-134199557670",
 			kind: "go_build", workload: "otelc-integration", osX: "macos", variant: "9deb6d42dc405b6d",
@@ -68,8 +62,6 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 			kind: "go_build", workload: "orchestrion-integration", osX: "linux", variant: "9deb6d42dc405b6e",
 		},
 		{
-			// Prerelease versions carry one hyphen cluster; the branch
-			// must still parse after it.
 			key: "go-cache-Windows-X64-ddtg-cx1-multi-os-314198ec86eada43-1.28.0-rc.1-main-" +
 				"60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380-38402253744",
 			kind: "go_build", workload: "multi-os", osX: "windows", variant: "314198ec86eada43",
@@ -80,17 +72,12 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 				"60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380-38402253726",
 			kind: "go_build", workload: "unit-contrib", osX: "macos", variant: "92572337d046055a",
 		},
-		// A resolved-minor layout under a different cx marker: the regex
-		// accepts any cx number, and the version segment is the resolved
-		// minor (no patch) rather than an exact toolchain.
 		{
 			key: "go-cache-Linux-X64-ddtg-cx7-dynamic-locking-3fbd9a1f5e4b23c6-1.27-main-" +
 				"60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380-38403036811",
 			kind: "go_build", workload: "dynamic-locking", osX: "linux",
 			variant: "3fbd9a1f5e4b23c6",
 		},
-		// A go-cache key that predates the layout: still go_build, but no
-		// workload and no OS.
 		{
 			key:      "go-cache-Linux-X64-legacy-key",
 			kind:     "go_build",
@@ -122,9 +109,6 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 			kind: "appsec_modules", workload: poolNA, osX: "unknown",
 		},
 		{
-			// The multios Windows module archive gets its own kind, so
-			// its seed-presence cell cannot merge with the AppSec
-			// archive and one side mask the eviction of the other.
 			key:  "go-pkg-mod-multios-f6762d137b5e43d204c8afcb41b910685777f80c7feb64a2771c1ed664283657",
 			kind: "go_modules", workload: "multi-os", osX: "windows",
 		},
@@ -135,12 +119,9 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 			key: "datadog-ci-cli-linux-x64", kind: "datadog_ci", workload: poolNA, osX: "unknown",
 		},
 		{
-			// system-tests.yml caches the npm-installed datadog-ci CLI.
 			key: "npm-datadog-ci-Linux-v1", kind: "datadog_ci", workload: poolNA, osX: "unknown",
 		},
 		{
-			// build-metrics.yml saves its own module cache under this
-			// prefix; it must not inflate the AppSec gauges.
 			key:  "go-pkg-mod-build-metrics-60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380",
 			kind: "other", workload: poolNA, osX: "unknown",
 		},
@@ -434,8 +415,6 @@ func TestPoolTagHelpers(t *testing.T) {
 		t.Errorf("normalizeTag = %q, want main_branch_tests", got)
 	}
 	if got := normalizeTag("--n/a--"); got != "--n_a--" {
-		// Dashes are allowed characters, exactly like payload.sh's sed;
-		// only non-[a-z0-9_.-] runs collapse into underscores.
 		t.Errorf("normalizeTag = %q, want --n_a--", got)
 	}
 	if got := normalizeTag("!!!"); got != "unknown" {
@@ -571,18 +550,12 @@ func TestPoolOmitsEvictionHorizonWhenNoAccessFound(t *testing.T) {
 }
 
 func TestCollectCacheSnapshotDedupesPagingShifts(t *testing.T) {
-	// The list endpoint pages without a stable sort; an entry can repeat
-	// across a page boundary while the pool churns. The snapshot must
-	// keep each entry once.
 	h := "60e668c987fcc72f27a63db16f95cea76a22700c35ae41b32482e8e04c9f6380"
 	page := make([]string, 0, 3)
 	page = append(page,
 		poolEntryJSON(11, "gitdb-1-abc", "refs/pull/1/merge", 1024, "2026-10-13T10:00:00Z", "2026-10-13T10:00:00Z"),
 		poolEntryJSON(12, "go-cache-Linux-X64-ddtg-cx1-unit-core-c4dca83bdf2018a1-1.27.2-main-"+h+"-1",
 			"refs/heads/main", giB, "2026-10-13T06:00:00Z", "2026-10-13T10:00:00Z"),
-		// Entry 12 repeated, as the next page would after the inventory
-		// shifted mid-paging; only the key differs so the dedup cannot
-		// rely on the entry content.
 		poolEntryJSON(12, "go-cache-Linux-X64-ddtg-cx1-unit-core-c4dca83bdf2018a1-1.27.2-main-"+h+"-2",
 			"refs/heads/main", 2*giB, "2026-10-13T06:00:00Z", "2026-10-13T10:00:00Z"))
 	fake := &fakeClient{

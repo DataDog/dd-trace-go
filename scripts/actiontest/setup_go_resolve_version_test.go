@@ -35,12 +35,7 @@ func runResolveVersion(t *testing.T, requested, goversion string) (resolveVersio
 		t.Skipf("bash not found: %v", err)
 	}
 	dir := t.TempDir()
-	// A stub go binary: `go env GOVERSION` prints the fixture; anything a
-	// well-behaved `go` must not print goes to stderr so it cannot corrupt
-	// the resolver's output.
 	stub := filepath.Join(dir, "go")
-	// /bin/bash, not /usr/bin/env bash: the stub runs with a PATH that
-	// contains only this directory, so env cannot find bash.
 	script := "#!/bin/bash\n" +
 		"if [[ \"${1:-}\" == \"env\" && \"${2:-}\" == \"GOVERSION\" ]]; then\n" +
 		"  printf '%s\\n' " + "'" + goversion + "'" + "\n" +

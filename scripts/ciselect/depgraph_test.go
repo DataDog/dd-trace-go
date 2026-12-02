@@ -31,8 +31,6 @@ import (
 func TestDependentModulesAreAccurate(t *testing.T) {
 	tab, _, root := testTable(t)
 
-	// Take the root module path from go.mod, not `go list -m`: inside a
-	// workspace that command prints every module.
 	_, byDir, err := loadModules(root)
 	if err != nil {
 		t.Fatalf("loadModules() = %v", err)
@@ -43,7 +41,6 @@ func TestDependentModulesAreAccurate(t *testing.T) {
 	}
 	dirs := workspaceModuleDirs(t, root)
 
-	// importers[dir] is every dd-trace-go package that module reaches.
 	importers := make(map[string]map[string]bool, len(dirs))
 	for _, dir := range dirs {
 		importers[dir] = ddPackages(t, root, dir)
@@ -52,10 +49,9 @@ func TestDependentModulesAreAccurate(t *testing.T) {
 	for i := range tab.Components {
 		c := &tab.Components[i]
 		if c.DependentModules == nil {
-			continue // no claim to verify
+			continue
 		}
 
-		// Root-module import path prefixes covered by this component.
 		var prefixes []string
 		for _, p := range c.patterns {
 			if p.subtree == "" {
@@ -72,9 +68,6 @@ func TestDependentModulesAreAccurate(t *testing.T) {
 			if dir == "." {
 				continue
 			}
-			// A component that *is* a submodule reaches its own packages, which
-			// would otherwise read as depending on itself. dependent-modules
-			// means "other workspace modules that reach into this component".
 			if c.claims(dir) {
 				continue
 			}
@@ -140,10 +133,6 @@ func ddPackages(t *testing.T, root, dir string) map[string]bool {
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	// Do not swallow this. A module that fails to resolve yields an empty
-	// package set, which reads as "nothing depends on it" and would silently
-	// turn a real dependency into a passing check -- the opposite of what this
-	// guard is for.
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("go list -deps in %s: %v\n%s", dir, err, stderr.String())
 	}

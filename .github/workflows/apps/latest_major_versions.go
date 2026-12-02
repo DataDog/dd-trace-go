@@ -40,13 +40,11 @@ type GithubLatests struct {
 
 func main() {
 
-	// Find latest major
-	githubLatests := map[string]GithubLatests{} // map module (base name) => latest on github
-	contribLatests := map[string]string{}       // map module (base name) => latest on go.mod
+	githubLatests := map[string]GithubLatests{}
+	contribLatests := map[string]string{}
 
 	for pkg, packageInfo := range instrumentation.GetPackages() {
 
-		// 1. Get package and version from the module go.mod
 		fmt.Printf("package: %v\n", pkg)
 		repository := packageInfo.TracedPackage
 
@@ -71,17 +69,12 @@ func main() {
 			contribLatests[base] = versionMajorContrib
 		}
 
-		// 2. Create the string repository@{version} and run command go list -m -json <repository>@<version>.
-		//    This should return a JSON: extract Origin[URL] if the JSON contains it, otherwise continue
-
 		origin, err := getModuleOrigin(repo, version)
 		if err != nil {
 			log.Printf("failed to get module origin: %s\n", err.Error())
 			continue
 		}
 
-		// 3. From the VCS url, do `git ls-remote --tags <vcs_url>` to get the tags
-		//    Parse the tags, and extract all the majors from them (ex v2, v3, v4)
 		tags, err := getTags(origin)
 		if err != nil {
 			log.Printf("error fetching tags from origin: %s", err.Error())
@@ -90,11 +83,7 @@ func main() {
 
 		majors := groupByMajor(tags)
 
-		// 4. Get the latest version of each major. For each latest version of each major:
 		// curl https://raw.githubusercontent.com/<module>/refs/tags/v4.18.3/go.mod
-		// 5a. If request returns 404, module is not a go module. This means version belongs to the module without /v at the end.
-		// 5b. If request returns a `go.mod`, parse the modfile.
-		// Get the latest version for each major
 
 		for major, versions := range majors {
 			latest := getLatestVersion(versions)
@@ -115,14 +104,10 @@ func main() {
 		}
 	}
 
-	// 6. Check if there are any outdated majors
-	// 	  Output if there is a new major package we do not support
 	for base, contribMajor := range contribLatests {
 		if latestGithub, ok := githubLatests[base]; ok {
 			if semver.Compare(latestGithub.Version, contribMajor) > 0 {
 				if (base == "go-redis/redis" && latestGithub.Version == "v9") || (base == "k8s.io/client-go") {
-					// go-redis/redis => redis/go-redis in v9
-					// for k8s.io we provide a generic http client middleware that can be plugged with any of the versions
 					continue
 				}
 				fmt.Printf("New latest major %s of repository %s on Github at module: %s\n", latestGithub.Version, base, latestGithub.Module)
@@ -262,31 +247,23 @@ func getMajorVersion(version string) string {
 }
 
 func getGoModVersion(pkg string, instrumentationName string) (string, string, error) {
-	// Look for go.mod in contrib/{package}
-	// If go.mod exists, look for repository name in the go.mod
-	// Parse the version associated with repository
-	// Define the path to the go.mod file within the contrib/{pkg} directory
 	pkg = truncateVersionSuffix(pkg)
 
 	goModPath := fmt.Sprintf("contrib/%s/go.mod", instrumentationName)
 
-	// Read the go.mod file
 	content, err := os.ReadFile(goModPath)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to read go.mod file at %s: %w", goModPath, err)
 	}
 
-	// Parse the go.mod file
 	modFile, err := modfile.Parse(goModPath, content, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("failed to parse go.mod file at %s: %w", goModPath, err)
 	}
 
-	// Keep track of largest version from go.mod
 	var largestVersion string
 	var largestVersionRepo string
 
-	// Search for the module matching the repository
 	for _, req := range modFile.Require {
 		if strings.HasPrefix(req.Mod.Path, pkg) {
 			version := req.Mod.Version
@@ -303,7 +280,6 @@ func getGoModVersion(pkg string, instrumentationName string) (string, string, er
 	}
 
 	if largestVersion == "" {
-		// If the repository is not found in the dependencies, return
 		return "", "", fmt.Errorf("package %s not found in go.mod file", pkg)
 	}
 	return largestVersionRepo, largestVersion, nil

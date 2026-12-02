@@ -59,12 +59,10 @@ func TestClassify(t *testing.T) {
 		mutate func(*PR)
 		want   Bucket
 	}{
-		// Rule 1: drafts.
 		{"draft", func(p *PR) { p.Draft = true }, BucketDraft},
 		{"draft beats needs rebase", func(p *PR) { p.Draft = true; p.Mergeable = new(false) }, BucketDraft},
 		{"draft beats failing CI", func(p *PR) { p.Draft = true; p.CheckRuns = []CheckRun{failingRun} }, BucketDraft},
 
-		// Rule 2: merge conflicts.
 		{"mergeable false needs rebase", func(p *PR) { p.Mergeable = new(false) }, BucketNeedsRebase},
 		{"dirty state needs rebase", func(p *PR) { p.MergeableState = "dirty" }, BucketNeedsRebase},
 		{"unknown mergeability is not a conflict", func(p *PR) { p.Mergeable = nil; p.MergeableState = "unknown" }, BucketWaitingOnMaintainer},
@@ -75,7 +73,6 @@ func TestClassify(t *testing.T) {
 		}, BucketNeedsRebase},
 		{"needs rebase beats failing CI", func(p *PR) { p.Mergeable = new(false); p.CheckRuns = []CheckRun{failingRun} }, BucketNeedsRebase},
 
-		// Rule 3: workflow approval.
 		{"first-time contributor with action_required check run", func(p *PR) {
 			p.AuthorAssociation = "FIRST_TIME_CONTRIBUTOR"
 			p.CheckRuns = []CheckRun{actionRequiredRun}
@@ -110,7 +107,6 @@ func TestClassify(t *testing.T) {
 			p.CheckRuns = []CheckRun{actionRequiredRun}
 		}, BucketUnclassified},
 
-		// Rule 4: failing CI.
 		{"failing check", func(p *PR) { p.CheckRuns = []CheckRun{failingRun} }, BucketFailingCI},
 		{"failing status", func(p *PR) { p.Statuses = []Status{{Context: "ci/legacy", State: "failure"}} }, BucketFailingCI},
 		{"cancelled latest run fails", func(p *PR) {
@@ -124,7 +120,6 @@ func TestClassify(t *testing.T) {
 			p.Reviews = []Review{maintainerReview("bob", "CHANGES_REQUESTED", daysAgo(5))}
 		}, BucketFailingCI},
 
-		// Rule 5: waiting on the author.
 		{"changes requested beats waiting on maintainer", func(p *PR) {
 			p.Reviews = []Review{maintainerReview("bob", "CHANGES_REQUESTED", daysAgo(5))}
 		}, BucketWaitingOnAuthor},
@@ -165,7 +160,6 @@ func TestClassify(t *testing.T) {
 			p.Threads = []Thread{{Resolved: true, LastAuthor: "bob", LastAuthorAssociation: "MEMBER", LastAt: daysAgo(3)}}
 		}, BucketWaitingOnMaintainer},
 
-		// Rule 6: waiting on a maintainer.
 		{"waiting on maintainer", func(*PR) {}, BucketWaitingOnMaintainer},
 		{"quick win", func(p *PR) { p.Additions, p.Deletions = 30, 10 }, BucketQuickWin},
 		{"quick win at the 60 line limit", func(p *PR) { p.Additions, p.Deletions = 50, 10 }, BucketQuickWin},
@@ -210,7 +204,6 @@ func TestClassify(t *testing.T) {
 			p.HeadCommitAt = daysAgo(2)
 		}, BucketQuickWin},
 
-		// Rule 7: fallback.
 		{"running CI is unclassified", func(p *PR) {
 			p.CheckRuns = []CheckRun{{Name: "unit-tests", Status: "in_progress"}}
 		}, BucketUnclassified},
@@ -397,8 +390,6 @@ func TestWaitingSince(t *testing.T) {
 }
 
 func TestWaitingSinceUsesAuthorReplyInThread(t *testing.T) {
-	// A maintainer commented after the author replied, so the thread ends with
-	// the maintainer. The reply of the author still counts.
 	pr := newTestPR(func(p *PR) {
 		p.CreatedAt = daysAgo(30)
 		p.HeadCommitAt = daysAgo(20)

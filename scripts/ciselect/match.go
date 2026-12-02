@@ -75,9 +75,6 @@ func parsePattern(raw string) (pattern, error) {
 func (p pattern) match(file string) bool {
 	switch {
 	case p.subtree != "":
-		// The bare-path case is what makes a git submodule work: a pointer bump
-		// shows up in `git diff --name-only` as "openfeature/ffe-system-test-data"
-		// with no trailing slash and no children.
 		return file == p.subtree || strings.HasPrefix(file, p.subtree+"/")
 	case p.exact != "":
 		return file == p.exact

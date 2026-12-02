@@ -327,8 +327,6 @@ func checkRunResult(r CheckRun) string {
 	case "action_required", "":
 		return ciPending
 	default:
-		// The check-runs list returns the latest run per name, so a cancelled
-		// or stale run has no newer run that replaces it.
 		return ciFail
 	}
 }

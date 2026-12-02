@@ -515,11 +515,6 @@ func collectPRFeedback(c client, runs []run, collectedAt string) []prFeedback {
 				relevant = append(relevant, chk)
 			}
 		}
-		// Defer revisions whose checks have not all completed: a
-		// revision enters the run list as soon as any workflow
-		// finishes, while later checks may still be pending. Freezing
-		// the feedback time now would understate it; the next daily
-		// collection retries the revision.
 		complete := true
 		for _, chk := range relevant {
 			if chk.CompletedAt == "" {
@@ -530,8 +525,6 @@ func collectPRFeedback(c client, runs []run, collectedAt string) []prFeedback {
 		if !complete {
 			continue
 		}
-		// exclude_pull_requests is deliberately not sent: GitHub treats
-		// any value as true.
 		revisionRuns, err := fetchAll[run](c,
 			fmt.Sprintf("repos/%s/actions/runs?head_sha=%s&event=pull_request", c.repoPath(), key.sha),
 			"workflow_runs")

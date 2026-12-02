@@ -145,9 +145,6 @@ func TestSuiteSelection(t *testing.T) {
 			files: []string{"README.md"},
 		},
 		{
-			// The docs component claims README.md everywhere, including inside
-			// code directories; static-docs gates neither lane, so the path
-			// contributes nothing even though fiber.v2 has a suite.
 			name:  "a doc edit inside a contrib module runs no suite",
 			files: []string{"contrib/gofiber/fiber.v2/README.md"},
 		},
@@ -164,10 +161,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The orchestrion-aspects component claims this path and does not
-			// gate otelc; the suite verdict propagates the gate. rules_test.go
-			// names the same path "an aspect file needs orchestrion and
-			// regeneration only".
 			name:        "an aspect file propagates the otelc gate through its suite",
 			files:       []string{"contrib/gin-gonic/gin/orchestrion.yml"},
 			otelc:       SuiteVerdict{Suites: []string{"gin"}},
@@ -176,7 +169,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// An ALL verdict propagates the lane's gate too.
 			name:        "core runs every suite on both lanes",
 			files:       []string{"ddtrace/tracer/tracer.go"},
 			otelc:       SuiteVerdict{All: true},
@@ -201,10 +193,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The shared module file compiles into every suite, so the
-			// shared-module rule runs everything on both lanes. The
-			// orchestrion-suite component also gates the orchestrion lane
-			// directly; otelc comes only from the shared-module escalation.
 			name:        "the shared _integration module file runs every suite",
 			files:       []string{"internal/orchestrion/_integration/go.mod"},
 			otelc:       SuiteVerdict{All: true},
@@ -227,8 +215,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The external-app job consumes these inputs: no suite, no
-			// fail-open, but the otelc gate stays on so the build still runs.
 			name:        "an external-app input runs no suite but keeps the gate",
 			files:       []string{"internal/apps/otelc-external-app/main.go"},
 			otelc:       SuiteVerdict{},
@@ -243,8 +229,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOtelc:   true,
 		},
 		{
-			// The workflow-gates self-reference turns the otelc gate on with
-			// no suite information, so fail-open applies.
 			name:        "editing the otelc workflow escalates the otelc lane",
 			files:       []string{".github/workflows/otelc.yml"},
 			otelc:       SuiteVerdict{All: true},
@@ -252,9 +236,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOtelc:   true,
 		},
 		{
-			// contrib gates orchestrion but the module maps to no suite and no
-			// module requires it, so fail-open widens the orchestrion lane;
-			// otelc stays off.
 			name:        "a contrib module with an empty mapping fails open",
 			files:       []string{"contrib/miekg/dns/dns.go"},
 			otelc:       SuiteVerdict{},
@@ -262,10 +243,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The os suite is not in the otelc lane's list and nothing in
-			// the otelc lane imports it, so the suite's import closure proves the
-			// otelc lane unaffected: the coarse orchestrion-suite gate is
-			// suppressed instead of failing the lane open.
 			name:        "a suite outside the otelc lane does not turn otelc on",
 			files:       []string{"internal/orchestrion/_integration/civisibility/x.go"},
 			otelc:       SuiteVerdict{},
@@ -273,9 +250,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// Suppression only refines the suppressed path's own vote: an
-			// otelc-relevant change in the same change set still fails the
-			// otelc lane open.
 			name: "a suppressed suite and an otelc change fail the otelc lane open",
 			files: []string{
 				"internal/orchestrion/_integration/os/x.go",
@@ -287,8 +261,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// dns contributes nothing and fails the orchestrion lane open;
-			// gin keeps the otelc lane narrowed to its own suite.
 			name:        "a narrow change and a fail-open change union per lane",
 			files:       []string{"contrib/gin-gonic/gin/gin.go", "contrib/miekg/dns/dns.go"},
 			otelc:       SuiteVerdict{Suites: []string{"gin"}},
@@ -297,9 +269,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The weavers inject net/http spans into suites that never import
-			// the module, so it is a shared-modules entry: full lane, no
-			// narrowing, even though 20+ suites could be named.
 			name:        "a shared-modules change runs the full lane",
 			files:       []string{"contrib/net/http/http.go"},
 			otelc:       SuiteVerdict{All: true},
@@ -308,10 +277,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The slog aspect and the slog otelc rules link WrapHandler into
-			// every slog.New caller (the echo.v5 suite calls it) with no
-			// import the graphs follow, so slog is a shared-modules entry too
-			// and both lanes run in full.
 			name:        "an injected-aspect module runs the gated lanes in full",
 			files:       []string{"contrib/log/slog/slog.go"},
 			otelc:       SuiteVerdict{All: true},
@@ -320,10 +285,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// A manifest change can upgrade an external dependency for every
-			// module that requires it (pubsub.v1 and pubsub.v2 both require
-			// gRPC), and the repo-internal require graph cannot see that, so
-			// the gated lanes fail open. grpc gates both lanes.
 			name:        "a workspace manifest change fails the gated lanes open",
 			files:       []string{"contrib/google.golang.org/grpc/go.mod"},
 			otelc:       SuiteVerdict{All: true},
@@ -332,8 +293,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The manifest rule scoped per lane: dns gates orchestrion only,
-			// so only that lane fails open.
 			name:        "a manifest change fails only the gated lane open",
 			files:       []string{"contrib/miekg/dns/go.sum"},
 			otelc:       SuiteVerdict{},
@@ -341,8 +300,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// database/sql is required by gorm.v1 and sqlx, so the require
-			// closure pulls the gorm suite in next to sql, in both lanes.
 			name:         "a required module's closure widens the selection",
 			files:        []string{"contrib/database/sql/sql.go"},
 			orchestrion:  SuiteVerdict{},
@@ -352,8 +309,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:     true,
 		},
 		{
-			// The otelc harness mapping follows its parent: the mongo suite
-			// exercises both driver generations (both_drivers_test.go).
 			name:        "the mongo v2 otelc harness runs both mongo suites",
 			files:       []string{"contrib/go.mongodb.org/mongo-driver.v2/otelc/otelc.yaml"},
 			otelc:       SuiteVerdict{Suites: []string{"mongo", "mongo.v2"}},
@@ -370,9 +325,6 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:     true,
 		},
 		{
-			// Suites import helper suites: parallel_testing_retries (plus the
-			// civisibility_failnow variants) import civisibilitytest, so a
-			// change to the helper runs the importers too.
 			name:         "an imported helper suite pulls in its importers",
 			files:        []string{"internal/orchestrion/_integration/civisibilitytest/payloads.go"},
 			orchContains: []string{"civisibilitytest", "parallel_testing_retries", "civisibility_failnow", "civisibility_failnow_benchmark", "civisibility_failnow_retry"},

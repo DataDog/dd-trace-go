@@ -240,8 +240,6 @@ func TestTopoSortModules(t *testing.T) {
 
 	t.Run("dependencies before dependents", func(t *testing.T) {
 		edges := map[string][]string{
-			// example.com sorts before every github.com path, but the external
-			// app depends on otelc/all, which depends on the contrib module.
 			externalApp:  {otelcAll},
 			otelcAll:     {contribOtelc},
 			contribOtelc: {},
@@ -514,25 +512,18 @@ func TestGetModGoFilesNestedModules(t *testing.T) {
 		}
 	}
 
-	// Parent module. "aaa" sorts before "go.mod" and "z.go", so the walk meets
-	// the first nested module before the parent's own go.mod.
 	write("go.mod", "module example.com/m\n\ngo 1.26\n")
 	write("main.go", "package m\n")
 	write("z.go", "package m\n")
 
-	// First nested module, met before the parent's go.mod.
 	write("aaa/go.mod", "module example.com/m/aaa\n\ngo 1.26\n")
-	write("aaa/a.go", "package aaa\n")     // sorts before aaa/go.mod, filtered by prefix
-	write("aaa/zz.go", "package aaa\n")    // sorts after aaa/go.mod, skipped by fs.SkipDir
-	write("aaa/sub/s.go", "package sub\n") // in a skipped subtree
+	write("aaa/a.go", "package aaa\n")
+	write("aaa/zz.go", "package aaa\n")
+	write("aaa/sub/s.go", "package sub\n")
 
-	// Second nested module, sorting after every parent file: the old fs.SkipAll
-	// abort recorded only the first nested module, never this one.
 	write("zzz/go.mod", "module example.com/m/zzz\n\ngo 1.26\n")
 	write("zzz/z.go", "package zzz\n")
 
-	// A sibling directory sharing the first nested module's name prefix but
-	// without its own go.mod: its files belong to the parent module.
 	write("aaaextra/x.go", "package main\n")
 
 	files, err := getModGoFiles(GoMod{dir: dir})

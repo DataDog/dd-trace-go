@@ -327,40 +327,24 @@ func (t *table) selectSuites(root string, res *result) error {
 	}
 
 	var (
-		sel = map[string]map[string]bool{laneOtelc: {}, laneOrchestrion: {}}
-		esc = map[string]bool{laneOtelc: false, laneOrchestrion: false}
-		// Module contributions expand through the require graph. A seed whose
-		// own mapping is empty fails open regardless of the closure.
-		seeds     = map[string]bool{}
-		seedFiles = map[string]string{}
-		// Suite directories whose closure stays outside the otelc suite set;
-		// they refine the coarse orchestrion-suite gate away for the otelc
-		// lane instead of failing it open.
+		sel             = map[string]map[string]bool{laneOtelc: {}, laneOrchestrion: {}}
+		esc             = map[string]bool{laneOtelc: false, laneOrchestrion: false}
+		seeds           = map[string]bool{}
+		seedFiles       = map[string]string{}
 		suppressedOtelc = map[string]bool{}
 	)
 
 	paths := pathsOf(res)
 	for _, file := range paths {
-		// A path whose component gates neither lane contributes nothing: the
-		// docs component claims README.md everywhere, including inside code
-		// directories, and static-docs says nothing about suites.
 		if !res.pathGatesHave(file, laneOtelc) && !res.pathGatesHave(file, laneOrchestrion) {
 			continue
 		}
 		if feedsOtelcExternalApp(file) {
-			// The external-app job consumes these inputs; the selection says
-			// nothing about suites, and the gate vote stays.
 			continue
 		}
 		if rest, ok := strings.CutPrefix(file, integrationRoot+"/"); ok {
 			if name, _, _ := strings.Cut(rest, "/"); suiteDirs[name] {
-				// The orchestrion lane always learns from a suite directory.
 				sel[laneOrchestrion][name] = true
-				// The otelc lane runs a fixed suite set, and a suite reaches it
-				// only through the import graph, so the otelc-filtered closure
-				// is trusted narrowing even when it comes out empty: the
-				// coarse component gate is then suppressed for this path
-				// instead of failing the lane open.
 				otelcClosure := expandImporters(map[string]bool{name: true},
 					importers, func(s string) bool { return otelcSuite[s] })
 				if !otelcSuite[name] {
@@ -374,27 +358,14 @@ func (t *table) selectSuites(root string, res *result) error {
 				}
 				continue
 			}
-			// A file of the _integration module itself: its go.mod, its tool
-			// file, testdata, the internal helper tree. All suites compile
-			// against it, so every gated lane runs every suite.
 			escalateLanes(res, file, esc)
 			continue
 		}
 		if m, ok := enclosingModule(byDir, file); ok {
 			if sharedModule[m.Dir] {
-				// Cross-cutting modules reach suites that never import them
-				// (the weavers inject net/http spans into 20+ suites, and the
-				// slog aspect links WrapHandler into every slog.New caller),
-				// so every gated lane runs the full suite set.
 				escalateLanes(res, file, esc)
 				continue
 			}
-			// A manifest change can upgrade an external dependency for every
-			// module that requires it, and the require graph follows repository
-			// modules only, so the suites a bump reaches are not visible here:
-			// fail the gated lanes open. Root manifests are claimed by the
-			// universal component, the _integration one by the shared rule
-			// above, so only workspace modules reach this check.
 			if strings.HasSuffix(file, "/go.mod") || strings.HasSuffix(file, "/go.sum") {
 				escalateLanes(res, file, esc)
 				continue
@@ -403,8 +374,6 @@ func (t *table) selectSuites(root string, res *result) error {
 			seedFiles[file] = m.Dir
 			continue
 		}
-		// Root-module code and non-contrib trees contribute no suite; their
-		// lanes narrow through fail-open only.
 		t.failOpen(res, file, nil, otelcSuite, esc)
 	}
 
@@ -414,8 +383,6 @@ func (t *table) selectSuites(root string, res *result) error {
 			return err
 		}
 		closure := requireClosure(seeds, rev)
-		// moduleSuites holds, per seed module, the orchestrion-lane suites
-		// its mapping lists; the otelc lane derives from the same set.
 		moduleSuites := map[string]map[string]bool{}
 		for dir := range closure {
 			suites, ok := t.IntegrationSuites.Modules[dir]
@@ -437,8 +404,6 @@ func (t *table) selectSuites(root string, res *result) error {
 		}
 	}
 
-	// Suites import other suites; follow the edges so a change to an
-	// imported helper suite also runs its importers.
 	sel[laneOrchestrion] = expandImporters(sel[laneOrchestrion], importers, nil)
 	sel[laneOtelc] = expandImporters(sel[laneOtelc], importers, func(s string) bool { return otelcSuite[s] })
 
@@ -454,17 +419,10 @@ func (t *table) selectSuites(root string, res *result) error {
 			sort.Strings(out)
 			res.Suites[lane] = SuiteVerdict{Suites: out}
 		}
-		// Gate propagation: a lane with a real selection runs, even when the
-		// claiming component did not gate the lane -- a contrib/gin-gonic/gin
-		// change must still turn the otelc lane on for the gin suite.
 		if res.Suites[lane].All || len(res.Suites[lane].Suites) > 0 {
 			res.Gates[lane] = true
 			continue
 		}
-		// A NONE verdict keeps the component gate only for paths that were
-		// not suppressed. Every un-suppressed gate-on path without narrowing
-		// information would have failed the lane open above, so only the
-		// suppressed suite directories remain to refine away.
 		gate := false
 		for _, file := range paths {
 			if res.pathGatesHave(file, lane) && !(lane == laneOtelc && suppressedOtelc[file]) {

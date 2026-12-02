@@ -52,7 +52,6 @@ func fixtureItems(co *codeowners) []Item {
 		p.RequestedReviewers = []string{"DataDog/dd-trace-go-guild"}
 	}
 	prs := []*PR{
-		// Quick wins.
 		fixturePR(101, "alice", func(p *PR) {
 			p.Title = "fix(contrib/net/http): close body on error"
 			p.Additions, p.Deletions, p.ChangedFiles = 20, 5, 2
@@ -66,7 +65,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.HeadCommitAt, p.UpdatedAt = daysAgo(8), daysAgo(8)
 		}),
 
-		// Updated after review.
 		fixturePR(110, "erin", func(p *PR) {
 			p.Title = "feat(appsec): add rule | new matcher"
 			p.Files = []string{"appsec/waf.go", ".github/workflows/appsec.yml"}
@@ -75,7 +73,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.HeadCommitAt, p.UpdatedAt = daysAgo(2), daysAgo(2)
 		}),
 
-		// Blocked on workflow approval.
 		fixturePR(120, "newbie", func(p *PR) {
 			p.Title = "fix(profiler): typo in log message"
 			p.AuthorAssociation = "FIRST_TIME_CONTRIBUTOR"
@@ -94,7 +91,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.CreatedAt = daysAgo(2)
 		}),
 
-		// Waiting on maintainer.
 		fixturePR(130, "frank", func(p *PR) {
 			p.Title = "Refactor span pool"
 			p.Files = []string{"ddtrace/tracer/span.go", "ddtrace/tracer/pool.go"}
@@ -111,7 +107,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.Threads = []Thread{{Resolved: true, LastAuthor: "bob", LastAuthorAssociation: "MEMBER", LastAt: daysAgo(4)}}
 		}),
 
-		// Waiting on author.
 		fixturePR(140, "heidi", func(p *PR) {
 			p.Title = "fix(ddtrace/tracer): race in flush"
 			p.Reviews = []Review{maintainerReview("bob", "CHANGES_REQUESTED", daysAgo(6))}
@@ -124,7 +119,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.UpdatedAt = daysAgo(1)
 		}),
 
-		// Failing CI.
 		fixturePR(150, "judy", func(p *PR) {
 			p.Title = "fix(profiler): leak"
 			p.Files = []string{"profiler/profiler.go"}
@@ -132,7 +126,6 @@ func fixtureItems(co *codeowners) []Item {
 			p.UpdatedAt = daysAgo(1)
 		}),
 
-		// Needs rebase.
 		fixturePR(160, "mallory", func(p *PR) {
 			p.Title = "chore: bump dependencies"
 			p.Mergeable = new(false)
@@ -140,14 +133,12 @@ func fixtureItems(co *codeowners) []Item {
 			p.UpdatedAt = daysAgo(75)
 		}),
 
-		// Unclassified.
 		fixturePR(170, "nick", func(p *PR) {
 			p.Title = "test(ddtrace): more coverage"
 			p.CheckRuns = []CheckRun{{Name: "unit-tests", Status: "in_progress"}}
 			p.UpdatedAt = daysAgo(0)
 		}),
 
-		// Draft.
 		fixturePR(180, "olivia", func(p *PR) {
 			p.Title = "wip: new integration"
 			p.Draft = true

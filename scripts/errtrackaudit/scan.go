@@ -95,16 +95,7 @@ func defaultScanOptions() scanOptions {
 // and their module paths sit outside github.com/DataDog/dd-trace-go/v2/.
 func defaultExcludes() []string {
 	return []string{
-		// The logger's own implementation. internal/telemetry/log imports
-		// internal/log, so the reverse edge is a compile-time import cycle:
-		// these call sites can never call the reporting API.
 		"/internal/log/",
-		// The reporting API's own implementation: LogAndReportError and
-		// friends call internal/log.Error on the caller's behalf, and the
-		// analyzer's testdata exists to test detection, not to report.
-		// (The go tool also skips testdata directories; this is belt and
-		// suspenders, like the _test.go entry below — Tests:false already
-		// drops test files from the load.)
 		"/internal/telemetry/log/",
 		"_test.go",
 		"/testdata/",
@@ -250,11 +241,6 @@ func scanPackageFiles(pkg *packages.Package, root string, opts scanOptions) ([]S
 			return nil, fmt.Errorf("relative path for %s: %w", filename, err)
 		}
 		relSlash := filepath.ToSlash(rel)
-		// Exclusion patterns are repo-relative (e.g. "/testdata/"), so
-		// match against relSlash, not the absolute filename: an absolute
-		// checkout path containing one of these substrings (e.g. a
-		// clone under a directory named "testdata") would otherwise
-		// exclude every file and silently return an empty inventory.
 		if excluded("/"+relSlash, opts.exclude) {
 			continue
 		}

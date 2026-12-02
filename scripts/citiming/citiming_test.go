@@ -419,8 +419,6 @@ func TestParseLog(t *testing.T) {
 		}
 	})
 	t.Run("last observation line wins", func(t *testing.T) {
-		// One job may print a partial observation first and a merged
-		// superset later; the collector must keep the last one.
 		runtimeObs := observationJSON("true", "success", "false", nil)
 		wrapperObs := strings.Replace(observationJSON("true", "success", "true", nil),
 			"unit-core", "unit-contrib", 1)
@@ -436,9 +434,6 @@ func TestParseLog(t *testing.T) {
 		}
 	})
 	t.Run("a forged later observation replaces the setup record", func(t *testing.T) {
-		// Observations are best-effort records from the job log, not
-		// tamper-proof: a later step printing a cache-observation line
-		// supersedes the setup record (see scripts/README.md).
 		setupObs := observationJSON("true", "success", "true", nil)
 		forged := strings.Replace(observationJSON("true", "success", "false", nil),
 			"unit-core", "forged-family", 1)
@@ -559,15 +554,12 @@ func TestCollectRun(t *testing.T) {
 }
 
 func TestPagination(t *testing.T) {
-	// 120 runs exercise more than one page.
 	runs := make([]run, 0, 120)
 	for i := range 120 {
 		runs = append(runs, makeRun(int64(10+i), 1, "pull_request",
 			"unit-integration-tests.yml", "2026-09-13T11:00:00Z", fmt.Sprintf("sha%d", i)))
 	}
 	c := &fakeClient{repo: "DataDog/dd-trace-go", runs: runs}
-	// The fake returns everything in one payload; only the page loop's
-	// termination is exercised here via a short list.
 	seen, err := fetchAll[run](c, "repos/x/actions/runs?created=2026-09-13T00:00:00Z..2026-09-13T23:59:59Z", "workflow_runs")
 	if err != nil {
 		t.Fatal(err)
@@ -619,9 +611,6 @@ func TestFetchRunsSlicesTheWindow(t *testing.T) {
 }
 
 func TestFetchRunsQueryOmitsExcludePullRequests(t *testing.T) {
-	// GitHub treats any value of exclude_pull_requests, including false, as
-	// true and then returns empty pull_requests arrays, so the parameter
-	// must not be sent.
 	c := &fakeClient{repo: "DataDog/dd-trace-go", runs: hourRuns(1, "00", 1)}
 	if _, _, err := fetchRuns(c, mustTime(t, "2026-09-13T00:00:00Z"), mustTime(t, "2026-09-13T02:00:00Z")); err != nil {
 		t.Fatal(err)
@@ -751,9 +740,6 @@ func TestCollectPRFeedback(t *testing.T) {
 		}
 	})
 	t.Run("defers revisions with pending checks", func(t *testing.T) {
-		// A revision enters the run list as soon as one workflow
-		// finishes; feedback must wait until every non-ignored check
-		// has completed so the recorded time is not understated.
 		runs := []run{
 			makeRun(9, 1, "pull_request", "all-green.yml", "2026-09-13T11:00:00Z", "sha9"),
 		}
@@ -838,9 +824,6 @@ func TestStoreMergeSemantics(t *testing.T) {
 	})
 
 	t.Run("refreshes retried flag", func(t *testing.T) {
-		// Attempt 1 was collected before a rerun created attempt 2; a
-		// later overlapping collection re-observes it with the retried
-		// flag and the store must take the refresh.
 		jobs, _, err := loadStoreForUpdate(dir)
 		if err != nil {
 			t.Fatal(err)
@@ -1227,9 +1210,6 @@ func runCompare(t *testing.T, specs []stratumSpec) (string, error) {
 }
 
 func TestCompareAggregatesOverEligibleStrata(t *testing.T) {
-	// E has no candidate data: 4 of 5 equal-weight strata (80%) is the
-	// minimum coverage, so the aggregate is computed over A-D only and E
-	// is listed as excluded.
 	specs := []stratumSpec{
 		{name: "A", baseSecs: 100, candSecs: 50}, {name: "B", baseSecs: 100, candSecs: 50},
 		{name: "C", baseSecs: 100, candSecs: 50}, {name: "D", baseSecs: 100, candSecs: 50},
@@ -1247,9 +1227,6 @@ func TestCompareAggregatesOverEligibleStrata(t *testing.T) {
 }
 
 func TestCompareStratumIsStableAcrossTreatment(t *testing.T) {
-	// The baseline has no cache observation (family "", version ""); the
-	// candidate carries a cloudx observation. Same workflow, job and
-	// runner: one stratum, compared.
 	report, err := runCompare(t, []stratumSpec{{
 		name: "A", baseSecs: 100, candSecs: 60,
 		candFamily: "orchestrion-matrix", candVer: "1.27.1",
@@ -1297,9 +1274,6 @@ func TestCompareToolchainChangedIsExcluded(t *testing.T) {
 }
 
 func TestCompareUsesFirstAttemptsAndCountsRetries(t *testing.T) {
-	// Every baseline first attempt belongs to a run that was later
-	// retried. Those first attempts still supply timings, and the retry
-	// count is reported.
 	report, err := runCompare(t, []stratumSpec{{name: "A", baseSecs: 100, candSecs: 50, retried: true}})
 	if err != nil {
 		t.Fatal(err)

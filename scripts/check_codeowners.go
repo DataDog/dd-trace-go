@@ -85,9 +85,6 @@ func (r rule) matches(path string) bool {
 		if strings.HasSuffix(path, r.match) {
 			return true
 		}
-		// gitignore matches an unanchored pattern against every path
-		// component, and matching a directory implies matching its entire
-		// subtree. A suffix pattern can therefore match a directory name
 		// partway through the path, not just the final filename: "*special"
 		// must own "foo/special/child.go" the same way GitHub does.
 		for i := 0; i < len(path); i++ {

@@ -56,13 +56,11 @@ func main() {
 	projectRoot := os.Args[1]
 	outputFile := os.Args[2]
 
-	// Extract all third-party libraries using go list
 	libraries, err := extractAllThirdPartyLibraries(projectRoot)
 	if err != nil {
 		log.Fatalf("Failed to extract third-party libraries: %v", err)
 	}
 
-	// Generate the Go source file
 	if err := generateSourceFile(outputFile, libraries); err != nil {
 		log.Fatalf("Failed to generate source file: %v", err)
 	}
@@ -73,7 +71,6 @@ func main() {
 func extractAllThirdPartyLibraries(projectRoot string) ([]string, error) {
 	contribDir := filepath.Join(projectRoot, "contrib")
 
-	// Find all contrib subdirectories that contain go.mod files
 	contribModules, err := findContribModules(contribDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find contrib modules: %w", err)
@@ -81,7 +78,6 @@ func extractAllThirdPartyLibraries(projectRoot string) ([]string, error) {
 
 	seen := make(map[string]bool)
 
-	// Process each contrib module
 	for _, moduleDir := range contribModules {
 		libraries, err := extractFromModule(moduleDir)
 		if err != nil {
@@ -89,13 +85,11 @@ func extractAllThirdPartyLibraries(projectRoot string) ([]string, error) {
 			continue
 		}
 
-		// Add to our set of libraries
 		for _, lib := range libraries {
 			seen[lib] = true
 		}
 	}
 
-	// Convert set to sorted slice
 	var result []string
 	for lib := range seen {
 		result = append(result, lib)

@@ -42,27 +42,17 @@ func TestScan_Fixture(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	want := map[siteKey]bool{
-		// Plain and aliased imports of the log package are identified through
-		// type information, not the textual selector.
 		{"app/app.go", "Reads", levelError, "failed to marshal agent payload: %s", false}: true,
 		{"app/app.go", "Reads", levelWarn, "recovered panic in poll loop: %v", false}:     true,
 		{"app/app.go", "Reads", levelError, "invalid value for DD_FOO: %s", false}:        true,
 		{"app/app.go", "Reads", levelWarn, "unsupported mode, ignoring it", false}:        true,
 		{"app/app.go", "Reads", levelError, "dot-imported error: %s", false}:              true,
-		// Constant messages resolve through named constants, not just
-		// literals; non-constant messages are reported as such.
-		{"app/app.go", "Reads", levelError, "const message: %s", false}: true,
-		{"app/app.go", "Reads", levelError, "(non-constant)", false}:    true,
-		{"app/app.go", "Reads", levelError, "kept", false}:              true,
-		// Directive semantics: a trailing comment on the call line, and a
-		// comment inside a multi-line call's span, both suppress the site
-		// (kept in the scan, flagged Ignored).
-		{"app/app.go", "Reads", levelError, "suppressed by directive: %s", true}: true,
-		{"app/app.go", "Reads", levelError, "suppressed multi-line: %s", true}:   true,
-		// A call inside a package-level initializer's function literal is
-		// audited with "(package-init)" as its enclosing function, mirroring
-		// ddtrace/tracer/time_windows.go.
-		{"app/app.go", packageInit, levelError, "in package initializer: %s", false}: true,
+		{"app/app.go", "Reads", levelError, "const message: %s", false}:                   true,
+		{"app/app.go", "Reads", levelError, "(non-constant)", false}:                      true,
+		{"app/app.go", "Reads", levelError, "kept", false}:                                true,
+		{"app/app.go", "Reads", levelError, "suppressed by directive: %s", true}:          true,
+		{"app/app.go", "Reads", levelError, "suppressed multi-line: %s", true}:            true,
+		{"app/app.go", packageInit, levelError, "in package initializer: %s", false}:      true,
 	}
 	if len(sites) != len(want) {
 		for _, s := range sites {
@@ -79,7 +69,6 @@ func TestScan_Fixture(t *testing.T) {
 		}
 	}
 
-	// Sites are sorted by file path and line number.
 	for i := 1; i < len(sites); i++ {
 		if sites[i-1].File > sites[i].File ||
 			(sites[i-1].File == sites[i].File && sites[i-1].Line > sites[i].Line) {
@@ -128,11 +117,6 @@ func TestScan_FixtureExcludes(t *testing.T) {
 }
 
 func TestScan_ExcludesAreRepoRelative(t *testing.T) {
-	// The fixture module itself sits under an ancestor directory literally
-	// named "testdata" (scripts/errtrackaudit/testdata/fixture). Matching an
-	// exclusion pattern against the absolute checkout path, instead of the
-	// repo-relative path, would make "/testdata/" match every file here and
-	// silently return an empty inventory.
 	dir := filepath.Join("testdata", "fixture")
 	sites, err := scan(dir, scanOptions{
 		logPackagePath: fixtureLogPath,
@@ -148,8 +132,6 @@ func TestScan_ExcludesAreRepoRelative(t *testing.T) {
 }
 
 func TestScan_BrokenPackageFails(t *testing.T) {
-	// A package that does not type-check must fail the scan loudly: a
-	// partial inventory is worse than no inventory.
 	dir := filepath.Join("testdata", "broken")
 	_, err := scan(dir, scanOptions{logPackagePath: fixtureLogPath})
 	if err == nil {
@@ -161,10 +143,6 @@ func TestScan_BrokenPackageFails(t *testing.T) {
 }
 
 func TestScan_BrokenDependencyFails(t *testing.T) {
-	// A type error inside an imported dependency, not the root package
-	// itself, must still fail the scan loudly: go/packages marks the
-	// importing package IllTyped with no Errors of its own, so packageErrors
-	// must walk the whole dependency graph, not just the root packages.
 	dir := filepath.Join("testdata", "brokenimport")
 	_, err := scan(dir, scanOptions{logPackagePath: fixtureLogPath})
 	if err == nil {
@@ -176,9 +154,6 @@ func TestScan_BrokenDependencyFails(t *testing.T) {
 }
 
 func TestScan_SameLineDistinctCalls(t *testing.T) {
-	// gofmt can place two audited calls on one source line (e.g. a short
-	// "log.Error(a); log.Warn(b)" body). The dedup key that merges the same
-	// call across platform loads must not collapse these into one site.
 	dir := filepath.Join("testdata", "sameline")
 	sites, err := scan(dir, scanOptions{
 		logPackagePath: "example.com/sameline/internal/log",
@@ -193,10 +168,6 @@ func TestScan_SameLineDistinctCalls(t *testing.T) {
 }
 
 func TestScan_SameLineOrderIsDeterministic(t *testing.T) {
-	// F's two calls on testdata/sameline/app/app.go's line come out of an
-	// unordered map, so a sort comparator that treats same-line sites as
-	// equal lets their relative order vary from run to run. log.Error is at
-	// the smaller column, so it must sort first on every run.
 	dir := filepath.Join("testdata", "sameline")
 	opts := scanOptions{
 		logPackagePath: "example.com/sameline/internal/log",
@@ -217,10 +188,6 @@ func TestScan_SameLineOrderIsDeterministic(t *testing.T) {
 }
 
 func TestScan_SameLineIgnoreBindsToNearestCall(t *testing.T) {
-	// G's trailing //errtrack:ignore must bind to the nearest preceding
-	// call (Warn, "reviewed") only. Keying suppression by line alone, as
-	// before, would also suppress Error ("unreviewed") since it shares the
-	// line, silently dropping it from the actionable inventory.
 	dir := filepath.Join("testdata", "sameline")
 	sites, err := scan(dir, scanOptions{
 		logPackagePath: "example.com/sameline/internal/log",
@@ -307,22 +274,6 @@ func TestScan_RealRepo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
-	// Loading the real repository verifies that the production package graph
-	// and platform configurations remain valid. Fixed backlog counts do not
-	// belong here because successful migrations intentionally reduce them.
-	//
-	// contrib/ is deliberately absent from this list: most of contrib/* is
-	// out of scope by module boundary, not by an exclusion pattern, but
-	// contrib/contrib.go, contrib/os, pubsubtrace, and kafkatrace have no
-	// go.mod of their own and are legitimately scanned root-module code
-	// (see errtrack-audit.yml's path filters). A blanket "contrib/" check
-	// would fail this test the moment any of those gets an audited call.
-	//
-	// The internal/telemetry/ fragment is narrowed to internal/telemetry/log/
-	// for the same reason: defaultExcludes only excludes that subpackage (the
-	// reporting API's own implementation), not siblings like
-	// internal/telemetry/telemetrytest, which does not import it and can
-	// adopt the reporting API without a cycle.
 	for _, s := range sites {
 		for _, frag := range []string{"internal/log/", "internal/telemetry/log/", "_test.go", "testdata/"} {
 			if strings.Contains(s.File, frag) {
@@ -330,8 +281,6 @@ func TestScan_RealRepo(t *testing.T) {
 			}
 		}
 	}
-	// ddtrace/tracer keeps many plain log.Error/Warn sites: the reporting API
-	// was only adopted on a handful of them so far.
 	var tracerSites int
 	for _, s := range sites {
 		if strings.HasPrefix(s.File, "ddtrace/tracer/") {
@@ -401,9 +350,6 @@ func TestScan_DirectiveBinding(t *testing.T) {
 }
 
 func TestScan_DotDirectoriesFollowBuildPlatform(t *testing.T) {
-	// A dot-directory package built only on Windows, or holding only tests,
-	// has no buildable files on Linux. Listing it explicitly must not fail
-	// the Linux load, and the Windows load must still find its site.
 	dir := filepath.Join("testdata", "dotdir")
 	sites, err := scan(dir, scanOptions{
 		logPackagePath: fixtureLogPath,
@@ -427,8 +373,6 @@ func TestScan_DotDirectoriesFollowBuildPlatform(t *testing.T) {
 }
 
 func TestBuildablePatterns_DropsTestOnlyDirectories(t *testing.T) {
-	// The scan loads no tests, so a dot directory holding only test files
-	// has nothing to scan and must not be passed to packages.Load.
 	dir := filepath.Join("testdata", "dotdir")
 	got, err := buildablePatterns(dir, []string{"./...", "./.github/actions/testsonly", "./.github/actions/tool"}, buildPlatform{goos: "linux", goarch: "amd64"})
 	if err != nil {

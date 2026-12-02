@@ -461,8 +461,6 @@ func (c *client) gatherRepo(ctx context.Context, repo string, limit int) ([]*PR,
 			}
 			pr, err := c.gatherPR(gatherCtx, repo, number)
 			if err != nil {
-				// Only the first cause counts. Later errors are mostly the
-				// cancellation itself.
 				cancel(fmt.Errorf("%s#%d: %w", repo, number, err))
 				return
 			}
