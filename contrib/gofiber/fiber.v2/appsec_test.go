@@ -326,7 +326,24 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	// is static text.
 	unescaped := fiber.New(fiber.Config{UnescapePath: true})
 	unescaped.Use(Middleware())
-	apps := map[string]*fiber.App{"Wrap": routes(wrapped), "Middleware": routes(middleware), "Endpoint": endpoint, "UnescapePath": routes(unescaped)}
+	// A root middleware after Wrap joins the route of Wrap's tracing middleware.
+	root := fiber.New()
+	Wrap(root)
+	root.Use(func(c *fiber.Ctx) error {
+		c.Path("/after")
+		return c.SendString("ok")
+	})
+	// A handler that routes the request again to its own route, on another path.
+	restart := fiber.New()
+	Wrap(restart)
+	restart.Use("/rr/:id/", func(c *fiber.Ctx) error {
+		if !strings.HasSuffix(c.Path(), "/") {
+			c.Path(c.Path() + "/")
+			return c.RestartRouting()
+		}
+		return c.SendString("ok")
+	})
+	apps := map[string]*fiber.App{"Wrap": routes(wrapped), "Middleware": routes(middleware), "Endpoint": endpoint, "UnescapePath": routes(unescaped), "Root": root, "Restart": restart}
 
 	// Rows without apps run on Wrap, Middleware and UnescapePath.
 	for _, tc := range []struct {
@@ -367,6 +384,8 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/MV/Item", http.StatusOK, "/mv/{id}", []string{"Wrap"}},
 		{"GET", "/MV/Item", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
 		{"GET", "/chg/1", http.StatusOK, "/chg/{id}", nil},
+		{"GET", "/before", http.StatusOK, "/{param1}", []string{"Root"}},
+		{"GET", "/RR/Item", http.StatusOK, "/rr/{id}/", []string{"Restart"}},
 		{"GET", "/tpx", http.StatusOK, "/tp/{id}/", []string{"Wrap"}},
 		{"GET", "/tpx", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
 		{"GET", "/assets:v1/app.css", http.StatusOK, "/assets%3Av1/{param1}", nil},

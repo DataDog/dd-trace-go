@@ -50,7 +50,9 @@ type appsecRequest struct {
 // but before the user handler. Every handler is guarded so an ignored blocking
 // error followed by another c.Next() cannot enter a later handler. fiber
 // dispatches a request to the first handler of its route: its guard (first)
-// records the path that fiber matched.
+// records the path that fiber matched. A root middleware registered after Wrap
+// joins the route of Wrap's tracing middleware, which has no guard and does not
+// change the path: the guard of the first handler that runs records it then.
 func guardRouteParams(next fiber.Handler, first bool) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		request, ok := c.Locals(appsecRequestKey{}).(*appsecRequest)
@@ -61,7 +63,7 @@ func guardRouteParams(next fiber.Handler, first bool) fiber.Handler {
 			return nil
 		}
 		route := c.Route()
-		if first {
+		if first || route != request.dispatched {
 			request.dispatched, request.path = route, strings.Clone(c.Path())
 		}
 		if len(route.Params) != 0 {
