@@ -672,11 +672,12 @@ microbenchmarks-2:
 		}
 	}
 	for _, tc := range []struct {
-		name      string
-		manifests map[string]string
-		results   []string
-		wantErr   bool
-		wantLast  string
+		name         string
+		manifests    map[string]string
+		results      []string
+		wantErr      bool
+		wantLast     string
+		noResultsDir bool
 	}{
 		{
 			name: "every result present",
@@ -716,6 +717,25 @@ microbenchmarks-2:
 			wantLast: "expected=0 missing=1",
 		},
 		{
+			name: "nothing selected and no results directory",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=7\ngroup=group-1\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\n",
+			},
+			noResultsDir: true,
+			wantLast:     "expected=0 missing=0",
+		},
+		{
+			name: "results expected and no results directory",
+			manifests: map[string]string{
+				"microbenchmarks-1": "pipeline=7\ngroup=group-1\nBenchmarkA\n",
+				"microbenchmarks-2": "pipeline=7\ngroup=group-2\n",
+			},
+			noResultsDir: true,
+			wantErr:      true,
+			wantLast:     "expected=1 missing=1",
+		},
+		{
 			name:      "missing manifest",
 			manifests: map[string]string{"microbenchmarks-1": "pipeline=7\ngroup=group-1\n"},
 			wantErr:   true,
@@ -725,8 +745,10 @@ microbenchmarks-2:
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			results, manifests := filepath.Join(dir, "artifacts"), filepath.Join(dir, "benchmark-run")
-			if err := os.MkdirAll(results, 0o755); err != nil {
-				t.Fatal(err)
+			if !tc.noResultsDir {
+				if err := os.MkdirAll(results, 0o755); err != nil {
+					t.Fatal(err)
+				}
 			}
 			for job, body := range tc.manifests {
 				write(t, manifests, job+".txt", body)
