@@ -51,6 +51,7 @@ lint_go_files() {
   run "(cd internal/orchestrion/_integration && golangci-lint run --disable=gocritic ./...)"
   run "./scripts/lint_go_modules.sh origin/main"
   run "./scripts/checklocks.sh --ignore-known-issues ./ddtrace/tracer"
+  run "make lint/comments"
 }
 
 lint_shell_files() {

@@ -228,6 +228,8 @@ jobs:
         # @go-hygiene group and on every push, so a regression in the tool
         # blocks the PR instead of merging silently.
         run: cd scripts/errtrackaudit && GOWORK=off go test -race -count=1 ./...
+      - name: Test commentlint module
+        run: cd scripts/commentlint && GOWORK=off go test -race -count=1 ./...
 
   check-docs:
     needs: [changes, warm-tools-cache]
@@ -394,6 +396,12 @@ jobs:
 
       - name: constantlogmsg analyzer (make lint/errlog)
         run: make lint/errlog
+
+      - name: Comment budget lint (make lint/comments)
+        run: |
+          source .github/workflows/apps/go-retry.sh
+          (cd scripts/commentlint && GOWORK=off retry_on_corruption go mod download)
+          make lint/comments
 
       - name: Get GitHub Token via dd-octo-sts
         id: generate-token
