@@ -688,6 +688,11 @@ type trace struct {
 	// Writes still happen under mu (because they also touch propagatingTags).
 	// +checkatomic
 	priority atomic.Pointer[float64]
+	// matchedSamplingRule records the last trace sampling rule applied to this trace.
+	// Re-evaluation on Inject or Finish skips the rule when the match does not change.
+	// Writers hold mu. Readers load atomically without mu.
+	// +checkatomic
+	matchedSamplingRule atomic.Pointer[SamplingRule]
 	// specifies if the sampling priority can be altered
 	// +checklocks:mu
 	locked bool
@@ -1021,6 +1026,22 @@ func (t *trace) setLocked(locked bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.locked = locked
+}
+
+// matchedRule returns the last trace sampling rule applied to this trace.
+func (t *trace) matchedRule() *SamplingRule {
+	return t.matchedSamplingRule.Load() // +checklocksignore
+}
+
+// setMatchedRule records rule as the last trace sampling rule applied to this trace.
+// It does nothing when the trace is locked.
+func (t *trace) setMatchedRule(rule *SamplingRule) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.locked {
+		return
+	}
+	t.matchedSamplingRule.Store(rule) // +checklocksignore
 }
 
 // push pushes a new span into the trace. If the buffer is full, it returns

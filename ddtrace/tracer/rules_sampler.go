@@ -117,7 +117,7 @@ func (r *rulesSampler) TraceRateLimit() (float64, bool) { return r.traces.limit(
 // traceRulesSampler applies user-defined rules to traces and enforces a global rate limit.
 type traceRulesSampler struct {
 	mu         locking.RWMutex
-	rules      []SamplingRule
+	rules      []SamplingRule // +checklocks:mu
 	globalRate float64
 	limiter    *samplingrules.RateLimiter
 }
@@ -154,6 +154,8 @@ func (rs *traceRulesSampler) setGlobalSampleRate(rate float64) bool {
 }
 
 func (rs *traceRulesSampler) setTraceSampleRules(rules []SamplingRule) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if EqualsFalseNegative(rs.rules, rules) {
 		return false
 	}
@@ -176,32 +178,42 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 }
 
 func (rs *traceRulesSampler) sampleRules(span *Span) bool {
-	if !rs.enabled() {
+	rs.mu.RLock()
+	rules := rs.rules
+	rs.mu.RUnlock()
+	if len(rules) == 0 {
 		return false
 	}
-	var matched bool
-	rs.mu.RLock()
-	rate := rs.globalRate
-	rs.mu.RUnlock()
-	sampler := samplernames.RuleRate
-	for _, rule := range rs.rules {
-		if matchSamplingRule(&rule, span) {
-			matched = true
-			rate = rule.Rate
-			switch rule.Provenance {
-			case Customer:
-				sampler = samplernames.RemoteUserRule
-			case Dynamic:
-				sampler = samplernames.RemoteDynamicRule
-			}
+	var matched *SamplingRule
+	for i := range rules {
+		if matchSamplingRule(&rules[i], span) {
+			matched = &rules[i]
 			break
 		}
 	}
-	if !matched {
+	if matched == nil {
 		return false
 	}
-	rs.applyRate(span, rate, time.Now(), sampler)
+	if span.context != nil && span.context.trace != nil && span.context.trace.matchedRule() == matched {
+		return true
+	}
+	sampler := samplernames.RuleRate
+	switch matched.Provenance {
+	case Customer:
+		sampler = samplernames.RemoteUserRule
+	case Dynamic:
+		sampler = samplernames.RemoteDynamicRule
+	}
+	rs.applyRuleRate(span, matched, time.Now(), sampler)
 	return true
+}
+
+func (rs *traceRulesSampler) applyRuleRate(span *Span, rule *SamplingRule, now time.Time, sampler samplernames.SamplerName) {
+	var limiter *samplingrules.RateLimiter
+	if rs != nil {
+		limiter = rs.limiter
+	}
+	span.applyTraceRuleSampling(rule, rule.Rate, sampler, limiter, now)
 }
 
 func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, sampler samplernames.SamplerName) {
@@ -209,7 +221,7 @@ func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, 
 	if rs != nil {
 		limiter = rs.limiter
 	}
-	span.applyTraceRuleSampling(rate, sampler, limiter, now)
+	span.applyTraceRuleSampling(nil, rate, sampler, limiter, now)
 }
 
 // fixedRate returns the global sample rate when it alone drives rule-based
