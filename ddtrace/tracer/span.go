@@ -445,13 +445,17 @@ func safeStringerValue(v fmt.Stringer, original any) (result string) {
 // naming the error type, so the span lock is not left held and the trace is
 // not lost. Unlike safeStringerValue, every panic is recovered on purpose: a
 // re-raised panic would skip finishing the span, and the trace would be lost.
+//
+// The message is cloned because Error may return a view of a buffer the caller
+// reuses (for example, a fiber.Error built from a zero-copy request value), and
+// the span retains the message until it is encoded.
 func safeErrorMessage(err error) (msg string) {
 	defer func() {
 		if recover() != nil {
 			msg = fmt.Sprintf("<error message unavailable: %T.Error panicked>", err)
 		}
 	}()
-	return err.Error()
+	return strings.Clone(err.Error())
 }
 
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in

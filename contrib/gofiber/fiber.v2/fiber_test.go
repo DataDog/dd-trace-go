@@ -511,6 +511,27 @@ func TestFinishedSpanTagsChangeWhenFasthttpReusesConnectionBuffer(t *testing.T) 
 		assert.Equal(t, "/first", spans[0].Tag(ext.ResourceName))
 		assert.Equal(t, "/secnd", spans[1].Tag(ext.ResourceName))
 	})
+
+	t.Run("error-message", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := fiber.New()
+		router.Use(Middleware())
+		router.Use(func(c *fiber.Ctx) error {
+			return fiber.NewError(http.StatusNotFound, c.OriginalURL())
+		})
+
+		conn := serveOnPipe(t, router)
+
+		sendRequest(t, conn, "GET", "/first")
+		sendRequest(t, conn, "GET", "/secnd")
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Equal(t, "/first", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "/secnd", spans[1].Tag(ext.ErrorMsg))
+	})
 }
 
 // pipedConn is a real, single keep-alive connection to router's underlying
