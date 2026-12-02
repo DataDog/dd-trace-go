@@ -42,6 +42,14 @@ func NewRoundTripper(opts ...ClientOption) http.RoundTripper {
 	return &roundTripper{config: *cfg}
 }
 
+// IsTraced reports whether rt is a round tripper returned by [NewRoundTripper].
+// The otelc rules use it to keep a transport that already traces requests, so
+// a client the application sets up with this package is traced once.
+func IsTraced(rt http.RoundTripper) bool {
+	_, ok := rt.(*roundTripper)
+	return ok
+}
+
 // bodyCutoff specifies the maximum number of bytes that will be stored as a tag
 // value obtained from an HTTP request or response body.
 var bodyCutoff = 5 * 1024
@@ -157,10 +165,11 @@ func peek(rc io.ReadCloser, encoding string, max, n int) (string, io.ReadCloser,
 		gzr, err2 := gzip.NewReader(bytes.NewReader(snip))
 		if err2 != nil {
 			// snip wasn't gzip; return it as is
-			return string(snip), rc2, nil
+			return instrumentation.TruncateUTF8(string(snip), n), rc2, nil
 		}
 		defer gzr.Close()
 		snip, err = io.ReadAll(io.LimitReader(gzr, int64(cutoff)))
+		return instrumentation.TruncateUTF8(string(snip), cutoff), rc2, err
 	}
-	return string(snip), rc2, err
+	return instrumentation.TruncateUTF8(string(snip), n), rc2, err
 }
