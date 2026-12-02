@@ -19,13 +19,12 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
-	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseOtelClient checks that the client rueidisotel creates with
-// rueidis.NewClient is not wrapped by otelc, since rueidisotel already traces
-// its commands. Its OTel providers are no-ops, so only a wrapped client could
-// report a span.
+// rueidis.NewClient is not wrapped by Orchestrion or otelc, since rueidisotel
+// already traces its commands. Its OTel providers are no-ops, so only a
+// wrapped client could report a span.
 type TestCaseOtelClient struct {
 	addr string
 }
@@ -49,14 +48,8 @@ func (tc *TestCaseOtelClient) Run(ctx context.Context, t *testing.T) {
 	require.True(t, rueidis.IsRedisNil(client.Do(ctx, client.B().Get().Key("rueidisotel").Build()).Error()))
 }
 
-// ExpectedSpanCount is test.root alone under otelc. Orchestrion also wraps
-// the rueidis.NewClient call inside rueidisotel, so it adds a redis.command
-// span.
 func (*TestCaseOtelClient) ExpectedSpanCount() int {
-	if otelc.Enabled() {
-		return 1
-	}
-	return 2
+	return 1
 }
 
 func (*TestCaseOtelClient) ExpectedTraces() trace.Traces {
