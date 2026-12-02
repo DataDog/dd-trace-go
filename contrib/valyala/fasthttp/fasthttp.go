@@ -102,12 +102,16 @@ func headerTagOptions(fctx *fasthttp.RequestCtx, headerTags instrumentation.Head
 	// Group the values by canonical header name, so that headers whose tag
 	// names collide are never merged into one value.
 	values := make(map[string][]string)
-	fctx.Request.Header.VisitAll(func(key, value []byte) {
-		name := textproto.CanonicalMIMEHeaderKey(string(key))
-		if _, ok := tagFor[name]; ok {
+	// The key is normalized into a stack buffer, so that a header that matches
+	// no tag does not allocate.
+	var buf [64]byte
+	for key, value := range fctx.Request.Header.All() {
+		norm := fasthttp.AppendNormalizedHeaderKeyBytes(buf[:0], key)
+		if _, ok := tagFor[string(norm)]; ok {
+			name := string(norm)
 			values[name] = append(values[name], string(value))
 		}
-	})
+	}
 	if len(values) == 0 {
 		return nil
 	}

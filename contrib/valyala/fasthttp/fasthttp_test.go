@@ -610,3 +610,40 @@ func TestHeaderTagOptionsSingleOption(t *testing.T) {
 	assert.Equal(t, "2", ssc.Tags["http.request.headers.x-two"])
 	assert.Equal(t, "3", ssc.Tags["http.request.headers.x-three"])
 }
+
+func TestHeaderTagOptionsLongHeaderName(t *testing.T) {
+	// A header name longer than the stack buffer used to normalize it.
+	long := "X-" + strings.Repeat("Long-", 20) + "Header"
+	var fctx fasthttp.RequestCtx
+	fctx.Request.Header.Set(strings.ToLower(long), "v")
+	fctx.Request.Header.Set("X-Other", "o")
+	cfg := &config{}
+	WithHeaderTags([]string{long})(cfg)
+
+	opts := headerTagOptions(&fctx, cfg.headerTags)
+	require.Len(t, opts, 1)
+
+	var ssc tracer.StartSpanConfig
+	ssc.Tags = make(map[string]any)
+	opts[0](&ssc)
+	require.Len(t, ssc.Tags, 1)
+	assert.Equal(t, "v", ssc.Tags["http.request.headers."+strings.ToLower(long)])
+}
+
+func TestHeaderTagOptionsUnmatchedHeadersDoNotAllocate(t *testing.T) {
+	var fctx fasthttp.RequestCtx
+	for _, h := range []string{"X-A", "X-B", "X-C", "X-D", "X-E"} {
+		fctx.Request.Header.Set(h, "v")
+	}
+	cfg := &config{}
+	WithHeaderTags([]string{"X-Unmatched"})(cfg)
+
+	// The tag map, its keys and the empty result are the only allocations. The
+	// count must not grow with the number of request headers.
+	few := testing.AllocsPerRun(100, func() { headerTagOptions(&fctx, cfg.headerTags) })
+	for _, h := range []string{"X-F", "X-G", "X-H", "X-I", "X-J"} {
+		fctx.Request.Header.Set(h, "v")
+	}
+	many := testing.AllocsPerRun(100, func() { headerTagOptions(&fctx, cfg.headerTags) })
+	assert.Equal(t, few, many)
+}
