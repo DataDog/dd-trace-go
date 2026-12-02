@@ -68,10 +68,13 @@ use (
 	./contrib/gorm.io/gorm.v1
 	./contrib/gorm.io/gorm.v1/otelc
 	./contrib/graph-gophers/graphql-go
+	./contrib/graph-gophers/graphql-go/otelc
 	./contrib/graphql-go/graphql
+	./contrib/graphql-go/graphql/otelc
 	./contrib/haproxy/stream-processing-offload
 	./contrib/hashicorp/consul
 	./contrib/hashicorp/vault
+	./contrib/hashicorp/vault/otelc
 	./contrib/jackc/pgx.v5
 	./contrib/jackc/pgx.v5/otelc
 	./contrib/jmoiron/sqlx
@@ -91,11 +94,13 @@ use (
 	./contrib/modelcontextprotocol/go-sdk
 	./contrib/net/http
 	./contrib/net/http/otelc
+	./contrib/os/otelc
 	./contrib/olivere/elastic.v5
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
 	./contrib/opensearch-project/opensearch-go.v4
 	./contrib/redis/rueidis
+	./contrib/redis/rueidis/otelc
 	./contrib/rs/zerolog
 	./contrib/rs/zerolog/otelc
 	./contrib/segmentio/kafka-go
@@ -106,9 +111,11 @@ use (
 	./contrib/tidwall/buntdb
 	./contrib/twmb/franz-go
 	./contrib/twitchtv/twirp
+	./contrib/twitchtv/twirp/otelc
 	./contrib/uptrace/bun
 	./contrib/urfave/negroni
 	./contrib/valkey-io/valkey-go
+	./contrib/valkey-io/valkey-go/otelc
 	./contrib/valyala/fasthttp
 	./contrib/valyala/fasthttp/otelc
 	./instrumentation/internal/namingschematest
