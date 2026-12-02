@@ -7,7 +7,13 @@ package openfeature
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -377,4 +383,78 @@ func remoteConfigTestPayload(t *testing.T, flagKey string) []byte {
 	})
 	require.NoError(t, err)
 	return data
+}
+
+func TestRemoteConfigReplacementRegistersAfterRestartWithoutTracerFFE(t *testing.T) {
+	internalffe.ResetForTest()
+	remoteconfig.Reset()
+	t.Cleanup(func() { internalffe.ResetForTest(); remoteconfig.Reset() })
+	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
+	require.NoError(t, internalffe.SubscribeRC())
+	first, err := startWithRemoteConfig(ProviderConfig{})
+	require.NoError(t, err)
+	internalffe.ForwardForTest(remoteconfig.ProductUpdate{"path/old": remoteConfigTestPayload(t, "old-flag")})
+	require.NotNil(t, first.getConfiguration())
+	require.NoError(t, first.ShutdownWithContext(context.Background()))
+	remoteconfig.Stop()
+	require.NoError(t, remoteconfig.Start(remoteconfig.DefaultClientConfig()))
+	replacement, err := startWithRemoteConfig(ProviderConfig{})
+	require.NoError(t, err)
+	t.Cleanup(replacement.Shutdown)
+	has, err := remoteconfig.HasProduct(internalffe.FFEProductName)
+	require.NoError(t, err)
+	require.True(t, has)
+	require.Nil(t, replacement.getConfiguration(), "configuration from a retired client must not be replayed")
+}
+
+// replayRCTransport sends one configuration update, then only unchanged responses.
+type replayRCTransport struct {
+	response []byte
+	sent     atomic.Bool
+}
+
+func (transport *replayRCTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(request.Body)
+	request.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	response := "{}"
+	if strings.Contains(string(body), `"FFE_FLAGS"`) && transport.sent.CompareAndSwap(false, true) {
+		response = string(transport.response)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(response))}, nil
+}
+
+func TestRemoteConfigSlowPathReplacementWithoutNewUpdate(t *testing.T) {
+	internalffe.ResetForTest()
+	remoteconfig.Reset()
+	t.Cleanup(func() { internalffe.ResetForTest(); remoteconfig.Reset() })
+	const configPath = "datadog/2/FFE_FLAGS/flags/config"
+	payload := remoteConfigTestPayload(t, "replayed-flag")
+	hash := sha256.Sum256(payload)
+	targets := fmt.Sprintf(`{"signed":{"_type":"targets","expires":"2099-01-01T00:00:00Z","spec_version":"1.0.0","version":1,"targets":{"%s":{"custom":{"v":1},"hashes":{"sha256":"%x"},"length":%d}}}}`, configPath, hash, len(payload))
+	response, err := json.Marshal(map[string]any{
+		"targets":        []byte(targets),
+		"target_files":   []map[string]any{{"path": configPath, "raw": payload}},
+		"client_configs": []string{configPath},
+	})
+	require.NoError(t, err)
+	transport := &replayRCTransport{response: response}
+	config := remoteconfig.DefaultClientConfig()
+	config.AgentURL = "http://agent.test"
+	config.PollInterval = time.Hour
+	config.HTTP = &http.Client{Transport: transport}
+	require.NoError(t, remoteconfig.Start(config))
+	first, err := startWithRemoteConfig(ProviderConfig{})
+	require.NoError(t, err)
+	t.Cleanup(first.Shutdown)
+	require.Eventually(t, func() bool { return first.getConfiguration() != nil }, time.Second, time.Millisecond)
+	require.Contains(t, first.getConfiguration().Flags, "replayed-flag")
+	require.NoError(t, first.ShutdownWithContext(context.Background()))
+	replacement, err := startWithRemoteConfig(ProviderConfig{})
+	require.NoError(t, err)
+	t.Cleanup(replacement.Shutdown)
+	require.NotNil(t, replacement.getConfiguration(), "replacement must not depend on a second RC update")
+	require.Contains(t, replacement.getConfiguration().Flags, "replayed-flag")
 }

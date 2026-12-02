@@ -458,6 +458,11 @@ func (p *DatadogProvider) setConfiguration(config *universalFlagsConfiguration) 
 		// configuration after Shutdown.
 		return readinessUnchanged
 	}
+	if config != nil {
+		for _, flag := range config.Flags {
+			flag.mayEvaluateDependencies()
+		}
+	}
 	p.configuration = config
 	if config == nil {
 		p.dependencyEvaluatorState = nil

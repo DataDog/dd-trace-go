@@ -279,6 +279,10 @@ const (
 // It contains variants and allocation rules that determine which variant
 // a user receives based on targeting conditions.
 type flag struct {
+	dependencyPresenceOnce  sync.Once
+	containsDependencies    bool
+	dependencyPresenceKnown bool
+
 	// Key is the unique identifier for this feature flag
 	Key string `json:"key"`
 	// Enabled indicates whether the flag is active

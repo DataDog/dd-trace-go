@@ -604,7 +604,7 @@ func TestCustomerExposureHookDependencyPanicAndLoggerPanicDoNotChangeAssignment(
 		of.NewEvaluationContext("subject", nil))
 	require.NoError(t, err)
 	require.True(t, value)
-	require.Equal(t, int32(2), callbacks.Load(), "dependency and root callbacks both run")
+	require.Equal(t, int32(1), callbacks.Load(), "only the requested root reaches customer callbacks")
 }
 
 func TestCustomerExposureHookAfterPanicLimitation(t *testing.T) {
@@ -645,7 +645,7 @@ func TestDisabledExposureDeliveryDoesNotStartWorker(t *testing.T) {
 	w.stop()
 }
 
-func TestDisabledExposureDeliveryPublishesAndCachesDependenciesForCustomerHooks(t *testing.T) {
+func TestDisabledExposureDeliveryCachesDependenciesWithoutCustomerCallbacks(t *testing.T) {
 	internalconfig.SetUseFreshConfig(true)
 	t.Cleanup(func() { internalconfig.SetUseFreshConfig(false); internalconfig.CreateNew() })
 	t.Setenv("DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED", "false")
@@ -665,13 +665,13 @@ func TestDisabledExposureDeliveryPublishesAndCachesDependenciesForCustomerHooks(
 	_, err = h.client.BooleanValue(context.Background(), "dependency", false, evalCtx)
 	require.NoError(t, err)
 
-	require.Len(t, rows, 3)
-	assert.Equal(t, "dependency", rows[0].Details.FlagKey)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "root", rows[0].Details.FlagKey)
+	assert.Equal(t, true, rows[0].Details.Value)
 	assert.True(t, rows[0].ShouldSend())
-	assert.Equal(t, "root", rows[1].Details.FlagKey)
-	assert.True(t, rows[1].ShouldSend())
-	assert.Equal(t, "dependency", rows[2].Details.FlagKey)
-	assert.True(t, rows[2].IsCacheHit(), "the prerequisite callback shares the direct-read cache")
+	assert.Equal(t, "dependency", rows[1].Details.FlagKey)
+	assert.Equal(t, true, rows[1].Details.Value)
+	assert.True(t, rows[1].IsCacheHit(), "the prerequisite exposure shares the direct-read cache")
 	require.Empty(t, h.provider.exposureWriter.buffer)
 }
 
@@ -724,34 +724,33 @@ func TestCustomerExposureHookDependenciesRequireFinalRootSuccess(t *testing.T) {
 	}
 }
 
-func TestCustomerExposureHookDependencyFeaturesAreDetached(t *testing.T) {
+func TestCustomerExposureHookReceivesOnlyRequestedFlagWithDependencies(t *testing.T) {
 	h := newOptOutHarness(t, ProviderConfig{})
 	dependency := dependencyTestFlag("dependency", "dependency-on", nil)
-	dependency.Allocations[0].Splits[0].Features = splitFeatures{
-		{Key: "cohort", Value: "control", Destinations: []string{"HOOK"}},
-	}
-	h.provider.mu.Lock()
-	h.provider.configuration = dependencyTestConfig(
+	dependency.VariationType = valueTypeString
+	dependency.Variations["dependency-on"].Value = "enabled"
+	h.provider.updateConfiguration(dependencyTestConfig(
 		dependency,
 		dependencyTestFlag("root", "root-on", dependencyCondition("dependency", operatorOneOf, "dependency-on")),
-	)
-	h.provider.mu.Unlock()
-
-	h.client.AddHooks(NewExposureHook(func(e ExposureEvaluation) {
-		if e.Details.FlagKey == "dependency" {
-			features := e.Features()
-			require.Equal(t, map[string]any{"cohort": "control"}, features)
-			features["cohort"] = "caller mutation"
-			e.Details.FlagMetadata[metadataHookFeaturePrefix+"cohort"] = "metadata mutation"
-		}
-	}))
-	var second []ExposureEvaluation
-	h.client.AddHooks(NewExposureHook(func(e ExposureEvaluation) { second = append(second, e) }))
-
-	_, err := h.client.BooleanValue(context.Background(), "root", false, of.NewEvaluationContext("subject", nil))
+	))
+	var rows []ExposureEvaluation
+	h.client.AddHooks(NewExposureHook(func(e ExposureEvaluation) { rows = append(rows, e) }))
+	evalCtx := of.NewEvaluationContext("subject", nil)
+	_, err := h.client.BooleanValueDetails(context.Background(), "root", false, evalCtx)
 	require.NoError(t, err)
-	require.Len(t, second, 2)
-	require.Equal(t, "dependency", second[0].Details.FlagKey)
-	require.Equal(t, map[string]any{"cohort": "control"}, second[0].Features())
-	require.Equal(t, "control", dependency.Allocations[0].Splits[0].featureMetadata()[metadataHookFeaturePrefix+"cohort"])
+	require.Len(t, rows, 1)
+	assert.Equal(t, "root", rows[0].Details.FlagKey)
+	assert.Equal(t, true, rows[0].Details.Value)
+	assert.Equal(t, of.Boolean, rows[0].Details.FlagType)
+	h.provider.exposureWriter.flush()
+	require.Len(t, h.sink.exposures, 2, "Datadog still receives dependency and root exposures")
+	assert.Equal(t, "dependency", h.sink.exposures[0].Flag.Key)
+	assert.Equal(t, "root", h.sink.exposures[1].Flag.Key)
+	_, err = h.client.StringValueDetails(context.Background(), "dependency", "", evalCtx)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	assert.Equal(t, "dependency", rows[1].Details.FlagKey)
+	assert.Equal(t, "enabled", rows[1].Details.Value)
+	assert.Equal(t, of.String, rows[1].Details.FlagType)
+	assert.True(t, rows[1].IsCacheHit())
 }

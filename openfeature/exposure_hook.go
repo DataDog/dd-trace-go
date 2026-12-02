@@ -259,9 +259,9 @@ func (e ExposureEvaluation) ShouldSend() bool {
 }
 
 // ExposureHook calls customer code after completed evaluations, including errors,
-// non-exposures and cache hits. A successful dependent evaluation calls the hook
-// once per selected prerequisite before the root. Register it with the OpenFeature API,
-// a client, or an evaluation, retaining the provider's hooks. The callback runs synchronously: enqueue
+// non-exposures and cache hits. Prerequisite exposures are sent to Datadog but
+// are not passed to this callback. Register it with the OpenFeature API, a client,
+// or an evaluation, retaining the provider's hooks. The callback runs synchronously: enqueue
 // copied scalar fields for background delivery. It can run concurrently.
 // Treat Details.Value as read-only. JSON maps and slices can share provider state;
 // copy them before modification or background processing.
@@ -289,8 +289,7 @@ func NewExposureHook(callback func(ExposureEvaluation)) *ExposureHook {
 	return &ExposureHook{callback: callback}
 }
 
-// Finally invokes the callback for each transactionally selected prerequisite,
-// followed by the root, using the shared exposure decisions.
+// Finally invokes the callback for the requested flag using its shared exposure decision.
 func (h *ExposureHook) Finally(_ context.Context, ctx of.HookContext, details of.InterfaceEvaluationDetails, _ of.HookHints) {
 	if h.callback == nil {
 		return
@@ -304,22 +303,6 @@ func (h *ExposureHook) Finally(_ context.Context, ctx of.HookContext, details of
 	// TODO(open-feature/go-sdk#623): Remove normalization and marker cleanup when
 	// go.mod requires the fixed release; retain the metadata copy for isolation.
 	details = exposureFinalDetails(ctx, details)
-	if details.ErrorCode == "" && details.Reason != of.ErrorReason {
-		encoded, _ := details.FlagMetadata[metadataDependencyExposuresKey].(string)
-		for _, candidate := range decodeDependencyExposureCandidates(encoded) {
-			dependencyDetails := of.InterfaceEvaluationDetails{
-				EvaluationDetails: of.EvaluationDetails{
-					FlagKey: candidate.FlagKey,
-					ResolutionDetail: of.ResolutionDetail{
-						Variant:      candidate.Result.VariantKey,
-						Reason:       candidate.Result.Reason,
-						FlagMetadata: maps.Clone(candidate.Result.Metadata),
-					},
-				},
-			}
-			h.invoke(ctx.EvaluationContext(), candidate.FlagKey, dependencyDetails)
-		}
-	}
 
 	// Isolate metadata edits from the other callbacks and returned evaluation.
 	details.FlagMetadata = maps.Clone(details.FlagMetadata)
