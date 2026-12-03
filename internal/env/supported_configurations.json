@@ -2353,7 +2353,7 @@
     ],
     "OTEL_RESOURCE_ATTRIBUTES": [
       {
-        "implementation": "B",
+        "implementation": "C",
         "type": "string",
         "default": ""
       }
