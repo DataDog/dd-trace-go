@@ -83,6 +83,59 @@
 //
 // The provider automatically looks for a targeting key "targetingKey" (OpenFeature standard)
 //
+// # Evaluation Telemetry and Exposures
+//
+// A provider has two independent ProviderConfig switches, each on by default
+// and set per provider in code:
+//
+//   - EvaluationTelemetryEnabled: when false, the provider sends no flag
+//     evaluation events, records no feature_flag.evaluations metric, and does
+//     not enrich spans.
+//   - ExposuresEnabled: when false, evaluations are not exposures. None is
+//     recorded, deduplicated, sent to Datadog, or reported as an exposure to an
+//     ExposureHook.
+//
+// Neither switch changes flag values, variants, or allocation selection. The
+// provider copies both at construction.
+//
+// To look up the variant a subject gets before the subject experiences it, for
+// example to decide which version of a notification to send, register a second
+// provider under its own OpenFeature domain with both switches off:
+//
+//	live, err := ddopenfeature.NewDatadogProvider(ddopenfeature.ProviderConfig{})
+//	// Handle err.
+//	peek, err := ddopenfeature.NewDatadogProvider(ddopenfeature.ProviderConfig{
+//	    EvaluationTelemetryEnabled: new(false),
+//	    ExposuresEnabled:           new(false),
+//	})
+//	// Handle err.
+//	if err := of.SetNamedProviderAndWait("live", live); err != nil {
+//	    log.Printf("live provider not ready: %v", err)
+//	}
+//	if err := of.SetNamedProviderAndWait("peek", peek); err != nil {
+//	    log.Printf("peek provider not ready: %v", err)
+//	}
+//
+//	evalCtx := of.NewEvaluationContext("user-123", nil)
+//	// At send time: the variant, with no exposure or evaluation telemetry.
+//	planned, err := of.NewClient("peek").StringValue(ctx, "digest-subject-line", "control", evalCtx)
+//	// When the subject opens the notification: the same variant, and the exposure.
+//	seen, err := of.NewClient("live").StringValue(ctx, "digest-subject-line", "control", evalCtx)
+//
+// For the same flag, targeting key, attributes, and configuration, both
+// providers return the same variant. An inspection does not mark the subject
+// as exposed, so the later live evaluation still sends the exposure. Hooks that
+// the application registers itself, at the API or client level, still run.
+//
+// With Remote Config, every provider receives the same configuration updates.
+// With the agentless source, each provider polls Datadog on its own schedule, so
+// right after a configuration change the two providers can briefly hold
+// different configurations.
+//
+// ExposuresEnabled differs from DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED=false,
+// which keeps exposures for ExposureHook and deduplication and only stops
+// sending them to Datadog.
+//
 // # Evaluation Telemetry Opt-Out
 //
 // Applications can enable a per-evaluation telemetry opt-out parameter:
@@ -460,6 +513,37 @@
 // first: the tracer eagerly subscribes to the FFE_FLAGS Remote Config product
 // and may fetch and buffer configuration before NewDatadogProvider is called.
 //
+// # Flag Selection
+//
+// A service that needs only some of its flags can pass a flag selection when it
+// creates the provider. The provider then downloads and holds only the flags
+// that have any of the selected tags or whose key matches any of the selected
+// key patterns:
+//
+//	provider, err := ddopenfeature.NewDatadogProvider(ddopenfeature.ProviderConfig{
+//	    FlagSelection: &ddopenfeature.FlagSelection{
+//	        Tags:        []string{"checkout"},
+//	        KeyPatterns: []string{"checkout.*"},
+//	    },
+//	})
+//
+// Evaluating a flag outside the selection returns the default value with
+// FLAG_NOT_FOUND. Tags match exactly. In a key pattern, * matches any run of
+// characters and every other character is literal. Values are trimmed of white
+// space, and empty values and duplicates are dropped. Each list holds at most
+// 31 values, each at most 200 UTF-8 bytes. A selection over a limit, with a
+// value that is not valid UTF-8, or that makes the request URL longer than 8192
+// bytes is not sent: the provider logs an error and loads every flag. When the
+// server cannot apply a selection, it sends every flag, and the provider logs
+// an error once per reason.
+//
+// The selection is set in code only; there is no environment variable. Each
+// provider sends its own selection, fixed at construction. The selection
+// applies to the agentless configuration source; with Remote Config, the
+// provider logs a warning and loads every flag. When the provider is the
+// default OpenFeature provider, LLM Observability prompt flags are evaluated
+// through it and share its selection.
+//
 // # Configuration
 //
 // The provider can be configured using ProviderConfig when creating a new instance:
@@ -475,6 +559,9 @@
 //     to the Datadog agent. Defaults to 1 second if not specified. Exposure events
 //     track which feature flags are evaluated and by which users, providing visibility
 //     into feature flag usage. Set to 0 to disable automatic flushing (not recommended).
+//
+//   - FlagSelection: Limits the flags the provider loads to the selected tags and
+//     key patterns. Nil loads every flag. See "# Flag Selection" above.
 //
 // # Environment Variables
 //
@@ -520,13 +607,16 @@
 //
 //   - DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED: Default
 //     "false". Set to "true" to enable the dd_evaluation_telemetry_opt_out context
-//     parameter. This setting does not globally disable evaluation telemetry.
+//     parameter. This setting does not globally disable evaluation telemetry;
+//     see ProviderConfig.EvaluationTelemetryEnabled for one provider.
 //     An explicit ProviderConfig.EnableEvaluationTelemetryOptOutParameter overrides it.
 //
 //   - DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED: Default "true". Set to
 //     "false" to disable only Datadog exposure delivery. The provider snapshots
 //     this setting at construction. Customer hooks and exposure deduplication
 //     remain active. Evaluation telemetry and flag values are unchanged.
+//     To stop one provider's evaluations from being exposures, use
+//     ProviderConfig.ExposuresEnabled.
 //
 //   - DD_FEATURE_FLAGS_EXPERIMENTATION_OPT_OUT_MODE: Default "disabled". Set to
 //     "immediate" or "future_experiments_only" to enable the

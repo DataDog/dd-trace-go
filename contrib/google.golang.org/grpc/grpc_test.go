@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 	"github.com/DataDog/dd-trace-go/instrumentation/testutils/grpc/v2/fixturepb"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -702,23 +703,20 @@ func TestStreamSendsErrorCode(t *testing.T) {
 	err = stream.CloseSend()
 	require.NoError(t, err, "should not return error after closing stream")
 
-	// to flush the spans
-	_, _ = stream.Recv()
-
-	spans := mt.FinishedSpans()
-
-	// check if at least one span with spank.kind=server has error code
-	var span mocktracer.Span
-	for _, s := range spans {
-		if s.Tag(tagCode) != wantCode {
-			continue
+	// Poll as a guard. The interceptor finishes the server span before
+	// grpc-go writes the status, so the span is normally present already.
+	hasServerErrorSpan := func() bool {
+		for _, s := range mt.FinishedSpans() {
+			if s.Tag(ext.SpanKind) == ext.SpanKindServer && s.Tag(tagCode) == wantCode {
+				return true
+			}
 		}
-		if s.Tag(ext.SpanKind) != ext.SpanKindServer {
-			continue
-		}
-		span = *s
+		return false
 	}
-	assert.NotNilf(t, span, "at least one span should contain error code, the spans were:\n%v", spans)
+	if !assert.Eventuallyf(t, hasServerErrorSpan, 5*time.Second, 10*time.Millisecond,
+		"no server span has %s=%s", tagCode, wantCode) {
+		t.Logf("finished spans:\n%v", mt.FinishedSpans())
+	}
 }
 
 // rig contains all of the servers and connections we'd need for a
@@ -1637,4 +1635,92 @@ func TestOTBaggageEnforcesLimitsOverGRPC(t *testing.T) {
 	}
 	assert.LessOrEqual(t, count, 64)
 	assert.LessOrEqual(t, totalBytes, 8192)
+}
+
+// TestW3COpaqueBaggageKeyDoesNotFailGRPC verifies that extracting a valid W3C
+// baggage key containing '%' (for example, "tenant%41") and making an outbound
+// instrumented gRPC call does not fail with codes.Internal. The legacy
+// ot-baggage-tenant%2541 metadata entry cannot be represented as a gRPC
+// metadata name, so MDCarrier omits it while preserving the opaque W3C key in
+// the "baggage" metadata header and still emitting valid legacy baggage keys.
+func TestW3COpaqueBaggageKeyDoesNotFailGRPC(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	rig, err := newRig(true)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rig.Close()) }()
+
+	extracted, err := tracer.Extract(tracer.TextMapCarrier{
+		tracer.DefaultTraceIDHeader:  "1234",
+		tracer.DefaultParentIDHeader: "5678",
+		tracer.DefaultBaggageHeader:  "tenant%41=v,normal_key=ok",
+	})
+	require.NoError(t, err)
+
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "x", tracer.ChildOf(extracted))
+	_, err = rig.client.Ping(ctx, &fixturepb.FixtureRequest{Name: "pass"})
+	span.Finish()
+	require.NoError(t, err, "outbound gRPC call must not fail when baggage contains an opaque W3C key with '%'")
+
+	md := rig.fixtureServer.LastRequestMetadata.Load().(metadata.MD)
+	otBaggage := otBaggageEntries(md)
+	assert.NotContains(t, otBaggage, tracer.DefaultBaggageHeaderPrefix+"tenant%2541")
+	assert.Equal(t, []string{"ok"}, otBaggage[tracer.DefaultBaggageHeaderPrefix+"normal_key"])
+
+	baggageVals := md.Get(tracer.DefaultBaggageHeader)
+	require.NotEmpty(t, baggageVals)
+	assert.Contains(t, baggageVals[0], "tenant%41=v")
+
+	downstream, err := tracer.Extract(grpcutil.MDCarrier(md))
+	require.NoError(t, err)
+	got := map[string]string{}
+	downstream.ForeachBaggageItem(func(k, v string) bool {
+		got[k] = v
+		return true
+	})
+	assert.Equal(t, "v", got["tenant%41"], "W3C baggage key must remain opaque across the gRPC hop")
+	assert.Equal(t, "ok", got["normal_key"])
+}
+
+// TestUnknownServiceHandlerResourceName checks that calls served by
+// grpc.UnknownServiceHandler do not use the client-chosen method as the
+// span resource name, which would make resource cardinality unbounded.
+func TestUnknownServiceHandlerResourceName(t *testing.T) {
+	t.Skip("reproduces #5813; remove when fixed")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	server := grpc.NewServer(
+		grpc.StreamInterceptor(StreamServerInterceptor()),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			return status.Error(codes.Unimplemented, "catch-all")
+		}),
+	)
+	li, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go server.Serve(li)
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(li.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	methods := []string{"/junk.A/One", "/junk.B/Two", "/junk.C/Three"}
+	for _, m := range methods {
+		_ = conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	}
+
+	resources := map[any]struct{}{}
+	for _, s := range mt.FinishedSpans() {
+		if s.OperationName() == "grpc.server" {
+			resources[s.Tag(ext.ResourceName)] = struct{}{}
+		}
+	}
+	require.NotEmpty(t, resources)
+	for _, m := range methods {
+		assert.NotContains(t, resources, m, "client-chosen method must not become the resource name")
+	}
 }

@@ -90,7 +90,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27"
+          go-version: stable
           cache: false
 
       - name: Cache Go modules
@@ -114,11 +114,15 @@ jobs:
   macos:
     name: ${{ matrix.runs-on }} go${{ matrix.go-version }}
     runs-on: ${{ matrix.runs-on }}
-    needs: 
-      - go-mod-caching
+    # No needs: this job no longer consumes the go-mod-caching outputs
+    # (the isolated caches replace that restore), so a module-prep
+    # failure must not skip it and it starts in parallel.
     strategy:
       matrix:
         runs-on: [ macos-15, macos-latest ] # oldest and newest macos runners available
+        # Numeric minors keep the go.mod floor tested on the oldest
+        # supported version (no golang: image on this job; the Docker
+        # comment below belongs to the linux-matrix job).
         go-version: [ "1.27", "1.26" ]
       fail-fast: true # saving some CI time - macos runners are too long to get
     steps:
@@ -127,21 +131,30 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.ref }}
 
-      - name: Restore Go modules cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ needs.go-mod-caching.outputs.path }}
-          key: ${{ needs.go-mod-caching.outputs.key }}
-          restore-keys: go-pkg-mod-
-          enableCrossOsArchive: true
-          # Transient cache-service miss/timeout: fall back to a cold rebuild
-          # (modules re-fetched per go.sum) instead of hard-failing the job.
-          fail-on-cache-miss: false
-
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # The isolated Go caches replace this job's module-only restore: the
+      # job recompiles the same packages in every loop iteration, so a warm
+      # build cache is what shortens its runtime (APMLP-2249 holds the
+      # measurements). The other jobs keep the shared go-mod-caching
+      # restore below.
+      - name: Setup Go
+        uses: ./.github/actions/setup-go
         with:
           go-version: ${{ matrix.go-version }}
-          cache: false # we manage the caching ourselves
+          workload: appsec-macos
+          variant: |-
+            {"runner":"${{ matrix.runs-on }}",
+             "coverage":"atomic"}
+          # Default-branch seed set: the nightly schedule and a
+          # workflow_dispatch on the default branch save every stratum of
+          # this matrix; every pull request run restores only.
+          seed: "true"
+
+      # A restored GOCACHE also restores Go's cached test results (Go
+      # caches -v output and coverage profiles there), so a package
+      # unchanged since the nightly seed could pass without executing
+      # on this runner. Drop only the test-result entries — the compiled
+      # packages stay — so every package runs its tests.
+      - run: go clean -testcache
 
       - name: Setup testing environment
         run: |-
@@ -154,8 +167,6 @@ jobs:
       # reruns under different settings.
       - name: go test
         shell: bash
-        env:
-          GOMODCACHE: ${{ github.workspace }}/${{ needs.go-mod-caching.outputs.path }}
         run: |
           set -euxo pipefail
           # Go experiments to test with. Add/remove entries here when experiments change.
@@ -208,18 +219,20 @@ jobs:
           done
           exit $report_error
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: tmp_appsec
           tags: go:${{ matrix.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
       - name: Upload Coverage to Datadog
@@ -227,7 +240,7 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage-*.txt contrib/*/*/coverage-*.txt
           format: go-coverprofile
 
@@ -247,11 +260,21 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.ref }}
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
+
+      # Move only GOCACHE to the Dev Drive.
+      # This job restores GOMODCACHE into the workspace below.
+      - name: Provision Windows Dev Drive
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-dev-drive
+        with:
+          redirect: gocache
 
       - name: Restore Go modules cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -266,7 +289,7 @@ jobs:
 
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: "1.27"
+          go-version: stable
           cache: false # we manage the caching ourselves
 
       - run: go env -w GOMODCACHE="${{ github.workspace }}\${{ needs.go-mod-caching.outputs.path }}"
@@ -315,7 +338,7 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: tmp_appsec
           tags: go:,arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -324,7 +347,7 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage-*.txt contrib/*/*/coverage-*.txt
           format: go-coverprofile
 
@@ -337,6 +360,8 @@ jobs:
       - go-mod-caching
     strategy:
       matrix:
+        # Numeric minors, not aliases: the golang: image tag below
+        # interpolates matrix.go-version, and Docker Hub resolves no aliases.
         go-version: [ "1.27", "1.26" ]
         distribution: [ trixie, bookworm, alpine ]
         platform: [ linux/amd64, linux/arm64 ]
@@ -476,18 +501,20 @@ jobs:
           sudo docker exec -i test.runner bash -c "go run ./scripts/configinverter/main.go check"
       
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: tmp_appsec
           tags: go:${{ matrix.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -496,7 +523,7 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage-*.txt contrib/*/*/coverage-*.txt
           format: go-coverprofile
 
@@ -507,6 +534,10 @@ jobs:
   test-app-smoke-tests:
     name: Smoke Tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner == 'DataDog'
+    # Exempt from SHA pinning (actions_pinned): appsec-go-test-app is a
+    # team-owned repository. The smoke tests must track the test app's main
+    # branch. A SHA pin would lag behind between dependabot's weekly
+    # github-actions bumps, so this ref stays at main.
     uses: DataDog/appsec-go-test-app/.github/workflows/smoke-tests.yml@main
     with:
       dd-trace-go-version: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}

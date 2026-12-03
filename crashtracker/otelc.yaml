@@ -1,0 +1,28 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# `target: main` plus `where.func` does not match a test main, so the rule never
+# fires under `otelc go test`.
+#
+# `order: 100` applies this rule after create_tracer (order 50) in
+# ddtrace/tracer/otelc.yaml, so Start runs before the tracer starts and the
+# supervisor never starts a tracer. Code that main's own init functions run
+# still runs in both processes: marking the supervisor before those init
+# functions needs a declaration in package main, which otelc cannot add yet
+# (open-telemetry/opentelemetry-go-compile-instrumentation#1347).
+crashtracker_start:
+  target: main
+  where:
+    func: main
+  do:
+    - inject_code:
+        order: 100
+        raw: |
+          if __dd_err := __dd_crashtracker.Start(); __dd_err != nil {
+            __dd_log.Printf("failed to start crashtracker: %s", __dd_err.Error())
+          }
+  imports:
+    __dd_crashtracker: github.com/DataDog/dd-trace-go/v2/crashtracker
+    __dd_log: log

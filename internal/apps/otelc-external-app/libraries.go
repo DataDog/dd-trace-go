@@ -6,37 +6,49 @@
 package main
 
 import (
-	"net"
-	"net/http"
-	"net/http/httptest"
-
-	"github.com/aws/aws-sdk-go/aws"
-	"github.com/aws/aws-sdk-go/aws/credentials"
-	"github.com/aws/aws-sdk-go/aws/session"
-	"github.com/gin-gonic/gin"
-	"github.com/gorilla/mux"
-	"github.com/julienschmidt/httprouter"
-	"github.com/valyala/fasthttp"
-	mongooptions "go.mongodb.org/mongo-driver/mongo/options"
-	mongov2options "go.mongodb.org/mongo-driver/v2/mongo/options"
+	"maps"
+	"slices"
 )
 
-// useLibraries calls libraries whose otelc rules bring their contrib into the
-// build. This module imports none of those contribs, so its otelc build fails
-// if a rules module stops pulling its contrib in. The integration suites can't
-// catch that: their module requires every contrib.
-func useLibraries() {
-	gin.SetMode(gin.ReleaseMode)
-	for _, h := range []http.Handler{gin.New(), mux.NewRouter(), httprouter.New()} {
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+type libraryRegistry struct {
+	checks map[string]func()
+}
+
+func newLibraryRegistry() *libraryRegistry {
+	return &libraryRegistry{checks: map[string]func(){}}
+}
+
+func (r *libraryRegistry) register(name string, fn func()) {
+	if name == "" {
+		panic("registerLibrary: empty library name")
 	}
-	client, server := net.Pipe()
-	_ = client.Close()
-	_ = fasthttp.ServeConn(server, func(*fasthttp.RequestCtx) {})
-	_ = session.Must(session.NewSession(&aws.Config{
-		Credentials: credentials.AnonymousCredentials,
-		Region:      new("us-east-1"),
-	}))
-	_ = mongooptions.Client()
-	_ = mongov2options.Client()
+	if fn == nil {
+		panic("registerLibrary: nil check for " + name)
+	}
+	if _, exists := r.checks[name]; exists {
+		panic("registerLibrary: duplicate library name " + name)
+	}
+	r.checks[name] = fn
+}
+
+func (r *libraryRegistry) run() {
+	for _, name := range slices.Sorted(maps.Keys(r.checks)) {
+		r.checks[name]()
+	}
+}
+
+var defaultRegistry = newLibraryRegistry()
+
+func registerLibrary(name string, fn func()) {
+	defaultRegistry.register(name, fn)
+}
+
+// useLibraries calls libraries whose otelc rules need a contrib package.
+// The app does not import those contrib packages. The otelc build fails if a
+// rules module does not supply its contrib package. The integration suites
+// cannot detect this failure because their module requires every contrib package.
+//
+// Register each new check in a new lib_<name>.go file, not in libraries.go.
+func useLibraries() {
+	defaultRegistry.run()
 }

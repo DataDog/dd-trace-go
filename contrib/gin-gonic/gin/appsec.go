@@ -7,6 +7,7 @@ package gin
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
 	"github.com/DataDog/dd-trace-go/v2/appsec/events"
@@ -61,23 +62,61 @@ func init() {
 
 // useAppSec executes the AppSec logic related to the operation start
 func useAppSec(c *gin.Context, span trace.TagSetter) {
-	var params map[string]string
-	if l := len(c.Params); l > 0 {
-		params = make(map[string]string, l)
-		for _, p := range c.Params {
-			params[p.Key] = p.Value
-		}
+	// gin binds every parameter of its route: an empty map tells the route that
+	// it has none.
+	params := make(map[string]string, len(c.Params))
+	for _, p := range c.Params {
+		params[p.Key] = p.Value
 	}
 	httpWrapper := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		c.Request = r
 		c.Next()
 	})
 	httpsec.WrapHandler(httpWrapper, span, &httpsec.Config{
-		Framework:   "github.com/gin-gonic/gin",
-		OnBlock:     []func(){func() { c.Abort() }},
-		Route:       c.FullPath(),
-		RouteParams: params,
+		Framework: "github.com/gin-gonic/gin",
+		OnBlock:   []func(){func() { c.Abort() }},
+		Route:     c.FullPath(),
+		// The route is still the API Security sampling key.
+		RouteInferred: hidesEscapedColon(c.FullPath(), c.Params),
+		RouteParams:   params,
 	}).ServeHTTP(c.Writer, c.Request)
+}
+
+// hidesEscapedColon reports that route, as gin reports it, has ":name" more times
+// than gin bound name with a ":" parameter, while gin bound name: gin (v1.11+)
+// reports an escaped "\:" as ":", so the escaped text cannot be told from the
+// parameter (/build\:id/:id is /build:id/:id). The catch-all at the end of the
+// route ("/*name") binds its name too. A name that gin did not bind is text.
+func hidesEscapedColon(route string, params gin.Params) bool {
+	colonBound := len(params)
+	catchAll := ""
+	if i := strings.LastIndex(route, "/*"); i >= 0 {
+		catchAll = route[i+2:]
+		colonBound--
+	}
+	if strings.Count(route, ":") <= colonBound {
+		return false
+	}
+	bound := make(map[string]int, len(params))
+	for _, p := range params {
+		bound[p.Key]++
+	}
+	seen := make(map[string]int, len(bound))
+	for rest := route; ; {
+		i := strings.IndexByte(rest, ':')
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+1:]
+		name, _, _ := strings.Cut(rest, "/")
+		colons := bound[name]
+		if name == catchAll {
+			colons--
+		}
+		if seen[name]++; bound[name] > 0 && seen[name] > colons {
+			return true
+		}
+	}
 }
 
 // AsciiJSON is a wrapper around the [gin.Context.AsciiJSON] method that also performs

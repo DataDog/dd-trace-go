@@ -86,7 +86,8 @@ step fails.
 - Config and functional options go in `option.go`.
 - Name the main file after the library package, for example `redis.go`.
 - `example_test.go` holds the godoc examples, see [Testing](#10-testing).
-- `orchestrion.yml` defines auto-instrumentation, see [section 9](#9-auto-instrumentation).
+- `orchestrion.yml` and the `otelc/` module define auto-instrumentation, see
+  [section 9](#9-auto-instrumentation).
 - Keep the number of files small. Split further only along clear boundaries, for example a client and
   a server file (`net/http`), or producer and consumer files (messaging libraries).
 - Put tests next to the code they cover. Tests for `foo.go` go in `foo_test.go`.
@@ -269,6 +270,12 @@ call `instr.OperationName` and do not add `buildOpName` builders to the integrat
 span, ctx := tracer.StartSpanFromContext(ctx, "mylib.request", startOpts...)
 ```
 
+### Truncating tag values
+
+Tag values must be valid UTF-8. To cap a tag such as a query or a request body at a byte limit, use
+`instrumentation.TruncateUTF8(s, limit)` rather than `s[:limit]`, which can split a multi-byte
+character.
+
 ### Tag performance
 
 #### Favor a cached `StartSpanConfig` and `WithTags` over per-operation `Tag` closures
@@ -376,9 +383,10 @@ Carriers for common transports:
 ## 9. Auto-instrumentation
 
 New integrations must support compile-time auto-instrumentation, so users get tracing without editing
-their code. Today this is done with Orchestrion. Design your integration with it in mind: favor
-patterns 3.1 through 3.4 over 3.5. Writing the `orchestrion.yml` file and the mandatory integration
-tests is covered in [ORCHESTRION.md](./ORCHESTRION.md).
+their code. dd-trace-go supports two tools, Orchestrion and otelc, and new integrations must support
+both. Design your integration with them in mind: favor patterns 3.1 through 3.4 over 3.5. Writing
+the `orchestrion.yml` file is covered in [ORCHESTRION.md](./ORCHESTRION.md), and the otelc rules and
+hooks in [OTELC.md](./OTELC.md). The mandatory integration tests run under both tools.
 
 ## 10. Testing
 
@@ -410,17 +418,23 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    `fix-modules`. If it changes a `go.mod`, run `make fix-modules` again.
 3. `make lint` and `make format`.
 4. Run your integration's unit tests, for example `go test ./contrib/net/http/...`.
-5. Run the auto-instrumentation integration tests for your integration. For example, for net/http:
+5. Run the auto-instrumentation integration tests for your integration, under both tools. For
+   example, for net/http:
 
    ```
    cd internal/orchestrion/_integration
    go run github.com/DataDog/orchestrion go test ./net_http/...
+   otelc go test ./net_http
    ```
 
-6. Register the integration with the otelc lane, when your integration ships
-   one. Name the module in `OTELC_MODULES` and `OTELC_TEST_PACKAGES` in
-   `.github/workflows/otelc.yml`, add the parent subtree to the
-   `otelc-integrations` component in `.github/ci-components.yml`, and add the
-   module's entry to the same file's `integration-suites.modules` mapping.
-   The CI selector derives the suite coverage from those entries, and
-   `make lint/misc` fails until the mapping covers every module.
+   Use the otelc CLI at `OTELC_VERSION` from `.github/workflows/otelc.yml`.
+
+6. Check the suite list for `contrib/<name>` in `.github/ci-components.yml` under
+   `integration-suites.modules`. If the parent module has no suites, add a non-empty list there,
+   or add an explicit entry for the hook module if the parent keeps a deliberate empty list.
+   For a standard `contrib/<name>/otelc` with a non-empty parent list, do not edit the file.
+   CI derives the `otelc-integrations` path from `contrib/<name>/otelc/go.mod`, and the hook module
+   inherits the parent's suite list. Add an explicit entry for a hook module without a parent
+   `go.mod`, such as `contrib/os/otelc`, or to override the inherited list. Add suites outside
+   `contrib/` without a `*/otelc` entry to `integration-suites.otelc-extra-suites`. Do not edit
+   `.github/workflows/otelc.yml`. See [Wiring the module in](./OTELC.md#wiring-the-module-in).

@@ -1,6 +1,6 @@
 # Hourly snapshot of the repository's shared Actions cache pool, submitted
 # as ci.cache.pool.* gauges to Datadog. The Go build-cache program uses it
-# to watch pool pressure: total bytes against the 10 GiB quota, bytes per
+# to watch pool pressure: total bytes against the quota, bytes per
 # cache kind/workload/ref, the eviction horizon, and the presence and age
 # of default-branch seed entries. A snapshot in the job log doubles as
 # the record when submission is unavailable.
@@ -53,19 +53,21 @@ jobs:
           echo "Payload series: ${series}"
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
 
       # Best-effort like the per-job cache-metrics action: a rejected or
       # failed submission is a warning, never a failed workflow, because
       # the snapshot itself is already in the job log above.
       - name: Submit pool metrics to Datadog
-        if: steps.dd-sts.outcome == 'success'
+        if: steps.dd-wif.outcome == 'success'
         env:
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
         run: |
           set -euo pipefail
 

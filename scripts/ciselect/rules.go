@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -22,15 +23,32 @@ const tableRelPath = ".github/ci-components.yml"
 // component is one row of the table. Ordering is significant: the first
 // component with a matching pattern claims the path.
 type component struct {
-	ID               string   `yaml:"id"`
-	Why              string   `yaml:"why"`
-	Paths            []string `yaml:"paths"`
-	Gates            []string `yaml:"gates"`
-	DependentModules []string `yaml:"dependent-modules"`
-	ModuleScoped     bool     `yaml:"module-scoped"`
-	SelfReference    bool     `yaml:"self-reference"`
+	ID                        string   `yaml:"id"`
+	Why                       string   `yaml:"why"`
+	Paths                     []string `yaml:"paths"`
+	Gates                     []string `yaml:"gates"`
+	DependentModules          []string `yaml:"dependent-modules"`
+	ModuleScoped              bool     `yaml:"module-scoped"`
+	SelfReference             bool     `yaml:"self-reference"`
+	DiscoverOtelcIntegrations bool     `yaml:"discover-otelc-integrations"`
 
 	patterns []pattern
+}
+
+// integrationSuites is the integration-suites section of the rule table.
+type integrationSuites struct {
+	// SharedModules are contrib modules so cross-cutting that a change
+	// affects suites which never import them; such a change escalates
+	// both lanes to every suite.
+	SharedModules []string `yaml:"shared-modules"`
+	// OtelcExtraSuites lists suites under internal/orchestrion/_integration
+	// that run with otelc without a */otelc entry in Modules (core suites
+	// and suites for code outside contrib/).
+	OtelcExtraSuites []string `yaml:"otelc-extra-suites"`
+	// Modules maps every contrib module directory to the suites that
+	// exercise it. An empty list means no information, so a change to the
+	// module fails its lanes open to every suite.
+	Modules map[string][]string `yaml:"modules"`
 }
 
 type table struct {
@@ -41,17 +59,8 @@ type table struct {
 	NativePathFilters []string            `yaml:"native-path-filters"`
 	// IntegrationSuites maps changed paths to the
 	// internal/orchestrion/_integration suites that exercise them, per lane.
-	IntegrationSuites struct {
-		// SharedModules are contrib modules so cross-cutting that a change
-		// affects suites which never import them; such a change escalates
-		// both lanes to every suite.
-		SharedModules []string `yaml:"shared-modules"`
-		// Modules maps every contrib module directory to the suites that
-		// exercise it. An empty list means no information, so a change to the
-		// module fails its lanes open to every suite.
-		Modules map[string][]string `yaml:"modules"`
-	} `yaml:"integration-suites"`
-	Components []component `yaml:"components"`
+	IntegrationSuites integrationSuites `yaml:"integration-suites"`
+	Components        []component       `yaml:"components"`
 
 	gateSet map[string]bool
 }
@@ -86,6 +95,34 @@ func loadTable(root string) (*table, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&t); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", tableRelPath, err)
+	}
+	needsDiscovery := slices.ContainsFunc(t.Components, func(c component) bool {
+		return c.DiscoverOtelcIntegrations
+	})
+	needsSuites := len(t.IntegrationSuites.Modules) > 0
+	if needsDiscovery || needsSuites {
+		otelcDirs, err := collectOtelcModuleDirs(root, root)
+		if err != nil {
+			return nil, fmt.Errorf("discover otelc modules for %s: %w", tableRelPath, err)
+		}
+		if needsDiscovery {
+			otelcPaths, err := otelcIntegrationPaths(root, otelcDirs)
+			if err != nil {
+				return nil, fmt.Errorf("discover otelc-integrations paths in %s: %w", tableRelPath, err)
+			}
+			for i := range t.Components {
+				c := &t.Components[i]
+				if !c.DiscoverOtelcIntegrations {
+					continue
+				}
+				c.Paths = append(c.Paths, otelcPaths...)
+				slices.Sort(c.Paths)
+				c.Paths = slices.Compact(c.Paths)
+			}
+		}
+		if needsSuites {
+			expandOtelcModuleSuitesFromDirs(otelcDirs, t.IntegrationSuites.Modules)
+		}
 	}
 	if err := t.compile(); err != nil {
 		return nil, fmt.Errorf("%s: %w", tableRelPath, err)
