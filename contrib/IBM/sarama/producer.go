@@ -275,6 +275,11 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 		// takes it first, as when Sarama's Close and the caller both read
 		// Sarama's error channel.
 		var unreadForClose chan *sarama.ProducerError
+		// Sarama closes its errors channel before its successes channel, and
+		// results can still be buffered in the one that is open, so both are
+		// read until they are closed. Once either is closed, Sarama is
+		// shutting down and accepts no more input.
+		var successesClosed, errorsClosed bool
 		defer func() {
 			if unreadForClose != nil {
 				close(unreadForClose)
@@ -322,10 +327,12 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 			// select so that no single blocked channel stalls the others.
 			var inputFromCaller <-chan *sarama.ProducerMessage
 			var inputToSarama chan<- *sarama.ProducerMessage
-			if pendingMsg == nil {
-				inputFromCaller = wrapped.input
-			} else {
-				inputToSarama = p.Input()
+			if !successesClosed && !errorsClosed {
+				if pendingMsg == nil {
+					inputFromCaller = wrapped.input
+				} else {
+					inputToSarama = p.Input()
+				}
 			}
 			// Read every result while a waitForInput caller or Close waits,
 			// so neither depends on the caller reading results.
@@ -333,7 +340,7 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 			var successesFromSarama <-chan *sarama.ProducerMessage
 			var successesToCaller chan<- *sarama.ProducerMessage
 			var nextSuccess *sarama.ProducerMessage
-			if len(successQueue) == 0 || waiting {
+			if !successesClosed && (len(successQueue) == 0 || waiting) {
 				successesFromSarama = p.Successes()
 			}
 			if len(successQueue) > 0 {
@@ -342,7 +349,7 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 			var errorsFromSarama <-chan *sarama.ProducerError
 			var errorsToCaller chan<- *sarama.ProducerError
 			var nextError *sarama.ProducerError
-			if len(errorQueue) == 0 || waiting {
+			if !errorsClosed && (len(errorQueue) == 0 || waiting) {
 				errorsFromSarama = p.Errors()
 			}
 			var errorsToClose chan<- *sarama.ProducerError
@@ -394,8 +401,12 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 				waiters = nil
 			case msg, ok := <-successesFromSarama:
 				if !ok {
-					shutdown()
-					return
+					successesClosed = true
+					if errorsClosed {
+						shutdown()
+						return
+					}
+					continue
 				}
 				if cfg.dataStreamsEnabled {
 					// we only track Kafka lag if returning successes is enabled. Otherwise, we have no way to know to which partition data was sent to.
@@ -414,8 +425,12 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 				successQueue = successQueue[1:]
 			case err, ok := <-errorsFromSarama:
 				if !ok {
-					shutdown()
-					return
+					errorsClosed = true
+					if successesClosed {
+						shutdown()
+						return
+					}
+					continue
 				}
 				if spanctx, spanFound := getProducerSpanContext(err.Msg); spanFound {
 					spanID := spanctx.SpanID()

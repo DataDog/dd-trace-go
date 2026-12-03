@@ -65,6 +65,7 @@ func TestWrapAsyncProducerDrainsSuccessesWhileInputIsBlocked(t *testing.T) {
 		t.Fatal("wrapped producer did not return the pending input success")
 	}
 
+	close(raw.errors)
 	close(raw.successes)
 	select {
 	case _, ok := <-producer.Successes():
@@ -106,6 +107,7 @@ func TestWrapAsyncProducerFinishesSpanOnDeliveryNotIntake(t *testing.T) {
 	assert.Nil(t, span.Tag("offset"))
 	assert.Nil(t, span.Tag(ext.ErrorMsg))
 
+	close(raw.errors)
 	close(raw.successes)
 	assertWrappedSuccessesClosed(t, producer)
 }
@@ -167,8 +169,8 @@ func TestWrapAsyncProducerFinishesPendingSpanOnClose(t *testing.T) {
 		name  string
 		close func(*blockedAsyncProducer)
 	}{
-		{"successes closed", func(raw *blockedAsyncProducer) { close(raw.successes) }},
-		{"errors closed", func(raw *blockedAsyncProducer) { close(raw.errors) }},
+		{"errors closed first", func(raw *blockedAsyncProducer) { close(raw.errors); close(raw.successes) }},
+		{"successes closed first", func(raw *blockedAsyncProducer) { close(raw.successes); close(raw.errors) }},
 	} {
 		t.Run(exit.name, func(t *testing.T) {
 			cfg := sarama.NewConfig()
@@ -251,6 +253,7 @@ func TestWrapAsyncProducerIgnoresNilMessage(t *testing.T) {
 		return len(mt.FinishedSpans()) == 1
 	}, time.Second, 10*time.Millisecond)
 
+	close(raw.errors)
 	close(raw.successes)
 	assertWrappedSuccessesClosed(t, producer)
 }
@@ -392,6 +395,56 @@ func TestWrapAsyncProducerCloseWithUnreadSuccess(t *testing.T) {
 	// Like Sarama's Close, Close discards the successes that the caller has
 	// not read, and the wrapper's channels are closed once it returns.
 	assertWrappedSuccessesClosed(t, producer)
+}
+
+func TestWrapAsyncProducerReturnsSuccessesBufferedAfterErrorsClose(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	cfg.Producer.Return.Successes = true
+	// Sarama's successes channel is buffered, and Sarama closes its errors
+	// channel before its successes channel.
+	raw := newBlockedAsyncProducer()
+	raw.successes = make(chan *sarama.ProducerMessage, 1)
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	second := &sarama.ProducerMessage{Topic: "second"}
+	for _, msg := range []*sarama.ProducerMessage{first, second} {
+		producer.Input() <- msg
+		select {
+		case got := <-raw.input:
+			require.Same(t, msg, got)
+		case <-time.After(time.Second):
+			t.Fatal("wrapped producer did not forward the message")
+		}
+	}
+
+	// The caller has not read the first success, so the wrapper holds it and
+	// leaves the second one in Sarama's buffer.
+	raw.successes <- first
+	require.Eventually(t, func() bool { return len(raw.successes) == 0 }, time.Second, 10*time.Millisecond)
+	raw.successes <- second
+	close(raw.errors)
+	close(raw.successes)
+
+	for _, want := range []*sarama.ProducerMessage{first, second} {
+		select {
+		case got := <-producer.Successes():
+			require.Same(t, want, got)
+		case <-time.After(time.Second):
+			t.Fatalf("wrapped producer did not return the success for %s", want.Topic)
+		}
+	}
+	assertWrappedSuccessesClosed(t, producer)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+	for _, span := range spans {
+		assert.Nil(t, span.Tag(ext.ErrorMsg))
+	}
 }
 
 func TestWrapAsyncProducerControlCallsAfterExit(t *testing.T) {
