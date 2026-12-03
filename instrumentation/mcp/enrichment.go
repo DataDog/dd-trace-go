@@ -270,8 +270,9 @@ type pendingConversation struct {
 
 // Sessions resolves conversation IDs for tool calls.
 type Sessions struct {
-	mu      sync.Mutex
-	pending map[any]pendingConversation
+	mu        sync.Mutex
+	pending   map[any]pendingConversation
+	lastPrune time.Time
 }
 
 // Resolve returns the conversation ID for a tool call, its source, and whether it is new. A new ID
@@ -293,12 +294,15 @@ func (s *Sessions) newConversationID(connection any) string {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for key, pending := range s.pending {
-		if now.Sub(pending.created) >= pendingConversationIDTTL {
-			delete(s.pending, key)
+	if now.Sub(s.lastPrune) >= pendingConversationIDTTL {
+		s.lastPrune = now
+		for key, pending := range s.pending {
+			if now.Sub(pending.created) >= pendingConversationIDTTL {
+				delete(s.pending, key)
+			}
 		}
 	}
-	if pending, ok := s.pending[connection]; ok {
+	if pending, ok := s.pending[connection]; ok && now.Sub(pending.created) < pendingConversationIDTTL {
 		return pending.id
 	}
 	id := generateConversationID()
