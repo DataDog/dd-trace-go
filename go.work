@@ -6,6 +6,7 @@ use (
 	./contrib/99designs/gqlgen
 	./contrib/99designs/gqlgen/otelc
 	./contrib/aerospike/aerospike-client-go.v7
+	./contrib/aerospike/aerospike-client-go.v7/otelc
 	./contrib/IBM/sarama
 	./contrib/IBM/sarama/otelc
 	./contrib/Shopify/sarama
@@ -99,6 +100,7 @@ use (
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
 	./contrib/opensearch-project/opensearch-go.v4
+	./contrib/opensearch-project/opensearch-go.v4/otelc
 	./contrib/redis/rueidis
 	./contrib/redis/rueidis/otelc
 	./contrib/rs/zerolog
