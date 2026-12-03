@@ -59,17 +59,17 @@ otel_global_tracer_start:
             }
           }
 
-# newSpanContext is called without a package qualifier, which call rules do not
+# initSpanContext is called without a package qualifier, which call rules do not
 # match, so the owner is recorded in its body.
 otel_bridge_span_owner:
   target: github.com/DataDog/dd-trace-go/v2/ddtrace/tracer
   where:
-    func: newSpanContext
+    func: initSpanContext
   do:
     - inject_code:
         raw: |
           {{- $sc := .FuncReturn 0 -}}
-          {{- $s := .FuncArgument 0 -}}
+          {{- $s := .FuncArgument 2 -}}
           defer func() {
             if {{ $sc }} != nil {
               spanContextWithOwner({{ $sc }}, {{ $s }})
