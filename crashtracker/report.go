@@ -28,6 +28,7 @@ const dataSchemaVersion = "1.8"
 type Report struct {
 	Timestamp int64    `json:"timestamp"` // unix ms when the supervisor built the report (no crash time is available in the dump)
 	DDSource  string   `json:"ddsource"`  // "crashtracker"
+	Status    string   `json:"status"`    // log status
 	DDTags    string   `json:"ddtags"`    // service,env,version,language_name:go,data_schema_version:...
 	Error     Error    `json:"error"`
 	OSInfo    OSInfo   `json:"os_info"`
