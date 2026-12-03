@@ -7,13 +7,17 @@ package fiber
 
 import (
 	"context"
+	"errors"
+	"html"
 	"iter"
 	"maps"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/valyala/fasthttp"
@@ -33,12 +37,23 @@ type appsecRequest struct {
 	blocked atomic.Bool
 	route   *fiber.Route
 	params  map[string]string
+
+	// entryPath is the path when the request reached the tracing middleware, and
+	// path the path when fiber last dispatched it to the route dispatched: a
+	// handler can change the path without routing the request again.
+	entryPath  string
+	dispatched *fiber.Route
+	path       string
 }
 
 // guardRouteParams runs after Fiber's matcher has set the route and parameters,
 // but before the user handler. Every handler is guarded so an ignored blocking
-// error followed by another c.Next() cannot enter a later handler.
-func guardRouteParams(next fiber.Handler) fiber.Handler {
+// error followed by another c.Next() cannot enter a later handler. fiber
+// dispatches a request to the first handler of its route: its guard (first)
+// records the path that fiber matched. A root middleware registered after Wrap
+// joins the route of Wrap's tracing middleware, which has no guard and does not
+// change the path: the guard of the first handler that runs records it then.
+func guardRouteParams(next fiber.Handler, first bool) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		request, ok := c.Locals(appsecRequestKey{}).(*appsecRequest)
 		if !ok {
@@ -48,6 +63,9 @@ func guardRouteParams(next fiber.Handler) fiber.Handler {
 			return nil
 		}
 		route := c.Route()
+		if first || route != request.dispatched {
+			request.dispatched, request.path = route, strings.Clone(c.Path())
+		}
 		if len(route.Params) != 0 {
 			params := c.AllParams()
 			if route != request.route || !maps.Equal(params, request.params) {
@@ -105,7 +123,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 
 	// A late block must take priority over Fiber's error handler, including
 	// when the application ignores a blocking SDK error and returns another one.
-	request := &appsecRequest{ctx: ctx}
+	request := &appsecRequest{ctx: ctx, entryPath: strings.Clone(c.Path())}
 	previous := c.Locals(appsecRequestKey{})
 	c.Locals(appsecRequestKey{}, request)
 	defer c.Locals(appsecRequestKey{}, previous)
@@ -114,14 +132,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	}
 
 	err = next()
-
-	// Wrap's route guards already report parameters before user code. Keep
-	// this fallback for global Middleware users and routes without parameters.
-	if route := c.Route(); !request.blocked.Load() && route != nil && route.Path != "" && route != request.route {
-		if blockErr := httpsec.RouteMatched(ctx, route.Path, c.AllParams()); blockErr != nil {
-			instr.Logger().Debug("gofiber/fiber.v2: request blocked on route parameters: %s", blockErr.Error())
-		}
-	}
+	reportRoute(ctx, c, request, err)
 
 	if err != nil && !request.blocked.Load() {
 		// Fiber normally renders errors after middleware returns. Render here
@@ -138,6 +149,116 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 		return nil, true
 	}
 	return err, handledResponse
+}
+
+// reportRoute reports the route of the request after the handler chain ran.
+// Wrap's route guards already report parameters before user code: this is the
+// fallback for global Middleware users and routes without parameters. A blocked
+// request gets no WAF evaluation here. On a router miss, the last route is a
+// middleware: the WAF gets its parameters, but API Security gets no route.
+// Otherwise, API Security gets the last route that fiber ran, also when a route
+// guard or the handler blocked the request.
+func reportRoute(ctx context.Context, c *fiber.Ctx, request *appsecRequest, err error) {
+	route := c.Route()
+	if route == nil || route.Path == "" {
+		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
+		return
+	}
+	params := c.AllParams()
+	for key, value := range params {
+		params[key] = strings.Clone(value)
+	}
+	if route != request.route && !request.blocked.Load() {
+		if blockErr := httpsec.RouteMatched(ctx, route.Path, params); blockErr != nil {
+			instr.Logger().Debug("gofiber/fiber.v2: request blocked on route parameters: %s", blockErr.Error())
+		}
+	}
+	if isNoRouteError(c, route, err) || answeredByRootMiddleware(c, route, err, request.blocked.Load()) {
+		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
+		return
+	}
+	// fiber matches c.Path(), the unescaped path with UnescapePath, where the %
+	// of the route is static text. Without StrictRouting, it matches a prefix
+	// route also without its trailing "/". The rest of the path of a prefix
+	// route and its "/" come from the path that fiber matched: the guard of the
+	// route records it. A route without a guard (Middleware without Wrap) was
+	// matched on the path at entry or at return, the path at return if a
+	// middleware routed the request again, the path at entry if the handler
+	// changed it: when they differ, a prefix route gets no route.
+	cfg := c.App().Config()
+	middleware := isMiddlewareRoute(c.App(), route)
+	path := c.Path()
+	if route == request.dispatched {
+		path = request.path
+	} else if middleware && path != request.entryPath {
+		httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{})
+		return
+	}
+	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{
+		Route:                 route.Path,
+		Params:                params,
+		Path:                  path,
+		LiteralPercent:        cfg.UnescapePath,
+		OptionalTrailingSlash: !cfg.StrictRouting && middleware,
+	})
+}
+
+// isNoRouteError reports whether err is the error that fiber's router returns
+// when no route handles the request: 404 with a message that names the method
+// and the path, or 405 with the Allow header that the router sets for the
+// methods that have routes. route, the last route that fiber ran, is then a
+// middleware that called c.Next: it is not the route of the request. An endpoint
+// that returns its own 404 or 405 has a route, and so has a prefix handler (Use)
+// that returns another error. A prefix handler that returns the router's 404, or
+// sets Allow and returns 405, cannot be told from a middleware before a router
+// miss: it gets no route.
+func isNoRouteError(c *fiber.Ctx, route *fiber.Route, err error) bool {
+	if errors.Is(err, fiber.ErrMethodNotAllowed) {
+		return len(c.Response().Header.Peek(fiber.HeaderAllow)) > 0 && isMiddlewareRoute(c.App(), route)
+	}
+	var ferr *fiber.Error
+	return errors.As(err, &ferr) && ferr.Code == fiber.StatusNotFound &&
+		ferr.Message == "Cannot "+c.Method()+" "+html.EscapeString(string(c.Request().URI().PathOriginal())) &&
+		isMiddlewareRoute(c.App(), route)
+}
+
+// middlewareRoutes caches whether a route was registered with Use (or Static, or
+// a mount), which fiber does not export. The routes of an app do not change
+// kind, so each is classified once, and leaves the cache when it is collected.
+var middlewareRoutes sync.Map // weak.Pointer[fiber.Route] -> bool
+
+// isMiddlewareRoute reports whether route was registered with Use (or Static, or
+// a mount): GetRoutes(true) leaves these routes out, and its routes are copies
+// that share the handlers of the app's routes. Routes can share handlers, as with
+// the same slice of handlers for a Group and an endpoint.
+func isMiddlewareRoute(app *fiber.App, route *fiber.Route) bool {
+	key := weak.Make(route)
+	if middleware, found := middlewareRoutes.Load(key); found {
+		return middleware.(bool)
+	}
+	middleware := len(route.Handlers) > 0
+	for _, r := range app.GetRoutes(true) {
+		if middleware && r.Method == route.Method && r.Path == route.Path &&
+			len(r.Handlers) == len(route.Handlers) && &r.Handlers[0] == &route.Handlers[0] {
+			middleware = false
+			break
+		}
+	}
+	if _, loaded := middlewareRoutes.LoadOrStore(key, middleware); !loaded {
+		runtime.AddCleanup(route, func(key weak.Pointer[fiber.Route]) { middlewareRoutes.Delete(key) }, key)
+	}
+	return middleware
+}
+
+// answeredByRootMiddleware reports whether a middleware without a path prefix
+// (Use without a path) answered a request for another path than "/" with an
+// error, or AppSec blocked it there: before routing, or after a router miss whose
+// error it handled. Its route is not the route of the request then. A route "/"
+// that is not a middleware matches only "/". A block is written after this check:
+// the status does not show it yet.
+func answeredByRootMiddleware(c *fiber.Ctx, route *fiber.Route, err error, blocked bool) bool {
+	return route.Path == "/" && c.Path() != "/" &&
+		(err != nil || blocked || c.Response().StatusCode() >= http.StatusBadRequest)
 }
 
 // convertRequest builds the net/http request AppSec expects out of a fasthttp

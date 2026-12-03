@@ -34,7 +34,7 @@ concurrency:
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.2.1-0.20261125163415-3a1f245d819e' }}
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.2.1-0.20261130152559-09f51c49da2e' }}
   # Suites that also run with the buildtag tag, as the orchestrion lane does in
   # DRIVER mode.
   OTELC_BUILDTAG_TEST_PACKAGES: >-
@@ -309,6 +309,8 @@ jobs:
           # than a normal test run.
           GOFLAGS: -timeout=30m ${{ matrix.runs-on == 'ubuntu' && '-p=4' || '' }} -tags=githubci
           XML_PATH: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}${{ env.REPORT }}
+          # Ryuk is problematic with concurrent executions, and unnecessary in ephemeral environments like GHA.
+          TESTCONTAINERS_RYUK_DISABLED: true
 
       - name: Run Config Inverter Check
         if: always()
@@ -317,17 +319,19 @@ jobs:
           cd scripts/configinverter && go run main.go -input ../../internal/env/supported_configurations.json check
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
 
