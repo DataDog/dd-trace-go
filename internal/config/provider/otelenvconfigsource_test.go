@@ -310,6 +310,23 @@ func TestOtelEnvConfigSource(t *testing.T) {
 		assert.Equal(t, "", source.get("DD_TAGS"))
 	})
 
+	t.Run("reports every malformed member in one error", func(t *testing.T) {
+		_, err := mapDDTags("a=b,first,=value,second")
+
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), `"first"`)
+			assert.Contains(t, err.Error(), `"=value"`)
+			assert.Contains(t, err.Error(), `"second"`)
+		}
+	})
+
+	t.Run("trims whitespace around '='", func(t *testing.T) {
+		v, err := mapDDTags(" a = b ,c= d")
+
+		assert.NoError(t, err)
+		assert.Equal(t, "a:b,c:d", v)
+	})
+
 	t.Run("maps deployment environment aliases", func(t *testing.T) {
 		for attributes, want := range map[string]string{
 			"deployment.environment=legacy":                                      "env:legacy",
