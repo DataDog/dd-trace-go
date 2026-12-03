@@ -288,5 +288,10 @@ func mapDDTags(ot string) (string, error) {
 	if env := cmp.Or(stableEnv, legacyEnv); env != "" {
 		ddTags = append([]string{"env" + internal.DDTagsDelimiter + env}, ddTags...)
 	}
+	// ForEachStringTag splits on spaces when DD_TAGS has no comma, which would break
+	// a lone tag whose value contains a space. A trailing comma forces comma splitting.
+	if len(ddTags) == 1 && strings.Contains(ddTags[0], " ") {
+		return ddTags[0] + ",", nil
+	}
 	return strings.Join(ddTags, ","), nil
 }

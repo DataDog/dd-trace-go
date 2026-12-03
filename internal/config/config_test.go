@@ -3214,3 +3214,17 @@ func TestInjectDatadogAttributeEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestOtelResourceAttributesWithSpaces(t *testing.T) {
+	t.Run("single tag with a space and a trailing comma", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,")
+
+		assert.Equal(t, map[string]any{"service": "my app"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("several tags with spaces", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,custom=a b")
+
+		assert.Equal(t, map[string]any{"service": "my app", "custom": "a b"}, loadConfig().GlobalTags())
+	})
+}
