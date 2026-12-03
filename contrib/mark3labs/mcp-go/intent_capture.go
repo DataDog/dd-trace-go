@@ -124,8 +124,8 @@ func injectTelemetryIntoInputSchema(t *mcp.Tool, telemetrySchema map[string]any,
 // false when the input can't be parsed as a JSON object, or when the tool
 // declares its own telemetry property.
 func injectTelemetryIntoRawSchema(raw json.RawMessage, telemetrySchema map[string]any, required bool) (json.RawMessage, bool) {
-	var schema map[string]any
-	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+	schema, ok := instrmcp.JSONObject(raw)
+	if !ok || schema == nil {
 		return nil, false
 	}
 	if _, ok := schema["type"]; !ok {
@@ -174,8 +174,8 @@ func injectTelemetryIntoOutputSchema(t *mcp.Tool) bool {
 	} else {
 		return false
 	}
-	var schema map[string]any
-	if json.Unmarshal(raw, &schema) != nil {
+	schema, ok := instrmcp.JSONObject(raw)
+	if !ok {
 		return false
 	}
 	extended, ok := instrmcp.OutputSchemaWithTelemetry(schema)

@@ -186,3 +186,10 @@ func TestEnrichmentCachedResultUnchanged(t *testing.T) {
 	}
 	assert.Len(t, cached.Content, 1)
 }
+
+func TestInjectTelemetryIntoOutputSchemaKeepsNumbers(t *testing.T) {
+	tool := mcp.NewTool("big")
+	tool.RawOutputSchema = json.RawMessage(`{"type":"object","properties":{"id":{"enum":[9007199254740993]}}}`)
+	require.True(t, injectTelemetryIntoOutputSchema(&tool))
+	assert.Contains(t, string(tool.RawOutputSchema), "9007199254740993")
+}
