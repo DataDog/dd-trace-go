@@ -40,6 +40,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/go-redis/redis/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go.mongodb.org/mongo-driver.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go.mongodb.org/mongo-driver/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/go.uber.org/zap/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gocql/gocql/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gofiber/fiber.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/otelc/v2"
