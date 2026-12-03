@@ -6,12 +6,14 @@
 package mcp
 
 import (
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEnrichmentFromEnv(t *testing.T) {
@@ -154,4 +156,12 @@ func TestOutputSchemaWithTelemetry(t *testing.T) {
 func TestConversationIDText(t *testing.T) {
 	assert.Equal(t, `{"telemetry":{"conversation_id":"abc"}}`, ConversationIDText("abc"))
 	assert.NotContains(t, TelemetrySchema(Enrichment{Intent: true, Session: true}, false)["properties"], ConversationIDKey)
+}
+
+func TestJSONObjectKeepsNumbers(t *testing.T) {
+	object, ok := JSONObject(map[string]any{"id": uint64(9007199254740993)})
+	require.True(t, ok)
+	encoded, err := json.Marshal(object)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"id":9007199254740993}`, string(encoded))
 }

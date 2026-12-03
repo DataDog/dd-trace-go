@@ -6,6 +6,7 @@
 package mcp
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -331,4 +332,20 @@ func generateConversationID() string {
 	b := make([]byte, 16)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// JSONObject converts value to a JSON object map. Numbers stay json.Number, so
+// re-encoding the map does not change them.
+func JSONObject(value any) (map[string]any, bool) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var object map[string]any
+	if decoder.Decode(&object) != nil {
+		return nil, false
+	}
+	return object, true
 }

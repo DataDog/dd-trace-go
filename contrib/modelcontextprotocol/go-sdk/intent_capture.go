@@ -81,7 +81,7 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 		if res.Tools[i] == nil || !instrmcp.IsModelCallable(res.Tools[i].Meta) {
 			continue
 		}
-		schema, ok := jsonObject(res.Tools[i].InputSchema)
+		schema, ok := instrmcp.JSONObject(res.Tools[i].InputSchema)
 		if !ok {
 			continue
 		}
@@ -112,7 +112,7 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 		toolCopy := *res.Tools[i]
 		toolCopy.InputSchema = schema
 		if useConversationID && toolCopy.OutputSchema != nil {
-			if output, ok := jsonObject(toolCopy.OutputSchema); ok {
+			if output, ok := instrmcp.JSONObject(toolCopy.OutputSchema); ok {
 				if withTelemetry, ok := instrmcp.OutputSchemaWithTelemetry(output); ok {
 					toolCopy.OutputSchema = withTelemetry
 					e.structuredTools.Store(toolCopy.Name, struct{}{})
@@ -244,18 +244,6 @@ func transportSessionID(extra *mcp.RequestExtra) string {
 // jsonObject round-trips a schema or value through JSON, so keywords and
 // fields that SDK types do not model pass through verbatim. It returns false
 // when the value is not a JSON object.
-func jsonObject(value any) (map[string]any, bool) {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return nil, false
-	}
-	var object map[string]any
-	if json.Unmarshal(raw, &object) != nil {
-		return nil, false
-	}
-	return object, true
-}
-
 // withConversationID returns a copy of the result with the conversation ID.
 // Tools with structured output get it in structuredContent on every result,
 // since clients that read structuredContent drop content. A new ID is also
@@ -269,7 +257,7 @@ func withConversationID(res mcp.Result, id string, isNew, structured bool) mcp.R
 	withID := *result
 	changed := false
 	if structured && result.StructuredContent != nil {
-		if content, ok := jsonObject(result.StructuredContent); ok && content != nil {
+		if content, ok := instrmcp.JSONObject(result.StructuredContent); ok && content != nil {
 			if _, own := content[instrmcp.TelemetryKey]; !own {
 				content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
 				withID.StructuredContent = content

@@ -321,14 +321,11 @@ func withConversationID(result *mcp.CallToolResult, id string, isNew, structured
 	withID := *result
 	changed := false
 	if structured && result.StructuredContent != nil {
-		if encoded, err := json.Marshal(result.StructuredContent); err == nil {
-			var content map[string]any
-			if json.Unmarshal(encoded, &content) == nil && content != nil {
-				if _, own := content[instrmcp.TelemetryKey]; !own {
-					content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
-					withID.StructuredContent = content
-					changed = true
-				}
+		if content, ok := instrmcp.JSONObject(result.StructuredContent); ok && content != nil {
+			if _, own := content[instrmcp.TelemetryKey]; !own {
+				content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
+				withID.StructuredContent = content
+				changed = true
 			}
 		}
 	}
