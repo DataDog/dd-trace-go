@@ -11,4 +11,8 @@ package tools
 
 import (
 	_ "github.com/DataDog/dd-trace-go/otelc/all/v2" // integration
+
+	// crashtracker is not part of otelc/all. It is opt-in, so it needs an
+	// explicit import.
+	_ "github.com/DataDog/dd-trace-go/v2/crashtracker" // integration
 )
