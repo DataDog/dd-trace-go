@@ -116,7 +116,7 @@ func TestEnrichmentClientConversationID(t *testing.T) {
 }
 
 func TestEnrichmentStructuredOutput(t *testing.T) {
-	testTracer(t)
+	tt := testTracer(t)
 	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 	type weather struct {
 		Temperature int `json:"temperature"`
@@ -146,6 +146,19 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 	echoed := call(map[string]any{"telemetry": map[string]any{"conversation_id": id}})
 	assert.Equal(t, map[string]any{"conversation_id": id}, echoed["structuredContent"].(map[string]any)["telemetry"])
 	assert.Len(t, echoed["content"], 1)
+
+	tracer.Flush()
+	var outputs []string
+	for _, span := range tt.Spans() {
+		if span.Name == "weather" {
+			output, _ := json.Marshal(span.Meta["output"])
+			outputs = append(outputs, string(output))
+		}
+	}
+	require.Len(t, outputs, 2)
+	for _, output := range outputs {
+		assert.Contains(t, output, id, "the span output is the result the agent receives")
+	}
 }
 
 func TestEnrichmentClientsWithOwnIDGetNoConversationID(t *testing.T) {

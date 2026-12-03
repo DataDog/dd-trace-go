@@ -229,17 +229,19 @@ func ContextWithIntent(ctx context.Context, intent string) context.Context {
 type conversationCtxKey struct{}
 
 type conversation struct {
-	id     string
-	source string
+	id         string
+	source     string
+	isNew      bool
+	structured bool
 }
 
-func contextWithConversation(ctx context.Context, id, source string) context.Context {
-	return context.WithValue(ctx, conversationCtxKey{}, conversation{id: id, source: source})
+func contextWithConversation(ctx context.Context, conv conversation) context.Context {
+	return context.WithValue(ctx, conversationCtxKey{}, conv)
 }
 
 // toolMiddleware is a tool handler middleware that strips the telemetry
 // parameter from a tools/call request, and stores the intent and session on the
-// context for toolHandlerMiddleware to annotate. When the predicate is set and
+// context for toolHandlerMiddleware to annotate and add to the result. When the predicate is set and
 // returns false, the middleware is a transparent pass-through. The session is,
 // in order: the client's own conversation ID from _meta, the transport session,
 // or a conversation ID that the tool result gives the agent to send on later calls.
@@ -286,19 +288,18 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 			meta = request.Params.Meta.AdditionalFields
 		}
 		if id := instrmcp.ClientConversationSessionID(row, meta); id != "" {
-			return next(contextWithConversation(ctx, id, instrmcp.SessionSourceClientMetadata), request)
+			return next(contextWithConversation(ctx, conversation{id: id, source: instrmcp.SessionSourceClientMetadata}), request)
 		}
 		// Stateful transports have a session of their own, so their tool results are not changed
 		if session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
-			return next(contextWithConversation(ctx, session.SessionID(), instrmcp.SessionSourceTransport), request)
+			return next(contextWithConversation(ctx, conversation{id: session.SessionID(), source: instrmcp.SessionSourceTransport}), request)
 		}
 		if row != nil && row.SendsOnEveryCall {
 			return next(ctx, request)
 		}
 		id, source, isNew := e.sessions.Resolve(telemetry, session)
 		_, structured := e.structuredTools.Load(request.Params.Name)
-		result, err := next(contextWithConversation(ctx, id, source), request)
-		return withConversationID(result, id, isNew, structured), err
+		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured}), request)
 	}
 }
 

@@ -107,6 +107,9 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 		}()
 
 		result, err = next(ctx, request)
+		if hasConversation {
+			result = withConversationID(result, conv.id, conv.isNew, conv.structured)
+		}
 
 		return result, err
 	}
