@@ -55,6 +55,9 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	if report["ddsource"] != "crashtracker" {
 		t.Errorf("ddsource = %v, want crashtracker", report["ddsource"])
 	}
+	if report["status"] != "emergency" {
+		t.Errorf("status = %v, want emergency", report["status"])
+	}
 	if _, ok := report["timestamp"].(float64); !ok {
 		t.Errorf("timestamp type = %T, want number", report["timestamp"])
 	}
