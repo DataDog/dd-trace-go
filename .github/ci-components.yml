@@ -84,6 +84,7 @@ integration-suites:
     - gls-unfinished
     - otelc-autostart
     - dd-span
+    - crashtracker
   # Modules so cross-cutting that a change affects suites which never import
   # them: the weavers inject `net/http` spans into more than 20 suites, and
   # the `slog` aspect and otelc rules link `WrapHandler` into every
@@ -503,10 +504,11 @@ components:
     why: >-
       Root-module package blank-imported by orchestrion/all/v2's tool file. The
       benchmark apps must resolve it from a published tag, not from a local
-      replace directive.
+      replace directive. Its otelc.yaml holds otelc rules, which the otelc lane
+      checks.
     paths: [ crashtracker/** ]
     dependent-modules: [ internal/apps ]
-    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, otelc ]
 
   - id: civisibility
     why: Public wrapper. internal/civisibility is core and matched by `core`.
