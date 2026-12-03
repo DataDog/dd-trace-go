@@ -121,23 +121,6 @@ func TestEnrichmentSession(t *testing.T) {
 	assert.Contains(t, spans[2].Tags, "mcp_session_source:generated")
 }
 
-func TestEnrichmentIntentDisabled(t *testing.T) {
-	t.Setenv("DD_MCP_CAPTURE_INTENT", "false")
-	tt := testTracer(t)
-	session, _ := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
-
-	schema := listedEchoSchema(t, session)
-	telemetry := schema["properties"].(map[string]any)["telemetry"].(map[string]any)
-	assert.Equal(t, []any{"conversation_id"}, mapKeys(telemetry["properties"]))
-	required, _ := schema["required"].([]any)
-	assert.NotContains(t, required, "telemetry")
-
-	assert.Len(t, callEcho(t, session, map[string]any{"q": "x"}).Content, 2)
-	spans := echoSpans(tt)
-	require.Len(t, spans, 1)
-	assert.NotEmpty(t, spans[0].SessionID)
-}
-
 func TestEnrichmentDisabledStillRemovesTelemetry(t *testing.T) {
 	// Clients can keep a tool schema listed while enrichment was on.
 	t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "false")

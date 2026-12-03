@@ -24,18 +24,10 @@ func TestEnrichmentFromEnv(t *testing.T) {
 	}{
 		{name: "default", want: Enrichment{Intent: true, Session: true}},
 		{name: "disabled", env: map[string]string{"DD_MCP_ENRICHMENT_ENABLED": "false"}, want: Enrichment{}},
-		{name: "intent off", env: map[string]string{"DD_MCP_CAPTURE_INTENT": "false"}, want: Enrichment{Session: true}},
-		{
-			name: "disabled wins over intent",
-			env:  map[string]string{"DD_MCP_ENRICHMENT_ENABLED": "false", "DD_MCP_CAPTURE_INTENT": "true"},
-			want: Enrichment{},
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, key := range []string{"DD_MCP_ENRICHMENT_ENABLED", "DD_MCP_CAPTURE_INTENT"} {
-				t.Setenv(key, "")
-				os.Unsetenv(key)
-			}
+			t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "")
+			os.Unsetenv("DD_MCP_ENRICHMENT_ENABLED")
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}

@@ -48,10 +48,10 @@ type Enrichment struct {
 }
 
 // EnrichmentFromEnv reads DD_MCP_ENRICHMENT_ENABLED (default true), which turns on
-// intent and session capture. DD_MCP_CAPTURE_INTENT can only turn intent capture off.
+// intent and session capture.
 func EnrichmentFromEnv() Enrichment {
 	enabled := internal.BoolEnv("DD_MCP_ENRICHMENT_ENABLED", true)
-	return Enrichment{Session: enabled, Intent: enabled && internal.BoolEnv("DD_MCP_CAPTURE_INTENT", true)}
+	return Enrichment{Session: enabled, Intent: enabled}
 }
 
 // Any reports whether any enrichment is enabled.

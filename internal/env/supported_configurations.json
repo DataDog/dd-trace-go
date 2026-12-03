@@ -870,13 +870,6 @@
         "default": "false"
       }
     ],
-    "DD_MCP_CAPTURE_INTENT": [
-      {
-        "implementation": "B",
-        "type": "boolean",
-        "default": null
-      }
-    ],
     "DD_MCP_ENRICHMENT_ENABLED": [
       {
         "implementation": "A",

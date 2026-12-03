@@ -38,4 +38,4 @@ MCP enrichment is enabled by default when LLM Observability is enabled. Each too
 
 The session of a tool call is, in order: the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
 
-Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or `DD_MCP_CAPTURE_INTENT=false` to turn off intent capture and keep sessions.
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment.

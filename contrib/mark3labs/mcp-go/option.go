@@ -23,7 +23,7 @@ type TracingConfig struct {
 	Hooks *server.Hooks
 	// IntentCaptureEnabled is kept for compatibility. MCP enrichment (intent and
 	// session capture) is enabled by default, and is controlled with the
-	// DD_MCP_ENRICHMENT_ENABLED and DD_MCP_CAPTURE_INTENT environment variables.
+	// DD_MCP_ENRICHMENT_ENABLED environment variable.
 	IntentCaptureEnabled bool
 	// IntentCaptureEnabledFunc is a per-request predicate that gates MCP enrichment
 	// (intent and session capture). It is consulted on every tools/list and
