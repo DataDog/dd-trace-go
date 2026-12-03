@@ -154,14 +154,6 @@ func TestEnrichmentKeepsOwnTelemetryArgument(t *testing.T) {
 	assert.Empty(t, spans[0].SessionID)
 }
 
-func mapKeys(value any) []any {
-	var keys []any
-	for key := range value.(map[string]any) {
-		keys = append(keys, key)
-	}
-	return keys
-}
-
 func TestEnrichmentClientConversationID(t *testing.T) {
 	tt := testTracer(t)
 	ctx := context.Background()
