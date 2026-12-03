@@ -377,3 +377,14 @@ func TestEnrichmentCachedResultUnchanged(t *testing.T) {
 	}
 	assert.Len(t, cached.Content, 1)
 }
+
+func TestTakeTelemetryKeepsOtherArguments(t *testing.T) {
+	testTracer(t)
+	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
+		Arguments: json.RawMessage(`{"id":9007199254740993,"telemetry":{"intent":"x"}}`),
+	}}
+	telemetry, ok := takeTelemetry(req, instrmcp.Enrichment{Intent: true, Session: true})
+	require.True(t, ok)
+	assert.Equal(t, map[string]any{"intent": "x"}, telemetry)
+	assert.JSONEq(t, `{"id":9007199254740993}`, string(req.Params.Arguments))
+}

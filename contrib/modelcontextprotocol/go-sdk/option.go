@@ -17,7 +17,7 @@ type Option func(*config)
 // default, and is controlled with the DD_MCP_ENRICHMENT_ENABLED and
 // DD_MCP_CAPTURE_INTENT environment variables.
 func WithIntentCapture() Option {
-	return WithIntentCapturePredicate(func(context.Context) bool { return true })
+	return func(*config) {}
 }
 
 // WithIntentCapturePredicate gates MCP enrichment (intent and session capture)

@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"reflect"
 	"regexp"
 	"strings"
@@ -105,9 +106,14 @@ func ShouldStripTelemetry(value any, e Enrichment) bool {
 	return true
 }
 
-// IsTransportSessionID reports whether an MCP transport session ID identifies a session.
+var transportSessionIDPattern = regexp.MustCompile(`^[\x21-\x7e]{1,128}$`)
+
+// IsTransportSessionID reports whether an MCP transport session ID identifies a session. Session
+// IDs are visible ASCII; longer or other values come from the client unchecked on stateless servers.
 // mcp-go uses "stdio" for every stdio connection.
-func IsTransportSessionID(id string) bool { return id != "" && id != "stdio" }
+func IsTransportSessionID(id string) bool {
+	return id != "stdio" && transportSessionIDPattern.MatchString(id)
+}
 
 // ConversationIDData is the data added to tool results that gives the agent its conversation ID. It
 // is data rather than an instruction, since clients can flag instructions in tool results as prompt injection.
@@ -143,18 +149,15 @@ func OutputSchemaWithTelemetry(schema map[string]any) (map[string]any, bool) {
 			return nil, false
 		}
 	}
-	withTelemetry := make(map[string]any, len(properties)+1)
-	for key, value := range properties {
-		withTelemetry[key] = value
+	withTelemetry := maps.Clone(properties)
+	if withTelemetry == nil {
+		withTelemetry = map[string]any{}
 	}
 	withTelemetry[TelemetryKey] = map[string]any{
 		"type":       "object",
 		"properties": map[string]any{ConversationIDKey: map[string]any{"type": "string"}},
 	}
-	extended := make(map[string]any, len(schema)+1)
-	for key, value := range schema {
-		extended[key] = value
-	}
+	extended := maps.Clone(schema)
 	extended["properties"] = withTelemetry
 	return extended, true
 }

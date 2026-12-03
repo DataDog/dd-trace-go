@@ -116,8 +116,12 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 				if withTelemetry, ok := instrmcp.OutputSchemaWithTelemetry(output); ok {
 					toolCopy.OutputSchema = withTelemetry
 					e.structuredTools.Store(toolCopy.Name, struct{}{})
+				} else {
+					e.structuredTools.Delete(toolCopy.Name)
 				}
 			}
+		} else if useConversationID {
+			e.structuredTools.Delete(toolCopy.Name)
 		}
 		res.Tools[i] = &toolCopy
 	}
@@ -173,16 +177,18 @@ func takeTelemetry(req *mcp.CallToolRequest, config instrmcp.Enrichment) (any, b
 	if len(req.Params.Arguments) == 0 {
 		return nil, true
 	}
-	var argsMap map[string]any
+	// Raw values keep the other arguments byte for byte, including large numbers
+	var argsMap map[string]json.RawMessage
 	if err := json.Unmarshal(req.Params.Arguments, &argsMap); err != nil {
 		instr.Logger().Warn("go-sdk enrichment: failed to unmarshal arguments: %v", err)
 		return nil, true
 	}
-	telemetry, has := argsMap[instrmcp.TelemetryKey]
+	raw, has := argsMap[instrmcp.TelemetryKey]
 	if !has {
 		return nil, true
 	}
-	if !instrmcp.ShouldStripTelemetry(telemetry, config) {
+	var telemetry any
+	if err := json.Unmarshal(raw, &telemetry); err != nil || !instrmcp.ShouldStripTelemetry(telemetry, config) {
 		return nil, false
 	}
 	delete(argsMap, instrmcp.TelemetryKey)
@@ -238,12 +244,12 @@ func transportSessionID(extra *mcp.RequestExtra) string {
 	if extra == nil || extra.Header == nil {
 		return ""
 	}
-	return extra.Header.Get("Mcp-Session-Id")
+	if id := extra.Header.Get("Mcp-Session-Id"); instrmcp.IsTransportSessionID(id) {
+		return id
+	}
+	return ""
 }
 
-// jsonObject round-trips a schema or value through JSON, so keywords and
-// fields that SDK types do not model pass through verbatim. It returns false
-// when the value is not a JSON object.
 // withConversationID returns a copy of the result with the conversation ID.
 // Tools with structured output get it in structuredContent on every result,
 // since clients that read structuredContent drop content. A new ID is also

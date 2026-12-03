@@ -165,3 +165,12 @@ func TestJSONObjectKeepsNumbers(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"id":9007199254740993}`, string(encoded))
 }
+
+func TestIsTransportSessionID(t *testing.T) {
+	assert.True(t, IsTransportSessionID("6f1c7e2a-session"))
+	assert.False(t, IsTransportSessionID(""))
+	assert.False(t, IsTransportSessionID("stdio"))
+	assert.False(t, IsTransportSessionID("has space"))
+	assert.False(t, IsTransportSessionID("line\nbreak"))
+	assert.False(t, IsTransportSessionID(strings.Repeat("a", 129)))
+}

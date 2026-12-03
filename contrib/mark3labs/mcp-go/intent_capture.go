@@ -70,8 +70,12 @@ func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.List
 		if !injectTelemetryIntoInputSchema(t, telemetrySchema, e.Intent) {
 			continue
 		}
-		if useConversationID && injectTelemetryIntoOutputSchema(t) {
-			e.structuredTools.Store(t.Name, struct{}{})
+		if useConversationID {
+			if injectTelemetryIntoOutputSchema(t) {
+				e.structuredTools.Store(t.Name, struct{}{})
+			} else {
+				e.structuredTools.Delete(t.Name)
+			}
 		}
 	}
 }
