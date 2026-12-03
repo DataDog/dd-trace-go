@@ -68,6 +68,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/segmentio/kafka-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/sirupsen/logrus/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/twitchtv/twirp/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/twmb/franz-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/valkey-io/valkey-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/valyala/fasthttp/otelc/v2"
 )
