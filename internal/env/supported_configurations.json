@@ -2280,6 +2280,22 @@
         "default": "10000"
       }
     ],
+    "OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT": [
+      {
+        "implementation": "B",
+        "type": "string",
+        "default": null,
+        "sensitive": true
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_PROFILES_HEADERS": [
+      {
+        "implementation": "B",
+        "type": "map",
+        "default": null,
+        "sensitive": true
+      }
+    ],
     "OTEL_EXPORTER_OTLP_PROTOCOL": [
       {
         "implementation": "A",
@@ -2342,6 +2358,13 @@
         "implementation": "A",
         "type": "int",
         "default": "7500"
+      }
+    ],
+    "OTEL_PROFILES_EXPORTER": [
+      {
+        "implementation": "D",
+        "type": "string",
+        "default": null
       }
     ],
     "OTEL_PROPAGATORS": [
