@@ -100,27 +100,22 @@ require (
 
 // TestScanContribDirectories tests scanning actual contrib directories
 func TestScanContribDirectories(t *testing.T) {
-	// Get the project root by walking up from current directory
 	projectRoot, err := findProjectRoot()
 	require.NoError(t, err)
 
 	contribDir := filepath.Join(projectRoot, "contrib")
 
-	// Verify contrib directory exists
 	_, err = os.Stat(contribDir)
 	require.NoError(t, err, "contrib directory should exist")
 
-	// Scan for all go.mod files in contrib
 	goModFiles, err := scanContribGoMods(contribDir)
 	require.NoError(t, err)
 	require.Greater(t, len(goModFiles), 50, "should find many contrib go.mod files")
 
-	// Extract third-party libraries from all contrib modules
 	libraries, err := extractAllThirdPartyLibraries(contribDir)
 	require.NoError(t, err)
 	require.Greater(t, len(libraries), 100, "should extract many third-party libraries")
 
-	// Verify some expected libraries are present
 	expectedLibraries := []string{
 		"github.com/gorilla/mux",
 		"github.com/gin-gonic/gin",
@@ -132,7 +127,6 @@ func TestScanContribDirectories(t *testing.T) {
 		require.Contains(t, libraries, expected, "should contain %s", expected)
 	}
 
-	// Verify no DataDog internal libraries are included
 	for _, lib := range libraries {
 		require.False(t, strings.HasPrefix(lib, "github.com/DataDog/"),
 			"should not contain DataDog internal library: %s", lib)
@@ -210,22 +204,18 @@ func extractThirdPartyLibraries(goModContent string) []string {
 	for _, req := range modFile.Require {
 		path := req.Mod.Path
 
-		// Skip DataDog internal dependencies
 		if strings.HasPrefix(path, "github.com/DataDog/") {
 			continue
 		}
 
-		// Skip testing dependencies
 		if strings.HasPrefix(path, "github.com/stretchr/testify") {
 			continue
 		}
 
-		// Skip golang.org dependencies (usually tooling)
 		if strings.HasPrefix(path, "golang.org/") {
 			continue
 		}
 
-		// Include all other third-party libraries to maximize coverage
 		thirdPartyLibs = append(thirdPartyLibs, path)
 	}
 
@@ -285,12 +275,10 @@ func findProjectRoot() (string, error) {
 	}
 
 	for {
-		// Look for go.work file (workspace root) or main go.mod
 		if _, err := os.Stat(filepath.Join(dir, "go.work")); err == nil {
 			return dir, nil
 		}
 
-		// Check if we're in the main dd-trace-go directory by looking for contrib/
 		if _, err := os.Stat(filepath.Join(dir, "contrib")); err == nil {
 			if _, err := os.Stat(filepath.Join(dir, "internal", "stacktrace")); err == nil {
 				return dir, nil
@@ -299,7 +287,7 @@ func findProjectRoot() (string, error) {
 
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			break // Reached root
+			break
 		}
 		dir = parent
 	}

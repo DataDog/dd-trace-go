@@ -30,21 +30,17 @@ func TestMutexInterface(t *testing.T) {
 func TestRWMutexInterface(t *testing.T) {
 	var m RWMutex
 
-	// This should compile because RWMutex implements sync.Locker
 	var _ sync.Locker = &m
 
-	// Test write lock
 	m.Lock()
 	m.Unlock()
 
-	// Test read lock
 	m.RLock()
 	m.RUnlock()
 
-	// Test RLocker
 	rl := m.RLocker()
-	rl.Lock()   // This is actually RLock
-	rl.Unlock() // This is actually RUnlock
+	rl.Lock()
+	rl.Unlock()
 }
 
 // TestMutexAsParameter verifies mutexes can be passed to functions expecting sync types
@@ -70,7 +66,6 @@ func TestMutexBlocksConcurrentAccess(t *testing.T) {
 
 	m.Lock()
 
-	// Start a goroutine that tries to acquire the lock
 	go func() {
 		m.Lock()
 		counter++
@@ -78,17 +73,14 @@ func TestMutexBlocksConcurrentAccess(t *testing.T) {
 		close(done)
 	}()
 
-	// Give the goroutine time to attempt the lock
 	time.Sleep(50 * time.Millisecond)
 
-	// Counter should still be 0 because goroutine is blocked
 	if counter != 0 {
 		t.Error("Mutex did not block concurrent access")
 	}
 
 	m.Unlock()
 
-	// Wait for goroutine to complete
 	<-done
 
 	if counter != 1 {

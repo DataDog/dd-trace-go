@@ -120,13 +120,9 @@ func TestResponseWriterSize(t *testing.T) {
 }
 
 func TestResponseWriterStatusClamp(t *testing.T) {
-	// net/http allows only the statuses 100 to 999, but another writer can
-	// allow more. A big status must not wrap around to 0.
 	if strconv.IntSize < 64 {
 		t.Skip("the status does not fit in an int on a 32-bit platform")
 	}
-	// A variable, not a constant: a constant that overflows int does not
-	// compile on a 32-bit platform.
 	big := int64(1) << 40
 	w := newResponseWriter(nopHeaderWriter{})
 	w.WriteHeader(int(big))

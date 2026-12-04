@@ -146,11 +146,9 @@ func removeCredentials(urlStr string) string {
 	}
 	u, err := url.Parse(urlStr)
 	if err != nil {
-		// not an url, nothing to remove
 		return urlStr
 	}
 	if u.User == nil {
-		// nothing to remove
 		return urlStr
 	}
 	u.User = nil

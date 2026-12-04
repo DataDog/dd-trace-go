@@ -63,12 +63,9 @@ func BenchmarkEndpointCounter(b *testing.B) {
 	for _, enabled := range []bool{true, false} {
 		name := fmt.Sprintf("enabled=%v", enabled)
 		b.Run(name, func(b *testing.B) {
-			// Create a new endpoint counter and enable or disable it
 			ec := NewEndpointCounter(len(endpoints))
 			ec.SetEnabled(enabled)
 
-			// Run GOMAXPROCS goroutines that loop over the endpoints and increment
-			// their count by one.
 			b.RunParallel(func(p *testing.PB) {
 				i := 0
 				for p.Next() {
@@ -77,15 +74,11 @@ func BenchmarkEndpointCounter(b *testing.B) {
 				}
 			})
 
-			// If endpoint counting is disabled, we expect an empty result.
 			if !enabled {
 				require.Empty(b, ec.GetAndReset())
 				return
 			}
 
-			// Verify that the endpoint counts are plausible. Based on the
-			// RunParallel block above, we know that the each endpoint should have
-			// received a higher or equal count than the endpoint after it.
 			counts := ec.GetAndReset()
 			for i := 0; i < len(endpoints)-1; i++ {
 				endpoint := endpoints[i]

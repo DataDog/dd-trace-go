@@ -84,21 +84,14 @@ func (s *span) End(options ...oteltrace.SpanEndOption) {
 	}
 	s.finished = true
 	if !s.otelSemanticsEnabled {
-		// Datadog operation-name handling. Under OTel semantics the span name maps to
-		// the resource (the OTLP span-name field) and operation.name is suppressed on
-		// export, so we skip this entirely and let the attributes pass through.
 		for k, v := range s.attributes {
-			//	if we find operation.name,
 			if k == "operation.name" || k == ext.SpanName {
-				//	set it and keep track that it was set to ignore everything else
 				if name, ok := v.(string); ok {
 					s.attributes[ext.SpanName] = strings.ToLower(name)
 				}
 			}
 		}
 
-		// if no operation name was explicitly set,
-		// operation name has to be calculated from the attributes
 		if op, ok := s.attributes[ext.SpanName]; !ok || op == "" {
 			s.DD.SetTag(ext.SpanName, strings.ToLower(s.createOperationName()))
 		}
@@ -115,16 +108,10 @@ func (s *span) End(options ...oteltrace.SpanEndOption) {
 		_, hasErrorMsg := s.attributes[ext.ErrorMsg]
 		_, hasErrorType := s.attributes[ext.ErrorType]
 		_, hasErrorStack := s.attributes[ext.ErrorStack]
-		// With the DD_TRACE_OTEL_SEMANTICS_ENABLED config, error.message only feeds the
-		// OTLP status message, so it always takes the status description. Otherwise it
-		// is a regular tag, so a user-set value is kept.
 		if s.otelSemanticsEnabled || !hasErrorMsg {
 			s.DD.SetTag(ext.ErrorMsg, s.statusInfo.description)
 		}
 		if s.otelSemanticsEnabled || hasErrorMsg || hasErrorType || hasErrorStack {
-			// Mark the span as errored directly. WithError would overwrite already
-			// populated attributes, such as error.type. Applies to all export formats:
-			// APM spans keep error=1 and error.message, without error.handling_stack.
 			// See https://github.com/DataDog/dd-trace-go/issues/3708.
 			s.DD.SetTag(ext.Error, true)
 		} else {
@@ -134,9 +121,6 @@ func (s *span) End(options ...oteltrace.SpanEndOption) {
 	if len(s.finishOpts) != 0 {
 		opts = append(opts, s.finishOpts...)
 	}
-	// If finishOpts has been appended, the following option will be a no-op.
-	// This is because finishOpts may contain a FinishTime option, which will be
-	// used to set the finish time of the span.
 	if t := finishCfg.Timestamp(); !t.IsZero() {
 		opts = append(opts, finishTime(t))
 	}
@@ -207,16 +191,12 @@ func extractTraceData(ctx *tracer.SpanContext, c *oteltrace.SpanContextConfig) {
 	c.TraceState = state
 	parent := strings.Trim(headers["traceparent"], " \t-")
 	if len(parent) > traceparentMinLen {
-		// checking the length to avoid panic when parsing
-		// The format of the traceparent is `-` separated string,
-		// where flags represents the propagated flags in the format of 2 hex-encoded digits at the end of the traceparent.
 		if f, err := strconv.ParseUint(parent[len(parent)-otelFlagLen:], hexBase, flagBits); err != nil {
 			log.Debug("Couldn't parse traceparent: %s", err.Error())
 		} else {
 			c.TraceFlags = oteltrace.TraceFlags(f)
 		}
 	}
-	// Remote indicates a remotely-created Span
 	c.Remote = true
 }
 
@@ -372,7 +352,6 @@ func (s *span) createOperationName() string {
 	isClient := s.spanKind == oteltrace.SpanKindClient
 	isServer := s.spanKind == oteltrace.SpanKindServer
 
-	// http
 	if _, ok := s.attributes["http.request.method"]; ok {
 		switch s.spanKind {
 		case oteltrace.SpanKindServer:
@@ -382,12 +361,9 @@ func (s *span) createOperationName() string {
 		}
 	}
 
-	// database
 	if v, ok := s.valueFromAttributes("db.system"); ok && isClient {
 		return v + ".query"
 	}
-
-	// messaging
 
 	system, systemOk := s.valueFromAttributes("messaging.system")
 	op, opOk := s.valueFromAttributes("messaging.operation")
@@ -399,44 +375,36 @@ func (s *span) createOperationName() string {
 		}
 	}
 
-	// RPC & AWS
 	rpcValue, isRPC := s.valueFromAttributes("rpc.system")
 	isAws := isRPC && (rpcValue == "aws-api")
-	// AWS client
 	if isAws && isClient {
 		if service, ok := s.valueFromAttributes("rpc.service"); ok {
 			return "aws." + service + ".request"
 		}
 		return "aws.client.request"
 	}
-	// RPC client
 	if isRPC && isClient {
 		return rpcValue + ".client.request"
 	}
-	// RPC server
 	if isRPC && isServer {
 		return rpcValue + ".server.request"
 	}
 
-	// FAAS client
 	provider, pOk := s.valueFromAttributes("faas.invoked_provider")
 	invokedName, inOk := s.valueFromAttributes("faas.invoked_name")
 	if pOk && inOk && isClient {
 		return provider + "." + invokedName + ".invoke"
 	}
 
-	//	FAAS server
 	trigger, tOk := s.valueFromAttributes("faas.trigger")
 	if tOk && isServer {
 		return trigger + ".invoke"
 	}
 
-	//	Graphql
 	if _, ok := s.valueFromAttributes("graphql.operation.type"); ok {
 		return "graphql.server.request"
 	}
 
-	// if nothing matches, checking for generic http server/client
 	protocol, pOk := s.valueFromAttributes("network.protocol.name")
 	if isServer {
 		if pOk {
@@ -453,7 +421,6 @@ func (s *span) createOperationName() string {
 	if s.spanKind != 0 {
 		return s.spanKind.String()
 	}
-	// no span kind was set/detected, so span kind will be set to Internal explicitly.
 	s.attributes[ext.SpanKind] = oteltrace.SpanKindInternal
 	return oteltrace.SpanKindInternal.String()
 }

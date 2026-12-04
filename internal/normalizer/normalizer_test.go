@@ -73,8 +73,6 @@ func TestHeaderTag(t *testing.T) {
 		assert.Equal(t, "t a g", tag)
 	})
 	t.Run("header special-chars", func(t *testing.T) {
-		// when no target tag is specified, the header tag gets normalized
-		// on all special chars except '-'
 		header, tag := HeaderTag("h-e-a-d-e-r")
 		assert.Equal(t, "H-E-A-D-E-R", header)
 		assert.Equal(t, ext.HTTPRequestHeaders+".h-e-a-d-e-r", tag)

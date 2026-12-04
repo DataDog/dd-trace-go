@@ -55,7 +55,6 @@ func TestLogDirectory(t *testing.T) {
 	})
 	t.Run("valid", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			// ensure File is created successfully
 			dir, err := os.MkdirTemp("", "example")
 			if err != nil {
 				t.Fatalf("Failure creating directory %v", err)
@@ -67,7 +66,6 @@ func TestLogDirectory(t *testing.T) {
 			assert.Equal(t, fp, f.file.Name())
 			assert.False(t, f.closed)
 
-			// ensure this setting plays nicely with other log features
 			oldLvl := Level(levelThreshold.Load())
 			SetLevel(LevelDebug)
 			defer func() {
@@ -76,21 +74,19 @@ func TestLogDirectory(t *testing.T) {
 			Info("info!")
 			Warn("warn!")
 			Debug("debug!")
-			// shorten errrate to test Error() behavior in a reasonable amount of time
 			oldRate := errrate
 			errrate = time.Microsecond
 			defer func() {
 				errrate = oldRate
 			}()
 			Error("error!")
-			time.Sleep(1 * time.Second) // instant: fake clock advances 1s past the errrate timer
-			synctest.Wait()             // wait for time.AfterFunc(errrate, Flush) to fire
+			time.Sleep(1 * time.Second)
+			synctest.Wait()
 
 			b, err := os.ReadFile(fp)
 			if err != nil {
 				t.Fatalf("Failure reading file: %v", err)
 			}
-			// convert file content to []string{}, split by \n, to easily check its contents
 			lines := bytes.Split(b, []byte{'\n'})
 			logs := make([]string, 0, len(lines))
 			for _, line := range lines {
@@ -105,7 +101,6 @@ func TestLogDirectory(t *testing.T) {
 			f.Close()
 			assert.True(t, f.closed)
 
-			//ensure f.Close() is concurrent-safe and free of deadlocks
 			var wg sync.WaitGroup
 			for range 100 {
 				wg.Go(func() {
@@ -157,8 +152,6 @@ func TestLog(t *testing.T) {
 	t.Run("Error", func(t *testing.T) {
 		t.Run("auto", func(t *testing.T) {
 			defer func(old time.Duration) { errrate = old }(errrate)
-			// Set a long error flush rate so that messages with the
-			// same key (format) will be suppressed
 			errrate = 10 * time.Hour
 
 			tp.Reset()

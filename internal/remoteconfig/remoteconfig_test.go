@@ -501,22 +501,18 @@ func TestConcurrentStartStopCapabilities(t *testing.T) {
 
 // TestAsync starts many goroutines that use the exported client API to make sure no deadlocks occur
 func TestAsync(t *testing.T) {
-	// The client is a package-level singleton. An earlier test can leave a
-	// client in it. Reset removes that client, so this test starts from a
-	// clean state (issue #5133).
 	Reset()
 	require.NoError(t, Start(DefaultClientConfig()))
 	defer Stop()
 	const iterations = 10000
 	var (
-		startSync   sync.WaitGroup // Guarantees all goroutines are created before any can actually start
-		cleanupSync sync.WaitGroup // Used to wait for business to be done before cleaning back up to a blank slate
-		wg          sync.WaitGroup // Used to wait for all goroutines to have finished
+		startSync   sync.WaitGroup
+		cleanupSync sync.WaitGroup
+		wg          sync.WaitGroup
 	)
 	startSync.Add(1)
 
 	for range iterations {
-		// Subscriptions
 		product := strconv.Itoa(rand.Int() % 10)
 		capability := Capability(rand.Uint32() % 10)
 		startSync.Add(1)
@@ -527,7 +523,6 @@ func TestAsync(t *testing.T) {
 			Subscribe(product, callback, capability)
 		})
 
-		// Products
 		startSync.Add(1)
 		wg.Add(1)
 		go func() {
@@ -545,7 +540,6 @@ func TestAsync(t *testing.T) {
 			UnregisterProduct(strconv.Itoa(rand.Int() % 10))
 		}()
 
-		// Capabilities
 		startSync.Add(1)
 		wg.Add(1)
 		go func() {
@@ -563,7 +557,6 @@ func TestAsync(t *testing.T) {
 			UnregisterCapability(Capability(rand.Uint32() % 10))
 		}()
 
-		// Callbacks
 		callback := func(_ map[string]ProductUpdate) map[string]state.ApplyStatus { return nil }
 		startSync.Add(1)
 		wg.Add(1)
@@ -592,12 +585,9 @@ func TestAsync(t *testing.T) {
 		})
 	}
 
-	// Unblock the goroutines start
 	startSync.Done()
-	// Wait for all those goroutines to have finished...
 	wg.Wait()
 
-	// Verify we have 0 callbacks left after we're done.
 	client := clientSingleton.Load()
 	client._callbacksMu.RLock()
 	defer client._callbacksMu.RUnlock()
@@ -854,20 +844,17 @@ func TestStopCallbackAccessorNoStall(t *testing.T) {
 	Reset()
 	defer Reset()
 
-	entered := make(chan struct{}, 1) // the product callback is running on the poll goroutine
-	release := make(chan struct{})    // closed once Stop should be mid-drain
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
 	accessorDone := make(chan error, 1)
 
 	cfg := DefaultClientConfig()
 	cfg.ServiceName = "test"
-	cfg.PollInterval = time.Hour // only the Subscribe-triggered poll runs
-	// If Stop held clientMux across the drain, it would wait Timeout+1s = 5s.
+	cfg.PollInterval = time.Hour
 	cfg.HTTP = &http.Client{Timeout: 4 * time.Second, Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Body != nil {
 			r.Body.Close()
 		}
-		// Round-trips through the response struct so the poll loop sees a valid
-		// (unverified-repository) update for the subscribed product.
 		body, err := json.Marshal(genUpdateResponse([]byte(`{"asm":{"enabled":false}}`), "datadog/2/ASM_FEATURES/asm_features_activation/config"))
 		if err != nil {
 			return nil, err
@@ -901,12 +888,9 @@ func TestStopCallbackAccessorNoStall(t *testing.T) {
 		defer close(stopDone)
 		Stop()
 	}()
-	// Wait for Stop to signal shutdown while the poll goroutine is parked
-	// inside the callback.
 	<-client.stop
 	close(release)
 
-	// The accessor called from the callback must not stall on clientMux.
 	select {
 	case err := <-accessorDone:
 		if err != nil && !errors.Is(err, ErrClientNotStarted) {
@@ -940,7 +924,6 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 	requests := make(chan struct{}, 1)
 	require.NoError(t, Start(recordingClientConfig(t, requests)))
 
-	// Hold clientMux while RegisterProduct runs.
 	clientMux.Lock()
 	defer clientMux.Unlock()
 
@@ -951,8 +934,6 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 	}()
 	select {
 	case err := <-errCh:
-		// RegisterProduct read the client singleton without waiting for
-		// clientMux.
 		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("RegisterProduct blocked on clientMux")

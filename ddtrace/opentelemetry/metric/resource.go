@@ -52,63 +52,49 @@ const (
 func buildDatadogResource(ctx context.Context, opts ...resource.Option) (*resource.Resource, error) {
 	attrs := []attribute.KeyValue{}
 
-	// Parse DD_TAGS first to check for service, env, version there
 	ddTags := make(map[string]string)
 	if ddTagsStr := env.Get(envDDTags); ddTagsStr != "" {
 		ddTags = internal.ParseTagString(ddTagsStr)
 	}
 
-	// Parse OTEL_RESOURCE_ATTRIBUTES
 	otelAttrs := make(map[string]string)
 	if otelAttrStr := env.Get(envOtelResourceAttributes); otelAttrStr != "" {
 		otelAttrs = parseOtelResourceAttributes(otelAttrStr)
 	}
 
-	// 1. Service name priority: DD_SERVICE → DD_TAGS[service] → OTEL_SERVICE_NAME → OTEL_RESOURCE_ATTRIBUTES[service.name]
 	serviceName := serviceName(ddTags, otelAttrs)
 	if serviceName != "" {
 		attrs = append(attrs, semconv.ServiceName(serviceName))
 	}
 
-	// 2. Environment priority: DD_ENV → DD_TAGS[env] → OTEL_RESOURCE_ATTRIBUTES[deployment.environment.name]
-	//    → OTEL_RESOURCE_ATTRIBUTES[deployment.environment]
 	envName := environmentName(ddTags, otelAttrs)
 	if envName != "" {
 		attrs = append(attrs, semconv.DeploymentEnvironmentNameKey.String(envName))
 	}
 
-	// 3. Version priority: DD_VERSION → DD_TAGS[version] → OTEL_RESOURCE_ATTRIBUTES[service.version]
 	version := version(ddTags, otelAttrs)
 	if version != "" {
 		attrs = append(attrs, semconv.ServiceVersion(version))
 	}
 
-	// 4. Hostname: Only add if OTEL sets it OR if DD_TRACE_REPORT_HOSTNAME=true
-	// Priority: OTEL_RESOURCE_ATTRIBUTES[host.name] (highest) → DD_HOSTNAME → detected hostname
-	// If DD_TRACE_REPORT_HOSTNAME != "true" and no OTEL host.name, do NOT add hostname
 	hostname, shouldAddHostname := hostname(otelAttrs)
 	if shouldAddHostname && hostname != "" {
 		attrs = append(attrs, semconv.HostName(hostname))
 	}
 
-	// 5. Add all other DD_TAGS as attributes (excluding service, env, version which were handled above)
-	// Track which custom keys are set by DD_TAGS to prevent OTEL from overriding them
 	ddCustomKeys := make(map[string]bool)
 	for key, val := range ddTags {
 		if key == "service" || key == "env" || key == "version" {
-			continue // Already handled above
+			continue
 		}
 		attrs = append(attrs, attribute.String(key, val))
-		ddCustomKeys[key] = true // Track that this key is set by DD_TAGS
+		ddCustomKeys[key] = true
 	}
 
-	// metric.WithResource re-merges OTEL_RESOURCE_ATTRIBUTES; keep the deprecated key in sync.
 	if _, ok := otelAttrs[deploymentEnvironmentKey]; ok {
 		attrs = append(attrs, attribute.String(deploymentEnvironmentKey, envName))
 	}
 
-	// 6. Add OTEL_RESOURCE_ATTRIBUTES (excluding reserved keys AND keys already set by DD_TAGS)
-	// DD_TAGS has higher priority than OTEL_RESOURCE_ATTRIBUTES for custom tags
 	excludeKeys := map[string]bool{
 		"service.name":               true,
 		deploymentEnvironmentKey:     true,
@@ -118,39 +104,32 @@ func buildDatadogResource(ctx context.Context, opts ...resource.Option) (*resour
 	}
 	for key, val := range otelAttrs {
 		if excludeKeys[key] {
-			continue // Reserved keys already handled
+			continue
 		}
 		if ddCustomKeys[key] {
-			continue // DD_TAGS takes priority over OTEL for custom keys
+			continue
 		}
 		attrs = append(attrs, attribute.String(key, val))
 	}
 
-	// Merge with any user-provided resource options
 	opts = append(opts, resource.WithAttributes(attrs...))
 
-	// Always include telemetry SDK info to ensure attributes field is never empty
 	opts = append(opts, resource.WithTelemetrySDK())
 
-	// Create the resource with defaults and our custom attributes
 	return resource.New(ctx, opts...)
 }
 
 // serviceName returns the service name from environment variables with priority order
 func serviceName(ddTags, otelAttrs map[string]string) string {
-	// DD_SERVICE has highest priority
 	if v := env.Get(envDDService); v != "" {
 		return v
 	}
-	// DD_TAGS[service]
 	if v, ok := ddTags["service"]; ok && v != "" {
 		return v
 	}
-	// OTEL_SERVICE_NAME
 	if v := env.Get(envOtelServiceName); v != "" {
 		return v
 	}
-	// OTEL_RESOURCE_ATTRIBUTES[service.name]
 	if v, ok := otelAttrs["service.name"]; ok && v != "" {
 		return v
 	}
@@ -159,11 +138,9 @@ func serviceName(ddTags, otelAttrs map[string]string) string {
 
 // environmentName returns the environment name from environment variables with priority order
 func environmentName(ddTags, otelAttrs map[string]string) string {
-	// DD_ENV has highest priority
 	if v := env.Get(envDDEnv); v != "" {
 		return v
 	}
-	// DD_TAGS[env]
 	if v, ok := ddTags["env"]; ok && v != "" {
 		return v
 	}
@@ -178,15 +155,12 @@ func environmentName(ddTags, otelAttrs map[string]string) string {
 
 // version returns the version from environment variables with priority order
 func version(ddTags, otelAttrs map[string]string) string {
-	// DD_VERSION has highest priority
 	if v := env.Get(envDDVersion); v != "" {
 		return v
 	}
-	// DD_TAGS[version]
 	if v, ok := ddTags["version"]; ok && v != "" {
 		return v
 	}
-	// OTEL_RESOURCE_ATTRIBUTES[service.version]
 	if v, ok := otelAttrs["service.version"]; ok && v != "" {
 		return v
 	}
@@ -206,31 +180,25 @@ func version(ddTags, otelAttrs map[string]string) string {
 //
 // 3. Otherwise, do NOT add hostname at all
 func hostname(otelAttrs map[string]string) (string, bool) {
-	// 1. OTEL_RESOURCE_ATTRIBUTES[host.name] has highest priority - always use if present
 	if v, ok := otelAttrs["host.name"]; ok && v != "" {
 		return v, true
 	}
 
-	// 2. Check if DD_TRACE_REPORT_HOSTNAME is explicitly set to "true"
 	reportHostname := env.Get(envDDTraceReportHostname)
 	if reportHostname != "true" {
-		// If not explicitly "true", do NOT add hostname
 		return "", false
 	}
 
-	// 3. DD_TRACE_REPORT_HOSTNAME="true" - try DD_HOSTNAME first
 	if v := env.Get(envDDHostname); v != "" {
 		return v, true
 	}
 
-	// 4. Fall back to detected hostname (reusing tracer logic)
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
 		return hostname, true
 	} else if err != nil {
 		log.Warn("unable to look up hostname: %s", err.Error()) //errtrack:ignore host environment failure
 	}
 
-	// No hostname could be determined
 	return "", false
 }
 

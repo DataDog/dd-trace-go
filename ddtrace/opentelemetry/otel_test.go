@@ -36,10 +36,6 @@ func TestHttpDistributedTrace(t *testing.T) {
 		receivedSpan := oteltrace.SpanFromContext(r.Context())
 		assert.Equal(rootSpan.SpanContext().TraceID(), receivedSpan.SpanContext().TraceID())
 	}), "testOperation",
-		// otelhttp v0.69.0 stopped naming the handler span after the operation
-		// (it uses the request method instead), which changed the span resource
-		// this test asserts. Pin the formatter so the test holds for both the
-		// v0.68.0 and v0.69.0 versions the workspace can resolve.
 		otelhttp.WithSpanNameFormatter(func(operation string, _ *http.Request) string { return operation }))
 	testServer := httptest.NewServer(w)
 	defer testServer.Close()
@@ -48,7 +44,7 @@ func TestHttpDistributedTrace(t *testing.T) {
 	require.NoError(t, err)
 	resp, err := c.Do(req)
 	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close()) // Need to close body to cause otel span to end
+	require.NoError(t, resp.Body.Close())
 	rootSpan.End()
 
 	p := <-payloads
@@ -104,14 +100,11 @@ func TestHttpDistributedTraceWithBaggage(t *testing.T) {
 	assert := assert.New(t)
 	req := require.New(t)
 
-	// Setup context with baggage
 	sctx, rootSpan := setupBaggageContext(t)
 	defer rootSpan.End()
 
-	// Setup test server
 	testServer, extractedBaggage := setupTestServer(t)
 
-	// Make HTTP request with baggage context
 	client := http.Client{Transport: otelhttp.NewTransport(nil)}
 	httpReq, err := http.NewRequestWithContext(sctx, http.MethodGet, testServer.URL, nil)
 	req.NoError(err)
@@ -119,17 +112,14 @@ func TestHttpDistributedTraceWithBaggage(t *testing.T) {
 	req.NoError(err)
 	req.NoError(resp.Body.Close())
 
-	// Verify baggage propagation
 	carrier := propagation.MapCarrier{}
 	otel.GetTextMapPropagator().Inject(sctx, carrier)
 
-	// Check that the injected "baggage" header includes both baggage items
 	injectedBaggage, ok := carrier["baggage"]
 	req.True(ok, "baggage header must be present in the injected carrier")
 	assert.Contains(injectedBaggage, "otel-key=otel-value")
 	assert.Contains(injectedBaggage, "dd-key=dd-value")
 
-	// Verify that the HTTP server received the merged baggage header
 	assert.Contains(*extractedBaggage, "otel-key=otel-value")
 	assert.Contains(*extractedBaggage, "dd-key=dd-value")
 }

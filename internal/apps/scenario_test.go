@@ -105,12 +105,6 @@ func TestScenario(t *testing.T) {
 		}
 	})
 
-	// telemetry-errors is a manual verification harness for dogfooding
-	// internal/telemetry/log's ReportError/ReportPanic API (PR #4997) — not
-	// wired into .github/workflows/test-apps.cue, so it never runs in CI.
-	// Run it by hand: DD_SITE=datad0g.com DD_API_KEY=... docker-compose run
-	// --build scenario 'telemetry-errors/v1$', then search Error Tracking for
-	// service:dd-trace-go/telemetry-errors.
 	t.Run("telemetry-errors", func(t *testing.T) {
 		scenarios := []struct {
 			version   string
@@ -129,34 +123,17 @@ func TestScenario(t *testing.T) {
 		}
 	})
 
-	// crashtracker deliberately crashes the app on /crash rather than
-	// serving a load pattern, so it cannot reuse wc.HitEndpoints (which
-	// asserts every request succeeds) or process.Stop (which asserts a
-	// clean SIGINT exit): there is nothing left to gracefully stop once the
-	// process has already crashed.
 	t.Run("crashtracker", func(t *testing.T) {
 		t.Run("panic", func(t *testing.T) {
 			lc := newLaunchConfig(t)
 			process := lc.Launch(t)
 
-			// Bounded so a connection that never completes (the server side of
-			// the crash race, or a network-level hang) can't itself stall the
-			// nightly job; the crash is still triggered even if this request
-			// times out; see the comment below.
 			client := http.Client{Timeout: 10 * time.Second}
-			// The handler panics in a goroutine after writing its own
-			// response, so this request races the crash: it can complete
-			// normally or fail with a connection reset depending on which
-			// side of that race wins. Both outcomes mean the crash was
-			// triggered, so only the process's own exit status below is
-			// asserted on, not this request's result.
 			resp, err := client.Get("http://" + process.HostPort + "/crash")
 			if err == nil {
 				resp.Body.Close()
 			}
 
-			// The supervisor's upload phase has a 10-second deadline. This
-			// longer bound allows for a slow runner without an unbounded wait.
 			const exitWait = 45 * time.Second
 			select {
 			case err := <-process.wait:
@@ -166,9 +143,6 @@ func TestScenario(t *testing.T) {
 				t.Fatalf("app did not exit within %s of the crash request; output so far:\n%s", exitWait, process.Tail())
 			}
 
-			// The supervisor uploads and logs the result before it exits.
-			// process.wait also waits for captured output to close. Check the
-			// upload result, not only the expected non-zero panic exit.
 			tail := process.Tail()
 			require.Contains(t, tail, "crashtracker: upload succeeded",
 				"crash report was not confirmed delivered; captured output:\n%s", tail)
@@ -271,7 +245,6 @@ func serviceName(t *testing.T) string {
 }
 
 func (a *launchConfig) Launch(t *testing.T) (p process) {
-	// Start app
 	if p.HostPort == "" {
 		p.HostPort = "localhost:8080"
 	}
@@ -279,8 +252,6 @@ func (a *launchConfig) Launch(t *testing.T) (p process) {
 	binPath := filepath.Join(os.TempDir(), a.App)
 	defer os.Remove(binPath)
 
-	// Launch test app as its own binary. This produces a more realistic looking
-	// profile than running the workload from a TestXXX func.
 	cmd := fmt.Sprintf(
 		"go build -o %[1]s ./%[2]s && exec %[1]s -http %[3]s -period %[4]s %[5]s",
 		binPath,
@@ -316,7 +287,6 @@ func (a *launchConfig) Launch(t *testing.T) (p process) {
 		p.wait <- err
 	}()
 
-	// Wait until app is ready
 	var listening bool
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
@@ -325,13 +295,9 @@ func (a *launchConfig) Launch(t *testing.T) (p process) {
 			break
 		}
 	}
-	// Keep draining r to avoid blocking the app; also capture a bounded
-	// tail so scenarios that crash the app on purpose (see the crashtracker
-	// subtest) can inspect what it logged after this point.
 	p.tail = &tailBuffer{}
 	go io.Copy(io.MultiWriter(io.Discard, p.tail), r)
 
-	// Check startup succeeded
 	require.True(t, listening, "app failed to start")
 
 	p.proc = proc

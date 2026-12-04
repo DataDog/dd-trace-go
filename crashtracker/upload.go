@@ -106,8 +106,6 @@ func attemptUpload(ctx context.Context, client *http.Client, target uploadTarget
 
 	resp, err := client.Do(req.WithContext(ctx))
 	if err != nil {
-		// A transport-level failure (connection reset, DNS hiccup, the Agent
-		// mid-restart) might succeed on a later attempt.
 		return true, fmt.Errorf("crashtracker: send report: %w", err)
 	}
 	defer func() {
@@ -116,15 +114,7 @@ func attemptUpload(ctx context.Context, client *http.Client, target uploadTarget
 		_ = resp.Body.Close()
 	}()
 
-	// Anything outside 2xx is a failed upload, not just 4xx/5xx: a 3xx that
-	// client.Do did not (or could not) follow means the report was never
-	// actually accepted by the intake, and this is the only check standing
-	// between that and silently treating the upload as successful.
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		// 5xx, 429, and 408 are worth retrying; any other 4xx (bad request,
-		// invalid API key, ...) will fail identically on every attempt. 408
-		// specifically means the server gave up waiting for the request, which
-		// repeating unmodified is expected to resolve (RFC 7231 §6.5.7).
 		retryable := resp.StatusCode >= http.StatusInternalServerError ||
 			resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusRequestTimeout
@@ -146,19 +136,12 @@ type uploadTarget struct {
 func resolveUploadTarget(cfg *config) uploadTarget {
 	var t uploadTarget
 	if cfg.apiKey != "" {
-		// Agentless path. cfg.agentlessURL is a test-only override (no public
-		// Option); WithAgentURL always means the agent path below, so setting
-		// both WithAgentURL and WithAPIKey cannot silently drop the report
-		// by treating an agent base URL as a complete agentless target.
 		base := cfg.agentlessURL
 		if base == "" {
 			site := cfg.site
 			if site == "" {
 				site = defaultSite
 			}
-			// Tolerate DD_SITE supplied as a URL ("https://datadoghq.com")
-			// rather than a bare host, which would otherwise interpolate into
-			// a malformed intake URL (host position containing a full URL).
 			site = strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(site, "https://"), "http://"), "/")
 			base = fmt.Sprintf(agentlessURLTemplate, site)
 		}
@@ -167,18 +150,14 @@ func resolveUploadTarget(cfg *config) uploadTarget {
 		return t
 	}
 
-	// Agent EVP proxy path.
 	base := cfg.agentURL
 	if base == "" {
 		base = internal.AgentURLFromEnv().String()
 	}
-	// Detect Unix socket agent URLs: use http://localhost for the request
-	// and dial the socket directly via UDSClient.
 	if u, err := url.Parse(base); err == nil && u.Scheme == "unix" {
 		t.socketPath = u.Path
 		t.url = "http://localhost" + agentEVPPath
 	} else {
-		// Trim any trailing slash to avoid double-slash in the path.
 		t.url = strings.TrimRight(base, "/") + agentEVPPath
 	}
 	return t

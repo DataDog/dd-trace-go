@@ -185,8 +185,6 @@ func (r *RecordClient) RegisterAppConfigs(kvs ...telemetry.Configuration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, kv := range kvs {
-		// Mirror the production sink: configurations marked sensitive are not
-		// reported in configuration telemetry.
 		if env.IsSensitive(kv.Name) {
 			continue
 		}

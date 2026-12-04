@@ -52,14 +52,11 @@ func TestUpdateState_MalformedJSON_ReportsWellFormedError(t *testing.T) {
 	require.Len(t, logs, 1)
 	msg := logs[0]
 
-	// message_match
 	assert.True(t, strings.HasPrefix(msg.Message, "remoteconfig: http request error: could not parse the json response body"),
 		"message: %s", msg.Message)
-	// error_type_present
 	assert.Contains(t, msg.Message, "error.error_type=encoding/json.SyntaxError")
 	assert.Equal(t, telemetry.LogError, msg.Level)
 	assert.EqualValues(t, 1, msg.Count)
-	// stack_points_at_call_site / no_replay_frames
 	assert.Contains(t, msg.StackTrace, "updateState")
 	assert.NotContains(t, msg.StackTrace, "Replay")
 	assert.NotContains(t, msg.StackTrace, "globalClientRecorder")

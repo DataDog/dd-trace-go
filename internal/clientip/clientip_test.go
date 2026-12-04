@@ -56,10 +56,8 @@ func genIPTestCases() []ipTestCase {
 		},
 	}
 
-	// Simple ipv4 test cases over all headers
 	for _, header := range defaultIPHeaders {
 		if header == "forwarded" {
-			// The `Forwarded` header has a different format to others, so it's handled separately.
 			continue
 		}
 
@@ -94,10 +92,8 @@ func genIPTestCases() []ipTestCase {
 			})
 	}
 
-	// Simple ipv6 test cases over all headers
 	for _, header := range defaultIPHeaders {
 		if header == "forwarded" {
-			// The `Forwarded` header has a different format to others, so it's handled separately.
 			continue
 		}
 
@@ -131,7 +127,6 @@ func genIPTestCases() []ipTestCase {
 			})
 	}
 
-	// private and global in same header
 	tcs = append([]ipTestCase{
 		{
 			name:       "ipv4-private+global",
@@ -170,7 +165,6 @@ func genIPTestCases() []ipTestCase {
 		},
 	}, tcs...)
 
-	// Invalid IPs (or a mix of valid/invalid over a single or multiple headers)
 	tcs = append([]ipTestCase{
 		{
 			name:       "no headers",
@@ -286,9 +280,7 @@ func genIPTestCases() []ipTestCase {
 		},
 	}, tcs...)
 
-	// Special case for the Forwarded header (as it has its own format)
 	tcs = append(tcs,
-		// IPv4 flavor
 		ipTestCase{
 			name:            "ipv4-global.forwarded",
 			remoteAddr:      ipv4Private,
@@ -317,7 +309,6 @@ func genIPTestCases() []ipTestCase {
 			expectedIP:      netip.MustParseAddr(ipv4Global),
 			clientIPHeaders: defaultIPHeaders,
 		},
-		// IPv6 flavor
 		ipTestCase{
 			name:            "ipv6-global.forwarded",
 			remoteAddr:      ipv4Private,
@@ -346,7 +337,6 @@ func genIPTestCases() []ipTestCase {
 			expectedIP:      netip.MustParseAddr(ipv6Global),
 			clientIPHeaders: defaultIPHeaders,
 		},
-		// Seen in the System-Tests
 		ipTestCase{
 			name:            "system-tests-ipv4.forwarded",
 			remoteAddr:      ipv4Global,

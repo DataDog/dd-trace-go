@@ -183,13 +183,6 @@ func flushIsOnWire(next http.ResponseWriter) (onWire, final bool) {
 // If a Go release renames the type of a server writer, KnownServerWriter
 // returns false for it until this list is updated.
 func KnownServerWriter(w http.ResponseWriter) bool {
-	// The types of the server writers are not exported and change with the Go
-	// version: the HTTP/2 writer is a pointer in Go 1.26 and a value in Go
-	// 1.27. So the check compares the package path and the name of the type
-	// with reflect, for a pointer and for a value. If a Go release renames a
-	// type, the answer is false until this list is updated: the behavior is
-	// then the same as if the writer were unknown. TestKnownServerWriter fails
-	// in that case, so that the change is seen.
 	t := reflect.TypeOf(w)
 	if t == nil {
 		return false

@@ -106,20 +106,9 @@ func handle(client *net.UnixConn, targetPath string, closeAfter int) {
 	}
 	defer upstream.Close()
 
-	// SO_LINGER=0 on both ends so close() returns RST rather than FIN/EOF.
-	// On Unix domain sockets the SO_LINGER setting doesn't actually send a
-	// TCP-style RST (UDS has no RST), but combined with the close happening
-	// before the tracer has drained its response side, the tracer typically
-	// sees EPIPE on its next write or ECONNRESET on its next read — which is
-	// the exact error shape the customer reports.
 	setNoLinger(client)
 	setNoLinger(upstream.(*net.UnixConn))
 
-	// Forward client → upstream concurrently with the response-sniffing
-	// copy below. When the sniffer is done (either it hit its N-response
-	// budget or the upstream went away), we tear down BOTH conns
-	// unconditionally so the client-side copy goroutine unblocks and the
-	// tracer observes the broken pipe on its next attempt to use this conn.
 	go func() {
 		_, _ = io.Copy(upstream, client)
 	}()
@@ -129,10 +118,6 @@ func handle(client *net.UnixConn, targetPath string, closeAfter int) {
 		return
 	}
 	copyAndCloseAfterNResponses(client, upstream, closeAfter)
-	// Explicit double-close ensures the tracer's next syscall on this
-	// conn returns EPIPE/ECONNRESET rather than hanging on a half-open
-	// state where the kernel hasn't decided yet. Deferred closes above
-	// will fire too but those are idempotent.
 	_ = client.Close()
 	_ = upstream.Close()
 }
@@ -147,14 +132,12 @@ func copyAndCloseAfterNResponses(dst io.Writer, src io.Reader, n int) {
 	br := bufio.NewReader(src)
 	responses := 0
 	for {
-		// Read the status line.
 		statusLine, err := readLine(br)
 		if err != nil {
 			return
 		}
 		writeLine(dst, statusLine)
 
-		// Read headers; track Content-Length to know when this response ends.
 		var contentLen int64 = -1
 		var chunked bool
 		for {
@@ -178,21 +161,18 @@ func copyAndCloseAfterNResponses(dst io.Writer, src io.Reader, n int) {
 
 		switch {
 		case chunked:
-			// Forward chunks until 0-sized chunk.
 			for {
 				sizeLine, err := readLine(br)
 				if err != nil {
 					return
 				}
 				writeLine(dst, sizeLine)
-				// Strip chunk extensions (";ext=val") before parsing the hex size.
 				rawSize := strings.TrimRight(sizeLine, "\r\n")
 				if i := strings.IndexByte(rawSize, ';'); i >= 0 {
 					rawSize = rawSize[:i]
 				}
 				size, _ := strconv.ParseInt(strings.TrimSpace(rawSize), 16, 64)
 				if size == 0 {
-					// Possible trailers, then blank line.
 					for {
 						trailer, err := readLine(br)
 						if err != nil {
@@ -214,23 +194,11 @@ func copyAndCloseAfterNResponses(dst io.Writer, src io.Reader, n int) {
 				return
 			}
 		default:
-			// No Content-Length, no chunked encoding — the response body
-			// extends to EOF. Copy everything, then fall through to the
-			// response counter so close-after-N fires correctly. Because
-			// EOF means the upstream closed, only one such response can
-			// ever appear per connection, so returning after the budget
-			// check is safe.
 			_, _ = io.Copy(dst, br)
 		}
 
 		responses++
 		if responses >= n {
-			// Yield very briefly so the response bytes are observed by the
-			// client before we yank the conn out from under it. Without this
-			// pause the close races the kernel's TCP/UDS buffer drain and the
-			// client occasionally sees an incomplete response, which the
-			// stdlib classifies as transportReadFromServerError — that's not
-			// the failure mode we're trying to reproduce.
 			time.Sleep(time.Millisecond)
 			return
 		}

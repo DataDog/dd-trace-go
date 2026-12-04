@@ -157,17 +157,13 @@ func newDatadogOTLPGRPCExporter(ctx context.Context, opts ...otlpmetricgrpc.Opti
 func buildHTTPExporterOptions(userOpts ...otlpmetrichttp.Option) []otlpmetrichttp.Option {
 	opts := make([]otlpmetrichttp.Option, 0, 5+len(userOpts))
 	opts = append(opts,
-		// Set retry configuration
 		otlpmetrichttp.WithRetry(datadogRetryConfig()),
-		// Set timeout
 		otlpmetrichttp.WithTimeout(exporterTimeout),
-		// Set delta temporality as default (Datadog preference)
 		otlpmetrichttp.WithTemporalitySelector(deltaTemporalitySelector()),
 	)
 
 	opts = append(opts, otlpmetrichttp.WithEndpointURL(internalconfig.Get().RuntimeMetricsHTTPURL()), otlpmetrichttp.WithHeaders(internalconfig.Get().RuntimeMetricsHeaders()))
 
-	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
 
 	return opts
@@ -176,11 +172,8 @@ func buildHTTPExporterOptions(userOpts ...otlpmetrichttp.Option) []otlpmetrichtt
 // buildGRPCExporterOptions constructs the OTLP gRPC exporter options with DD-specific defaults
 func buildGRPCExporterOptions(userOpts ...otlpmetricgrpc.Option) []otlpmetricgrpc.Option {
 	opts := []otlpmetricgrpc.Option{
-		// Set timeout
 		otlpmetricgrpc.WithTimeout(exporterTimeout),
-		// Set delta temporality as default (Datadog preference)
 		otlpmetricgrpc.WithTemporalitySelector(deltaTemporalitySelector()),
-		// Set retry config
 		otlpmetricgrpc.WithRetry(datadogGRPCRetryConfig()),
 	}
 
@@ -190,7 +183,6 @@ func buildGRPCExporterOptions(userOpts ...otlpmetricgrpc.Option) []otlpmetricgrp
 		opts = append(opts, otlpmetricgrpc.WithInsecure())
 	}
 
-	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
 
 	return opts

@@ -31,8 +31,6 @@ import (
 // _dd.appsec.json attribute when the tracer exports traces over OTLP, even if the agent
 // reports meta_struct support. OTLP has no meta_struct field.
 func TestAppSecEventsOverOTLP(t *testing.T) {
-	// TracesData has the same wire format as the OTLP ExportTraceServiceRequest, and it does not
-	// add the dependencies of the OTLP collector package to the modules of this repository.
 	exports := make(chan *otlptrace.TracesData, 10)
 	intake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -66,7 +64,7 @@ func TestAppSecEventsOverOTLP(t *testing.T) {
 	t.Setenv("OTEL_TRACES_EXPORTER", "otlp")
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", intake.URL+"/v1/traces")
 	t.Setenv("DD_APPSEC_ENABLED", "true")
-	t.Setenv("DD_APPSEC_WAF_TIMEOUT", "1h") // Functionally unlimited: this test checks event emission, not WAF latency
+	t.Setenv("DD_APPSEC_WAF_TIMEOUT", "1h")
 
 	if wafOK, err := libddwaf.Usable(); !wafOK {
 		t.Skipf("App and API Protection is not available in this build: %v", err)
@@ -74,8 +72,6 @@ func TestAppSecEventsOverOTLP(t *testing.T) {
 
 	require.NoError(t, tracer.Start(tracer.WithLogStartup(false)))
 	t.Cleanup(tracer.Stop)
-	// The package config records the App and API Protection state at startup once. Reset it, so
-	// that later tests do not see App and API Protection as enabled at startup.
 	t.Cleanup(ResetCfg)
 	if !appsec.Enabled() {
 		t.Skip("App and API Protection is not available in this build")
@@ -91,7 +87,6 @@ func TestAppSecEventsOverOTLP(t *testing.T) {
 	}))
 	defer app.Close()
 
-	// A security scanner User-Agent triggers the WAF rule ua0-600-7xx.
 	req, err := http.NewRequest(http.MethodGet, app.URL+"/hello?q=<script>alert(1)</script>", nil)
 	require.NoError(t, err)
 	req.Header.Set("User-Agent", "sqlmap/1.7")

@@ -71,14 +71,10 @@ func startCIVisibilityMockTracer() *civisibilitymocktracer {
 			break
 		}
 	}
-	// Invalidate the old handle before another bootstrap adoption can observe
-	// it. Adoption and publication share this lock, including router-less handles.
 	if handle, ok := displaced.(*civisibilitymocktracer); ok {
 		handle.isnoop.Store(true)
 	}
 	ciVisibilityMockTracerMu.Unlock()
-	// Publication is complete. A previous handle owns its processor, while a
-	// router-less replacement also owns closing the displaced concrete tracer.
 	if handle, ok := displaced.(*civisibilitymocktracer); ok {
 		handle.mock.dsmProcessor.Stop()
 		if oldRouter := handle.currentRouter(); oldRouter != nil && oldRouter != t.currentRouter() {

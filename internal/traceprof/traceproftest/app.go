@@ -114,7 +114,6 @@ func (a *App) start(t testing.TB) {
 
 	switch a.config.AppType {
 	case Direct:
-		// nothing to setup
 	case GRPC:
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -127,9 +126,6 @@ func (a *App) start(t testing.TB) {
 		require.NoError(t, err)
 	case HTTP:
 		router := httptrace.New()
-		// We use a routing pattern here so our test can validate that potential
-		// Personal Identifiable Information (PII) values, in this case :secret,
-		// isn't beeing collected in the "trace endpoint" label.
 		router.Handle("POST", HTTPWorkEndpoint, a.workHandler)
 		a.httpServer = httptest.NewServer(router)
 	default:
@@ -210,23 +206,14 @@ func (a *App) workHandler(w http.ResponseWriter, r *http.Request, _ httprouter.P
 // Work implements the request handler for the demo app. It's reused regardless
 // of the config.AppType.
 func (a *App) Work(ctx context.Context, req *pb.WorkReq) (*pb.WorkRes, error) {
-	// Simulate user-defined custom labels to make sure we don't overwrite them
-	// when we apply our own labels.
 	ctx = pprof.WithLabels(ctx, toLabelSet(CustomLabels))
 	pprof.SetGoroutineLabels(ctx)
 
-	// Run the handler in a request span to establish the parent for its work.
 	reqSpan, reqSpanCtx := tracer.StartSpanFromContext(ctx, DirectEndpoint)
 	defer reqSpan.Finish()
 
-	// fakeSQLQuery pretends to execute an APM instrumented SQL query. This tests
-	// that the parent goroutine labels are correctly restored when it finishes.
 	fakeSQLQuery(reqSpanCtx, "SELECT * FROM foo", time.Duration(req.SqlDuration))
 
-	// cpuSpan is the one that should show up in our profile while cpuHog is
-	// running. decoySpan is a child span that finishes before the cpuHog work
-	// begins to test that span's restore their parent span labels when
-	// finishing.
 	var cpuSpan, decoySpan *tracer.Span
 	if a.config.ChildOf {
 		cpuSpan = tracer.StartSpan("cpuHog", tracer.ChildOf(reqSpan.Context()))
@@ -238,8 +225,6 @@ func (a *App) Work(ctx context.Context, req *pb.WorkReq) (*pb.WorkRes, error) {
 	}
 	decoySpan.Finish()
 
-	// Perform CPU intense work on another goroutine. This should still be
-	// tracked to the childSpan thanks to goroutines inheriting labels.
 	stop := make(chan struct{})
 	go cpuHogUntil(stop)
 	if req.CpuDuration > 0 {

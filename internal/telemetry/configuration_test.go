@@ -41,13 +41,11 @@ func TestConfigurationOmitsEmptyNames(t *testing.T) {
 func TestConfigurationOmitsSensitive(t *testing.T) {
 	c := &configuration{}
 
-	// Sensitive entries (OTLP header variants) must be dropped.
 	c.Add(Configuration{Name: "OTEL_EXPORTER_OTLP_HEADERS", Value: "api-key=SENTINEL", Origin: OriginEnvVar})
 	c.Add(Configuration{Name: "OTEL_EXPORTER_OTLP_TRACES_HEADERS", Value: "api-key=SENTINEL", Origin: OriginEnvVar})
 	c.Add(Configuration{Name: "OTEL_EXPORTER_OTLP_METRICS_HEADERS", Value: "api-key=SENTINEL", Origin: OriginEnvVar})
 	c.Add(Configuration{Name: "OTEL_EXPORTER_OTLP_LOGS_HEADERS", Value: "api-key=SENTINEL", Origin: OriginEnvVar})
 
-	// A non-sensitive entry must be reported.
 	c.Add(Configuration{Name: "OTEL_EXPORTER_OTLP_ENDPOINT", Value: "http://localhost:4318", Origin: OriginEnvVar})
 
 	payload := c.Payload()
@@ -55,7 +53,6 @@ func TestConfigurationOmitsSensitive(t *testing.T) {
 	assert.True(t, ok, "expected an AppClientConfigurationChange payload")
 
 	assertOnlyEndpoint(t, change.Configuration)
-	// All() reflects the same accumulated state used by extended heartbeats.
 	assertOnlyEndpoint(t, c.All())
 }
 

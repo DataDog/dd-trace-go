@@ -55,27 +55,21 @@ func TestGet(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
 
-		// Get the first instance
 		cfg1 := Get()
 		require.NotNil(t, cfg1)
 
-		// Enable fresh config to allow us to create new instances
 		SetUseFreshConfig(true)
 
-		// Get should now return a new instance
 		cfg2 := Get()
 		require.NotNil(t, cfg2)
 		assert.NotSame(t, cfg1, cfg2, "With useFreshConfig=true, Get() should return a new instance")
 
-		// Another call with useFreshConfig still true should return another new instance
 		cfg3 := Get()
 		require.NotNil(t, cfg3)
 		assert.NotSame(t, cfg2, cfg3, "With useFreshConfig=true, each Get() call should return a new instance")
 
-		// Disable fresh config to allow us to cache the same instance
 		SetUseFreshConfig(false)
 
-		// Now it should cache the same instance
 		cfg4 := Get()
 		cfg5 := Get()
 		assert.Same(t, cfg4, cfg5, "With useFreshConfig=false, Get() should cache the same instance")
@@ -85,21 +79,17 @@ func TestGet(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
 
-		// Get the first instance
 		cfg1 := Get()
 		require.NotNil(t, cfg1)
 
-		// Get should return the same instance
 		cfg2 := Get()
 		require.NotNil(t, cfg2)
 		assert.Same(t, cfg1, cfg2, "Get() should return the same instance")
 
-		// CreateNew should return a new instance
 		cfg3 := CreateNew()
 		require.NotNil(t, cfg3)
 		assert.NotSame(t, cfg2, cfg3, "CreateNew() should return a new instance")
 
-		// Now it should cache the same instance
 		cfg4 := Get()
 		assert.Same(t, cfg3, cfg4, "Get() should return the same instance")
 		assert.NotSame(t, cfg1, cfg4, "Get() should not return the same instance as the first one")
@@ -113,7 +103,6 @@ func TestGet(t *testing.T) {
 		var wg sync.WaitGroup
 		wg.Add(numGoroutines)
 
-		// All goroutines should get a non-nil config
 		configs := make([]*Config, numGoroutines)
 
 		for i := range numGoroutines {
@@ -125,12 +114,10 @@ func TestGet(t *testing.T) {
 
 		wg.Wait()
 
-		// All configs should be non-nil
 		for i, cfg := range configs {
 			assert.NotNil(t, cfg, "Config at index %d should not be nil", i)
 		}
 
-		// All configs should be the same instance (singleton)
 		firstConfig := configs[0]
 		for i, cfg := range configs[1:] {
 			assert.Same(t, firstConfig, cfg, "Config at index %d should be the same instance", i+1)
@@ -141,14 +128,12 @@ func TestGet(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
 
-		// Enable fresh config to allow us to create new instances
 		SetUseFreshConfig(true)
 
 		const numGoroutines = 50
 		var wg sync.WaitGroup
 		wg.Add(numGoroutines)
 
-		// Track if we get different instances (which is expected with useFreshConfig=true)
 		var uniqueInstances sync.Map
 		var configCount atomic.Int32
 
@@ -167,7 +152,6 @@ func TestGet(t *testing.T) {
 
 		wg.Wait()
 
-		// With useFreshConfig=true, we should get multiple different instances
 		count := configCount.Load()
 		assert.Greater(t, count, int32(1), "With useFreshConfig=true, should get multiple different instances")
 	})
@@ -304,7 +288,6 @@ func TestAllSettersReportTelemetry(t *testing.T) {
 			resetGlobalState()
 			defer resetGlobalState()
 
-			// Mock telemetry client
 			telemetryClient := new(telemetrytest.MockClient)
 			telemetryClient.On("RegisterAppConfigs", mock.Anything).Return().Maybe()
 			defer telemetry.MockClient(telemetryClient)()
@@ -312,15 +295,12 @@ func TestAllSettersReportTelemetry(t *testing.T) {
 			cfg := Get()
 			testOrigin := telemetry.OriginCode
 
-			// Check if this is a special case
 			if callFunc, isSpecial := specialCaseSetters[methodName]; isSpecial {
 				callFunc(cfg, testOrigin)
 			} else {
-				// Try to call the method generically
 				callSetter(t, cfg, method, testOrigin)
 			}
 
-			// Verify telemetry was reported with seqID > defaultSeqID
 			foundTelemetry := false
 			for _, call := range telemetryClient.Calls {
 				if call.Method == "RegisterAppConfigs" {
@@ -884,12 +864,9 @@ func TestOTLPTraceHeaders(t *testing.T) {
 		cfg := Get()
 		require.NotNil(t, cfg)
 
-		// The value is still resolved and parsed for export use.
 		headers := cfg.OTLPTraceHeaders()
 		assert.Equal(t, "SENTINEL_OTLP_TRACES", headers["api-key"])
 
-		// But it must not be reported in configuration telemetry, and no reported
-		// configuration value may contain the sentinel.
 		for _, c := range rec.Configuration {
 			assert.NotEqual(t, "OTEL_EXPORTER_OTLP_TRACES_HEADERS", c.Name,
 				"OTEL_EXPORTER_OTLP_TRACES_HEADERS should not be reported in configuration telemetry")
@@ -1360,9 +1337,6 @@ func TestOTLPSpanMetricsConfig(t *testing.T) {
 	})
 
 	t.Run("explicit false reports calculated stats-computation via setter", func(t *testing.T) {
-		// OTEL_TRACES_SPAN_METRICS_ENABLED=false with DD_TRACE_STATS_COMPUTATION_ENABLED
-		// left at its default must disable native stats computation, and — unlike
-		// the old raw field write — report the change to config telemetry.
 		resetGlobalState()
 		defer resetGlobalState()
 
@@ -2684,14 +2658,11 @@ func TestReportEffectiveStatsComputation(t *testing.T) {
 	require.NotNil(t, cfg)
 	before := cfg.StatsComputationEnabled()
 
-	// The first report must fire even though false is the zero value — this
-	// is exactly what the tri-state (vs. a plain atomic.Bool) buys.
 	assert.True(t, cfg.ReportEffectiveStatsComputation(false))
 	assert.False(t, cfg.ReportEffectiveStatsComputation(false), "repeating the same value must not re-report")
 	assert.True(t, cfg.ReportEffectiveStatsComputation(true), "a changed value must report")
 	assert.False(t, cfg.ReportEffectiveStatsComputation(true), "repeating the new value must not re-report")
 
-	// StatsComputationEnabled itself must be untouched by any of this.
 	assert.Equal(t, before, cfg.StatsComputationEnabled())
 
 	var reports []bool
@@ -2914,10 +2885,6 @@ func TestFeatureFlagsAgentlessRequestTimeout(t *testing.T) {
 		{"10", 10 * time.Second},
 		{"300", 300 * time.Second},
 		{"301", 5 * time.Second},
-		// Regression guard: without an upper bound, this value overflows int64
-		// once converted to a time.Duration and multiplied by time.Second,
-		// wrapping to a negative duration that would disable the HTTP client's
-		// timeout enforcement entirely.
 		{"9223372037", 5 * time.Second},
 	} {
 		t.Run(tt.value, func(t *testing.T) {

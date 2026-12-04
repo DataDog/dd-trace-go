@@ -134,9 +134,6 @@ func TestLog_QueuedBeforeStartApp_CapturesCallSiteStacktrace(t *testing.T) {
 	globalClientRecorder.Clear()
 	require.Nil(t, GlobalClient(), "no client must be installed yet for this test to exercise the queued path")
 
-	// The exact bug scenario: call the package-level Log function before any
-	// client exists, so globalClientCall queues the closure instead of
-	// running it immediately.
 	Log(NewRecord(LogError, "queued before start"), WithStacktrace())
 
 	tracerConfig := internal.TracerConfig{Service: "test-service", Env: "test-env", Version: "1.0.0"}
@@ -151,8 +148,6 @@ func TestLog_QueuedBeforeStartApp_CapturesCallSiteStacktrace(t *testing.T) {
 	recordWriter := &internal.RecordWriter{}
 	c.writer = recordWriter
 
-	// Installing the client replays the queued Log call — on this goroutine,
-	// not the original call site's.
 	old := SwapClient(c)
 	require.Nil(t, old)
 
@@ -160,9 +155,6 @@ func TestLog_QueuedBeforeStartApp_CapturesCallSiteStacktrace(t *testing.T) {
 
 	payloads := recordWriter.Payloads()
 	require.NotEmpty(t, payloads)
-	// Flushes with more than one payload (e.g. a heartbeat alongside the
-	// replayed logs) are wrapped in a transport.MessageBatch by the default
-	// mapper, so unwrap that layer when present.
 	var logs transport.Logs
 	for _, p := range payloads {
 		switch v := p.(type) {

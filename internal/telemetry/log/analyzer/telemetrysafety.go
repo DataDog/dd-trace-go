@@ -81,17 +81,6 @@ func (r *telemetrySafetyRunner) run(pass *analysis.Pass) (any, error) {
 			return
 		}
 
-		// Args[0] is the message; only structured attrs passed directly as
-		// arguments are inspected. checkAttrArg also unwraps parenthesized
-		// attrs and descends into slog.Group children.
-		//
-		// Known limitation: a slog.Any/slog.String call assigned to a local
-		// variable first and passed by that variable is invisible here —
-		// this pass does no dataflow analysis. That gap let a raw recover()
-		// value reach telemetry via `var errAttr slog.Attr; errAttr =
-		// slog.Any(...)` at two openfeature call sites (fixed directly at
-		// those call sites; teaching this pass to follow local slog.Attr
-		// variables is a separate, larger change).
 		for _, arg := range call.Args[1:] {
 			r.checkAttrArg(pass, call, arg, errIface, logValuerIface)
 		}
@@ -148,14 +137,8 @@ func (r *telemetrySafetyRunner) checkSlogAny(pass *analysis.Pass, call *ast.Call
 	if t == nil {
 		return
 	}
-	// Only the exact type passed is exempted — NOT types.NewPointer(t). A
-	// pointer-receiver LogValue on T is unreachable when a non-pointer T is
-	// boxed into the any that slog.Any takes: slog reflects over the value
-	// instead, which is exactly what this check exists to prevent. Callers
-	// with pointer-receiver LogValuer implementations must pass a pointer
-	// explicitly (slog.Any(key, &v)).
 	if logValuerIface != nil && types.Implements(t, logValuerIface) {
-		return // already safe: SafeError, SafeSlice, or a caller-provided LogValuer
+		return
 	}
 	if errIface != nil && types.Implements(t, errIface) {
 		pass.Reportf(value.Pos(),

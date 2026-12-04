@@ -218,7 +218,6 @@ func TestInferredPubsubPushSpansWithPropagationAsSpanLinks(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
-		// Simulate a producer that injected its trace context into the push request.
 		producerSpan, _ := tracer.StartSpanFromContext(t.Context(), "producer")
 		req, err := http.NewRequest("POST", srvURL, nil)
 		require.NoError(t, err)
@@ -232,9 +231,8 @@ func TestInferredPubsubPushSpansWithPropagationAsSpanLinks(t *testing.T) {
 		finishSpans(200, nil)
 
 		spans := mt.FinishedSpans()
-		require.Len(t, spans, 3) // producer, http.request, pubsub.receive
+		require.Len(t, spans, 3)
 
-		// Locate spans by operation name
 		var producerFinished, httpSpan, pubsubSpan *mocktracer.Span
 		for _, s := range spans {
 			switch s.OperationName() {
@@ -250,16 +248,13 @@ func TestInferredPubsubPushSpansWithPropagationAsSpanLinks(t *testing.T) {
 		require.NotNil(t, httpSpan)
 		require.NotNil(t, pubsubSpan)
 
-		// pubsub.receive must NOT inherit the producer trace.
 		assert.NotEqual(t, producerFinished.TraceID(), pubsubSpan.TraceID(), "pubsub.receive should start a new trace")
 		assert.Equal(t, uint64(0), pubsubSpan.ParentID(), "pubsub.receive should have no parent")
 
-		// The producer span must be recorded as a span link on pubsub.receive.
 		links := pubsubSpan.Links()
 		require.Len(t, links, 1, "expected exactly one span link on pubsub.receive")
 		assert.Equal(t, producerFinished.SpanID(), links[0].SpanID)
 
-		// http.request must still be a child of pubsub.receive (not of the producer).
 		assert.Equal(t, pubsubSpan.SpanID(), httpSpan.ParentID())
 	})
 
@@ -350,9 +345,6 @@ func TestInferredPubsubPushSpansWithPropagationAsSpanLinksAndConflictingHeaders(
 	for k, v := range pubsubPushHeaders() {
 		req.Header.Set(k, v)
 	}
-	// Datadog headers and W3C traceparent disagree on the trace ID, so the
-	// "continue" propagator returns a real, non-zero context that ALSO
-	// carries a span link recording the conflicting traceparent context.
 	req.Header.Set("x-datadog-trace-id", "1234567890123456789")
 	req.Header.Set("x-datadog-parent-id", "9876543210987654321")
 	req.Header.Set("x-datadog-sampling-priority", "1")
@@ -369,10 +361,6 @@ func TestInferredPubsubPushSpansWithPropagationAsSpanLinksAndConflictingHeaders(
 	}
 	require.NotNil(t, pubsubSpan)
 
-	// The extracted context here has real (non-zero) trace/span IDs, even
-	// though it also carries a conflict-recording span link. The pubsub
-	// code must still add its own producer link, not skip it just because
-	// spanParentCtx.SpanLinks() is already non-empty.
 	links := pubsubSpan.Links()
 	require.Len(t, links, 2, "expected the conflict link plus the pubsub producer link")
 	for _, l := range links {

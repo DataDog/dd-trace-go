@@ -72,9 +72,6 @@ func GetCanonicalHostname(ctx context.Context) (string, error) {
 func getInstanceAlias(ctx context.Context, hostname string) (string, error) {
 	instanceName, err := nameFetcher.Fetch(ctx)
 	if err != nil {
-		// If the endpoint is not reachable, fallback on the old way to get the alias.
-		// For instance, it happens in GKE, where the metadata server is only a subset
-		// of the Compute Engine metadata server.
 		// See https://cloud.google.com/kubernetes-engine/docs/how-to/workload-identity#gke_mds
 		if hostname == "" {
 			return "", fmt.Errorf("unable to retrieve instance name and hostname from GCE: %s", err.Error())
