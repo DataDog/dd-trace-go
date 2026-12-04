@@ -1165,6 +1165,7 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	}
 	if pprofContext != nil {
 		setLLMObsPropagatingTags(pprofContext, span.context)
+		span.llmobsDownstreamOwner = llmobsDownstreamOwner(pprofContext)
 	}
 	span.setMetaInit("language", "go")
 	pprofContext, span.taskEnd = startExecutionTracerTask(pprofContext, span)
