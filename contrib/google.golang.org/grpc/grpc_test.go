@@ -1448,6 +1448,70 @@ func BenchmarkUnaryServerInterceptor(b *testing.B) {
 	})
 }
 
+func BenchmarkUnaryClientInterceptor(b *testing.B) {
+	tracer.Start(tracer.WithLogger(testutils.DiscardLogger()),
+		tracer.WithEnv("test"),
+		tracer.WithServiceVersion("0.1.2"))
+	defer tracer.Stop()
+
+	doNothingInvoker := func(_ context.Context, _ string, _, _ interface{}, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		return nil
+	}
+
+	ctx := context.Background()
+	ctxWithOutgoing := metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"x-request-id", "abc-123",
+		"x-tenant", "prod",
+	))
+	interceptor := UnaryClientInterceptor()
+
+	b.Run("ok_no_metadata", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = interceptor(ctx, "/package.MyService/ExampleMethod", nil, nil, nil, doNothingInvoker)
+		}
+	})
+
+	b.Run("ok_with_outgoing_metadata", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = interceptor(ctxWithOutgoing, "/package.MyService/ExampleMethod", nil, nil, nil, doNothingInvoker)
+		}
+	})
+}
+
+func BenchmarkInjectSpanIntoContext(b *testing.B) {
+	tracer.Start(tracer.WithLogger(testutils.DiscardLogger()),
+		tracer.WithEnv("test"),
+		tracer.WithServiceVersion("0.1.2"))
+	defer tracer.Stop()
+
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "grpc.client")
+	defer span.Finish()
+	ctxWithOutgoing := metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"x-request-id", "abc-123",
+		"x-tenant", "prod",
+	))
+
+	b.Run("no_existing_metadata", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = injectSpanIntoContext(ctx)
+		}
+	})
+
+	b.Run("with_existing_metadata", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			_ = injectSpanIntoContext(ctxWithOutgoing)
+		}
+	})
+}
+
 type roundTripper struct {
 	assertSpanFromRequest func(r *http.Request)
 }
@@ -1723,4 +1787,51 @@ func TestUnknownServiceHandlerResourceName(t *testing.T) {
 	for _, m := range methods {
 		assert.NotContains(t, resources, m, "client-chosen method must not become the resource name")
 	}
+}
+
+func TestStartSpanConfigIsolation(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	noopHandler := func(_ context.Context, _ interface{}) (interface{}, error) { return nil, nil }
+	info1 := &grpc.UnaryServerInfo{FullMethod: "/pkg.ServiceA/MethodA"}
+	info2 := &grpc.UnaryServerInfo{FullMethod: "/pkg.ServiceB/MethodB"}
+
+	withCustom := UnaryServerInterceptor(WithCustomTag("custom.key", "custom.val"), WithService("svc-a"))
+	plain := UnaryServerInterceptor(WithService("svc-b"))
+
+	_, err := withCustom(metadata.NewIncomingContext(context.Background(), metadata.MD{}), nil, info1, noopHandler)
+	require.NoError(t, err)
+	_, err = plain(context.Background(), nil, info2, noopHandler)
+	require.NoError(t, err)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+
+	assert.Equal(t, "/pkg.ServiceA/MethodA", spans[0].Tag(ext.ResourceName))
+	assert.Equal(t, "pkg.ServiceA", spans[0].Tag(ext.RPCService))
+	assert.Equal(t, "custom.val", spans[0].Tag("custom.key"))
+	assert.Equal(t, "svc-a", spans[0].Tag(ext.ServiceName))
+
+	assert.Equal(t, "/pkg.ServiceB/MethodB", spans[1].Tag(ext.ResourceName))
+	assert.Equal(t, "pkg.ServiceB", spans[1].Tag(ext.RPCService))
+	assert.Nil(t, spans[1].Tag("custom.key"), "custom tag must not leak via shared base StartSpanConfig")
+	assert.Equal(t, "svc-b", spans[1].Tag(ext.ServiceName))
+}
+
+func TestInjectSpanIntoContextPreservesOriginalMD(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	orig := metadata.Pairs("x-custom", "val1")
+	span, ctx := tracer.StartSpanFromContext(metadata.NewOutgoingContext(context.Background(), orig), "parent")
+	defer span.Finish()
+
+	outCtx := injectSpanIntoContext(ctx)
+	outMD, ok := metadata.FromOutgoingContext(outCtx)
+	require.True(t, ok)
+
+	assert.Equal(t, []string{"val1"}, outMD["x-custom"])
+	assert.NotEmpty(t, outMD.Get("x-datadog-trace-id"))
+	assert.Equal(t, metadata.Pairs("x-custom", "val1"), orig, "original outgoing metadata must not be mutated")
 }

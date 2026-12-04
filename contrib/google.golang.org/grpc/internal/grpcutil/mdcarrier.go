@@ -29,33 +29,84 @@ func (mdc MDCarrier) Get(key string) string {
 	return ""
 }
 
-// isValidMetadataKey reports whether key satisfies gRPC's metadata key rules:
-// non-empty ASCII consisting only of [0-9a-z_.-]. Keys outside this set (for
-// example, legacy ot-baggage-* headers derived from opaque W3C baggage keys
-// containing '%' or other RFC 7230 token characters) cause gRPC to fail the
-// outbound call with codes.Internal.
-func isValidMetadataKey(key string) bool {
+// normalizeMetadataKey validates key against gRPC's metadata key rules:
+// non-empty ASCII consisting only of [0-9a-z_.-] (case-insensitive) and
+// returns its lowercased form. Already-lowercase valid keys take a single pass
+// with zero allocations. Keys outside this set (for example, legacy
+// ot-baggage-* headers derived from opaque W3C baggage keys containing '%' or
+// other RFC 7230 token characters) cause gRPC to fail the outbound call with
+// codes.Internal and return ("", false).
+func normalizeMetadataKey(key string) (string, bool) {
 	if key == "" {
-		return false
+		return "", false
 	}
+	hasUpper := false
 	for i := 0; i < len(key); i++ {
 		c := key[i]
-		if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '.' && c != '-' && c != '_' {
-			return false
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' {
+			continue
 		}
+		if c >= 'A' && c <= 'Z' {
+			hasUpper = true
+			continue
+		}
+		return "", false
 	}
-	return true
+	if !hasUpper {
+		return key, true
+	}
+	return strings.ToLower(key), true
 }
 
 // Set adds val under the lowercased metadata key, matching gRPC's metadata
 // implementation. Keys that gRPC cannot represent as metadata names are
 // omitted so they cannot fail an outbound call.
 func (mdc MDCarrier) Set(key, val string) {
-	k := strings.ToLower(key) // as per google.golang.org/grpc/metadata/metadata.go
-	if !isValidMetadataKey(k) {
+	k, ok := normalizeMetadataKey(key) // as per google.golang.org/grpc/metadata/metadata.go
+	if !ok {
 		return
 	}
 	mdc[k] = append(mdc[k], val)
+}
+
+// MDWriter implements tracer.TextMapWriter and tracer.TextMapReader on top of
+// gRPC's metadata.MD, batching single-value slice allocations from a small
+// inline slab to reduce per-RPC allocations during outbound context injection.
+type MDWriter struct {
+	md   metadata.MD
+	slab [8]string
+	n    int
+}
+
+var _ tracer.TextMapWriter = (*MDWriter)(nil)
+var _ tracer.TextMapReader = (*MDWriter)(nil)
+
+// NewMDWriter initializes an MDWriter backed by md.
+func NewMDWriter(md metadata.MD) MDWriter {
+	return MDWriter{md: md}
+}
+
+// Set adds val under the lowercased metadata key, matching MDCarrier.Set.
+// New single-value entries are backed by a 3-index subslice of w.slab so any
+// later append to the slice allocates independently without aliasing w.slab.
+func (w *MDWriter) Set(key, val string) {
+	k, ok := normalizeMetadataKey(key)
+	if !ok {
+		return
+	}
+	if existing := w.md[k]; existing == nil && w.n < len(w.slab) {
+		i := w.n
+		w.n++
+		w.slab[i] = val
+		w.md[k] = w.slab[i : i+1 : i+1]
+	} else {
+		w.md[k] = append(existing, val)
+	}
+}
+
+// ForeachKey iterates over all key/value pairs in the underlying metadata.
+func (w *MDWriter) ForeachKey(handler func(key, val string) error) error {
+	return MDCarrier(w.md).ForeachKey(handler)
 }
 
 // ForeachKey will iterate over all key/value pairs in the metadata.
