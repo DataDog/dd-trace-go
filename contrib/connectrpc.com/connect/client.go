@@ -48,8 +48,9 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 	}
 	var peer connectrpc.Peer
 	var guard connecttrace.Guard
-	defer cfg.core.FinishOnOpenPanic(&guard, &span, func() *connecttrace.Protocol {
-		// Unknown if opening the connection panicked before it reported its protocol.
+	defer cfg.core.FinishOnOpenAbort(&guard, &span, func() *connecttrace.Protocol {
+		// Unknown if opening the connection panicked or called runtime.Goexit before it reported
+		// its protocol.
 		return connecttrace.ProtocolFor(peer.Protocol)
 	}, spec.Procedure)
 	guard.Run(func() {

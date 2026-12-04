@@ -870,14 +870,15 @@ func TestFinishOnReturn(t *testing.T) {
 	})
 }
 
-func TestFinishOnOpenPanic(t *testing.T) {
+// TestFinishOnOpenAbortPanics checks FinishOnOpenAbort when the code that opens the stream panics.
+func TestFinishOnOpenAbortPanics(t *testing.T) {
 	boom := newTestError(CodeInternal, "boom")
-	// open runs a call that registers FinishOnOpenPanic with span and panics with value, unless it is
+	// open runs a call that registers FinishOnOpenAbort with span and panics with value, unless it is
 	// nil. It returns the value that the call panicked with.
 	open := func(span *tracer.Span, protocol func() *Protocol, value any) (recovered any) {
 		defer func() { recovered = recover() }()
 		var guard Guard
-		defer newTestConfig().FinishOnOpenPanic(&guard, &span, protocol, unaryProcedure)
+		defer newTestConfig().FinishOnOpenAbort(&guard, &span, protocol, unaryProcedure)
 		guard.Run(func() {
 			if value != nil {
 				panic(value)
@@ -949,25 +950,11 @@ func TestFinishOnOpenPanic(t *testing.T) {
 		span := tracer.StartSpan("call")
 		o := outcomeOf(t, func() {
 			var guard Guard
-			defer newTestConfig().FinishOnOpenPanic(&guard, &span, func() *Protocol { return &connectProtocol }, unaryProcedure)
+			defer newTestConfig().FinishOnOpenAbort(&guard, &span, func() *Protocol { return &connectProtocol }, unaryProcedure)
 			guard.Run(func() { panicWith(nil) })
 		})
 		assert.Equal(t, callOutcome{panicked: true}, o)
 		assert.Equal(t, "panic: <nil>", requireFinished(t, mt).Tag(ext.ErrorMsg))
-	})
-
-	// connect v1 keeps this behaviour; FinishOnOpenAbort finishes the span.
-	t.Run("runtime.Goexit leaves the span open", func(t *testing.T) {
-		mt := startMockTracer(t)
-		span := tracer.StartSpan("call")
-		o := outcomeOf(t, func() {
-			var guard Guard
-			defer newTestConfig().FinishOnOpenPanic(&guard, &span, func() *Protocol { panic("protocol called") }, unaryProcedure)
-			guard.Run(runtime.Goexit)
-		})
-		assert.Equal(t, callOutcome{goexit: true}, o)
-		assert.Empty(t, mt.FinishedSpans())
-		span.Finish()
 	})
 }
 
@@ -987,26 +974,6 @@ func TestFinishOnOpenAbort(t *testing.T) {
 		assert.Equal(t, callOutcome{}, open(t, span, func() *Protocol { panic("protocol called") }, func() {}))
 		assert.Empty(t, mt.FinishedSpans())
 		span.Finish()
-	})
-
-	t.Run("panic", func(t *testing.T) {
-		mt := startMockTracer(t)
-		boom := newTestError(CodeInternal, "boom")
-		o := open(t, tracer.StartSpan("call"), func() *Protocol { return &grpcProtocol }, func() { panic(boom) })
-		assert.Equal(t, callOutcome{panicked: true, value: boom}, o)
-		finished := requireFinished(t, mt)
-		assert.EqualValues(t, uint32(CodeInternal), finished.Tag(tagGRPCStatusCode))
-		assert.Contains(t, finished.Tag(ext.ErrorMsg), "boom")
-	})
-
-	t.Run("panic(nil)", func(t *testing.T) {
-		if !runsWithPanicNil(t) {
-			return
-		}
-		mt := startMockTracer(t)
-		o := open(t, tracer.StartSpan("call"), func() *Protocol { return &connectProtocol }, func() { panicWith(nil) })
-		assert.Equal(t, callOutcome{panicked: true}, o)
-		assert.Equal(t, "panic: <nil>", requireFinished(t, mt).Tag(ext.ErrorMsg))
 	})
 
 	// No stream will finish the span: it finishes as FinishOnReturn finishes it on a Goexit.

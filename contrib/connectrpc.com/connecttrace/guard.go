@@ -5,10 +5,10 @@
 
 package connecttrace
 
-// Guard runs the traced code of a function that defers FinishOnReturn, FinishOnOpenPanic or
-// FinishOnOpenAbort, and tells them whether that code returned or panicked: recover reports nil
-// both for runtime.Goexit and, with GODEBUG=panicnil=1, for panic(nil), so a deferred function
-// cannot tell them apart itself. The zero value is ready to use, for one Run.
+// Guard runs the traced code of a function that defers FinishOnReturn or FinishOnOpenAbort, and
+// tells them whether that code returned or panicked: recover reports nil both for runtime.Goexit
+// and, with GODEBUG=panicnil=1, for panic(nil), so a deferred function cannot tell them apart
+// itself. The zero value is ready to use, for one Run.
 type Guard struct {
 	returned bool
 	panicked bool

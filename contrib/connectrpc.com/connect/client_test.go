@@ -16,6 +16,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1013,6 +1014,201 @@ func TestStreamingClientPanics(t *testing.T) {
 			}
 			assert.Equal(t, wantSystem, calls[0].Tag(ext.RPCSystem))
 			assert.Equal(t, wantCode, calls[0].Tag(tagConnectErrorCode))
+		})
+	}
+}
+
+// goexitInterceptor calls runtime.Goexit when a client opens a call, as t.FailNow does in a test
+// interceptor: once the transport has opened it if afterOpen is set.
+type goexitInterceptor struct{ afterOpen bool }
+
+func (i goexitInterceptor) WrapUnary(next connectrpc.UnaryFunc) connectrpc.UnaryFunc {
+	return func(ctx context.Context, request connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
+		if i.afterOpen {
+			_, _ = next(ctx, request)
+		}
+		runtime.Goexit()
+		return nil, nil
+	}
+}
+
+func (i goexitInterceptor) WrapStreamingClient(next connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+	return func(ctx context.Context, spec connectrpc.Spec) connectrpc.StreamingClientConn {
+		if i.afterOpen {
+			_ = next(ctx, spec)
+		}
+		runtime.Goexit()
+		return nil
+	}
+}
+
+func (goexitInterceptor) WrapStreamingHandler(next connectrpc.StreamingHandlerFunc) connectrpc.StreamingHandlerFunc {
+	return next
+}
+
+// TestClientOpenGoexit checks that the call span finishes without an error when the code that opens
+// the call calls runtime.Goexit, as t.FailNow does in a test interceptor or fake transport.
+func TestClientOpenGoexit(t *testing.T) {
+	type client = connectrpc.Client[wrapperspb.StringValue, wrapperspb.StringValue]
+	rpcs := []struct {
+		name, procedure, kind string
+		call                  func(*client)
+	}{
+		{
+			name: "unary", procedure: unaryProcedure, kind: methodKindUnary,
+			call: func(c *client) {
+				_, _ = c.CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+			},
+		},
+		{name: "client", procedure: clientStreamProcedure, kind: methodKindClientStream, call: func(c *client) { c.CallClientStream(context.Background()) }},
+		{
+			name: "server", procedure: serverStreamProcedure, kind: methodKindServerStream,
+			call: func(c *client) {
+				_, _ = c.CallServerStream(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+			},
+		},
+		{name: "bidi", procedure: bidiProcedure, kind: methodKindBidiStream, call: func(c *client) { c.CallBidiStream(context.Background()) }},
+	}
+	for _, test := range []struct {
+		name string
+		// afterOpen calls runtime.Goexit once the transport has opened the call: it has then sent a
+		// unary call, and created a stream's connection.
+		afterOpen bool
+		// panicNil runs the case with GODEBUG=panicnil=1, with which recover reports runtime.Goexit and
+		// a panic(nil) alike.
+		panicNil bool
+	}{
+		{name: "before the transport"},
+		{name: "after the transport", afterOpen: true},
+		{name: "with panicnil", afterOpen: true, panicNil: true},
+	} {
+		for _, rpc := range rpcs {
+			t.Run(test.name+"/"+rpc.name, func(t *testing.T) {
+				if test.panicNil && !runsWithPanicNil(t) {
+					return
+				}
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				rig := newTestRig(t, nil, nil, connectrpc.WithGRPC(), connectrpc.WithInterceptors(goexitInterceptor{afterOpen: test.afterOpen}))
+				assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() { rpc.call(rig.client(rpc.procedure)) }))
+
+				assert.Empty(t, mt.OpenSpans())
+				calls := spansNamed(mt.FinishedSpans(), operationClient)
+				require.Len(t, calls, 1)
+				span := calls[0]
+				assert.Equal(t, rpc.kind, span.Tag(tagMethodKind))
+				assert.Nil(t, span.Tag(ext.ErrorMsg))
+				// A unary call reports its protocol before it is opened, a stream once its connection
+				// reaches the tracing interceptor, which it never does here.
+				if rpc.kind == methodKindUnary {
+					assert.Equal(t, "grpc", span.Tag(ext.RPCSystem))
+					assert.EqualValues(t, 0, span.Tag(tagGRPCStatusCode))
+				} else {
+					assert.Nil(t, span.Tag(ext.RPCSystem))
+					assert.Nil(t, span.Tag(tagGRPCStatusCode))
+				}
+			})
+		}
+	}
+}
+
+// TestStreamingClientGoexit checks that runtime.Goexit in a connection, as t.FailNow calls it in a
+// fake one, leaves no span open: the spans that it interrupts finish without an error, as on a
+// return, and the call span once the stream ends.
+func TestStreamingClientGoexit(t *testing.T) {
+	// goexitOnce calls runtime.Goexit the first time that it is called, then returns nil: the stream
+	// can then still be ended.
+	goexitOnce := func() func() error {
+		var called atomic.Bool
+		return func() error {
+			if !called.Swap(true) {
+				runtime.Goexit()
+			}
+			return nil
+		}
+	}
+	for _, test := range []struct {
+		name string
+		opts []Option
+		conn func(*fakeClientConn) // nil if creating the connection calls runtime.Goexit
+		op   func(connectrpc.StreamingClientConn)
+		// unknownProtocol is set if runtime.Goexit is called before the conn reports its protocol: the
+		// call span then has none of the protocol's tags.
+		unknownProtocol bool
+		wantSpans       int
+	}{
+		{name: "creating the connection", unknownProtocol: true, wantSpans: 1},
+		{
+			name: "reading the peer", unknownProtocol: true, wantSpans: 1,
+			conn: func(c *fakeClientConn) {
+				c.peer = func() connectrpc.Peer {
+					runtime.Goexit()
+					return connectrpc.Peer{}
+				}
+			},
+		},
+		{
+			name: "reading the request header", wantSpans: 1,
+			conn: func(c *fakeClientConn) {
+				c.requestHeader = func() http.Header {
+					runtime.Goexit()
+					return nil
+				}
+			},
+		},
+		{name: "creating the connection without a call span", opts: []Option{WithStreamCalls(false)}},
+		{name: "Send", conn: func(c *fakeClientConn) { c.send = goexitOnce() }, op: sendHello, wantSpans: 2},
+		{
+			name: "Receive", conn: func(c *fakeClientConn) { c.receive = goexitOnce() },
+			op: func(stream connectrpc.StreamingClientConn) { _ = stream.Receive(nil) }, wantSpans: 2,
+		},
+		{
+			name: "CloseRequest", conn: func(c *fakeClientConn) { c.closeRequest = goexitOnce() },
+			op: func(stream connectrpc.StreamingClientConn) { _ = stream.CloseRequest() }, wantSpans: 1,
+		},
+		{
+			name: "CloseResponse", conn: func(c *fakeClientConn) { c.closeResponse = goexitOnce() },
+			op: func(stream connectrpc.StreamingClientConn) { _ = stream.CloseResponse() }, wantSpans: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			newConn := NewClientInterceptor(test.opts...).WrapStreamingClient(func(context.Context, connectrpc.Spec) connectrpc.StreamingClientConn {
+				if test.conn == nil {
+					runtime.Goexit()
+				}
+				conn := newFakeClientConn()
+				test.conn(conn)
+				return conn
+			})
+			var stream connectrpc.StreamingClientConn
+			assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() {
+				stream = newConn(context.Background(), bidiClientSpec)
+				test.op(stream)
+			}))
+			if stream != nil {
+				// The stream's owner still ends it.
+				require.NoError(t, stream.CloseResponse())
+			}
+
+			assert.Empty(t, mt.OpenSpans())
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, test.wantSpans)
+			for _, span := range spans {
+				assert.Nil(t, span.Tag(ext.ErrorMsg), span.OperationName())
+			}
+			if test.wantSpans == 0 {
+				return
+			}
+			calls := spansNamed(spans, operationClient)
+			require.Len(t, calls, 1)
+			var wantSystem any = "connectrpc"
+			if test.unknownProtocol {
+				wantSystem = nil
+			}
+			assert.Equal(t, wantSystem, calls[0].Tag(ext.RPCSystem))
+			assert.Nil(t, calls[0].Tag(tagConnectErrorCode))
 		})
 	}
 }

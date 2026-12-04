@@ -302,31 +302,22 @@ func (c *Config) FinishOnReturn(guard *Guard, span **tracer.Span, err *error, f 
 	}
 }
 
-// FinishOnOpenPanic finishes *span with the panic of the code that guard ran to open the stream of
-// a call to procedure, if it panicked. It must be deferred by the function that runs that code with
-// guard.Run, which re-raises the panic. protocol is only called then, and returns the protocol to
-// tag the status with. If that code calls runtime.Goexit, *span is left open: connect v1 keeps
-// that behaviour, and FinishOnOpenAbort finishes it.
-func (c *Config) FinishOnOpenPanic(guard *Guard, span **tracer.Span, protocol func() *Protocol, procedure string) {
-	if !guard.panicked {
-		return
-	}
-	f := SpanFinish{Procedure: procedure, Protocol: protocol()}
-	c.finishPanic(*span, c.lib.panicError(guard.value), f)
-}
-
-// FinishOnOpenAbort is FinishOnOpenPanic, except that it also finishes *span if the code that guard
-// ran calls runtime.Goexit, as t.FailNow does in an interceptor or fake transport: without an
-// error, as FinishOnReturn does, since no stream will ever finish the span.
+// FinishOnOpenAbort finishes *span if the code that guard ran to open the stream of a call to
+// procedure didn't return, since no stream will ever finish it: with the panic if it panicked, or
+// without an error, as FinishOnReturn does, if it called runtime.Goexit, as t.FailNow does in an
+// interceptor or fake transport. It must be deferred by the function that runs that code with
+// guard.Run, which re-raises the panic. protocol is only called if that code didn't return, and
+// returns the protocol to tag the status with.
 func (c *Config) FinishOnOpenAbort(guard *Guard, span **tracer.Span, protocol func() *Protocol, procedure string) {
 	if guard.returned {
 		return
 	}
+	f := SpanFinish{Procedure: procedure, Protocol: protocol()}
 	if guard.panicked {
-		c.FinishOnOpenPanic(guard, span, protocol, procedure)
+		c.finishPanic(*span, c.lib.panicError(guard.value), f)
 		return
 	}
-	c.FinishSpan(*span, nil, SpanFinish{Procedure: procedure, Protocol: protocol()})
+	c.FinishSpan(*span, nil, f)
 }
 
 // finishTerminal finishes a client stream's call span with its terminal error or, while the error
