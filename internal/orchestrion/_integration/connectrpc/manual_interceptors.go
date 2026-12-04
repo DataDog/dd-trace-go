@@ -18,8 +18,14 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-// TestCaseManualInterceptors adds the contrib's interceptors by hand to a client and a handler
-// that are also instrumented automatically. Each side must still produce a single span.
+// TestCaseManualInterceptors adds the contrib's interceptors by hand, with non-default options, to
+// a client and a handler that are also instrumented automatically. Each side must still produce a
+// single span, and it must keep the options of the manual interceptor.
+const (
+	manualServerService = "manual-server"
+	manualClientService = "manual-client"
+)
+
 type TestCaseManualInterceptors struct {
 	server
 	client *echoClient
@@ -27,10 +33,10 @@ type TestCaseManualInterceptors struct {
 
 func (tc *TestCaseManualInterceptors) Setup(_ context.Context, t *testing.T) {
 	tc.start(t, connect.NewUnaryHandler(unaryRPC.procedure, echo,
-		connect.WithInterceptors(connecttrace.NewServerInterceptor()),
+		connect.WithInterceptors(connecttrace.NewServerInterceptor(connecttrace.WithService(manualServerService))),
 	))
 	tc.client = connect.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](tc.srv.Client(), tc.url(unaryRPC),
-		connect.WithClientOptions(connect.WithInterceptors(connecttrace.NewClientInterceptor())),
+		connect.WithClientOptions(connect.WithInterceptors(connecttrace.NewClientInterceptor(connecttrace.WithService(manualClientService)))),
 	)
 }
 
@@ -48,13 +54,11 @@ func (*TestCaseManualInterceptors) ExpectedSpanCount() int {
 }
 
 func (tc *TestCaseManualInterceptors) ExpectedTraces() trace.Traces {
-	return trace.Traces{
-		tc.clientCallSpan(unaryRPC, 0,
-			tc.httpClientSpan(unaryRPC,
-				tc.httpServerSpan(unaryRPC,
-					serverCallSpan(unaryRPC, 0),
-				),
-			),
-		),
-	}
+	srv := serverCallSpan(unaryRPC, 0)
+	srv.Tags["service"] = manualServerService
+	httpClient := tc.httpClientSpan(unaryRPC, tc.httpServerSpan(unaryRPC, srv))
+	httpClient.Tags["service"] = manualClientService
+	client := tc.clientCallSpan(unaryRPC, 0, httpClient)
+	client.Tags["service"] = manualClientService
+	return trace.Traces{client}
 }
