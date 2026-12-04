@@ -900,55 +900,57 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		},
 	} {
 		t.Run("the end of the response in flight when the context ends/"+test.name, func(t *testing.T) {
-			mt := startMockTracer(t)
-			ctx, cancel := context.WithCancel(context.Background())
-			if test.deadline {
-				ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
-			}
-			defer cancel()
-			receiving, release := make(chan struct{}), make(chan struct{})
-			stream := &fakeClientStream{receive: func() error {
-				close(receiving)
+			// The fake clock only reaches the deadline once every goroutine of the bubble waits, so the
+			// Receive is running then, however late the call's goroutine gets to it.
+			synctest.Test(t, func(t *testing.T) {
+				mt := startMockTracer(t)
+				ctx, cancel := context.WithCancel(context.Background())
 				if test.deadline {
-					<-ctx.Done()
-				} else {
-					<-release
+					ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
 				}
-				return test.receive
-			}}
-			client := connectrpc.NewClient(fakeTransport(fakeClientFunc(stream, connectrpc.ProtocolNameConnect, fakePeerAddr)), NewClientInterceptor())
-			called := make(chan error, 1)
-			go func() {
-				_, err := test.rpc.call(ctx, client, "hello")
-				called <- err
-			}()
-			if !test.deadline {
-				<-receiving
-				// Returns once the context watcher has started.
-				cancel()
-				close(release)
-			}
-			var err error
-			requireReturns(t, "the call", func() { err = <-called })
-			if test.wantCode == 0 {
-				require.True(t, err == nil || errors.Is(err, io.EOF), "%v", err)
-			}
+				defer cancel()
+				receiving, release := make(chan struct{}), make(chan struct{})
+				stream := &fakeClientStream{receive: func() error {
+					close(receiving)
+					if test.deadline {
+						<-ctx.Done()
+					} else {
+						<-release
+					}
+					return test.receive
+				}}
+				client := connectrpc.NewClient(fakeTransport(fakeClientFunc(stream, connectrpc.ProtocolNameConnect, fakePeerAddr)), NewClientInterceptor())
+				called := make(chan error, 1)
+				go func() {
+					_, err := test.rpc.call(ctx, client, "hello")
+					called <- err
+				}()
+				if !test.deadline {
+					<-receiving
+					// Returns once the context watcher has started.
+					cancel()
+					close(release)
+				}
+				var err error
+				requireReturns(t, "the call", func() { err = <-called })
+				if test.wantCode == 0 {
+					require.True(t, err == nil || errors.Is(err, io.EOF), "%v", err)
+				}
 
-			// The context watcher may finish the call span after the call returns: a unary call span
-			// waits for Close, and the watcher can claim its finish between the Receive and Close.
-			require.Eventually(t, func() bool {
-				return len(spansNamed(mt.FinishedSpans(), operationClient)) > 0
-			}, 5*time.Second, time.Millisecond)
-			spans := mt.FinishedSpans()
-			clients := spansNamed(spans, operationClient)
-			require.Len(t, clients, 1)
-			assertStatus(t, connectTransport, clients[0], test.wantCode)
-			assert.Equal(t, test.wantError, clients[0].Tag(ext.ErrorMsg) != nil, "error: %v", clients[0].Tag(ext.ErrorMsg))
-			if test.wantCode == 0 {
-				for _, span := range spansNamed(spans, operationMessage) {
-					assert.Nil(t, span.Tag(ext.ErrorMsg), "message span")
+				// The context watcher may finish the call span after the call returns: a unary call span
+				// waits for Close, and the watcher can claim its finish between the Receive and Close.
+				synctest.Wait()
+				spans := mt.FinishedSpans()
+				clients := spansNamed(spans, operationClient)
+				require.Len(t, clients, 1)
+				assertStatus(t, connectTransport, clients[0], test.wantCode)
+				assert.Equal(t, test.wantError, clients[0].Tag(ext.ErrorMsg) != nil, "error: %v", clients[0].Tag(ext.ErrorMsg))
+				if test.wantCode == 0 {
+					for _, span := range spansNamed(spans, operationMessage) {
+						assert.Nil(t, span.Tag(ext.ErrorMsg), "message span")
+					}
 				}
-			}
+			})
 		})
 	}
 

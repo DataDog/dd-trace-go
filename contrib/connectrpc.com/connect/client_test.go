@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	connectrpc "connectrpc.com/connect"
@@ -383,96 +384,100 @@ func TestStreamingClientCallSpan(t *testing.T) {
 		},
 	} {
 		t.Run("the end of the response in flight when the context ends/"+test.name, func(t *testing.T) {
-			mt := mocktracer.Start()
-			defer mt.Stop()
-			ctx, cancel := context.WithCancel(context.Background())
-			if test.deadline {
-				ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
-			}
-			defer cancel()
-			procedure := map[connectrpc.StreamType]string{
-				connectrpc.StreamTypeClient: clientStreamProcedure,
-				connectrpc.StreamTypeServer: serverStreamProcedure,
-				connectrpc.StreamTypeBidi:   bidiProcedure,
-			}[test.streamType]
-			receiving, release := make(chan struct{}), make(chan struct{})
-			var receives int
-			conn := newFakeClientConn()
-			conn.spec = func() connectrpc.Spec {
-				return connectrpc.Spec{Procedure: procedure, StreamType: test.streamType, IsClient: true}
-			}
-			conn.receive = func() error {
-				// connect reads a client-streaming response with two Receives: the second one reads
-				// the end of the stream.
-				if receives++; test.streamType == connectrpc.StreamTypeClient && receives == 1 && !test.noMessage {
-					return nil
-				}
-				close(receiving)
+			// The fake clock only reaches the deadline once every goroutine of the bubble waits, so the
+			// Receive is running then, however late the call's goroutine gets to it.
+			synctest.Test(t, func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				ctx, cancel := context.WithCancel(context.Background())
 				if test.deadline {
-					<-ctx.Done()
-				} else {
-					<-release
+					ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
 				}
-				return test.receive
-			}
-			inject := streamingClientInterceptor(func(connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
-				return func(context.Context, connectrpc.Spec) connectrpc.StreamingClientConn { return conn }
-			})
-			// The first interceptor is the outermost, so the tracing one wraps the fake conn.
-			client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](http.DefaultClient, "http://fake.invalid"+procedure,
-				connectrpc.WithInterceptors(NewClientInterceptor(), inject))
-			called := make(chan error, 1)
-			go func() {
-				switch test.streamType {
-				case connectrpc.StreamTypeClient:
-					stream := client.CallClientStream(ctx)
-					_ = stream.Send(wrapperspb.String("hello"))
-					_, err := stream.CloseAndReceive()
-					called <- err
-				case connectrpc.StreamTypeServer:
-					stream, err := client.CallServerStream(ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
-					if err != nil {
+				defer cancel()
+				procedure := map[connectrpc.StreamType]string{
+					connectrpc.StreamTypeClient: clientStreamProcedure,
+					connectrpc.StreamTypeServer: serverStreamProcedure,
+					connectrpc.StreamTypeBidi:   bidiProcedure,
+				}[test.streamType]
+				receiving, release := make(chan struct{}), make(chan struct{})
+				var receives int
+				conn := newFakeClientConn()
+				conn.spec = func() connectrpc.Spec {
+					return connectrpc.Spec{Procedure: procedure, StreamType: test.streamType, IsClient: true}
+				}
+				conn.receive = func() error {
+					// connect reads a client-streaming response with two Receives: the second one reads
+					// the end of the stream.
+					if receives++; test.streamType == connectrpc.StreamTypeClient && receives == 1 && !test.noMessage {
+						return nil
+					}
+					close(receiving)
+					if test.deadline {
+						<-ctx.Done()
+					} else {
+						<-release
+					}
+					return test.receive
+				}
+				inject := streamingClientInterceptor(func(connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+					return func(context.Context, connectrpc.Spec) connectrpc.StreamingClientConn { return conn }
+				})
+				// The first interceptor is the outermost, so the tracing one wraps the fake conn.
+				client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](http.DefaultClient, "http://fake.invalid"+procedure,
+					connectrpc.WithInterceptors(NewClientInterceptor(), inject))
+				called := make(chan error, 1)
+				go func() {
+					switch test.streamType {
+					case connectrpc.StreamTypeClient:
+						stream := client.CallClientStream(ctx)
+						_ = stream.Send(wrapperspb.String("hello"))
+						_, err := stream.CloseAndReceive()
 						called <- err
-						return
+					case connectrpc.StreamTypeServer:
+						stream, err := client.CallServerStream(ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
+						if err != nil {
+							called <- err
+							return
+						}
+						for stream.Receive() {
+						}
+						_ = stream.Close()
+						called <- stream.Err()
+					default:
+						stream := client.CallBidiStream(ctx)
+						_ = stream.Send(wrapperspb.String("hello"))
+						_ = stream.CloseRequest()
+						_, err := stream.Receive()
+						_ = stream.CloseResponse()
+						called <- err
 					}
-					for stream.Receive() {
-					}
-					_ = stream.Close()
-					called <- stream.Err()
-				default:
-					stream := client.CallBidiStream(ctx)
-					_ = stream.Send(wrapperspb.String("hello"))
-					_ = stream.CloseRequest()
-					_, err := stream.Receive()
-					_ = stream.CloseResponse()
-					called <- err
+				}()
+				if !test.deadline {
+					<-receiving
+					// Returns once the context watcher has started.
+					cancel()
+					close(release)
 				}
-			}()
-			if !test.deadline {
-				<-receiving
-				// Returns once the context watcher has started.
-				cancel()
-				close(release)
-			}
-			var err error
-			requireReturns(t, "the call", func() { err = <-called })
-			switch {
-			case test.noMessage:
-				require.Equal(t, connectrpc.CodeUnimplemented, connectrpc.CodeOf(err), "%v", err)
-			case test.wantCode == nil:
-				require.True(t, err == nil || errors.Is(err, io.EOF), "%v", err)
-			}
+				var err error
+				requireReturns(t, "the call", func() { err = <-called })
+				switch {
+				case test.noMessage:
+					require.Equal(t, connectrpc.CodeUnimplemented, connectrpc.CodeOf(err), "%v", err)
+				case test.wantCode == nil:
+					require.True(t, err == nil || errors.Is(err, io.EOF), "%v", err)
+				}
 
-			spans := mt.FinishedSpans()
-			clients := spansNamed(spans, operationClient)
-			require.Len(t, clients, 1)
-			assert.Equal(t, test.wantCode, clients[0].Tag(tagConnectErrorCode))
-			assert.Equal(t, test.wantError, clients[0].Tag(ext.ErrorMsg) != nil, "error: %v", clients[0].Tag(ext.ErrorMsg))
-			if test.wantCode == nil {
-				for _, span := range spansNamed(spans, operationMessage) {
-					assert.Nil(t, span.Tag(ext.ErrorMsg), "message span")
+				spans := mt.FinishedSpans()
+				clients := spansNamed(spans, operationClient)
+				require.Len(t, clients, 1)
+				assert.Equal(t, test.wantCode, clients[0].Tag(tagConnectErrorCode))
+				assert.Equal(t, test.wantError, clients[0].Tag(ext.ErrorMsg) != nil, "error: %v", clients[0].Tag(ext.ErrorMsg))
+				if test.wantCode == nil {
+					for _, span := range spansNamed(spans, operationMessage) {
+						assert.Nil(t, span.Tag(ext.ErrorMsg), "message span")
+					}
 				}
-			}
+			})
 		})
 	}
 
