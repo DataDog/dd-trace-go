@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -233,7 +234,6 @@ func TestStartupLogOmitsTraceProtocolForNonAgentWriter(t *testing.T) {
 	require.False(t, tr.config.usesAgentTraceWriter(), "sanity check: OTLP export mode must not select the agent writer")
 
 	tp.Reset()
-	tp.Ignore(commonLogIgnore...)
 	logStartup(tr)
 
 	var cfgLine string
@@ -246,4 +246,157 @@ func TestStartupLogOmitsTraceProtocolForNonAgentWriter(t *testing.T) {
 	assert.Contains(t, cfgLine, `"trace_protocol":"n/a"`)
 	assert.NotContains(t, cfgLine, `"trace_protocol":"0.4"`,
 		"OTLP export mode must never report a Datadog wire protocol derived from an unrelated agent /info response")
+}
+
+// TestTraceProtocolDowngradeLoggingAfterStartup verifies that when /info is
+// unreachable at startup, a later poll that establishes v1 denial logs the
+// downgrade diagnostic once.
+func TestTraceProtocolDowngradeLoggingAfterStartup(t *testing.T) {
+	t.Run("explicit v1 warns once when later poll omits v1", func(t *testing.T) {
+		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
+		tp := new(log.RecordLogger)
+
+		var reachable atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/info" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if !reachable.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"endpoints":["/v0.4/traces"],"client_drop_p0s":true}`))
+		}))
+		defer srv.Close()
+
+		tr, err := newUnstartedTracer(
+			WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")),
+			WithLogger(tp),
+		)
+		require.NoError(t, err)
+		defer tr.Stop()
+
+		// Startup saw an unreachable /info, so no denial warning is logged yet.
+		assert.Zero(t, countDowngradeLogs(tp.Logs(), "WARN:"), "startup must not warn while v1 support is unknown")
+
+		reachable.Store(true)
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"), "first poll establishing denial must log one warning")
+
+		// A second negative poll must not emit a duplicate warning.
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"), "subsequent negative polls must not duplicate the warning")
+	})
+
+	t.Run("explicit v1 warns once when later poll returns 404", func(t *testing.T) {
+		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
+		tp := new(log.RecordLogger)
+
+		var reachable atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/info" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if !reachable.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		tr, err := newUnstartedTracer(
+			WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")),
+			WithLogger(tp),
+		)
+		require.NoError(t, err)
+		defer tr.Stop()
+
+		assert.Zero(t, countDowngradeLogs(tp.Logs(), "WARN:"), "startup must not warn while v1 support is unknown")
+
+		reachable.Store(true)
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"), "first 404 poll must log one warning")
+
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"), "subsequent 404 polls must not duplicate the warning")
+	})
+
+	t.Run("default v1 logs debug only when later poll omits v1", func(t *testing.T) {
+		tp := new(log.RecordLogger)
+
+		var reachable atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/info" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if !reachable.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"endpoints":["/v0.4/traces"],"client_drop_p0s":true}`))
+		}))
+		defer srv.Close()
+
+		tr, err := newUnstartedTracer(
+			WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")),
+			WithLogger(tp),
+			WithDebugMode(true),
+		)
+		require.NoError(t, err)
+		defer tr.Stop()
+
+		assert.Zero(t, countDowngradeLogs(tp.Logs(), "WARN:"))
+		assert.Zero(t, countDowngradeLogs(tp.Logs(), "DEBUG:"))
+
+		reachable.Store(true)
+		tr.refreshAgentFeatures()
+		assert.Zero(t, countDowngradeLogs(tp.Logs(), "WARN:"))
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "DEBUG:"))
+
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "DEBUG:"))
+	})
+
+	t.Run("startup denial does not warn again on later poll", func(t *testing.T) {
+		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
+		tp := new(log.RecordLogger)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/info" {
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"endpoints":["/v0.4/traces"],"client_drop_p0s":true}`))
+		}))
+		defer srv.Close()
+
+		tr, err := newUnstartedTracer(
+			WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")),
+			WithLogger(tp),
+		)
+		require.NoError(t, err)
+		defer tr.Stop()
+
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"))
+
+		tr.refreshAgentFeatures()
+		assert.Equal(t, 1, countDowngradeLogs(tp.Logs(), "WARN:"))
+	})
+}
+
+func countDowngradeLogs(logs []string, level string) int {
+	n := 0
+	for _, l := range logs {
+		if strings.Contains(l, level) && strings.Contains(l, "does not expose the /v1.0/traces endpoint") {
+			n++
+		}
+	}
+	return n
 }

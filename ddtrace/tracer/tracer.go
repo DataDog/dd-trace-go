@@ -810,6 +810,7 @@ func (t *tracer) refreshAgentFeatures() {
 		// v1 became unavailable.
 		return
 	}
+	denied := false
 	if err != nil {
 		// errAgentFeaturesNotSupported means the agent returned 404 on /info,
 		// i.e. it doesn't support /info at all. Unlike a generic fetch error,
@@ -817,12 +818,12 @@ func (t *tracer) refreshAgentFeatures() {
 		// /info support, so an agent without /info cannot serve v1 either.
 		// Leave every other dynamic field at its last-known-good value — we
 		// have no fresh snapshot to refresh them from.
-		t.config.advanceTraceProtocolState(protoV04)
+		denied = t.config.advanceTraceProtocolState(protoV04)
 	} else {
 		if newFeatures.v1TracesAdvertised {
 			t.config.advanceTraceProtocolState(protoV1)
 		} else {
-			t.config.advanceTraceProtocolState(protoV04)
+			denied = t.config.advanceTraceProtocolState(protoV04)
 		}
 		// Atomically graft the startup-frozen static fields from the current
 		// snapshot onto the fresh dynamic snapshot. update() handles the CAS
@@ -851,6 +852,14 @@ func (t *tracer) refreshAgentFeatures() {
 	// logging.
 	if !t.config.usesAgentTraceWriter() {
 		return
+	}
+	if denied {
+		// Log the downgrade the first time a poll establishes that v1 is
+		// unavailable. Startup stays silent when /info is unreachable, and
+		// ReportEffectiveTraceProtocol already recorded v0.4 at startup, so
+		// that call below returns false when protoUnknown moves to protoV04.
+		// Because protoV04 is terminal, denied is true at most once.
+		logTraceProtocolDowngrade(t.config, t.config.internalConfig.AgentURL(), false)
 	}
 	proto := t.config.effectiveTraceProtocol()
 	if t.config.internalConfig.ReportEffectiveTraceProtocol(proto) {
