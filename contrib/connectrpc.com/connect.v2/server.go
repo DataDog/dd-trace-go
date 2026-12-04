@@ -164,12 +164,16 @@ var setUnknownHandler = runtime.FuncForPC(reflect.ValueOf((*connectrpc.Server).S
 // chain wraps it tells them apart. It reads the whole stack, however deep the interceptors that
 // wrap this one nest it, and allocates only for a stack deeper than 32 frames.
 func wrapsUnknownHandler() bool {
+	// skip leaves out runtime.Callers, wrapsUnknownHandler and the NewServerInterceptor closure that
+	// calls it, so the scan starts at the closure's caller: SetUnknownHandler itself when this
+	// interceptor is the server's only one. Skipping one more frame would miss it.
+	const skip = 3
 	var buf [32]uintptr
 	pcs := buf[:]
-	n := runtime.Callers(3, pcs)
+	n := runtime.Callers(skip, pcs)
 	for n == len(pcs) {
 		pcs = make([]uintptr, 2*len(pcs))
-		n = runtime.Callers(3, pcs)
+		n = runtime.Callers(skip, pcs)
 	}
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
