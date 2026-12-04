@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
-	"sync"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -21,12 +20,39 @@ import (
 type enrichment struct {
 	instrmcp.Enrichment
 	enabled func(context.Context) bool
-	// Tools whose listed output schema declares the conversation ID, by name
-	structuredTools sync.Map
+	server  *server.MCPServer
 }
 
-func newEnrichment(config instrmcp.Enrichment, enabled func(context.Context) bool) *enrichment {
-	return &enrichment{Enrichment: config, enabled: enabled}
+func newEnrichment(config instrmcp.Enrichment, enabled func(context.Context) bool, srv *server.MCPServer) *enrichment {
+	return &enrichment{Enrichment: config, enabled: enabled, server: srv}
+}
+
+// structuredTool reports whether tools/list adds the conversation ID to the
+// output schema of the named tool. It reads the registered tool, so every
+// server process decides the same way, whichever one served tools/list.
+func (e *enrichment) structuredTool(ctx context.Context, name string) bool {
+	if session, ok := server.ClientSessionFromContext(ctx).(server.SessionWithTools); ok {
+		if tool, ok := session.GetSessionTools()[name]; ok {
+			return extendsOutputSchema(tool.Tool)
+		}
+	}
+	if e.server == nil {
+		return false
+	}
+	if tool := e.server.GetTool(name); tool != nil {
+		return extendsOutputSchema(tool.Tool)
+	}
+	return false
+}
+
+// extendsOutputSchema runs the tools/list steps on a copy of the tool. The
+// inject functions clone what they change, so the registered tool is unchanged.
+func extendsOutputSchema(t mcp.Tool) bool {
+	var meta map[string]any
+	if t.Meta != nil {
+		meta = t.Meta.AdditionalFields
+	}
+	return instrmcp.IsModelCallable(meta) && injectTelemetryIntoInputSchema(&t, nil, false) && injectTelemetryIntoOutputSchema(&t)
 }
 
 // listToolsHook is an AfterListTools hook that injects the telemetry parameter
@@ -70,11 +96,7 @@ func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.List
 			continue
 		}
 		if useConversationID {
-			if injectTelemetryIntoOutputSchema(t) {
-				e.structuredTools.Store(t.Name, struct{}{})
-			} else {
-				e.structuredTools.Delete(t.Name)
-			}
+			injectTelemetryIntoOutputSchema(t)
 		}
 	}
 }
@@ -306,8 +328,7 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
 		// With intent capture, a call without the argument can come from a client that listed the tools
 		// before their outputSchema declared the conversation ID, and would reject the undeclared property
-		_, structured := e.structuredTools.Load(request.Params.Name)
-		structured = structured && (sent || !e.Intent)
+		structured := (sent || !e.Intent) && e.structuredTool(ctx, request.Params.Name)
 		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured}), request)
 	}
 }

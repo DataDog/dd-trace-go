@@ -78,7 +78,7 @@ func WithMCPServerTracing(options *TracingConfig) server.ServerOption {
 		// mcp-go runs middleware in registration order (first registered runs first).
 		// Enrichment runs first so the span records the request without the telemetry
 		// parameter, and toolHandlerMiddleware annotates the intent and session from ctx.
-		e := newEnrichment(instrmcp.EnrichmentFromEnv(), options.IntentCaptureEnabledFunc)
+		e := newEnrichment(instrmcp.EnrichmentFromEnv(), options.IntentCaptureEnabledFunc, s)
 		hooks.AddAfterListTools(e.listToolsHook)
 		server.WithToolHandlerMiddleware(e.toolMiddleware)(s)
 

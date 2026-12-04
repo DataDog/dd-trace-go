@@ -96,7 +96,7 @@ func TestEnrichmentKeepsTransportSession(t *testing.T) {
 
 func TestEnrichmentClientConversationID(t *testing.T) {
 	testTracer(t)
-	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil)
+	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
 	var got conversation
 	next := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		got, _ = ctx.Value(conversationCtxKey{}).(conversation)
@@ -168,7 +168,7 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 
 func TestEnrichmentClientsWithOwnIDGetNoConversationID(t *testing.T) {
 	testTracer(t)
-	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil)
+	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
 	for _, userAgent := range []string{"openai-mcp/1.0.0 (ChatGPT)", "codex-mcp-client/0.161.0", "claude-code/2.1.333"} {
 		result := &mcp.ListToolsResult{Tools: []mcp.Tool{mcp.NewTool("echo", mcp.WithString("q"))}}
 		e.listToolsHook(context.Background(), 1, &mcp.ListToolsRequest{Header: http.Header{"User-Agent": {userAgent}}}, result)
@@ -215,4 +215,27 @@ func TestEnrichmentLegacyTelemetryArgument(t *testing.T) {
 	assert.NotContains(t, spans[0].Meta, "intent")
 	assert.Equal(t, "Old", spans[1].Meta["intent"])
 	assert.Equal(t, "New", spans[2].Meta["intent"])
+}
+
+func TestEnrichmentStructuredOutputWithoutToolsList(t *testing.T) {
+	testTracer(t)
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
+	type weather struct {
+		Temperature int `json:"temperature"`
+	}
+	srv.AddTool(mcp.NewTool("weather", mcp.WithOutputSchema[weather]()), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultStructured(weather{Temperature: 20}, `{"temperature":20}`), nil
+	})
+	ctx := srv.WithContext(context.Background(), &mockSession{id: "stdio"})
+
+	// Another server process served tools/list
+	resp := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather","arguments":{"_dd_telemetry":{"intent":"Testing"}}}}`))
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(mustMarshal(resp), &decoded))
+	structured := decoded["result"].(map[string]any)["structuredContent"].(map[string]any)
+	assert.Regexp(t, `^[0-9a-f]{32}$`, structured["_dd_telemetry"].(map[string]any)["conversation_id"])
+
+	registered := srv.GetTool("weather")
+	require.NotNil(t, registered)
+	assert.NotContains(t, string(mustMarshal(registered.Tool)), "_dd_telemetry", "the registered tool is not changed")
 }
