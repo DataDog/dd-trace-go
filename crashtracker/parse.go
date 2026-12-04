@@ -105,6 +105,7 @@ func parseCrashDump(dump []byte) *Report {
 	return &Report{
 		Timestamp: time.Now().UnixMilli(),
 		DDSource:  ddSource,
+		Status:    "emergency",
 		Error: Error{
 			Type:       errType,
 			Message:    message,

@@ -229,18 +229,54 @@ func mapPropagationStyle(ot string) (string, error) {
 	return strings.Join(supportedStyles, ","), nil
 }
 
-// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS
+// parseResourceAttributes returns the OTEL_RESOURCE_ATTRIBUTES members in order,
+// or an error naming every malformed member.
+// Members are separated by commas, or by spaces when the value has no comma.
+// Empty members are skipped. A member is malformed when it has no "=" or an empty key.
+func parseResourceAttributes(ot string) ([][2]string, error) {
+	sep := " "
+	if strings.Contains(ot, ",") {
+		sep = ","
+	}
+	var attrs [][2]string
+	var malformed []string
+	for member := range strings.SplitSeq(ot, sep) {
+		member = strings.TrimSpace(member)
+		if member == "" {
+			continue
+		}
+		key, val, found := strings.Cut(member, internal.OtelTagsDelimeter)
+		key = strings.TrimSpace(key)
+		if !found || key == "" {
+			malformed = append(malformed, member)
+			continue
+		}
+		attrs = append(attrs, [2]string{key, strings.TrimSpace(val)})
+	}
+	if len(malformed) > 0 {
+		return nil, fmt.Errorf("invalid OTEL_RESOURCE_ATTRIBUTES, the entire value is discarded: malformed member(s) %q, expected key=value", malformed)
+	}
+	return attrs, nil
+}
+
+// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
+// The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
 func mapDDTags(ot string) (string, error) {
+	attrs, err := parseResourceAttributes(ot)
+	if err != nil {
+		return "", err
+	}
 	ddTags := make([]string, 0)
 	var stableEnv, legacyEnv string
-	internal.ForEachStringTag(ot, internal.OtelTagsDelimeter, func(key, val string) {
+	for _, attr := range attrs {
+		key, val := attr[0], attr[1]
 		switch key {
 		case deploymentEnvironmentNameKey:
 			stableEnv = val
-			return
+			continue
 		case deploymentEnvironmentKey:
 			legacyEnv = val
-			return
+			continue
 		}
 		// replace otel delimiter with dd delimiter and normalize tag names
 		if ddkey, ok := ddTagsMapping[key]; ok {
@@ -248,9 +284,14 @@ func mapDDTags(ot string) (string, error) {
 		} else {
 			ddTags = append(ddTags, key+internal.DDTagsDelimiter+val)
 		}
-	})
+	}
 	if env := cmp.Or(stableEnv, legacyEnv); env != "" {
 		ddTags = append([]string{"env" + internal.DDTagsDelimiter + env}, ddTags...)
+	}
+	// ForEachStringTag splits on spaces when DD_TAGS has no comma, which would break
+	// a lone tag whose value contains a space. A trailing comma forces comma splitting.
+	if len(ddTags) == 1 && strings.Contains(ddTags[0], " ") {
+		return ddTags[0] + ",", nil
 	}
 	return strings.Join(ddTags, ","), nil
 }
