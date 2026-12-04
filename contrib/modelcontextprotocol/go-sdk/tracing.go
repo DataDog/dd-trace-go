@@ -23,15 +23,11 @@ func AddTracing(server *mcp.Server, opts ...Option) {
 		opt(cfg)
 	}
 
-	// Middleware in run in the ordering in this slice.
-	middlewares := []mcp.Middleware{tracingMiddleware}
-
-	// Intent capture is added after tracing so that the intent can be annotated on the existing span.
-	if cfg.intentCapturePredicate != nil {
-		middlewares = append(middlewares, intentCaptureReceivingMiddlewareFor(cfg.intentCapturePredicate))
-	}
-
-	server.AddReceivingMiddleware(middlewares...)
+	// Middleware run in the order of this slice. Enrichment runs after tracing so it can annotate the existing span.
+	server.AddReceivingMiddleware(
+		tracingMiddleware,
+		enrichmentReceivingMiddlewareFor(instrmcp.EnrichmentFromEnv(), cfg.intentCapturePredicate),
+	)
 }
 
 func tracingMiddleware(next mcp.MethodHandler) mcp.MethodHandler {

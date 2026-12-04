@@ -49,13 +49,19 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 		startOpts := []llmobs.StartSpanOption{
 			llmobs.WithIntegration(string(instrumentation.PackageMark3LabsMCPGo)),
 		}
-		if session := server.ClientSessionFromContext(ctx); session != nil {
+		conv, hasConversation := ctx.Value(conversationCtxKey{}).(conversation)
+		if hasConversation {
+			startOpts = append(startOpts, llmobs.WithSessionID(conv.id))
+		} else if session := server.ClientSessionFromContext(ctx); session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
 			startOpts = append(startOpts, llmobs.WithSessionID(session.SessionID()))
 		}
 		toolSpan, ctx := llmobs.StartToolSpan(ctx, request.Params.Name, startOpts...)
 		annotateTags(toolSpan, toolCallClientInfoTags(ctx, request))
 		if intent, ok := IntentFromContext(ctx); ok {
 			toolSpan.Annotate(llmobs.WithAnnotatedIntent(intent))
+		}
+		if hasConversation {
+			toolSpan.Annotate(llmobs.WithAnnotatedTags(map[string]string{instrmcp.MCPSessionSourceTag: conv.source}))
 		}
 
 		var result *mcp.CallToolResult
@@ -101,6 +107,9 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 		}()
 
 		result, err = next(ctx, request)
+		if hasConversation {
+			result = withConversationID(result, conv.id, conv.isNew, conv.structured)
+		}
 
 		return result, err
 	}
@@ -206,7 +215,11 @@ func (h *hooks) onError(ctx context.Context, id any, method mcp.MCPMethod, messa
 // toolCallClientInfoTags reads the client's identity from the request's _meta
 // (2026-07-28 protocol), falling back to the session's initialize handshake.
 func toolCallClientInfoTags(ctx context.Context, request mcp.CallToolRequest) map[string]string {
-	if meta := request.Params.Meta; meta != nil {
+	return clientInfoTags(ctx, request.Params.Meta)
+}
+
+func clientInfoTags(ctx context.Context, meta *mcp.Meta) map[string]string {
+	if meta != nil {
 		if tags := instrmcp.ClientInfoTagsFromValue(meta.AdditionalFields[instrmcp.MetaKeyClientInfo]); len(tags) > 0 {
 			return tags
 		}

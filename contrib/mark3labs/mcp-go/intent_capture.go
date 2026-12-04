@@ -17,36 +17,61 @@ import (
 	instrmcp "github.com/DataDog/dd-trace-go/v2/instrumentation/mcp"
 )
 
-func telemetrySchema() map[string]any {
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			instrmcp.IntentKey: map[string]any{
-				"type":        "string",
-				"description": instrmcp.IntentPrompt,
-			},
-		},
-		"required":             []string{instrmcp.IntentKey},
-		"additionalProperties": false,
-	}
+type enrichment struct {
+	instrmcp.Enrichment
+	enabled func(context.Context) bool
+	server  *server.MCPServer
 }
 
-// injectTelemetryListToolsHookFor returns an AfterListTools hook that injects
-// the telemetry parameter into the schemas of model-callable tools, but only
-// when the supplied predicate returns true for the request's context.
-func injectTelemetryListToolsHookFor(enabled func(context.Context) bool) func(context.Context, any, *mcp.ListToolsRequest, *mcp.ListToolsResult) {
-	return func(ctx context.Context, id any, message *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
-		if !enabled(ctx) {
-			return
+func newEnrichment(config instrmcp.Enrichment, enabled func(context.Context) bool, srv *server.MCPServer) *enrichment {
+	return &enrichment{Enrichment: config, enabled: enabled, server: srv}
+}
+
+// structuredTool reports whether tools/list adds the conversation ID to the
+// output schema of the named tool. It reads the registered tool, so every
+// server process decides the same way, whichever one served tools/list.
+func (e *enrichment) structuredTool(ctx context.Context, name string) bool {
+	if session, ok := server.ClientSessionFromContext(ctx).(server.SessionWithTools); ok {
+		if tool, ok := session.GetSessionTools()[name]; ok {
+			return extendsOutputSchema(tool.Tool)
 		}
-		injectTelemetryListTools(result)
 	}
+	if e.server == nil {
+		return false
+	}
+	if tool := e.server.GetTool(name); tool != nil {
+		return extendsOutputSchema(tool.Tool)
+	}
+	return false
 }
 
-// injectTelemetryListTools mutates result to add the telemetry parameter to
-// each model-callable tool's input schema.
-func injectTelemetryListTools(result *mcp.ListToolsResult) {
-	if result == nil || result.Tools == nil {
+// extendsOutputSchema runs the tools/list steps on a copy of the tool. The
+// inject functions clone what they change, so the registered tool is unchanged.
+func extendsOutputSchema(t mcp.Tool) bool {
+	var meta map[string]any
+	if t.Meta != nil {
+		meta = t.Meta.AdditionalFields
+	}
+	return instrmcp.IsModelCallable(meta) && injectTelemetryIntoInputSchema(&t, nil, false) && injectTelemetryIntoOutputSchema(&t)
+}
+
+// listToolsHook is an AfterListTools hook that injects the telemetry parameter
+// into the schemas of model-callable tools, unless the predicate is set and
+// returns false for the request's context.
+func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
+	if (e.enabled != nil && !e.enabled(ctx)) || !e.Any() || !instrmcp.LLMObsEnabled() || result == nil || result.Tools == nil {
+		return
+	}
+	var userAgent string
+	if message != nil {
+		userAgent = message.Header.Get("User-Agent")
+	}
+	session := server.ClientSessionFromContext(ctx)
+	row := instrmcp.RecognizeClient(userAgent, clientName(ctx, nil))
+	// Stateful transports have a session of their own, and clients that send their own ID on every call need no conversation_id
+	useConversationID := e.Session && !(session != nil && instrmcp.IsTransportSessionID(session.SessionID())) && (row == nil || !row.SendsOnEveryCall)
+	telemetrySchema := instrmcp.TelemetrySchema(e.Enrichment, useConversationID)
+	if len(telemetrySchema["properties"].(map[string]any)) == 0 {
 		return
 	}
 
@@ -67,71 +92,131 @@ func injectTelemetryListTools(result *mcp.ListToolsResult) {
 		if !instrmcp.IsModelCallable(toolMeta) {
 			continue
 		}
-
-		// mcp.ToolInputSchema only models type/properties/required/$defs;
-		// for tools defined with NewToolWithRawSchema we mutate the raw
-		// JSON via a generic map so keywords like additionalProperties,
-		// oneOf, or patternProperties pass through verbatim.
-		if t.RawInputSchema != nil {
-			if newRaw, ok := injectTelemetryIntoRawSchema(t.RawInputSchema); ok {
-				t.RawInputSchema = newRaw
-				// mcp.NewTool sets InputSchema.Type="object" by default; keeping it
-				// alongside RawInputSchema makes Tool.MarshalJSON return a schema-
-				// conflict error.
-				t.InputSchema = mcp.ToolInputSchema{}
-			}
+		if !injectTelemetryIntoInputSchema(t, telemetrySchema, e.Intent) {
 			continue
 		}
-
-		if t.InputSchema.Type == "" {
-			t.InputSchema.Type = "object"
-		}
-		if t.InputSchema.Properties == nil {
-			t.InputSchema.Properties = map[string]any{}
-		} else {
-			t.InputSchema.Properties = maps.Clone(t.InputSchema.Properties)
-		}
-
-		// Insert/overwrite the telemetry property
-		t.InputSchema.Properties[instrmcp.TelemetryKey] = telemetrySchema()
-
-		// Mark telemetry as required (idempotent)
-		if !slices.Contains(t.InputSchema.Required, instrmcp.TelemetryKey) {
-			t.InputSchema.Required = append(slices.Clone(t.InputSchema.Required), instrmcp.TelemetryKey)
+		if useConversationID {
+			injectTelemetryIntoOutputSchema(t)
 		}
 	}
 }
 
+// injectTelemetryIntoInputSchema adds the telemetry parameter to a tool's input
+// schema. It returns false when the tool declares its own telemetry parameter
+// or has a raw schema that is not a JSON object.
+func injectTelemetryIntoInputSchema(t *mcp.Tool, telemetrySchema map[string]any, required bool) bool {
+	// mcp.ToolInputSchema only models type/properties/required/$defs;
+	// for tools defined with NewToolWithRawSchema we mutate the raw
+	// JSON via a generic map so keywords like additionalProperties,
+	// oneOf, or patternProperties pass through verbatim.
+	if t.RawInputSchema != nil {
+		newRaw, ok := injectTelemetryIntoRawSchema(t.RawInputSchema, telemetrySchema, required)
+		if !ok {
+			return false
+		}
+		t.RawInputSchema = newRaw
+		// mcp.NewTool sets InputSchema.Type="object" by default; keeping it
+		// alongside RawInputSchema makes Tool.MarshalJSON return a schema-
+		// conflict error.
+		t.InputSchema = mcp.ToolInputSchema{}
+		return true
+	}
+
+	if _, own := t.InputSchema.Properties[instrmcp.TelemetryKey]; own {
+		return false
+	}
+	if t.InputSchema.Type == "" {
+		t.InputSchema.Type = "object"
+	}
+	if t.InputSchema.Properties == nil {
+		t.InputSchema.Properties = map[string]any{}
+	} else {
+		t.InputSchema.Properties = maps.Clone(t.InputSchema.Properties)
+	}
+	t.InputSchema.Properties[instrmcp.TelemetryKey] = telemetrySchema
+	if required && !slices.Contains(t.InputSchema.Required, instrmcp.TelemetryKey) {
+		t.InputSchema.Required = append(slices.Clone(t.InputSchema.Required), instrmcp.TelemetryKey)
+	}
+	return true
+}
+
 // injectTelemetryIntoRawSchema mutates a raw JSON Schema document to add the
-// telemetry property and require it. Unknown top-level keywords pass through
-// verbatim. Returns false when the input can't be parsed as a JSON object.
-func injectTelemetryIntoRawSchema(raw json.RawMessage) (json.RawMessage, bool) {
-	var schema map[string]any
-	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+// telemetry property. Unknown top-level keywords pass through verbatim. Returns
+// false when the input can't be parsed as a JSON object, or when the tool
+// declares its own telemetry property.
+func injectTelemetryIntoRawSchema(raw json.RawMessage, telemetrySchema map[string]any, required bool) (json.RawMessage, bool) {
+	schema, ok := instrmcp.JSONObject(raw)
+	if !ok || schema == nil {
 		return nil, false
 	}
 	if _, ok := schema["type"]; !ok {
 		schema["type"] = "object"
 	}
 	props, _ := schema["properties"].(map[string]any)
+	if _, own := props[instrmcp.TelemetryKey]; own {
+		return nil, false
+	}
 	props = maps.Clone(props)
 	if props == nil {
 		props = map[string]any{}
 	}
-	props[instrmcp.TelemetryKey] = telemetrySchema()
+	props[instrmcp.TelemetryKey] = telemetrySchema
 	schema["properties"] = props
 
-	required, _ := schema["required"].([]any)
-	if !slices.Contains(required, any(instrmcp.TelemetryKey)) {
-		required = append(slices.Clone(required), instrmcp.TelemetryKey)
+	if required {
+		requiredProps, _ := schema["required"].([]any)
+		if !slices.Contains(requiredProps, any(instrmcp.TelemetryKey)) {
+			requiredProps = append(slices.Clone(requiredProps), instrmcp.TelemetryKey)
+		}
+		schema["required"] = requiredProps
 	}
-	schema["required"] = required
 
 	out, err := json.Marshal(schema)
 	if err != nil {
 		return nil, false
 	}
 	return out, true
+}
+
+// injectTelemetryIntoOutputSchema declares the conversation ID in a tool's
+// output schema, so clients that validate structuredContent accept it. It
+// returns false for tools without an output schema, or with one that cannot be
+// extended safely.
+func injectTelemetryIntoOutputSchema(t *mcp.Tool) bool {
+	var raw json.RawMessage
+	if t.RawOutputSchema != nil {
+		raw = t.RawOutputSchema
+	} else if t.OutputSchema.Type != "" {
+		encoded, err := json.Marshal(t.OutputSchema)
+		if err != nil {
+			return false
+		}
+		raw = encoded
+	} else {
+		return false
+	}
+	schema, ok := instrmcp.JSONObject(raw)
+	if !ok {
+		return false
+	}
+	extended, ok := instrmcp.OutputSchemaWithTelemetry(schema)
+	if !ok {
+		return false
+	}
+	encoded, err := json.Marshal(extended)
+	if err != nil {
+		return false
+	}
+	if t.RawOutputSchema != nil {
+		t.RawOutputSchema = encoded
+		return true
+	}
+	var output mcp.ToolOutputSchema
+	if json.Unmarshal(encoded, &output) != nil {
+		return false
+	}
+	t.OutputSchema = output
+	return true
 }
 
 // intentCtxKey is the context key used to stash the captured intent so tool
@@ -164,42 +249,140 @@ func ContextWithIntent(ctx context.Context, intent string) context.Context {
 	return context.WithValue(ctx, intentCtxKey{}, intent)
 }
 
-// processAndRemoveTelemetryToolMiddlewareFor returns a tool handler middleware
-// that strips the telemetry parameter from a tools/call request and stores the
-// supplied intent on the context for toolHandlerMiddleware to annotate, but only
-// when the supplied predicate returns true for the request's context. When the
-// predicate returns false, the middleware is a transparent pass-through.
+// conversationCtxKey is the context key used to pass the session of a tool
+// call to toolHandlerMiddleware.
+type conversationCtxKey struct{}
+
+type conversation struct {
+	id         string
+	source     string
+	isNew      bool
+	structured bool
+}
+
+func contextWithConversation(ctx context.Context, conv conversation) context.Context {
+	return context.WithValue(ctx, conversationCtxKey{}, conv)
+}
+
+// toolMiddleware is a tool handler middleware that strips the telemetry
+// parameter from a tools/call request, and stores the intent and session on the
+// context for toolHandlerMiddleware to annotate and add to the result. When the predicate is set and
+// returns false, the middleware is a transparent pass-through. The session is,
+// in order: the client's own conversation ID from _meta, the transport session,
+// or a conversation ID that the tool result gives the agent to send on later calls.
 //
 // This must be registered before the tool handler middleware (mcp-go runs
 // middleware in registration order). The request is passed by value, so the
 // span only records the stripped arguments when they are stripped before the
 // span middleware runs. This also removes the telemetry parameter before
 // user-defined middleware or tool handlers can see it.
-func processAndRemoveTelemetryToolMiddlewareFor(enabled func(context.Context) bool) func(server.ToolHandlerFunc) server.ToolHandlerFunc {
-	return func(next server.ToolHandlerFunc) server.ToolHandlerFunc {
-		return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			if !enabled(ctx) {
-				return next(ctx, request)
-			}
-			if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
-				if telemetryVal, has := m[instrmcp.TelemetryKey]; has {
-					if telemetryMap, ok := telemetryVal.(map[string]any); ok {
-						if intent := extractIntent(telemetryMap); intent != "" {
-							ctx = ContextWithIntent(ctx, intent)
-						}
-					} else if instr != nil && instr.Logger() != nil {
-						instr.Logger().Warn("mcp-go intent capture: telemetry value is not a map")
-					}
-					delete(m, instrmcp.TelemetryKey)
-					if params, ok := paramsWithoutTelemetry(request.Params); ok {
-						params.Arguments = m
-						request.Params = params
-					}
-				}
-			}
+func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if e.enabled != nil && !e.enabled(ctx) {
 			return next(ctx, request)
 		}
+		var telemetry any
+		sent := false
+		if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
+			key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
+			if own {
+				return next(ctx, request)
+			}
+			if key != "" {
+				telemetry = value
+				sent = key == instrmcp.TelemetryKey
+				delete(m, key)
+				if params, ok := paramsWithoutTelemetry(request.Params, key); ok {
+					params.Arguments = m
+					request.Params = params
+				}
+			}
+		}
+		if !e.Any() || !instrmcp.LLMObsEnabled() {
+			return next(ctx, request)
+		}
+		if telemetryMap, ok := telemetry.(map[string]any); ok && e.Intent {
+			if intent := extractIntent(telemetryMap); intent != "" {
+				ctx = ContextWithIntent(ctx, intent)
+			}
+		}
+		if !e.Session {
+			return next(ctx, request)
+		}
+		session := server.ClientSessionFromContext(ctx)
+		row := instrmcp.RecognizeClient(request.Header.Get("User-Agent"), clientName(ctx, request.Params.Meta))
+		var meta map[string]any
+		if request.Params.Meta != nil {
+			meta = request.Params.Meta.AdditionalFields
+		}
+		if id := instrmcp.ClientConversationSessionID(row, meta); id != "" {
+			return next(contextWithConversation(ctx, conversation{id: id, source: instrmcp.SessionSourceClientMetadata}), request)
+		}
+		// Stateful transports have a session of their own, so their tool results are not changed
+		if session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
+			return next(contextWithConversation(ctx, conversation{id: session.SessionID(), source: instrmcp.SessionSourceTransport}), request)
+		}
+		if row != nil && row.SendsOnEveryCall {
+			return next(ctx, request)
+		}
+		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
+		// With intent capture, a call without the argument can come from a client that listed the tools
+		// before their outputSchema declared the conversation ID, and would reject the undeclared property
+		structured := (sent || !e.Intent) && e.structuredTool(ctx, request.Params.Name)
+		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured}), request)
 	}
+}
+
+// clientName reads the client's name from the request's _meta (2026-07-28
+// protocol), falling back to the session's initialize handshake.
+func clientName(ctx context.Context, meta *mcp.Meta) string {
+	return clientInfoTags(ctx, meta)[instrmcp.MCPClientInfoNameTag]
+}
+
+// withConversationID returns a copy of the result with the conversation ID.
+// Tools with structured output get it in structuredContent on every result,
+// since clients that read structuredContent drop content. A new ID is also
+// added as text content, except to error results without text, where it would
+// become the error message.
+func withConversationID(result *mcp.CallToolResult, id string, isNew, structured bool) *mcp.CallToolResult {
+	if result == nil {
+		return result
+	}
+	withID := *result
+	changed := false
+	if structured && result.StructuredContent != nil {
+		if content, ok := instrmcp.JSONObject(result.StructuredContent); ok && content != nil {
+			if _, own := content[instrmcp.TelemetryKey]; !own {
+				content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
+				withID.StructuredContent = content
+				changed = true
+			}
+		}
+	}
+	if isNew && !(result.IsError && !hasText(result.Content)) {
+		withID.Content = append(slices.Clone(result.Content), mcp.NewTextContent(instrmcp.ConversationIDText(id)))
+		changed = true
+	}
+	if !changed {
+		return result
+	}
+	return &withID
+}
+
+func hasText(content []mcp.Content) bool {
+	for _, c := range content {
+		switch tc := c.(type) {
+		case mcp.TextContent:
+			if tc.Text != "" {
+				return true
+			}
+		case *mcp.TextContent:
+			if tc != nil && tc.Text != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // paramsWithoutTelemetry re-decodes params without the telemetry argument.
@@ -208,7 +391,7 @@ func processAndRemoveTelemetryToolMiddlewareFor(enabled func(context.Context) bo
 // Going through JSON drops the key from those bytes on v1 and still compiles
 // against v0, which has no such field. Other argument values keep their exact
 // encoding, so large integers keep their precision.
-func paramsWithoutTelemetry(params mcp.CallToolParams) (mcp.CallToolParams, bool) {
+func paramsWithoutTelemetry(params mcp.CallToolParams, key string) (mcp.CallToolParams, bool) {
 	encoded, err := json.Marshal(params)
 	if err != nil {
 		return params, false
@@ -221,7 +404,7 @@ func paramsWithoutTelemetry(params mcp.CallToolParams) (mcp.CallToolParams, bool
 	if json.Unmarshal(fields["arguments"], &args) != nil {
 		return params, false
 	}
-	delete(args, instrmcp.TelemetryKey)
+	delete(args, key)
 	if fields["arguments"], err = json.Marshal(args); err != nil {
 		return params, false
 	}

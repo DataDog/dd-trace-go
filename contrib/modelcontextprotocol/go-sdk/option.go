@@ -13,19 +13,18 @@ type config struct {
 
 type Option func(*config)
 
-// WithIntentCapture enables intent capture for all tool calls.
-//
-// For per-request control (e.g. driven by a feature flag), use
-// WithIntentCapturePredicate instead.
+// WithIntentCapture is kept for compatibility. Intent capture is enabled by
+// default, and is controlled with the DD_MCP_ENRICHMENT_ENABLED environment
+// variable.
 func WithIntentCapture() Option {
-	return WithIntentCapturePredicate(func(context.Context) bool { return true })
+	return func(*config) {}
 }
 
-// WithIntentCapturePredicate enables intent capture and gates it per-request
-// using the supplied predicate. The predicate is consulted on every tools/list
-// and tools/call: when it returns false, the request behaves as if intent
-// capture were disabled (no schema injection, no telemetry stripping, no
-// intent annotation).
+// WithIntentCapturePredicate gates MCP enrichment (intent and session capture)
+// per request using the supplied predicate. The predicate is consulted on every
+// tools/list and tools/call: when it returns false, the request is not enriched
+// (no schema injection, no telemetry stripping, no intent or session).
+// DD_MCP_ENRICHMENT_ENABLED=false still turns enrichment off.
 func WithIntentCapturePredicate(predicate func(context.Context) bool) Option {
 	return func(cfg *config) {
 		cfg.intentCapturePredicate = predicate
