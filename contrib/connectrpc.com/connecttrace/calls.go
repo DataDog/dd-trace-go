@@ -74,8 +74,9 @@ func (c *Config) PassedThroughTraced(ctx context.Context, side instrumentation.C
 	return marker != nil && marker.traced
 }
 
-// A PassThroughTarget is the open stream of a traced client call. It injects the call's trace
-// headers for the calls that ClaimCall passes through to the call (see PassedThroughTarget).
+// A PassThroughTarget injects a traced client call's trace headers for the calls that ClaimCall
+// passes through to the call (see PassedThroughTarget). It is the call's open stream or, if the
+// stream failed to open, holds the trace headers that the call injected.
 type PassThroughTarget interface {
 	// InjectPassedThrough injects the call's trace headers into its request header, which a call
 	// passed through to it shares, once that call's stream is open. It must not read the call span
@@ -83,9 +84,9 @@ type PassThroughTarget interface {
 	InjectPassedThrough()
 }
 
-// LinkPassThroughTarget links target, the open stream of the client call that ctx is marked as
-// handling (see StartCallSpan), to the call: the call span may finish while the calls passed
-// through to the call run, so they inject its trace headers with target.
+// LinkPassThroughTarget links target to the client call that ctx is marked as handling (see
+// StartCallSpan): the call span may finish while the calls passed through to the call run, so they
+// inject its trace headers with target. A call is linked to at most one target.
 func (c *Config) LinkPassThroughTarget(ctx context.Context, target PassThroughTarget) {
 	if marker, ok := ctx.Value(c.callKey(instrumentation.ComponentClient)).(*callMarker); ok && target != nil {
 		marker.target.Store(target)

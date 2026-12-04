@@ -3069,5 +3069,69 @@ func TestInjectionAfterCallSpanFinished(t *testing.T) {
 				}
 			})
 		}
+		// The call span of a call that fails to open its stream is finished before a call opened
+		// with the context that the failed opening saw is passed through to it.
+		for _, abort := range []struct {
+			name string
+			next connectrpc.ClientFunc
+		}{
+			{name: "error", next: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+				return nil, errors.New("open failed")
+			}},
+			{name: "panic", next: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+				panic("open failed")
+			}},
+			{name: "runtime.Goexit", next: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+				runtime.Goexit()
+				return nil, nil
+			}},
+		} {
+			for _, withParent := range []bool{true, false} {
+				name := "call passed through after a failed opening/" + abort.name
+				if !withParent {
+					// The call span is then the root of its trace, which its finish sends to be
+					// recycled.
+					name += " without parent"
+				}
+				t.Run(name, func(t *testing.T) {
+					for range 100 {
+						var parent *tracer.Span
+						ctx := context.Background()
+						if withParent {
+							parent, ctx = tracer.StartSpanFromContext(ctx, "parent")
+						}
+						ctx, info := connectrpc.NewClientContext(ctx)
+						var callCtx context.Context
+						var traceID, parentID string
+						open := NewClientInterceptor()(func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+							callCtx = ctx
+							span, _ := tracer.SpanFromContext(ctx)
+							traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+							parentID = strconv.FormatUint(span.Context().SpanID(), 10)
+							return abort.next(ctx, spec)
+						})
+						opened := make(chan struct{})
+						go func() {
+							defer close(opened)
+							defer func() { _ = recover() }()
+							_, _ = open(ctx, bidiSpec)
+						}()
+						<-opened
+						parent.Finish()
+						tr.Flush()
+						time.Sleep(time.Millisecond)
+						// An untraced call sharing the CallInfo removes the trace headers.
+						_, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{}, WithUntracedMethods(unaryProcedure))
+						require.NoError(t, err)
+						require.Empty(t, info.RequestHeader().Get(tracer.DefaultTraceIDHeader))
+
+						_, err = traceFakeClient(callCtx, bidiSpec, &fakeClientStream{})
+						require.NoError(t, err)
+						require.Equal(t, traceID, info.RequestHeader().Get(tracer.DefaultTraceIDHeader))
+						require.Equal(t, parentID, info.RequestHeader().Get(tracer.DefaultParentIDHeader))
+					}
+				})
+			}
+		}
 	})
 }
