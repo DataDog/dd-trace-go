@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -20,6 +21,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1905,4 +1907,699 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, reads+1, conn.headerCalls.Load(), "Send reads the metadata")
 		assert.Nil(t, metadataTag(mt.FinishedSpans()[0], "x-late"))
 	})
+}
+
+// forwardedHeader returns the request header of a call that an upstream service traced, with an
+// application header, as a proxy that forwards its incoming headers sends them.
+func forwardedHeader(t *testing.T) http.Header {
+	t.Helper()
+	upstream := tracer.StartSpan("upstream")
+	defer upstream.Finish()
+	header := make(http.Header)
+	require.NoError(t, tracer.Inject(upstream.Context(), tracer.HTTPHeadersCarrier(header)))
+	header.Set("X-Forwarded-App", "kept")
+	return header
+}
+
+// forwardedTraceKeys returns the keys of the trace headers of forwarded.
+func forwardedTraceKeys(forwarded http.Header) []string {
+	keys := slices.Collect(maps.Keys(forwarded))
+	return slices.DeleteFunc(keys, func(key string) bool { return key == "X-Forwarded-App" })
+}
+
+// injectedKeys returns the keys of the trace headers that the tracer injects.
+func injectedKeys(t *testing.T) []string {
+	t.Helper()
+	span := tracer.StartSpan("keys")
+	defer span.Finish()
+	header := make(http.Header)
+	require.NoError(t, tracer.Inject(span.Context(), tracer.HTTPHeadersCarrier(header)))
+	require.NotEmpty(t, header)
+	return slices.Collect(maps.Keys(header))
+}
+
+// addHeader adds the values of from to into, as connect merges the request header of a request or
+// of a CallInfo into a stream's.
+func addHeader(into, from http.Header) {
+	for key, values := range from {
+		into[key] = append(into[key], values...)
+	}
+}
+
+// mergeOnceOpen merges header into the request header of the streams that it opens once they are
+// open, as connect v1.19.0 and later do with the request header of a CallInfo.
+func mergeOnceOpen(header http.Header) connectrpc.Interceptor {
+	return streamingClientInterceptor(func(next connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+		return func(ctx context.Context, spec connectrpc.Spec) connectrpc.StreamingClientConn {
+			conn := next(ctx, spec)
+			addHeader(conn.RequestHeader(), header)
+			return conn
+		}
+	})
+}
+
+// recordingHandler returns a handler for the test procedures that sends the request header of
+// each call to received.
+func recordingHandler(received chan<- http.Header, opts ...connectrpc.HandlerOption) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(unaryProcedure, connectrpc.NewUnaryHandler(unaryProcedure,
+		func(ctx context.Context, request *connectrpc.Request[wrapperspb.StringValue]) (*connectrpc.Response[wrapperspb.StringValue], error) {
+			received <- request.Header().Clone()
+			return unaryHandler(ctx, request)
+		}, opts...))
+	mux.Handle(clientStreamProcedure, connectrpc.NewClientStreamHandler(clientStreamProcedure,
+		func(ctx context.Context, stream *connectrpc.ClientStream[wrapperspb.StringValue]) (*connectrpc.Response[wrapperspb.StringValue], error) {
+			received <- stream.RequestHeader().Clone()
+			return clientStreamHandler(ctx, stream)
+		}, opts...))
+	mux.Handle(serverStreamProcedure, connectrpc.NewServerStreamHandler(serverStreamProcedure,
+		func(ctx context.Context, request *connectrpc.Request[wrapperspb.StringValue], stream *connectrpc.ServerStream[wrapperspb.StringValue]) error {
+			received <- request.Header().Clone()
+			return serverStreamHandler(ctx, request, stream)
+		}, opts...))
+	mux.Handle(bidiProcedure, connectrpc.NewBidiStreamHandler(bidiProcedure,
+		func(ctx context.Context, stream *connectrpc.BidiStream[wrapperspb.StringValue, wrapperspb.StringValue]) error {
+			received <- stream.RequestHeader().Clone()
+			return bidiHandler(ctx, stream)
+		}, opts...))
+	return mux
+}
+
+func drainServerStream(t *testing.T, stream *connectrpc.ServerStreamForClient[wrapperspb.StringValue], err error) {
+	t.Helper()
+	require.NoError(t, err)
+	for stream.Receive() {
+	}
+	require.NoError(t, stream.Err())
+	require.NoError(t, stream.Close())
+}
+
+// TestStreamingClientTraceHeaders checks that the server of a client stream receives each trace
+// header once, from the client's span, even if the application forwards the trace headers of
+// another call: connect merges the headers of a server stream's request, and those of a CallInfo,
+// into the stream's once it is open, and the application may add some before the first Send. Trace
+// headers that the application replaces or deletes are sent as it leaves them.
+func TestStreamingClientTraceHeaders(t *testing.T) {
+	type client = connectrpc.Client[wrapperspb.StringValue, wrapperspb.StringValue]
+	for _, protocol := range testProtocols {
+		for _, mode := range []struct {
+			name string
+			opts []Option
+			// callSpan is set if the server span of a stream is a child of a client call span,
+			// rather than of the application's span.
+			callSpan bool
+		}{
+			{name: "call span", callSpan: true},
+			{name: "message spans", opts: []Option{WithStreamCalls(false)}},
+			{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+		} {
+			for _, test := range []struct {
+				name, procedure string
+				// mergeOnceOpen merges the forwarded header into the stream's once it is open.
+				mergeOnceOpen bool
+				// forwardInside makes an interceptor inside the tracing one add the forwarded header
+				// to the stream's before the tracing one injects into it.
+				forwardInside bool
+				// sent is set if the application replaces or deletes the trace headers, which are then
+				// sent as it leaves them: with the forwarded header's values, or none.
+				sent func(forwarded http.Header, key string) []string
+				call func(t *testing.T, ctx context.Context, client *client, forwarded http.Header)
+			}{
+				{
+					name: "unary/request header", procedure: unaryProcedure,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						request := connectrpc.NewRequest(wrapperspb.String("hello"))
+						addHeader(request.Header(), forwarded)
+						_, err := client.CallUnary(ctx, request)
+						require.NoError(t, err)
+					},
+				},
+				{
+					name: "server stream/request header", procedure: serverStreamProcedure,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						request := connectrpc.NewRequest(wrapperspb.String("hello"))
+						addHeader(request.Header(), forwarded)
+						stream, err := client.CallServerStream(ctx, request)
+						drainServerStream(t, stream, err)
+					},
+				},
+				{
+					name: "server stream/forwarded inside and in the request header", procedure: serverStreamProcedure, forwardInside: true,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						// The interceptor inside adds X-Forwarded-App.
+						request := connectrpc.NewRequest(wrapperspb.String("hello"))
+						for _, key := range forwardedTraceKeys(forwarded) {
+							request.Header()[key] = forwarded[key]
+						}
+						stream, err := client.CallServerStream(ctx, request)
+						drainServerStream(t, stream, err)
+					},
+				},
+				{
+					name: "server stream/merged once open", procedure: serverStreamProcedure, mergeOnceOpen: true,
+					call: func(t *testing.T, ctx context.Context, client *client, _ http.Header) {
+						stream, err := client.CallServerStream(ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
+						drainServerStream(t, stream, err)
+					},
+				},
+				{
+					name: "client stream/added before Send", procedure: clientStreamProcedure,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallClientStream(ctx)
+						addHeader(stream.RequestHeader(), forwarded)
+						require.NoError(t, stream.Send(wrapperspb.String("hello")))
+						_, err := stream.CloseAndReceive()
+						require.NoError(t, err)
+					},
+				},
+				{
+					name: "client stream/added before CloseRequest", procedure: clientStreamProcedure,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallClientStream(ctx)
+						addHeader(stream.RequestHeader(), forwarded)
+						_, err := stream.CloseAndReceive()
+						require.NoError(t, err)
+					},
+				},
+				{
+					name: "client stream/merged once open", procedure: clientStreamProcedure, mergeOnceOpen: true,
+					call: func(t *testing.T, ctx context.Context, client *client, _ http.Header) {
+						stream := client.CallClientStream(ctx)
+						require.NoError(t, stream.Send(wrapperspb.String("hello")))
+						_, err := stream.CloseAndReceive()
+						require.NoError(t, err)
+					},
+				},
+				{
+					name: "bidi/added before Send", procedure: bidiProcedure,
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallBidiStream(ctx)
+						addHeader(stream.RequestHeader(), forwarded)
+						runBidi(t, stream)
+					},
+				},
+				{
+					name: "bidi/set before Send", procedure: bidiProcedure,
+					sent: func(forwarded http.Header, key string) []string { return forwarded.Values(key) },
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallBidiStream(ctx)
+						for key := range forwarded {
+							stream.RequestHeader().Set(key, forwarded.Get(key))
+						}
+						runBidi(t, stream)
+					},
+				},
+				{
+					name: "bidi/replaced with several values before Send", procedure: bidiProcedure,
+					// Values that differ from the injected ones: a forwarded value may be the same.
+					sent: func(http.Header, string) []string { return []string{"replaced", "extra"} },
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallBidiStream(ctx)
+						for _, key := range forwardedTraceKeys(forwarded) {
+							stream.RequestHeader().Set(key, "replaced")
+							stream.RequestHeader().Add(key, "extra")
+						}
+						stream.RequestHeader().Set("X-Forwarded-App", "kept")
+						runBidi(t, stream)
+					},
+				},
+				{
+					name: "bidi/deleted before Send", procedure: bidiProcedure,
+					sent: func(http.Header, string) []string { return nil },
+					call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+						stream := client.CallBidiStream(ctx)
+						for key := range forwarded {
+							stream.RequestHeader().Del(key)
+						}
+						stream.RequestHeader().Set("X-Forwarded-App", "kept")
+						runBidi(t, stream)
+					},
+				},
+				{
+					name: "bidi/merged once open", procedure: bidiProcedure, mergeOnceOpen: true,
+					call: func(t *testing.T, ctx context.Context, client *client, _ http.Header) {
+						runBidi(t, client.CallBidiStream(ctx))
+					},
+				},
+			} {
+				t.Run(protocol.name+"/"+mode.name+"/"+test.name, func(t *testing.T) {
+					// A server per test, so that a failed one leaves no header behind.
+					received := make(chan http.Header, 1)
+					server := newTLSServer(t, recordingHandler(received, connectrpc.WithInterceptors(NewServerInterceptor())))
+					mt := mocktracer.Start()
+					defer mt.Stop()
+					keys := injectedKeys(t)
+					forwarded := forwardedHeader(t)
+					var interceptors []connectrpc.Interceptor
+					if test.mergeOnceOpen {
+						interceptors = append(interceptors, mergeOnceOpen(forwarded))
+					}
+					interceptors = append(interceptors, NewClientInterceptor(mode.opts...))
+					if test.forwardInside {
+						interceptors = append(interceptors, mergeOnceOpen(forwarded))
+					}
+					opts := append([]connectrpc.ClientOption{connectrpc.WithInterceptors(interceptors...)}, protocol.opts...)
+					c := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](server.Client(), server.URL+test.procedure, opts...)
+					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+					test.call(t, ctx, c, forwarded)
+					parent.Finish()
+
+					got := <-received
+					assert.Equal(t, []string{"kept"}, got.Values("X-Forwarded-App"))
+					if test.sent != nil {
+						for _, key := range keys {
+							assert.Equal(t, test.sent(forwarded, key), got.Values(key), key)
+						}
+						return
+					}
+					for _, key := range keys {
+						assert.Len(t, got.Values(key), 1, key)
+					}
+					parentID := parent.Context().SpanID()
+					if mode.callSpan || test.procedure == unaryProcedure {
+						clients := spansNamed(mt.FinishedSpans(), operationClient)
+						require.Len(t, clients, 1)
+						parentID = clients[0].SpanID()
+					}
+					require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationServer)) == 1 }, 5*time.Second, time.Millisecond)
+					assert.Equal(t, parentID, spansNamed(mt.FinishedSpans(), operationServer)[0].ParentID(), "server span's parent")
+				})
+			}
+		}
+	}
+}
+
+// TestStreamingClientBaggage checks that the W3C baggage that the application adds to a client
+// stream's request header is sent with the span's, unlike the other trace headers that it forwards:
+// baggage is a list that the application may extend.
+func TestStreamingClientBaggage(t *testing.T) {
+	type client = connectrpc.Client[wrapperspb.StringValue, wrapperspb.StringValue]
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, test := range []struct {
+			name, procedure string
+			call            func(t *testing.T, ctx context.Context, client *client, forwarded http.Header)
+		}{
+			{
+				name: "server stream/request header", procedure: serverStreamProcedure,
+				call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+					request := connectrpc.NewRequest(wrapperspb.String("hello"))
+					addHeader(request.Header(), forwarded)
+					request.Header().Set("Baggage", "app.user=42")
+					stream, err := client.CallServerStream(ctx, request)
+					drainServerStream(t, stream, err)
+				},
+			},
+			{
+				name: "bidi/added before Send", procedure: bidiProcedure,
+				call: func(t *testing.T, ctx context.Context, client *client, forwarded http.Header) {
+					stream := client.CallBidiStream(ctx)
+					addHeader(stream.RequestHeader(), forwarded)
+					stream.RequestHeader().Add("Baggage", "app.user=42")
+					runBidi(t, stream)
+				},
+			},
+		} {
+			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
+				received := make(chan http.Header, 1)
+				server := newTLSServer(t, recordingHandler(received))
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				c := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](server.Client(), server.URL+test.procedure,
+					connectrpc.WithInterceptors(NewClientInterceptor(mode.opts...)))
+				forwarded := forwardedHeader(t)
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				parent.SetBaggageItem("dd.item", "1")
+				injected := make(http.Header)
+				require.NoError(t, tracer.Inject(parent.Context(), tracer.HTTPHeadersCarrier(injected)))
+				test.call(t, ctx, c, forwarded)
+				parent.Finish()
+
+				got := <-received
+				assert.Equal(t, []string{"dd.item=1", "app.user=42"}, got.Values("Baggage"))
+				// The dedupe of the trace headers injected after Baggage, whose order is random.
+				for key := range injected {
+					if key != "Baggage" {
+						assert.Len(t, got.Values(key), 1, key)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestTraceHeadersDedupeBaggage checks that dedupe drops the values added to the trace headers
+// recorded after W3C baggage: the injection records them in the random order of the header map.
+func TestTraceHeadersDedupeBaggage(t *testing.T) {
+	header := make(http.Header)
+	var headers traceHeaders
+	headers.init(header)
+	headers.Set("baggage", "dd.item=1")
+	headers.Set(tracer.DefaultTraceIDHeader, "1")
+	header.Add("Baggage", "app.user=42")
+	header.Add(tracer.DefaultTraceIDHeader, "2")
+	headers.dedupe()
+	assert.Equal(t, []string{"dd.item=1", "app.user=42"}, header.Values("Baggage"))
+	assert.Equal(t, []string{"1"}, header.Values(tracer.DefaultTraceIDHeader))
+}
+
+// TestPassedThroughStreamTraceHeaders checks that a stream to the same procedure that another
+// client opens with the context of a traced stream, which the interceptor passes through, sends
+// the traced stream's trace headers once, whenever it is opened.
+func TestPassedThroughStreamTraceHeaders(t *testing.T) {
+	serverOpts := connectrpc.WithInterceptors(NewServerInterceptor())
+	for _, mode := range []struct {
+		name     string
+		opts     []Option
+		callSpan bool
+	}{
+		{name: "call span", callSpan: true},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, variant := range []struct {
+			name string
+			// primaryOpts configure the client of the traced stream.
+			primaryOpts []connectrpc.ClientOption
+			// forwardInside makes an interceptor inside the tracing one of each client add the
+			// forwarded header to the streams that it opens, before the tracing one injects into
+			// them, rather than the request header of the stream passed through.
+			forwardInside bool
+		}{
+			{name: "same protocol"},
+			// Only the trace headers are passed through, not the protocol's headers.
+			{name: "other protocol", primaryOpts: []connectrpc.ClientOption{connectrpc.WithGRPC()}},
+			{name: "forwarded inside", forwardInside: true},
+		} {
+			for _, when := range []string{"while the traced stream opens", "once it is open", "once it has ended"} {
+				t.Run(mode.name+"/"+variant.name+"/"+when, func(t *testing.T) {
+					// Servers per test, so that a failed one leaves no header behind.
+					primaryReceived, passedReceived := make(chan http.Header, 1), make(chan http.Header, 1)
+					primary := newTLSServer(t, recordingHandler(primaryReceived, serverOpts))
+					secondary := newTLSServer(t, recordingHandler(passedReceived, serverOpts))
+					mt := mocktracer.Start()
+					defer mt.Stop()
+					keys := injectedKeys(t)
+					forwarded := forwardedHeader(t)
+					inner := func(interceptors ...connectrpc.Interceptor) []connectrpc.Interceptor {
+						if variant.forwardInside {
+							interceptors = append(interceptors, mergeOnceOpen(forwarded))
+						}
+						return interceptors
+					}
+					// passThrough opens a server stream to the secondary server through another client, with
+					// the forwarded header.
+					passThrough := func(ctx context.Context) {
+						c := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](secondary.Client(), secondary.URL+serverStreamProcedure,
+							connectrpc.WithInterceptors(inner(NewClientInterceptor(mode.opts...))...))
+						request := connectrpc.NewRequest(wrapperspb.String("hello"))
+						if !variant.forwardInside {
+							addHeader(request.Header(), forwarded)
+						}
+						stream, err := c.CallServerStream(ctx, request)
+						drainServerStream(t, stream, err)
+					}
+					var callCtx context.Context
+					capture := streamingClientInterceptor(func(next connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+						return func(ctx context.Context, spec connectrpc.Spec) connectrpc.StreamingClientConn {
+							callCtx = ctx
+							if when == "while the traced stream opens" {
+								passThrough(ctx)
+							}
+							return next(ctx, spec)
+						}
+					})
+					opts := append([]connectrpc.ClientOption{connectrpc.WithInterceptors(inner(NewClientInterceptor(mode.opts...), capture)...)}, variant.primaryOpts...)
+					c := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](primary.Client(), primary.URL+serverStreamProcedure, opts...)
+					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+					defer parent.Finish()
+					stream, err := c.CallServerStream(ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
+					require.NoError(t, err)
+					if when == "once it is open" {
+						passThrough(callCtx)
+					}
+					drainServerStream(t, stream, err)
+					if when == "once it has ended" {
+						passThrough(callCtx)
+					}
+					primaryHeader, passedHeader := <-primaryReceived, <-passedReceived
+
+					parentID := parent.Context().SpanID()
+					if mode.callSpan {
+						clients := spansNamed(mt.FinishedSpans(), operationClient)
+						require.Len(t, clients, 1)
+						parentID = clients[0].SpanID()
+					}
+					assert.Equal(t, strconv.FormatUint(parentID, 10), primaryHeader.Get(tracer.DefaultParentIDHeader))
+					for _, key := range keys {
+						assert.Len(t, passedHeader.Values(key), 1, key)
+						assert.Equal(t, primaryHeader.Values(key), passedHeader.Values(key), key)
+					}
+					assert.Equal(t, []string{"kept"}, passedHeader.Values("X-Forwarded-App"))
+					if variant.primaryOpts != nil {
+						assert.NotEqual(t, primaryHeader.Get("Content-Type"), passedHeader.Get("Content-Type"), "the stream passed through keeps its protocol's headers")
+					}
+				})
+			}
+		}
+	}
+}
+
+// httpHeadersPropagator injects the span ID into a tracer.HTTPHeadersCarrier only, as a propagator
+// that the application sets with tracer.WithPropagator may.
+type httpHeadersPropagator struct{}
+
+const httpHeadersPropagatorKey = "X-Span"
+
+func (httpHeadersPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	header, ok := carrier.(tracer.HTTPHeadersCarrier)
+	if !ok {
+		return tracer.ErrInvalidCarrier
+	}
+	header.Set(httpHeadersPropagatorKey, strconv.FormatUint(ctx.SpanID(), 10))
+	return nil
+}
+
+func (httpHeadersPropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
+}
+
+// TestStreamingClientPropagatorCarrier checks that a stream injects its trace headers through a
+// tracer.HTTPHeadersCarrier, as a unary call does, and drops the values added to them since.
+func TestStreamingClientPropagatorCarrier(t *testing.T) {
+	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(httpHeadersPropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			conn := newFakeClientConn()
+			stream := traceFakeClient(ctx, conn, mode.opts...)
+			injected := conn.header.Values(httpHeadersPropagatorKey)
+			require.Len(t, injected, 1)
+			if len(mode.opts) > 0 {
+				assert.Equal(t, strconv.FormatUint(parent.Context().SpanID(), 10), injected[0])
+			}
+			conn.header.Add(httpHeadersPropagatorKey, "forwarded")
+			require.NoError(t, stream.Send(nil))
+			assert.Equal(t, injected, conn.header.Values(httpHeadersPropagatorKey))
+			require.NoError(t, stream.CloseResponse())
+		})
+	}
+}
+
+// noTraceHeadersPropagator injects nothing, as the tracer does with DD_TRACE_PROPAGATION_STYLE_INJECT
+// set to none.
+type noTraceHeadersPropagator struct{}
+
+func (noTraceHeadersPropagator) Inject(*tracer.SpanContext, any) error { return nil }
+
+func (noTraceHeadersPropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
+}
+
+// TestStreamingClientWithoutTraceHeaders checks that a stream without spans, or passed through,
+// that gets no trace headers is the transport's.
+func TestStreamingClientWithoutTraceHeaders(t *testing.T) {
+	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(noTraceHeadersPropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+	defer parent.Finish()
+	var callCtx context.Context
+	conn := newFakeClientConn()
+	stream := NewClientInterceptor(WithStreamCalls(false), WithStreamMessages(false)).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+		callCtx = ctx
+		return conn
+	})(ctx, bidiClientSpec)
+	assert.Same(t, conn, stream)
+	assert.Empty(t, conn.header)
+	passed := newFakeClientConn()
+	assert.Same(t, passed, traceFakeClient(callCtx, passed))
+	assert.Empty(t, passed.header)
+}
+
+// TestStreamingClientTraceHeadersSpanPool checks that the trace headers of a stream, and of a stream
+// passed through to it, are written once its span has finished without reading the span: the
+// tracer recycles it, with the span pool, for the spans that another goroutine starts, so reading
+// it would race them, and inject their traces.
+func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {
+	tr, _, err := tracertest.Bootstrap(t, tracer.WithSpanPool(true), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := 1; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+				tracer.StartSpan("other").Finish()
+				// The tracer drops whole traces once its 1000-trace queue is full.
+				if i%256 == 0 {
+					tr.Flush()
+				}
+			}
+		}
+	})
+	defer func() {
+		close(done)
+		wg.Wait()
+	}()
+	// traceIDs returns the trace and parent IDs that the span of ctx injects.
+	traceIDs := func(ctx context.Context) (traceID, parentID string) {
+		span, _ := tracer.SpanFromContext(ctx)
+		return strconv.FormatUint(span.Context().TraceIDLower(), 10), strconv.FormatUint(span.Context().SpanID(), 10)
+	}
+	// finishParent finishes parent, if any, and lets the tracer recycle the spans of its trace.
+	finishParent := func(parent *tracer.Span) {
+		parent.Finish()
+		tr.Flush()
+		time.Sleep(time.Millisecond)
+	}
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		// The stream injects the application's span, which finishes before the late write.
+		{name: "no call span", opts: []Option{WithStreamCalls(false)}},
+		// Likewise, with the wrapper of streams without spans.
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, test := range []struct {
+			name string
+			// late writes the request header of stream, or of a stream passed through to it with ctx,
+			// and returns the header.
+			late func(ctx context.Context, stream connectrpc.StreamingClientConn, forwarded http.Header) (http.Header, error)
+		}{
+			{
+				name: "first write",
+				late: func(_ context.Context, stream connectrpc.StreamingClientConn, forwarded http.Header) (http.Header, error) {
+					addHeader(stream.RequestHeader(), forwarded)
+					return stream.RequestHeader(), stream.Send(nil)
+				},
+			},
+			{
+				name: "stream passed through",
+				late: func(ctx context.Context, _ connectrpc.StreamingClientConn, _ http.Header) (http.Header, error) {
+					conn := newFakeClientConn()
+					return conn.header, traceFakeClient(ctx, conn).Send(nil)
+				},
+			},
+		} {
+			t.Run(mode.name+"/"+test.name, func(t *testing.T) {
+				forwarded := forwardedHeader(t)
+				for range 100 {
+					var callCtx context.Context
+					var traceID, parentID string
+					conn := newFakeClientConn()
+					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+					stream := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+						callCtx = ctx
+						traceID, parentID = traceIDs(ctx)
+						return conn
+					})(ctx, bidiClientSpec)
+					require.Equal(t, []string{traceID}, conn.header.Values(tracer.DefaultTraceIDHeader))
+					require.Equal(t, []string{parentID}, conn.header.Values(tracer.DefaultParentIDHeader))
+					require.NoError(t, stream.CloseResponse())
+					finishParent(parent)
+
+					header, err := test.late(callCtx, stream, forwarded)
+					require.NoError(t, err)
+					require.Equal(t, []string{traceID}, header.Values(tracer.DefaultTraceIDHeader))
+					require.Equal(t, []string{parentID}, header.Values(tracer.DefaultParentIDHeader))
+				}
+			})
+		}
+		// The call span of a stream whose opening fails is finished, and the application's may be
+		// too, before a stream opened with the context that the failed opening saw is passed
+		// through to it.
+		for _, abort := range []struct {
+			name string
+			// next is the transport: it fails, or returns a stream whose opening then fails.
+			next func() connectrpc.StreamingClientConn
+		}{
+			{name: "panic", next: func() connectrpc.StreamingClientConn { panic("open failed") }},
+			{name: "runtime.Goexit", next: func() connectrpc.StreamingClientConn {
+				runtime.Goexit()
+				return nil
+			}},
+			{name: "panic once the transport returned", next: func() connectrpc.StreamingClientConn {
+				conn := newFakeClientConn()
+				conn.peer = func() connectrpc.Peer { panic("open failed") }
+				return conn
+			}},
+		} {
+			for _, withParent := range []bool{true, false} {
+				name := mode.name + "/stream passed through after a failed opening/" + abort.name
+				if !withParent {
+					// The call span is then the root of its trace, which its finish sends to be
+					// recycled. Without a call span, the stream has no trace headers.
+					if len(mode.opts) > 0 {
+						continue
+					}
+					name += " without parent"
+				}
+				t.Run(name, func(t *testing.T) {
+					for range 100 {
+						var callCtx context.Context
+						var traceID, parentID string
+						var parent *tracer.Span
+						ctx := context.Background()
+						if withParent {
+							parent, ctx = tracer.StartSpanFromContext(ctx, "parent")
+						}
+						open := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+							callCtx = ctx
+							traceID, parentID = traceIDs(ctx)
+							return abort.next()
+						})
+						opened := make(chan struct{})
+						go func() {
+							defer close(opened)
+							defer func() { _ = recover() }()
+							open(ctx, bidiClientSpec)
+						}()
+						<-opened
+						finishParent(parent)
+
+						conn := newFakeClientConn()
+						require.NoError(t, traceFakeClient(callCtx, conn).Send(nil))
+						require.Equal(t, []string{traceID}, conn.header.Values(tracer.DefaultTraceIDHeader))
+						require.Equal(t, []string{parentID}, conn.header.Values(tracer.DefaultParentIDHeader))
+					}
+				})
+			}
+		}
+	}
 }

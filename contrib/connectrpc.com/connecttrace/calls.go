@@ -41,7 +41,7 @@ type callMarker struct {
 	span *tracer.Span
 	// traced is false for untraced procedures.
 	traced bool
-	// target holds the PassThroughTarget that LinkPassThroughTarget linked to a client call, if
+	// target holds the PassThroughTarget or PassThroughHeaderTarget linked to a client call, if
 	// any.
 	target atomic.Value
 }
@@ -101,6 +101,36 @@ func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id a
 		return nil
 	}
 	target, _ := marker.target.Load().(PassThroughTarget)
+	return target
+}
+
+// A PassThroughHeaderTarget injects a traced client call's trace headers into the request headers
+// of the calls passed through to it, which have their own, as connect v1's streams do, whether or
+// not the call's stream opened (see PassedThroughHeaderTarget).
+type PassThroughHeaderTarget interface {
+	// InjectPassedThroughInto injects the call's trace headers into carrier, the request header of a
+	// call passed through to it. It must not read the call span once the span's finish has been
+	// claimed (see ClientCall.Begin).
+	InjectPassedThroughInto(carrier tracer.TextMapWriter)
+}
+
+// LinkPassThroughHeaderTarget links target to the client call that ctx is marked as handling, like
+// LinkPassThroughTarget. A call is linked to at most one target.
+func (c *Config) LinkPassThroughHeaderTarget(ctx context.Context, target PassThroughHeaderTarget) {
+	if marker, ok := ctx.Value(c.callKey(instrumentation.ComponentClient)).(*callMarker); ok && target != nil {
+		marker.target.Store(target)
+	}
+}
+
+// PassedThroughHeaderTarget returns the PassThroughHeaderTarget linked to the traced client call
+// that ClaimCall passes the call to procedure that id identifies through to, like
+// PassedThroughTarget.
+func (c *Config) PassedThroughHeaderTarget(ctx context.Context, procedure string, id any) PassThroughHeaderTarget {
+	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
+	if marker == nil || !marker.traced {
+		return nil
+	}
+	target, _ := marker.target.Load().(PassThroughHeaderTarget)
 	return target
 }
 

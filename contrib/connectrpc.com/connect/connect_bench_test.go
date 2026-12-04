@@ -248,9 +248,12 @@ func BenchmarkStreamingInterceptor(b *testing.B) {
 		traced bool
 		opts   []Option
 		grpc   bool
+		// parent runs the streams under an application span.
+		parent bool
 	}{
 		{name: "client_with_service", traced: true, opts: []Option{WithService(benchService)}},
 		{name: "client_grpc", traced: true, grpc: true},
+		{name: "client_without_spans", traced: true, opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}, parent: true},
 		{name: "client_no_interceptor"},
 	} {
 		b.Run(bench.name, func(b *testing.B) {
@@ -264,6 +267,12 @@ func BenchmarkStreamingInterceptor(b *testing.B) {
 				newConn = NewInterceptor(bench.opts...).WrapStreamingClient(newConn)
 			}
 			spec := benchClientConn{}.Spec()
+			ctx := ctx
+			if bench.parent {
+				var parent *tracer.Span
+				parent, ctx = tracer.StartSpanFromContext(ctx, "parent")
+				defer parent.Finish()
+			}
 			b.ReportAllocs()
 			for b.Loop() {
 				conn := newConn(ctx, spec)

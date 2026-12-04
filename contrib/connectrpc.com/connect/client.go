@@ -10,6 +10,10 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"net/http"
+	"net/textproto"
+	"slices"
+	"sync"
 	"sync/atomic"
 
 	connectrpc "connectrpc.com/connect"
@@ -53,6 +57,13 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 		// its protocol.
 		return connecttrace.ProtocolFor(peer.Protocol)
 	}, spec.Procedure)
+	opened := false
+	// Before FinishOnOpenAbort finishes span.
+	defer func() {
+		if !opened {
+			cfg.linkAbortedOpen(ctx, spec.Procedure)
+		}
+	}()
 	guard.Run(func() {
 		conn = next(ctx, spec)
 		// The protocol is only known once the connection exists.
@@ -62,12 +73,163 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 			connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
 			peerTags.Set(span)
 		}
-		cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(conn.RequestHeader()))
 		if span != nil || cfg.core.StreamMessages() {
 			conn = newStreamingClientConn(ctx, cfg, conn, span, spec, protocol, peerTags)
+		} else if _, ok := tracer.SpanFromContext(ctx); ok {
+			// Without spans, the stream has the trace headers of the application's span.
+			stream := &injectingClientConn{StreamingClientConn: conn}
+			stream.headers.inject(ctx, cfg, conn.RequestHeader())
+			cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
+			if len(stream.headers.injected) > 0 {
+				conn = stream
+			}
 		}
+		opened = true
 	})
 	return conn
+}
+
+// linkAbortedOpen links the trace headers of the span of ctx to the call to procedure that ctx is
+// marked as handling, whose stream failed to open, unless the stream linked its own. The streams
+// passed through to the call then don't read the span of ctx: FinishOnOpenAbort is about to finish
+// a call span, and the application may finish its own before a stream is passed through.
+func (cfg *config) linkAbortedOpen(ctx context.Context, procedure string) {
+	if cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil) != nil {
+		return
+	}
+	headers := new(traceHeaders)
+	headers.inject(ctx, cfg, make(http.Header))
+	cfg.core.LinkPassThroughHeaderTarget(ctx, headers)
+}
+
+// passThrough returns conn, a stream that ClaimCall passes through to the traced stream that ctx
+// is marked as handling, with the traced stream's trace headers.
+func (cfg *config) passThrough(ctx context.Context, procedure string, conn connectrpc.StreamingClientConn) connectrpc.StreamingClientConn {
+	stream := &injectingClientConn{StreamingClientConn: conn}
+	if target := cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil); target != nil {
+		stream.headers.init(conn.RequestHeader())
+		target.InjectPassedThroughInto(&stream.headers)
+	} else {
+		// The traced stream is still opening, so the span of ctx, its call span or the
+		// application's, hasn't finished: an opening that fails links the trace headers first.
+		stream.headers.inject(ctx, cfg, conn.RequestHeader())
+	}
+	if len(stream.headers.injected) == 0 {
+		return conn
+	}
+	return stream
+}
+
+// traceHeaders holds the trace headers injected into a client stream's request header when the
+// stream opened. connect merges the headers of a server-streaming request, and since v1.19.0 those
+// of a CallInfo, into the stream's afterwards, and the application may add some before the first
+// Send: dedupe drops the values thus added to a trace header other than W3C baggage, a list that
+// the application may extend, so that the server receives it once.
+// The trace headers are recorded so that the streams passed through to this one get them without
+// reading the span, which the span pool may recycle once its finish has been claimed.
+type traceHeaders struct {
+	header http.Header
+	// injected holds the canonical keys and the values of the trace headers, in pairs. It starts
+	// in buf, which fits those of the default propagation styles.
+	injected   []string
+	buf        [12]string
+	dedupeOnce sync.Once
+}
+
+// init prepares h to record the trace headers written into header.
+func (h *traceHeaders) init(header http.Header) {
+	h.header = header
+	h.injected = h.buf[:0]
+}
+
+// headerValues identifies the values that header key holds by their first element: http.Header's
+// Set, with which tracer.HTTPHeadersCarrier injects, stores a new slice.
+type headerValues struct {
+	key   string
+	first *string
+}
+
+func firstValue(values []string) *string {
+	if len(values) == 0 {
+		return nil
+	}
+	return &values[0]
+}
+
+// inject injects the trace headers of the span of ctx, if any, into header, and records them. It
+// injects through a tracer.HTTPHeadersCarrier, as for unary calls, which propagators may require.
+func (h *traceHeaders) inject(ctx context.Context, cfg *config, header http.Header) {
+	h.init(header)
+	if _, ok := tracer.SpanFromContext(ctx); !ok {
+		return
+	}
+	// A request header holds a few keys when the stream opens.
+	var buf [16]headerValues
+	before := buf[:0]
+	for key, values := range header {
+		before = append(before, headerValues{key, firstValue(values)})
+	}
+	cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(header))
+	for key, values := range header {
+		if len(values) == 1 && !slices.Contains(before, headerValues{key, &values[0]}) {
+			h.injected = append(h.injected, key, values[0])
+		}
+	}
+}
+
+// Set implements tracer.TextMapWriter, which InjectPassedThroughInto writes the trace headers of
+// the traced stream into.
+func (h *traceHeaders) Set(key, value string) {
+	key = textproto.CanonicalMIMEHeaderKey(key)
+	h.header[key] = []string{value}
+	h.injected = append(h.injected, key, value)
+}
+
+// InjectPassedThroughInto implements connecttrace.PassThroughHeaderTarget.
+func (h *traceHeaders) InjectPassedThroughInto(carrier tracer.TextMapWriter) {
+	for i := 0; i < len(h.injected); i += 2 {
+		carrier.Set(h.injected[i], h.injected[i+1])
+	}
+}
+
+// dedupe drops the values added to the trace headers since they were injected, once. connect sends
+// the request header with the first Send or CloseRequest, which call it first. A trace header whose
+// value was replaced or deleted is left as it is.
+func (h *traceHeaders) dedupe() {
+	h.dedupeOnce.Do(h.dropAdded)
+}
+
+// baggageHeader is the canonical key of the W3C baggage header.
+const baggageHeader = "Baggage"
+
+func (h *traceHeaders) dropAdded() {
+	for i := 0; i < len(h.injected); i += 2 {
+		key, value := h.injected[i], h.injected[i+1]
+		if key == baggageHeader {
+			// The application's members, which the server's tracer may read.
+			continue
+		}
+		if values := h.header[key]; len(values) > 1 && values[0] == value {
+			h.header[key] = values[:1:1]
+		}
+	}
+}
+
+// injectingClientConn is a stream without spans whose trace headers are deduplicated (see
+// traceHeaders).
+type injectingClientConn struct {
+	connectrpc.StreamingClientConn
+	headers traceHeaders
+}
+
+func (c *injectingClientConn) Send(message any) error {
+	c.headers.dedupe()
+	return c.StreamingClientConn.Send(message)
+}
+
+func (c *injectingClientConn) CloseRequest() error {
+	c.headers.dedupe()
+	return c.StreamingClientConn.CloseRequest()
 }
 
 // streamingClientConn traces the operations of a client stream. Its call finishes the call span
@@ -82,6 +244,7 @@ type streamingClientConn struct {
 	messages      connecttrace.ClientMessages
 	messageFinish connecttrace.SpanFinish
 	receives      atomic.Int32
+	headers       traceHeaders
 	call          connecttrace.ClientCall
 }
 
@@ -93,6 +256,10 @@ func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.St
 		protocol:            protocol,
 		messageFinish:       connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
 	}
+	// Before Init starts the context watcher, which may finish span: the streams passed through to
+	// this one then no longer read it.
+	stream.headers.inject(ctx, cfg, conn.RequestHeader())
+	cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
 	if cfg.core.StreamMessages() {
 		stream.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
@@ -111,6 +278,7 @@ func (c *streamingClientConn) Send(message any) (err error) {
 			span = c.messages.Start()
 			c.cfg.core.SetRequestTags(span, message, c.protocol)
 		}
+		c.headers.dedupe()
 		c.tagMetadata(span, traced)
 		err = c.StreamingClientConn.Send(message)
 	})
@@ -139,6 +307,7 @@ func (c *streamingClientConn) CloseRequest() (err error) {
 	var guard connecttrace.Guard
 	defer c.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &c.messageFinish, c.endOnError)
 	guard.Run(func() {
+		c.headers.dedupe()
 		c.tagMetadata(nil, traced)
 		err = c.StreamingClientConn.CloseRequest()
 	})

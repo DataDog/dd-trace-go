@@ -34,6 +34,17 @@
 // whose error is not recorded if a Receive that was running when it ended returns the end of the
 // stream. Close or drain client streams as connect requires, or their spans are never finished.
 //
+// A client stream's trace headers are injected into its request header once the stream is open.
+// connect then merges the headers of a server-streaming request, and those of a CallInfo, into it,
+// and the application may add more before the first Send or CloseRequest sends it: the values thus
+// added to an injected trace header are dropped then, except those of W3C baggage, a list that the
+// application may extend. The server thus receives the other injected trace headers once, from the
+// stream's call span or, without one, from the span of its context, even if the application
+// forwards the trace headers of another call with http.Header's methods, which canonicalize their
+// keys. Trace headers that the application replaces or deletes are sent as it leaves them. Streams
+// to the same procedure that other clients open with the context that the interceptor passes on
+// send the traced stream's trace headers.
+//
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)
 // or enable partial flushing (DD_TRACE_PARTIAL_FLUSH_ENABLED).

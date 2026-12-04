@@ -12,7 +12,6 @@ import (
 	connectrpc "connectrpc.com/connect"
 
 	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
@@ -93,7 +92,7 @@ func (i *interceptor) WrapStreamingClient(next connectrpc.StreamingClientFunc) c
 			// Streams have no per-call identity, so a stream to the same procedure opened through
 			// another client within a traced call is passed through too: keep it in the trace.
 			if i.cfg.core.PassedThroughTraced(ctx, instrumentation.ComponentClient, spec.Procedure, nil) {
-				i.cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(conn.RequestHeader()))
+				conn = i.cfg.passThrough(ctx, spec.Procedure, conn)
 			}
 			return conn
 		}
