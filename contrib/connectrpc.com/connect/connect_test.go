@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -1540,6 +1541,43 @@ func (i sideCallInterceptor) WrapStreamingClient(next connectrpc.StreamingClient
 
 func (sideCallInterceptor) WrapStreamingHandler(next connectrpc.StreamingHandlerFunc) connectrpc.StreamingHandlerFunc {
 	return next
+}
+
+// TestOrchestrionHandlerArguments checks the woven form of a handler constructor call whose only
+// argument is a multi-value call: the procedure and the handler are passed through unchanged, the
+// options of the call still apply, and the tracing interceptor runs within their interceptors.
+func TestOrchestrionHandlerArguments(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	// Records, for each call, whether a span was active when the application's interceptor ran.
+	var sawSpan []bool
+	recordSpan := connectrpc.UnaryInterceptorFunc(func(next connectrpc.UnaryFunc) connectrpc.UnaryFunc {
+		return func(ctx context.Context, request connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
+			_, ok := tracer.SpanFromContext(ctx)
+			sawSpan = append(sawSpan, ok)
+			return next(ctx, request)
+		}
+	})
+	handlerArguments := func() (string, func(context.Context, *connectrpc.Request[wrapperspb.StringValue]) (*connectrpc.Response[wrapperspb.StringValue], error), connectrpc.HandlerOption) {
+		return unaryProcedure, unaryHandler, connectrpc.WithInterceptors(recordSpan)
+	}
+
+	procedure, handler, _ := OrchestrionHandlerArguments(handlerArguments())
+	assert.Equal(t, unaryProcedure, procedure)
+	assert.Equal(t, reflect.ValueOf(unaryHandler).Pointer(), reflect.ValueOf(handler).Pointer())
+
+	// What Orchestrion turns connect.NewUnaryHandler(handlerArguments()) into.
+	mux := http.NewServeMux()
+	mux.Handle(unaryProcedure, connectrpc.NewUnaryHandler(OrchestrionHandlerArguments(handlerArguments())))
+	client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](inMemoryHTTPClient{handler: mux}, "http://connect.test"+unaryProcedure)
+	response, err := client.CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+	require.NoError(t, err)
+	assert.Equal(t, "hello", response.Msg.Value)
+
+	assert.Equal(t, []bool{false}, sawSpan, "the application's interceptor runs once, outside the tracing one")
+	servers := spansNamed(mt.FinishedSpans(), operationServer)
+	require.Len(t, servers, 1)
+	assert.Equal(t, unaryProcedure, servers[0].Tag(ext.ResourceName))
 }
 
 // TestLibrary checks that connecttrace mirrors connect's codes, stream types and protocol names,
