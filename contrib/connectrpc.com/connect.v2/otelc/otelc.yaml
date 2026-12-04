@@ -4,7 +4,9 @@
 # Copyright 2026-present Datadog, Inc.
 ---
 # The interceptor goes last, innermost, so one the application added itself
-# takes precedence. The contrib is excluded because its tests create clients.
+# takes precedence. The contrib is excluded because it creates a client itself,
+# in probeSendEOF, and its tests create clients and servers: rewriting those
+# would import the contrib into itself.
 #
 # TODO: a same-signature wrapper adds the interceptor, because append_args
 # writes into the spare capacity of a spread slice and breaks a call that
