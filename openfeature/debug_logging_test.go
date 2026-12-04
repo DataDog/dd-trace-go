@@ -1129,7 +1129,7 @@ func TestShutdown_WarnsWhenMetricsShutdownFails(t *testing.T) {
 	m, _ := setupTestMetrics(t)
 	// A meter provider fails a second shutdown.
 	require.NoError(t, m.shutdown(context.Background()))
-	p.flagEvalMetricsHook = newFlagEvalMetricsHook(m)
+	p.flagEvalMetricsHook = newFlagEvalMetricsHook(m, false)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1147,7 +1147,7 @@ func TestShutdown_ContainsLoggerPanics(t *testing.T) {
 	m, _ := setupTestMetrics(t)
 	// A meter provider fails a second shutdown, so shutdown logs a warning.
 	require.NoError(t, m.shutdown(context.Background()))
-	p.flagEvalMetricsHook = newFlagEvalMetricsHook(m)
+	p.flagEvalMetricsHook = newFlagEvalMetricsHook(m, false)
 	t.Cleanup(log.UseLogger(panickingLogger{})) // after withLogLevel, which checks for stray goroutines
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

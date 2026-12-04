@@ -156,7 +156,8 @@
 // When enabled, only boolean true in the final merged context suppresses new
 // evaluation events and automatic flag span enrichment. The aggregate
 // feature_flag.evaluations OpenTelemetry metric remains active because it does
-// not contain subject identifiers or evaluation context.
+// not contain subject identifiers or evaluation context. Opted-out measurements
+// do not carry trace-correlated exemplars.
 // Missing values, false, null, strings, and numbers preserve existing behavior.
 // The provider reads the parameter on every evaluation. It does not remember a
 // subject's decision. Supply the parameter before each evaluation, either in its

@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -152,6 +153,38 @@ func TestEvaluationTelemetryOptOut(t *testing.T) {
 	assert.Equal(t, of.StaticReason, details.Reason)
 	h.assertCounts(t, 0, 1, 1)
 	assert.Equal(t, true, h.sink.exposures[0].Subject.Attributes[optOutTestParameter])
+}
+
+func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
+	t.Setenv("OTEL_METRICS_EXEMPLAR_FILTER", "trace_based")
+	traceID := oteltrace.TraceID{1}
+	spanID := oteltrace.SpanID{2}
+	spanContext := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+
+	for _, optedOut := range []bool{false, true} {
+		t.Run(strconv.FormatBool(optedOut), func(t *testing.T) {
+			h := newOptOutHarness(t, ProviderConfig{EnableEvaluationTelemetryOptOutParameter: new(true)})
+			ctx := oteltrace.ContextWithSpanContext(context.Background(), spanContext)
+			details, err := h.client.BooleanValueDetails(ctx, "experiment", false,
+				of.NewEvaluationContext("subject", map[string]any{optOutTestParameter: optedOut}))
+			require.NoError(t, err)
+			require.True(t, details.Value)
+
+			points := findCounter(t, collectMetrics(t, h.reader))
+			require.Len(t, points, 1)
+			if optedOut {
+				assert.Empty(t, points[0].Exemplars)
+				return
+			}
+			require.Len(t, points[0].Exemplars, 1)
+			assert.Equal(t, traceID[:], points[0].Exemplars[0].TraceID)
+			assert.Equal(t, spanID[:], points[0].Exemplars[0].SpanID)
+		})
+	}
 }
 
 func TestEvaluationTelemetryOptOutRemainsTargetingAttribute(t *testing.T) {
