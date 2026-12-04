@@ -16,6 +16,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	"github.com/DataDog/dd-trace-go/v2/internal/clientip"
+	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 )
 
 // ServeConfig specifies the tracing configuration when using TraceAndServe.
@@ -100,7 +101,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	if clientip.CustomHeaderConfigured() {
 		clientIP = netip.Addr{}
 	}
-	if !clientIP.IsValid() && (traceClientIPEnabled() || appsecEnabled) {
+	if !clientIP.IsValid() && (traceClientIPEnabled() || appsecEnabled || llmobs.Enabled()) {
 		_, clientIP = clientip.Resolve(r.Header, true, r.RemoteAddr)
 	}
 	var ipTags map[string]string
@@ -109,6 +110,10 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	}
 
 	span, ctx, finishSpans := startRequestSpan(r, ipTags, opts...)
+	if llmobs.Enabled() {
+		llmTags := clientip.TagsFor(r.RemoteAddr, clientIP)
+		ctx = llmobs.ContextWithClientIP(ctx, llmTags[ext.HTTPClientIP], llmTags[ext.NetworkClientIP])
+	}
 	rw, ddrw := wrapResponseWriter(w)
 	rt := r.WithContext(ctx)
 	closeSpan := func() {

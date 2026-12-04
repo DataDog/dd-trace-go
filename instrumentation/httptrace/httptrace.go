@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	appsechttpsec "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/httpsec"
 	"github.com/DataDog/dd-trace-go/v2/internal/clientip"
+	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
@@ -51,12 +52,17 @@ const requestSpanTagsSizeHint = 9
 // it uses OpenTelemetry HTTP attributes and a normalized method resource; otherwise, it uses Datadog HTTP tags.
 // Options in opts take precedence over these defaults.
 func StartRequestSpan(r *http.Request, opts ...tracer.StartSpanOption) (*tracer.Span, context.Context, FinishSpanFunc) {
-	var ipTags map[string]string
-	if cfg.traceClientIP {
+	var ipTags, llmTags map[string]string
+	if cfg.traceClientIP || llmobs.Enabled() {
 		_, clientIP := clientip.Resolve(r.Header, true, r.RemoteAddr)
-		ipTags = clientip.TagsFor(r.RemoteAddr, clientIP)
+		llmTags = clientip.TagsFor(r.RemoteAddr, clientIP)
+		if cfg.traceClientIP {
+			ipTags = llmTags
+		}
 	}
-	return startRequestSpan(r, ipTags, opts...)
+	span, ctx, finish := startRequestSpan(r, ipTags, opts...)
+	ctx = llmobs.ContextWithClientIP(ctx, llmTags[ext.HTTPClientIP], llmTags[ext.NetworkClientIP])
+	return span, ctx, finish
 }
 
 // startRequestSpan exists so that callers which resolve the client identity
