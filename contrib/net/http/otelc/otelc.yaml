@@ -43,7 +43,9 @@ transport_tracer_internal_field:
 # TODO: generate these paths automatically so when a new package is added we
 # don't need to manually update this list and the orchestrion.client.yml one.
 transport_tracer_internal:
-  target: "github.com/DataDog/dd-trace-go/v2/{ddtrace/tracer,internal,openfeature,internal/hostname/httputils,internal/remoteconfig,internal/telemetry/internal,internal/civisibility/utils/net,instrumentation/httpmem,profiler,internal/llmobs/config}"
+  target:
+    - "github.com/DataDog/dd-trace-go/v2/{ddtrace/tracer,internal,openfeature,internal/hostname/httputils,internal/remoteconfig,internal/telemetry/internal,internal/civisibility/utils/net,instrumentation/httpmem,profiler,internal/llmobs/config}"
+    - github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2/internal/httptransport
   where:
     struct_literal: net/http.Transport
   do:
