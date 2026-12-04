@@ -680,12 +680,11 @@ type trace struct {
 	// rawTagsCache holds the cached serialized x-datadog-tags header (either
 	// preserved verbatim from an inbound header or cached on first marshal).
 	// Invalidated whenever a non-W3C propagating tag is added, updated, or deleted.
-	// +checkatomic
+	// Readers are lock-free via atomic.Pointer.
 	rawTagsCache atomic.Pointer[rawTagsCacheEntry]
 	// propagatingTagsGen is a sequence counter incremented before and after each
 	// mutation of non-W3C propagating tags (odd while a mutation is in flight,
 	// even at rest) so lock-free readers cannot publish a stale rawTagsCache entry.
-	// +checkatomic
 	propagatingTagsGen atomic.Uint64
 	// the number of finished spans
 	// +checklocks:mu

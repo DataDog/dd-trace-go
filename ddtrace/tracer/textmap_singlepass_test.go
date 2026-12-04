@@ -240,29 +240,25 @@ func TestVerbatimDatadogTagsPassthroughAndInvalidation(t *testing.T) {
 		const iters = 200
 
 		for w := range writers {
-			wg.Add(1)
-			go func(id int) {
-				defer wg.Done()
+			wg.Go(func() {
 				for i := range iters {
-					ctx.trace.setPropagatingTag("_dd.p.k", fmt.Sprintf("%d-%d", id, i))
+					ctx.trace.setPropagatingTag("_dd.p.k", fmt.Sprintf("%d-%d", w, i))
 					if i%7 == 0 {
 						ctx.trace.unsetPropagatingTag("_dd.p.opt")
 					} else {
 						ctx.trace.setPropagatingTag("_dd.p.opt", "v")
 					}
 				}
-			}(w)
+			})
 		}
 		for range readers {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				dst := TextMapCarrier{}
 				for range iters {
 					clear(dst)
 					_ = prop.Inject(ctx, dst)
 				}
-			}()
+			})
 		}
 		wg.Wait()
 
