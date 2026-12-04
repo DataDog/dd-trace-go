@@ -17,8 +17,7 @@ import (
 
 func TestNamingSchema(t *testing.T) {
 	t.Run("defaults", func(t *testing.T) {
-		internalconfig.CreateNew()
-		LoadFromEnv()
+		LoadFromConfig(internalconfig.CreateNew())
 
 		cfg := GetConfig()
 		assert.EqualValues(t, 0, cfg.NamingSchemaVersion)
@@ -30,22 +29,10 @@ func TestNamingSchema(t *testing.T) {
 		t.Setenv("DD_TRACE_SPAN_ATTRIBUTE_SCHEMA", "v1")
 		t.Setenv("DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED", "true")
 
-		internalconfig.CreateNew()
-		LoadFromEnv()
+		LoadFromConfig(internalconfig.CreateNew())
 
 		cfg := GetConfig()
 		assert.EqualValues(t, 1, cfg.NamingSchemaVersion)
-		assert.Equal(t, true, cfg.RemoveIntegrationServiceNames)
-		assert.Equal(t, "", cfg.DDService)
-	})
-
-	t.Run("options", func(t *testing.T) {
-		internalconfig.CreateNew()
-		LoadFromEnv()
-		SetRemoveIntegrationServiceNames(true)
-
-		cfg := GetConfig()
-		assert.EqualValues(t, 0, cfg.NamingSchemaVersion)
 		assert.Equal(t, true, cfg.RemoveIntegrationServiceNames)
 		assert.Equal(t, "", cfg.DDService)
 	})
@@ -56,8 +43,7 @@ func TestNamingSchema(t *testing.T) {
 		tp := new(log.RecordLogger)
 		defer log.UseLogger(tp)()
 
-		internalconfig.CreateNew()
-		LoadFromEnv()
+		LoadFromConfig(internalconfig.CreateNew())
 
 		cfg := GetConfig()
 		assert.EqualValues(t, 0, cfg.NamingSchemaVersion)

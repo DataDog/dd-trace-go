@@ -97,6 +97,10 @@
 // with our propagation algorithm as long as they implement the TextMapReader and TextMapWriter
 // interfaces. An example alternate implementation is the MDCarrier in our gRPC integration.
 //
+// At tracer startup, DD_TRACE_PROPAGATION_STYLE_INJECT and DD_TRACE_PROPAGATION_STYLE_EXTRACT
+// set the styles for each direction. A direction without its own setting uses
+// DD_TRACE_PROPAGATION_STYLE, which can come from Stable Config.
+//
 // As an example, injecting a span's context into an HTTP request would look like this.
 // (See the net/http contrib package for more examples https://pkg.go.dev/github.com/DataDog/dd-trace-go/contrib/net/http/v2):
 //

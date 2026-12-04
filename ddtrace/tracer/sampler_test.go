@@ -30,7 +30,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-const defaultRateLimit = internalconfig.DefaultRateLimit
+const defaultRateLimit = 100.0
 
 func TestParseServiceEnvKey(t *testing.T) {
 	for _, tt := range []struct {
