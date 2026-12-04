@@ -7,7 +7,8 @@ shared performance-gate configuration.
 
 ## Layout
 
-- **`micro/`** — Go microbenchmarks (`go test -bench`) executed on every PR.
+- **`micro/`** — Go microbenchmarks (`go test -bench`). Each PR runs the
+  benchmarks that its change can affect.
   Each PR is compared against a baseline (`main`) and the pipeline fails on
   regressions above the configured thresholds. See `micro/README.md` for how
   to add, run, or mark benchmarks as flaky, and how to run the pipeline
@@ -54,7 +55,7 @@ configuration for this suite, open a PR against
 
 ## How it fits together
 
-1. On every PR, `micro/gitlab-ci.yml` runs the microbenchmarks suite and
+1. On every PR, `micro/gitlab-ci.yml` selects and runs microbenchmarks, and
    compares results against `main` using `pr-gate.thresholds.yml`.
 2. On `main` and release branches, `macro/gitlab-ci.yml` runs the
    macrobenchmarks suite; results are evaluated against
