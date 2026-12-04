@@ -1060,7 +1060,15 @@ func (t *tracer) pushChunk(trace *chunk) {
 // +checklocksignore — Initialization time, span not yet shared.
 // It returns the started span, whether the span is the root of its trace, and
 // the service name of the parent span ("" when there is no parent).
+// Kept with this signature for mocktracer's go:linkname and direct unit tests.
 func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, poolEnabled bool, options ...StartSpanOption) (*Span, bool, string) {
+	span, isRootSpan, parentService := spanStartWithGlobalTags(operationName, sharedAttrs, poolEnabled, 0, options...)
+	span.context.spanSnapshot = span.spanSnapshot()
+	return span, isRootSpan, parentService
+}
+
+// +checklocksignore — Initialization time, span not yet shared.
+func spanStartWithGlobalTags(operationName string, sharedAttrs *traceinternal.SpanAttributes, poolEnabled bool, globalTagsLen int, options ...StartSpanOption) (*Span, bool, string) {
 	var opts StartSpanConfig
 	// A caller passing N options is our best cheap signal for how many
 	// Tag-family options it might include; Tag uses this to size Tags on
@@ -1129,12 +1137,17 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.start = startTime
 	span.integration = "manual"
 	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
-	metaHint := len(opts.Tags)
-	if needsNewTrace && metaHint > 0 {
-		// Root spans also receive trace-level tags on finish (_dd.p.dm, _dd.p.tid,
-		// _dd.sdk.otlp_export, git metadata), so include them in the map sizing hint
-		// to avoid allocating a small map and immediately rehashing it.
-		metaHint += 4
+	metaHint := len(opts.Tags) + globalTagsLen
+	if needsNewTrace {
+		if metaHint > 0 {
+			// Root spans receive trace-level finish tags (_dd.p.dm, _dd.p.tid,
+			// _dd.process_tags, _dd.sdk.otlp_export, git metadata).
+			metaHint += 4
+		}
+	} else if metaHint >= 5 {
+		// Non-trivial child spans typically receive finish-time tags
+		// (peer.service, _dd.peer.service.source, _dd.base_service, status/error).
+		metaHint += 3
 	}
 	span.meta.ReserveIfLargeEnough(metaHint)
 
@@ -1169,15 +1182,15 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.setMetaInit("language", "go")
 	pprofContext, span.taskEnd = startExecutionTracerTask(pprofContext, span)
 	span.pprofCtxRestore = pprofContext
-	// setTags takes s.mu internally. Tags may override the service name
-	// (ServiceName option), so the span service must not be compared with the
-	// parent service until every mutation has been applied.
-	span.setTags(opts.Tags)
+	// Apply option tags lock-free during single-threaded initialization.
+	// Tags may override the service name (ServiceName option), so the span
+	// service must not be compared with the parent service until every
+	// mutation has been applied.
+	span.setTagsInit(opts.Tags)
 	// The span snapshot is populated by tracer.StartSpan once all
-	// env/version/service-mapping mutations have been applied, so we
-	// don't take the SpanContext lock here. setSpanSnapshotMeta calls
-	// triggered by promoted SetTag keys still keep targeted fields in
-	// sync until then.
+	// env/version/service-mapping mutations have been applied (and by
+	// spanStart for direct callers such as mocktracer), so we don't take
+	// the SpanContext lock here.
 	if isRootSpan {
 		traceprof.SetProfilerRootTags(span)
 		// The root span of the trace is always a local root (top-level) span.
@@ -1225,7 +1238,7 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 	// Snapshot all internal config fields needed below under a single RLock to avoid
 	// reader-counter contention on Config.mu when many goroutines call StartSpan.
 	cSnap := t.config.internalConfig.SpanStartSnapshot()
-	span, isRootSpan, parentService := spanStart(operationName, &t.sharedAttrs, cSnap.SpanPoolEnabled, options...)
+	span, isRootSpan, parentService := spanStartWithGlobalTags(operationName, &t.sharedAttrs, cSnap.SpanPoolEnabled, len(cSnap.GlobalTags), options...)
 	if ciVisibilityTracerType != "" {
 		setCIVisibilityTracerType(span, ciVisibilityTracerType)
 	}
@@ -1248,7 +1261,7 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 	span.supportsEvents = t.config.agent.load().spanEventsAvailable || t.otlpExportMode
 
 	// add global tags
-	span.setTags(cSnap.GlobalTags)
+	span.setTagsInit(cSnap.GlobalTags)
 
 	if newSvc, ok := t.config.internalConfig.ServiceMapping(span.service); ok {
 		span.service = newSvc
