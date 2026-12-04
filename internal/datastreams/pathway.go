@@ -91,6 +91,7 @@ type Pathway struct {
 	pathwayStart time.Time
 	// edgeStart is the start of the previous node.
 	edgeStart time.Time
+	upstream  upstreamHops
 }
 
 // Merge merges multiple pathways into one.
