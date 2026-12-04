@@ -12,6 +12,10 @@
 # that hold a function, which function_call also matches. The contrib is
 # excluded because its NewClient already adds the service, and rewriting it
 # makes an import cycle with this module.
+#
+# Known limitation, the same as Orchestrion: WrapClient replaces an
+# ObservabilityService that the caller passed to the constructor, since
+# sdk-go gives no way to read it.
 client_new:
   target:
     - "**"
