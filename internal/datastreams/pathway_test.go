@@ -41,8 +41,8 @@ func TestPathway(t *testing.T) {
 		hash3 := pathwayHash(nodeHash("service-1", "env", []string{"topic:topic2"}, processTags, ""), hash2)
 		p, _ := PathwayFromContext(ctx)
 		assert.Equal(t, hash3, p.GetHash())
-		assert.Equal(t, start, p.PathwayStart())
-		assert.Equal(t, end, p.EdgeStart())
+		assert.True(t, start.Equal(p.PathwayStart()))
+		assert.True(t, end.Equal(p.EdgeStart()))
 		assert.Equal(t, statsPoint{
 			serviceName:    "service-1",
 			edgeTags:       nil,

@@ -46,7 +46,6 @@ type statsPoint struct {
 	edgeLatency    int64
 	payloadSize    int64
 	serviceName    string
-	processTags    []string
 }
 
 type statsGroup struct {
@@ -195,7 +194,6 @@ type processorInput struct {
 	point       statsPoint
 	kafkaOffset kafkaOffset
 	typ         pointType
-	queuePos    int64
 }
 
 type processorStats struct {
@@ -406,12 +404,9 @@ func (p *Processor) processInput(in *processorInput) {
 }
 
 func (p *Processor) flushInput() {
-	for {
-		in := p.in.pop()
-		if in == nil {
-			return
-		}
-		p.processInput(in)
+	var in processorInput
+	for p.in.popInto(&in) {
+		p.processInput(&in)
 	}
 }
 
@@ -434,6 +429,7 @@ func (p *Processor) sendToAgentStalling(payloads map[string]StatsPayload) {
 
 func (p *Processor) run(tick <-chan time.Time) {
 	pollInterval := minPollInterval
+	var in processorInput
 	for {
 		select {
 		case <-p.stop:
@@ -447,8 +443,7 @@ func (p *Processor) run(tick <-chan time.Time) {
 			p.sendToAgentStalling(p.flush(time.Now().Add(bucketDuration * 10)))
 			close(done)
 		default:
-			s := p.in.pop()
-			if s == nil {
+			if !p.in.popInto(&in) {
 				p.readerState.Store(int32(readerStalledOnEmptyQueue))
 				time.Sleep(pollInterval)
 				p.readerState.Store(int32(readerProcessing))
@@ -456,7 +451,7 @@ func (p *Processor) run(tick <-chan time.Time) {
 				continue
 			}
 			pollInterval = minPollInterval
-			p.processInput(s)
+			p.processInput(&in)
 		}
 	}
 }
@@ -601,13 +596,13 @@ func (p *Processor) SetCheckpoint(ctx context.Context, edgeTags ...string) conte
 func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.CheckpointParams, edgeTags ...string) context.Context {
 	parent, hasParent := PathwayFromContext(ctx)
 	parentHash := uint64(0)
-	now := p.time()
-	pathwayStart := now
-	edgeStart := now
+	nowNano := p.time().UnixNano()
+	pathwayStart := nowNano
+	edgeStart := nowNano
 	if hasParent {
-		pathwayStart = parent.PathwayStart()
-		edgeStart = parent.EdgeStart()
-		parentHash = parent.GetHash()
+		pathwayStart = parent.pathwayStart
+		edgeStart = parent.edgeStart
+		parentHash = parent.hash
 	}
 	service := p.service
 	if params.ServiceOverride != "" {
@@ -619,22 +614,23 @@ func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.
 		processTags = pTags.Slice()
 		containerTagsHash = processtags.ContainerTagsHash()
 	}
+	hash, cachedEdgeTags := p.hashCache.get(service, p.env, edgeTags, processTags, containerTagsHash, parentHash)
 	child := Pathway{
-		hash:         p.hashCache.get(service, p.env, edgeTags, processTags, containerTagsHash, parentHash),
+		hash:         hash,
 		pathwayStart: pathwayStart,
-		edgeStart:    now,
+		edgeStart:    nowNano,
 	}
-	dropped := p.in.push(&processorInput{typ: pointTypeStats, point: statsPoint{
+	in := processorInput{typ: pointTypeStats, point: statsPoint{
 		serviceName:    service,
-		edgeTags:       edgeTags,
+		edgeTags:       cachedEdgeTags,
 		parentHash:     parentHash,
 		hash:           child.hash,
-		timestamp:      now.UnixNano(),
-		pathwayLatency: now.Sub(pathwayStart).Nanoseconds(),
-		edgeLatency:    now.Sub(edgeStart).Nanoseconds(),
+		timestamp:      nowNano,
+		pathwayLatency: nowNano - pathwayStart,
+		edgeLatency:    nowNano - edgeStart,
 		payloadSize:    params.PayloadSize,
-	}})
-	if dropped {
+	}}
+	if p.in.push(&in) {
 		p.recordDrop()
 	}
 	return ContextWithPathway(ctx, child)

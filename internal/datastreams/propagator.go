@@ -22,15 +22,65 @@ var activePathwayKey = contextKey{}
 const (
 	// PropagationKeyBase64 is the key to use to propagate the pathway between services.
 	PropagationKeyBase64 = "dd-pathway-ctx-base64"
+
+	// maxEncodedPathwayLen is the maximum encoded byte length of a Pathway:
+	// 8-byte hash + two varint64 millisecond timestamps (up to encoding.MaxVarLen64 bytes each).
+	maxEncodedPathwayLen = 8 + 2*encoding.MaxVarLen64
+	// maxBase64PathwayLen is base64.StdEncoding.EncodedLen(maxEncodedPathwayLen).
+	maxBase64PathwayLen = (maxEncodedPathwayLen + 2) / 3 * 4
+	// stackDecodeBase64Limit bounds inputs decoded into stack buffers in DecodeBase64.
+	// 64 base64 bytes decode to at most 48 raw bytes, covering all standard pathways.
+	stackDecodeBase64Limit = 64
+	stackDecodeRawLen      = 48
 )
+
+// pathwayCtx carries a Pathway directly on the context node without boxing it
+// into an interface value.
+type pathwayCtx struct {
+	context.Context
+	pathway Pathway
+}
+
+func (c *pathwayCtx) Value(key any) any {
+	if key == activePathwayKey {
+		return &c.pathway
+	}
+	return c.Context.Value(key)
+}
+
+// putVarint64 writes v using the same zig-zag varint encoding as
+// ddsketch/encoding.EncodeVarint64 (up to encoding.MaxVarLen64 bytes) directly
+// into dst without taking a slice pointer that escapes to the heap.
+func putVarint64(dst []byte, v int64) int {
+	u := uint64((v >> 63) ^ (v << 1))
+	n := 0
+	for range encoding.MaxVarLen64 - 1 {
+		if u < 0x80 {
+			break
+		}
+		dst[n] = byte(u) | 0x80
+		n++
+		u >>= 7
+	}
+	dst[n] = byte(u)
+	return n + 1
+}
+
+func (p Pathway) encodeInto(buf *[maxEncodedPathwayLen]byte) int {
+	binary.LittleEndian.PutUint64(buf[:8], p.hash)
+	n := 8
+	n += putVarint64(buf[n:], p.pathwayStart/int64(time.Millisecond))
+	n += putVarint64(buf[n:], p.edgeStart/int64(time.Millisecond))
+	return n
+}
 
 // Encode encodes the pathway
 func (p Pathway) Encode() []byte {
-	data := make([]byte, 8, 20)
-	binary.LittleEndian.PutUint64(data, p.hash)
-	encoding.EncodeVarint64(&data, p.pathwayStart.UnixNano()/int64(time.Millisecond))
-	encoding.EncodeVarint64(&data, p.edgeStart.UnixNano()/int64(time.Millisecond))
-	return data
+	var rawBuf [maxEncodedPathwayLen]byte
+	n := p.encodeInto(&rawBuf)
+	out := make([]byte, n)
+	copy(out, rawBuf[:n])
+	return out
 }
 
 // Decode decodes a pathway
@@ -48,29 +98,51 @@ func Decode(ctx context.Context, data []byte) (p Pathway, outCtx context.Context
 	if err != nil {
 		return p, ctx, err
 	}
-	p.pathwayStart = time.Unix(0, pathwayStart*int64(time.Millisecond))
-	p.edgeStart = time.Unix(0, edgeStart*int64(time.Millisecond))
+	p.pathwayStart = pathwayStart * int64(time.Millisecond)
+	p.edgeStart = edgeStart * int64(time.Millisecond)
 	return p, ContextWithPathway(ctx, p), nil
 }
 
 // EncodeBase64 encodes a pathway context into a string using base64 encoding.
 func (p Pathway) EncodeBase64() string {
-	b := p.Encode()
-	return base64.StdEncoding.EncodeToString(b)
+	var rawBuf [maxEncodedPathwayLen]byte
+	nRaw := p.encodeInto(&rawBuf)
+	var b64Buf [maxBase64PathwayLen]byte
+	nB64 := base64.StdEncoding.EncodedLen(nRaw)
+	base64.StdEncoding.Encode(b64Buf[:nB64], rawBuf[:nRaw])
+	return string(b64Buf[:nB64])
 }
 
 // DecodeBase64 decodes a pathway context from a string using base64 encoding.
 func DecodeBase64(ctx context.Context, str string) (p Pathway, outCtx context.Context, err error) {
-	data, err := base64.StdEncoding.DecodeString(str)
-	if err != nil {
-		return p, ctx, err
+	var data []byte
+	if len(str) <= stackDecodeBase64Limit {
+		var srcBuf [stackDecodeBase64Limit]byte
+		var dstBuf [stackDecodeRawLen]byte
+		nSrc := copy(srcBuf[:], str)
+		nDst, err := base64.StdEncoding.Decode(dstBuf[:], srcBuf[:nSrc])
+		if err != nil {
+			return p, ctx, err
+		}
+		data = dstBuf[:nDst]
+	} else {
+		data, err = base64.StdEncoding.DecodeString(str)
+		if err != nil {
+			return p, ctx, err
+		}
 	}
 	return Decode(ctx, data)
 }
 
 // ContextWithPathway returns a copy of the given context which includes the pathway p.
 func ContextWithPathway(ctx context.Context, p Pathway) context.Context {
-	return context.WithValue(ctx, activePathwayKey, p)
+	if ctx == nil {
+		panic("cannot create context from nil parent")
+	}
+	if pc, ok := ctx.(*pathwayCtx); ok {
+		ctx = pc.Context
+	}
+	return &pathwayCtx{Context: ctx, pathway: p}
 }
 
 // PathwayFromContext returns the pathway contained in the given context, and whether a
@@ -79,9 +151,11 @@ func PathwayFromContext(ctx context.Context) (p Pathway, ok bool) {
 	if ctx == nil {
 		return p, false
 	}
-	v := ctx.Value(activePathwayKey)
-	if p, ok := v.(Pathway); ok {
-		return p, true
+	if pc, ok := ctx.(*pathwayCtx); ok {
+		return pc.pathway, true
+	}
+	if v, ok := ctx.Value(activePathwayKey).(*Pathway); ok {
+		return *v, true
 	}
 	return p, false
 }
