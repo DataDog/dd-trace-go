@@ -63,7 +63,7 @@ env:
   # and the cache key below both derive from it, so they cannot drift apart
   # (a stale key would silently serve an old binary).
   GSA_VERSION: "1.13.0"
-  OTELC_REF: "v1.2.1-0.20261125163415-3a1f245d819e"
+  OTELC_REF: "v1.2.1-0.20261130152559-09f51c49da2e"
 
 permissions:
   id-token: write
@@ -265,20 +265,22 @@ jobs:
 
       # ---- Publish to Datadog: main repo only (forks lack OIDC) ----
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
 
       # Install datadog-ci using the same pattern as dd-ci-upload action
       - name: Set datadog-ci platform
-        if: steps.dd-sts.outcome == 'success'
+        if: steps.dd-wif.outcome == 'success'
         run: echo "DD_CI_CLI_BUILD=linux-x64" >> "$GITHUB_ENV"
 
       - name: Cache datadog-ci
-        if: steps.dd-sts.outcome == 'success'
+        if: steps.dd-wif.outcome == 'success'
         id: dd-ci-cli-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -286,19 +288,19 @@ jobs:
           key: datadog-ci-cli-${{ env.DD_CI_CLI_BUILD }}
 
       - name: Install datadog-ci
-        if: steps.dd-sts.outcome == 'success' && steps.dd-ci-cli-cache.outputs.cache-hit != 'true'
+        if: steps.dd-wif.outcome == 'success' && steps.dd-ci-cli-cache.outputs.cache-hit != 'true'
         run: |
           curl -L --fail --retry 5 --retry-all-errors --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 "https://github.com/DataDog/datadog-ci/releases/latest/download/datadog-ci_${{ env.DD_CI_CLI_BUILD }}" --output datadog-ci
           chmod +x datadog-ci
 
       - name: Add datadog-ci to PATH
-        if: steps.dd-sts.outcome == 'success'
+        if: steps.dd-wif.outcome == 'success'
         run: echo "${{ github.workspace }}" >> "$GITHUB_PATH"
 
       - name: Publish measures to CI Visibility
-        if: steps.dd-sts.outcome == 'success'
+        if: steps.dd-wif.outcome == 'success'
         env:
-          DATADOG_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DATADOG_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
           DATADOG_SITE: datadoghq.com
           METRICS_FILE: ${{ runner.temp }}/metrics.json
           # Per-cache step outcome and hit flags, published as ci.cache.*.hit

@@ -74,6 +74,15 @@ func WithErrorCheck(fn func(err error) bool) Option {
 //	        return valkeyhook.WithHook(cl, &myHook{}), nil
 //	    }),
 //	)
+//
+// With automatic instrumentation, the valkey.NewClient call inside fn is
+// traced too, so every command gets a second span with the default options.
+// To trace it once, put the call in its own assignment and the ignore
+// directives on the lines above it:
+//
+//	//orchestrion:ignore
+//	//otelc:ignore
+//	cl, err := valkey.NewClient(clientOption)
 func WithCreateClientFunc(fn func(clientOption valkey.ClientOption) (valkey.Client, error)) Option {
 	return func(cfg *config) {
 		cfg.createClientFunc = fn

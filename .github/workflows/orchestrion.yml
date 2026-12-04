@@ -347,6 +347,8 @@ jobs:
             bash "${{ github.workspace }}/dd-trace-go/.github/workflows/apps/select-orchestrion-suites.sh")"
           PACKAGE_NAMES="$(sed -n '1p' <<< "${selection}")"
           CIVISIBILITY="$(sed -n '2p' <<< "${selection}")"
+          # The race test step below runs on the same selection.
+          echo "ORCHESTRION_PACKAGE_NAMES=${PACKAGE_NAMES}" >> "${GITHUB_ENV}"
 
           case "${MODE}" in
           "DRIVER")
@@ -402,6 +404,29 @@ jobs:
           # To enable sharing the reported JUnit XML, we need to save it into the temporary, shared directory by GHA.
           XML_PATH: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}${{ env.REPORT }}
 
+      # The suites above run without -race. The confluent-kafka-go aspects set
+      # up each client once, behind a sync.Once, and the first-use tests only
+      # notice a missing Once under the race detector, so they also run with
+      # -race here, in a single matrix cell.
+      - name: Run Race Tests (confluent-kafka-go first use)
+        if: matrix.runs-on == 'ubuntu' && matrix.mode == 'DRIVER' && matrix.go-version == 'stable'
+        shell: bash
+        run: |-
+          export PATH="${{ github.workspace }}/dd-trace-go/bin:${PATH}"
+          # ORCHESTRION_PACKAGE_NAMES is the selection of the Run Tests step.
+          PACKAGE_NAMES="$(tr ' ' '\n' <<< "${ORCHESTRION_PACKAGE_NAMES}" | grep -E '/confluent-kafka-go\.v[12]$' || true)"
+          if [[ -z "${PACKAGE_NAMES}" ]]; then
+            echo "No confluent-kafka-go suite selected, skipping"
+            exit 0
+          fi
+          # shellcheck disable=SC2086
+          orchestrion go test -race -count=1 -run '^(TestConcurrentFirstUse|TestCloseUnused)$' $PACKAGE_NAMES
+        working-directory: ${{ github.workspace }}/dd-trace-go/internal/orchestrion/_integration
+        env:
+          GOFLAGS: -timeout=10m -tags=githubci
+          # Prevent auto-respawn, which is problematic with installs from commit SHA
+          DD_ORCHESTRION_IS_GOMOD_VERSION: true
+
         # Check for changes in the supported_configurations.json file
       - name: Run Config Inverter Check
         if: always()
@@ -437,12 +462,14 @@ jobs:
           path: ${{ github.workspace }}/orchestrion/coverage/integration.out
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       # Referenced beneath dd-trace-go/ on purpose: this job's checked-out
       # copy is the one that stays on disk through the post steps. A checkout
       # into the workspace root here (as this step once did) deletes the
@@ -453,7 +480,7 @@ jobs:
         continue-on-error: true
         uses: ./dd-trace-go/.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
   # This is a simple join point to make it easy to set up branch protection rules in GitHub.
