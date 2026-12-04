@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 )
@@ -159,8 +160,9 @@ func isDecimalInt(s string) bool {
 }
 
 // mayParseFloat reports false for strings that strconv.ParseFloat rejects for
-// their characters alone: a float holds digits, '.', '_', hex digits, 'x', 'p'
-// and a sign at the start or after an exponent, unless it names Inf or NaN.
+// their characters alone: a float holds digits, '.', '_', 'e', hex digits and 'p'
+// after a 0x prefix, and a sign at the start or after an exponent, unless it is
+// Inf, Infinity or NaN.
 func mayParseFloat(s string) bool {
 	if s != "" && (s[0] == '+' || s[0] == '-') {
 		s = s[1:]
@@ -170,12 +172,13 @@ func mayParseFloat(s string) bool {
 	}
 	switch s[0] {
 	case 'i', 'I', 'n', 'N':
-		return true
+		return strings.EqualFold(s, "inf") || strings.EqualFold(s, "infinity") || strings.EqualFold(s, "nan")
 	}
+	hex := len(s) > 1 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')
 	for i := 0; i < len(s); i++ {
 		switch c := s[i]; {
-		case c >= '0' && c <= '9', c >= 'a' && c <= 'f', c >= 'A' && c <= 'F',
-			c == '.', c == '_', c == 'x', c == 'X', c == 'p', c == 'P':
+		case c >= '0' && c <= '9', c == '.', c == '_', c == 'e', c == 'E':
+		case hex && (i == 1 || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' || c == 'p' || c == 'P'):
 		case c == '+' || c == '-':
 			if i == 0 {
 				return false

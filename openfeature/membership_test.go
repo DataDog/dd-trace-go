@@ -221,8 +221,11 @@ func TestParserBuildsMembershipIndex(t *testing.T) {
 	require.NoError(t, validateConfiguration(&config))
 	conditions := config.Flags["f"].Allocations[0].Rules[0].Conditions
 	assert.Nil(t, conditions[0].membership, "one-element lists are scanned")
+	assert.Equal(t, []any{"a"}, conditions[0].Value)
 	require.NotNil(t, conditions[1].membership)
 	require.NotNil(t, conditions[2].membership)
+	assert.Nil(t, conditions[1].Value, "indexed lists are released")
+	assert.Nil(t, conditions[2].Value)
 	assert.Nil(t, conditions[3].membership)
 
 	result := evaluateFlag(config.Flags["f"], false,
@@ -265,7 +268,7 @@ func TestMembershipParsePrefilters(t *testing.T) {
 	}
 	walk(nil)
 	for _, s := range []string{"TRUE", "False", "infinity", "-Infinity", "+NaN", "0x1p-4", "0X1P+4", "0x_1p0",
-		"1e+400", "9223372036854775808", "18446744073709551616", "1_000", "4.2e1"} {
+		"1e+400", "9223372036854775808", "18446744073709551616", "1_000", "4.2e1", "0XAP0", "0x1.Fp1"} {
 		check(s)
 	}
 }
@@ -277,5 +280,20 @@ func TestNewMembershipIndexAllocations(t *testing.T) {
 	}
 	allocs := testing.AllocsPerRun(10, func() { newMembershipIndex(list) })
 	// The items slice, the index and the string set; no strconv errors.
+	assert.Less(t, allocs, 20.0)
+
+	// Hex IDs and words that start like Inf or NaN skip ParseFloat, apart from
+	// the few hex IDs that also read as decimal numbers.
+	for i := range list {
+		switch i % 3 {
+		case 0:
+			list[i] = fmt.Sprintf("%032x", uint64(i)*0x9E3779B97F4A7C15)
+		case 1:
+			list[i] = fmt.Sprintf("ios-%d", i)
+		default:
+			list[i] = fmt.Sprintf("nyc-%d", i)
+		}
+	}
+	allocs = testing.AllocsPerRun(10, func() { newMembershipIndex(list) })
 	assert.Less(t, allocs, 20.0)
 }
