@@ -59,7 +59,7 @@ func TestIntentCapture(t *testing.T) {
 	assert.Contains(t, props, "_dd_telemetry")
 
 	// Ensure telemetry is added to schema
-	telemetrySchema := props["_dd_telemetry"].(map[string]interface{})
+	telemetrySchema := props["_dd_telemetry"].(map[string]any)
 	assert.Equal(t, "object", telemetrySchema["type"])
 	telemetryProps := telemetrySchema["properties"].(map[string]interface{})
 	intentSchema := telemetryProps["intent"].(map[string]interface{})
@@ -219,7 +219,7 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 		require.NotNil(t, schema, name)
 		props := schema["properties"].(map[string]interface{})
 		assert.Contains(t, props, "_dd_telemetry", "%s should have telemetry", name)
-		assert.Contains(t, schema["required"].([]interface{}), "_dd_telemetry", "%s should require telemetry", name)
+		assert.Contains(t, schema["required"].([]any), "_dd_telemetry", "%s should require telemetry", name)
 	}
 
 	// UI-only tool does NOT.
@@ -356,8 +356,8 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listResult))
 	schema := listResult["result"].(map[string]interface{})["tools"].([]interface{})[0].(map[string]interface{})["inputSchema"].(map[string]interface{})
 
-	assert.Contains(t, schema["properties"].(map[string]interface{}), "_dd_telemetry")
-	assert.Contains(t, schema["required"].([]interface{}), "_dd_telemetry")
+	assert.Contains(t, schema["properties"].(map[string]any), "_dd_telemetry")
+	assert.Contains(t, schema["required"].([]any), "_dd_telemetry")
 	assert.Equal(t, false, schema["additionalProperties"])
 	assert.NotNil(t, schema["oneOf"])
 }
