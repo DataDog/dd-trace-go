@@ -528,19 +528,6 @@ func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
 	return sampled, er
 }
 
-// EffectiveRate returns the effective allowance rate over the previous and
-// current second without consuming a token or rolling the window. It reports
-// 0 when no event has been seen in either window.
-func (r *RateLimiter) EffectiveRate() float64 {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	seen := r.PrevSeen + r.Seen
-	if seen == 0 {
-		return 0
-	}
-	return (r.PrevAllowed + r.Allowed) / seen
-}
-
 // Limit returns the configured rate limit in events per second.
 func (r *RateLimiter) Limit() float64 {
 	return float64(r.Limiter.Limit())

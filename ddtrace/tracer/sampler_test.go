@@ -2805,4 +2805,89 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		assert.EqualValues(t, ext.PriorityUserKeep, priority)
 		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
 	})
+
+	t.Run("cached-reuse-preserves-original-limiter-rate", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "0.1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		// First trace consumes the single burst token and records _dd.limit_psr=1.
+		s1 := tr.StartSpan("web.request")
+		priority, ok := getMetric(s1, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		limiterRate, ok := getMetric(s1, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, limiterRate)
+
+		// Move the limiter window past two seconds so the next trace rolls the
+		// window, gets rejected, and drives the current effective rate to 0.
+		tr.rulesSampling.traces.limiter.PrevTime = time.Now().Add(-3 * time.Second)
+		s2 := tr.StartSpan("web.request")
+		s2.Finish()
+		p2, ok := getMetric(s2, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserReject, p2)
+		lr2, ok := getMetric(s2, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 0.0, lr2)
+
+		// Finishing s1 reuses the cached decision and must keep the original
+		// limiter rate (1.0) rather than the current window rate (0.0).
+		s1.Finish()
+		p1, ok := getMetric(s1, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, p1)
+		lr1, ok := getMetric(s1, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, lr1)
+	})
+
+	t.Run("concurrent-spans-publish-rule-and-decision-atomically", func(t *testing.T) {
+		const iterations = 100
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"name":"child.op","sample_rate":1},{"name":"root.op","sample_rate":0}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(iterations))
+
+		// Custom sampler spawns a goroutine that starts a child span concurrently
+		// before the root receives a priority, so root (rate 0) and child (rate 1)
+		// race in applyTraceRuleSampling under different span mutexes.
+		sampler := &concurrentChildSampler{}
+		tr, _, _, stop, err := startTestTracer(t, WithSampler(sampler))
+		assert.NoError(t, err)
+		defer stop()
+		sampler.tr = tr
+
+		for range iterations {
+			root := tr.StartSpan("root.op")
+			sampler.wg.Wait()
+			root.Finish()
+
+			// Finish re-evaluates root.op (rate 0). Because rule and priority are
+			// published atomically under the trace mutex, Finish can never reuse a
+			// rate-0 rule paired with a child's rate-1 keep priority.
+			priority, ok := root.Context().SamplingPriority()
+			assert.True(t, ok)
+			assert.Equal(t, ext.PriorityUserReject, priority)
+			appliedRate, ok := getMetric(root, keyRulesSamplerAppliedRate)
+			assert.True(t, ok)
+			assert.Equal(t, 0.0, appliedRate)
+		}
+	})
+}
+
+type concurrentChildSampler struct {
+	tr *tracer
+	wg sync.WaitGroup
+}
+
+func (s *concurrentChildSampler) Sample(span *Span) bool {
+	if span.name == "root.op" {
+		s.wg.Go(func() {
+			child := s.tr.StartSpan("child.op", ChildOf(span.Context()))
+			child.Finish()
+		})
+	}
+	return true
 }

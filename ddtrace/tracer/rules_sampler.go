@@ -196,8 +196,8 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	}
 	// Cached decisions are not short-circuited here: the re-check against the
 	// matched rule and the trace lock must happen in applyTraceRuleSampling
-	// under the span mutex, so a concurrent application of another rule
-	// cannot interleave with this one.
+	// under the span and trace mutexes, so a concurrent application of another
+	// rule cannot interleave with this one.
 	sampler := samplernames.RuleRate
 	switch matched.Provenance {
 	case Customer:
