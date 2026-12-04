@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"go/parser"
 	"go/token"
 	"os"
@@ -39,6 +40,7 @@ func fakeBenchGraph() *benchGraph {
 			"internal/unrelated":     modRoot + "/internal/unrelated",
 			"contrib/redis/rueidis":  rueidisPkg,
 			"contrib/go-redis/redis": goredisPkg,
+			"scripts/ciselect":       modRoot + "/scripts/ciselect",
 		},
 		Embedded: map[string]string{
 			"openfeature/testdata/flags.json": modRoot + "/openfeature",
@@ -115,16 +117,16 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "documentation and code",
 			changes:  changesOf("README.md", "openfeature/provider.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer, openfeature},
+			want:     []string{openfeature},
 		},
 		{
 			name:     "benchmark package",
 			changes:  changesOf("contrib/redis/rueidis/rueidis.go"),
 			wantMode: benchModeSelected,
-			want:     []string{rueidis, tracer},
+			want:     []string{rueidis},
 		},
 		{
-			name:     "hot-path package",
+			name:     "tracer package",
 			changes:  changesOf("ddtrace/tracer/span.go"),
 			wantMode: benchModeSelected,
 			want:     all,
@@ -139,31 +141,29 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "code that no registered benchmark depends on",
 			changes:  changesOf("internal/unrelated/x.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "import only in test files",
 			changes:  changesOf("internal/testonly/helper.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer, openfeature},
+			want:     []string{openfeature},
 		},
 		{
 			name:     "benchmark test file",
 			changes:  changesOf("openfeature/bench_test.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer, openfeature},
+			want:     []string{openfeature},
 		},
 		{
 			name:     "embedded file",
 			changes:  changesOf("openfeature/testdata/flags.json"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer, openfeature},
+			want:     []string{openfeature},
 		},
 		{
 			name:     "doc.go fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/doc.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "embedded Markdown is not documentation",
@@ -175,13 +175,12 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "Markdown fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/golden.md"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "rename into a benchmark package",
 			changes:  []fileChange{{Status: "R", Old: "internal/unrelated/x.go", Path: "contrib/redis/rueidis/x.go"}},
 			wantMode: benchModeSelected,
-			want:     []string{rueidis, tracer},
+			want:     []string{rueidis},
 		},
 		{
 			name:     "nested module file",
@@ -214,6 +213,16 @@ func TestSelectBenchmarks(t *testing.T) {
 			want:     all,
 		},
 		{
+			name:     "selector test file",
+			changes:  changesOf("scripts/ciselect/workflows_test.go"),
+			wantMode: benchModeSelected,
+		},
+		{
+			name:     "repository metadata",
+			changes:  changesOf("CODEOWNERS", "LICENSE-3rdparty.csv", "NOTICE", ".gitignore", ".claude/settings.json"),
+			wantMode: benchModeNone,
+		},
+		{
 			name:     "GitHub workflow files only",
 			changes:  changesOf(".github/ci-components.yml", ".github/workflows/otelc.yml"),
 			wantMode: benchModeNone,
@@ -232,7 +241,7 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "workflow file and code",
 			changes:  changesOf(".github/workflows/otelc.yml", "openfeature/provider.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer, openfeature},
+			want:     []string{openfeature},
 		},
 		{
 			name:     "Go file in the GitHub directory without a package",
@@ -285,7 +294,7 @@ func TestSelectBenchmarks(t *testing.T) {
 func TestSelectBenchmarksReasons(t *testing.T) {
 	sel := selectBenchmarks(fakeBenchGraph(), nil, changesOf("ddtrace/tracer/span.go"))
 	want := map[string][]string{
-		"ddtrace/tracer.BenchmarkStartSpan":         {"hot path", "changed package"},
+		"ddtrace/tracer.BenchmarkStartSpan":         {"changed package"},
 		"openfeature.BenchmarkEvaluation":           {"dependency " + modRoot + "/ddtrace/tracer"},
 		"contrib/redis/rueidis.BenchmarkStartSpan":  {"dependency " + modRoot + "/ddtrace/tracer"},
 		"contrib/go-redis/redis.BenchmarkStartSpan": {"dependency " + modRoot + "/ddtrace/tracer"},
@@ -325,7 +334,7 @@ func TestSelectBenchmarksUsesTheMergeBaseGraph(t *testing.T) {
 	if sel.Mode != benchModeSelected {
 		t.Fatalf("mode = %q, want selected (reasons %v)", sel.Mode, sel.Reasons)
 	}
-	want := []string{"ddtrace/tracer.BenchmarkStartSpan", "openfeature.BenchmarkEvaluation"}
+	want := []string{"openfeature.BenchmarkEvaluation"}
 	if got := selectedNames(sel); !slices.Equal(got, want) {
 		t.Errorf("selected = %v, want %v", got, want)
 	}
@@ -501,14 +510,12 @@ func TestBenchmarkRegistrationsResolve(t *testing.T) {
 	}
 
 	for _, r := range g.Registrations {
-		switch {
-		case r.Error == "unresolved" && !knownMissingBenchmarks[r.Function]:
+		switch r.Error {
+		case "unresolved":
 			t.Errorf("%s registers %q, but no active test file declares it", r.Group, r.Entry)
-		case r.Error == "ambiguous":
+		case "ambiguous":
 			t.Errorf("%s registers %q, which %d packages declare. Qualify it with the package directory.",
 				r.Group, r.Entry, len(r.Locations))
-		case r.Error == "" && knownMissingBenchmarks[r.Function]:
-			t.Errorf("%q now resolves to one benchmark. Remove its exception.", r.Entry)
 		}
 	}
 
@@ -628,7 +635,7 @@ func TestWriteSelectionFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, want := range map[string]string{
-		"microbenchmarks-1.items": "ddtrace/tracer.BenchmarkStartSpan|openfeature.BenchmarkEvaluation",
+		"microbenchmarks-1.items": "openfeature.BenchmarkEvaluation",
 		"microbenchmarks-2.items": "",
 	} {
 		got, err := os.ReadFile(filepath.Join(dir, file))
@@ -766,5 +773,98 @@ microbenchmarks-2:
 				t.Errorf("last line = %q, want %q\n%s", got, tc.wantLast, out.String())
 			}
 		})
+	}
+}
+
+// runBenchmarksJSON runs `ciselect -benchmarks -json` the same way the CI job
+// does, and decodes the selection.
+func runBenchmarksJSON(t *testing.T, stdin string, args ...string) benchSelection {
+	t.Helper()
+	var stdout bytes.Buffer
+	if err := run(append([]string{"-benchmarks", "-json"}, args...), strings.NewReader(stdin), &stdout); err != nil {
+		t.Fatalf("run(%v) = %v", args, err)
+	}
+	var sel benchSelection
+	if err := json.Unmarshal(stdout.Bytes(), &sel); err != nil {
+		t.Fatalf("decode -json output: %v", err)
+	}
+	return sel
+}
+
+func TestRunBenchmarksChangedFiles(t *testing.T) {
+	root, _ := microPipeline(t)
+	changes := filepath.Join(t.TempDir(), "changes.txt")
+	if err := os.WriteFile(changes, []byte("internal/log/log.go\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	sel := runBenchmarksJSON(t, "", "-changed-files", changes, "-bench-out", out)
+	if sel.Mode != benchModeSelected {
+		t.Fatalf("mode = %q, want selected (reasons %v)", sel.Mode, sel.Reasons)
+	}
+	if !slices.Contains(selectedNames(&sel), "ddtrace/tracer.BenchmarkStartSpan") {
+		t.Errorf("a change to internal/log does not select ddtrace/tracer.BenchmarkStartSpan: %v", selectedNames(&sel))
+	}
+
+	regs, err := parseRegistrations([]byte(readText(t, root, microBenchPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range regs {
+		if _, err := os.Stat(filepath.Join(out, r.Group+benchItemsExt)); err != nil {
+			t.Errorf("no items file for %s: %v", r.Group, err)
+		}
+	}
+}
+
+func TestRunBenchmarksBaseRefFailure(t *testing.T) {
+	sel := runBenchmarksJSON(t, "", "-base-ref", "refs/heads/ciselect-test-no-such-ref")
+	if sel.Mode != benchModeFull {
+		t.Fatalf("mode = %q, want full (reasons %v)", sel.Mode, sel.Reasons)
+	}
+	if !strings.Contains(sel.Reasons[0], "merge base") {
+		t.Errorf("reasons = %v, want the merge-base failure as the reason", sel.Reasons)
+	}
+	if len(sel.Selected) != sel.Registered {
+		t.Errorf("selected %d of %d registered benchmarks, want all", len(sel.Selected), sel.Registered)
+	}
+}
+
+func TestRunBenchmarksFullReason(t *testing.T) {
+	sel := runBenchmarksJSON(t, "", "-base-ref", "refs/heads/ciselect-test-no-such-ref", "-bench-full", "test run")
+	if sel.Mode != benchModeFull {
+		t.Fatalf("mode = %q, want full (reasons %v)", sel.Mode, sel.Reasons)
+	}
+	if want := "full run requested: test run"; len(sel.Reasons) == 0 || sel.Reasons[0] != want {
+		t.Errorf("reasons = %v, want %q first", sel.Reasons, want)
+	}
+	if len(sel.Selected) != sel.Registered {
+		t.Errorf("selected %d of %d registered benchmarks, want all", len(sel.Selected), sel.Registered)
+	}
+}
+
+// TestRunBenchmarksMergeBase compares HEAD with itself. The diff is empty, so
+// the selection is full, but the merge-base worktree and graph must load.
+func TestRunBenchmarksMergeBase(t *testing.T) {
+	sel := runBenchmarksJSON(t, "", "-base-ref", "HEAD")
+	if !sel.BaseGraph {
+		t.Errorf("base_graph = false, want the merge-base graph (reasons %v)", sel.Reasons)
+	}
+	if sel.MergeBase == "" || sel.MergeBase != sel.Head {
+		t.Errorf("merge base = %q, head = %q, want the same commit", sel.MergeBase, sel.Head)
+	}
+	if sel.Mode != benchModeFull {
+		t.Errorf("mode = %q, want full for an empty change set", sel.Mode)
+	}
+}
+
+func TestRunCheckBenchResults(t *testing.T) {
+	var stdout bytes.Buffer
+	err := run([]string{"-bench-check-results", t.TempDir(), "-bench-manifests", t.TempDir()}, strings.NewReader(""), &stdout)
+	if err == nil {
+		t.Fatalf("run(-bench-check-results) with no manifests = nil, want an error\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "no manifest") {
+		t.Errorf("output does not report the missing manifests:\n%s", stdout.String())
 	}
 }

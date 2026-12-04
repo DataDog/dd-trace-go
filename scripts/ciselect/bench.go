@@ -33,12 +33,11 @@ import (
 const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
 
 var (
-	// Registered benchmarks in these packages run for every non-documentation change.
-	benchHotPathDirs = []string{"ddtrace/tracer"}
-
+	// Changes to these paths select every registered benchmark. Test files are
+	// not included: they do not change which benchmarks run or how they run.
 	benchFullSuitePaths = []string{
 		".gitlab/benchmarks/**",
-		"scripts/ciselect/**",
+		"scripts/ciselect/*.go",
 		".github/workflows/apps/go-retry.sh",
 	}
 
@@ -53,6 +52,23 @@ var (
 		"*.datadog.yml",
 		".golangci.yml",
 		".pre-commit-config.yaml",
+	}
+
+	// Files in these paths select no benchmarks. No build, test, or benchmark
+	// job reads them.
+	benchMetadataPaths = []string{
+		"CODEOWNERS",
+		"LICENSE",
+		"LICENSE-*",
+		"NOTICE",
+		"latests.txt",
+		".gitignore",
+		".checkmake",
+		".backpassrc.json",
+		".agents/**",
+		".claude/**",
+		".llm-validation/**",
+		"v2/.canary",
 	}
 )
 
@@ -424,7 +440,7 @@ func parseNameStatus(out string) ([]fileChange, error) {
 type changedPath struct {
 	Path   string `json:"path"`
 	Status string `json:"status,omitempty"`
-	// Class is "doc", "workflow", "package", or "full".
+	// Class is "doc", "workflow", "metadata", "package", or "full".
 	Class   string `json:"class"`
 	Package string `json:"package,omitempty"`
 	Reason  string `json:"reason"`
@@ -555,9 +571,17 @@ func classifyBenchPath(p string, graphs []*benchGraph) changedPath {
 		cp.Class, cp.Reason = "full", "module, workspace, or toolchain file"
 		return cp
 	}
-	for _, raw := range benchFullSuitePaths {
+	if !strings.HasSuffix(p, "_test.go") {
+		for _, raw := range benchFullSuitePaths {
+			if pat, err := parsePattern(raw); err == nil && pat.match(p) {
+				cp.Class, cp.Reason = "full", "benchmark configuration, script, or selector"
+				return cp
+			}
+		}
+	}
+	for _, raw := range benchMetadataPaths {
 		if pat, err := parsePattern(raw); err == nil && pat.match(p) {
-			cp.Class, cp.Reason = "full", "benchmark configuration, script, or selector"
+			cp.Class, cp.Reason = "metadata", "repository metadata"
 			return cp
 		}
 	}
@@ -618,9 +642,6 @@ func owningPackage(p string, graphs []*benchGraph) (pkg, reason string, ok bool)
 // benchReasons returns why id must run, or nil.
 func benchReasons(id benchmarkID, graphs []*benchGraph, changedPkgs map[string]bool) []string {
 	var reasons []string
-	if slices.Contains(benchHotPathDirs, id.Dir) {
-		reasons = append(reasons, "hot path")
-	}
 	if changedPkgs[id.Package] {
 		reasons = append(reasons, "changed package")
 	}

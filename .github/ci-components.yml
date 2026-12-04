@@ -429,9 +429,9 @@ components:
   - id: gitlab
     why: >-
       A separate pipeline; .gitlab/ is its own Go module, not imported here. It
-      still needs static-actions, because gitlab_test.go checks that the
-      microbenchmark path filter covers every package declaring a benchmark
-      named in BENCHMARKS -- exactly the file being edited.
+      still needs static-actions, because the scripts/ciselect tests read the
+      microbenchmark pipeline files: every BENCHMARKS entry must resolve to one
+      benchmark, and the jobs must use the benchmark selection.
     paths:
       - .gitlab/**
       - .gitlab-ci.yml

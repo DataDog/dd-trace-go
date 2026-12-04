@@ -14,16 +14,6 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// knownMissingBenchmarks are names listed in a BENCHMARKS variable for which no
-// function exists, so the runner's `go test -bench ^Name$` matches nothing and
-// the benchmark silently does not run.
-//
-// This is a pre-existing gap, not something this change introduced. Removing an
-// entry here is the fix; see the tracked follow-up.
-var knownMissingBenchmarks = map[string]bool{
-	"BenchmarkAgentTraceWriter": true,
-}
-
 var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
 // The gate reads uploaded results. It must wait for every microbenchmarks-N

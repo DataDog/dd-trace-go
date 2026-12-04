@@ -2,17 +2,23 @@
 
 The microbenchmarks pipeline runs Go benchmarks (`go test -bench`) inside the
 Datadog Benchmarking Platform and compares results against a baseline to
-detect performance regressions on every PR.
+detect performance regressions. Each PR runs only the registered benchmarks
+that its change can affect. `main` and `release-v*` branches run all of them.
 
 Files in this directory:
 
-- **`gitlab-ci.yml`** — GitLab CI entrypoint. Defines the `microbenchmarks-N`
+- **`gitlab-ci.yml`** — GitLab CI entrypoint. Defines the
+  `microbenchmarks-selection` job and the `microbenchmarks-N`
   jobs (one per group of benchmarks), runs them on dedicated 48-core
   bare-metal runners (`runner:apm-k8s-m8g-metal`), and chains the
   `pr-performance-gates` job that fails the pipeline on regressions above
   `regression_threshold` (see `../pr-gate.thresholds.yml`). Key variables:
   `BENCHMARKS` (pipe-separated benchmark names), `CPUS_PER_BENCHMARK`,
-  `REPETITIONS`, `FLAKY_BENCHMARKS_REGEX`, `SIGNIFICANT_IMPACT_THRESHOLD`.
+  `REPETITIONS`, `FLAKY_BENCHMARKS_REGEX`, `SIGNIFICANT_IMPACT_THRESHOLD`,
+  `BENCHMARK_FULL_RUN` (`"true"` runs every registered benchmark).
+- **`apply-selection.sh`** — Sourced by each `microbenchmarks-N` job before
+  bp-runner. Replaces `BENCHMARKS` with the selected items, writes the job
+  manifest to `benchmark-run/`, and ends the job when no item is selected.
 - **`bp-runner.yml`** — [bp-runner](https://github.com/DataDog/benchmarking-platform-tools/tree/main/bp-runner)
   experiment definition. Describes how to fetch the repo at the target
   commit, parallelize benchmarks across CPU cores (cores 4-47, leaving 0-3
@@ -24,14 +30,32 @@ Files in this directory:
 
 Execution flow on each PR:
 
-1. GitLab CI starts one `microbenchmarks-N` job per group from `gitlab-ci.yml`.
-2. Each job invokes `bp-runner bp-runner.yml`, which runs the candidate
-   commit and the baseline (`main`) for each benchmark in `BENCHMARKS`.
-3. The `analyze_microbenchmarks` step parses results and uploads them to S3
+1. The `microbenchmarks-selection` job runs `ciselect -benchmarks`. It compares
+   the change with its merge base on `main`. It uses the Go package graph to
+   find the registered benchmarks that the change can affect. It writes one
+   `benchmark-selection/<job>.items` file for each group.
+   - A change to these selects every registered benchmark: module files,
+     benchmark configuration, the selector, and paths that no package owns.
+   - A change to documentation, CI workflows, or repository metadata selects no
+     benchmark.
+   - If the selection job fails, each group runs its full `BENCHMARKS` list.
+
+   To see the selection for your branch, run this command from the repository root:
+
+   ```bash
+   GOOS=linux GOARCH=arm64 CGO_ENABLED=1 go run ./scripts/ciselect -benchmarks -base-ref origin/main
+   ```
+2. GitLab CI starts one `microbenchmarks-N` job per group. Each job sources
+   `apply-selection.sh`. A job with no selected item ends there.
+3. Each other job invokes `bp-runner bp-runner.yml`, which runs the candidate
+   commit and the baseline (`main`) for each selected benchmark.
+4. The `analyze_microbenchmarks` step parses results and uploads them to S3
    and the BP API.
-4. The `pr-performance-gates` job waits for every benchmark group to finish its
-   result uploads, evaluates regressions against `pr-gate.thresholds.yml`, and
-   posts a PR comment.
+5. The `pr-performance-gates` job waits for every benchmark group. It runs
+   `ciselect -bench-check-results` to make sure that each item in each manifest
+   has a result. If no benchmark was selected, the gate stops there. Otherwise,
+   it evaluates regressions against `pr-gate.thresholds.yml` and posts a PR
+   comment.
 
 # How to add a new microbenchmark
 
@@ -48,6 +72,11 @@ Execution flow on each PR:
 
 3. In order to run benchmark in CI, register the benchmark name in `gitlab-ci.yml` by appending it to the
    `BENCHMARKS` variable of one of the `microbenchmarks-N` jobs (pipe-separated).
+   If more than one package declares the function name, write the entry as
+   `dir.BenchmarkName`, for example `ddtrace/tracer.BenchmarkStartSpan`. The job
+   then runs the benchmark in that directory only. Each function name can have
+   only one entry. `go test ./scripts/ciselect/` checks that each entry resolves
+   to exactly one benchmark.
    Keep at most **44 scenarios per group** when using **CPUS_PER_BENCHMARK=1** (one CPU core per scenario, and cores 0-3 are reserved for kernel & background tasks). If a group is full, add it to another group or create a new
    `microbenchmarks-N` job that extends `.microbenchmarks`. Add each new group to
    the `pr-performance-gates` job's `needs` list. Run `go test ./scripts/ciselect/`
