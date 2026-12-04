@@ -19,7 +19,7 @@ import (
 
 type enrichment struct {
 	instrmcp.Enrichment
-	enabled  func(context.Context) bool
+	enabled func(context.Context) bool
 	// Tools whose listed output schema declares the conversation ID, by name
 	structuredTools sync.Map
 }
