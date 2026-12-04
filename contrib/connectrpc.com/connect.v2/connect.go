@@ -85,6 +85,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 
 	connectrpc "connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -103,6 +104,7 @@ func init() {
 // NewClientInterceptor returns an interceptor that traces clients.
 func NewClientInterceptor(opts ...Option) connectrpc.ClientInterceptor {
 	cfg := newInterceptorConfig(opts...)
+	warnIfHeaderCopiesSlices()
 	return func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
 		return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
 			return cfg.traceClient(ctx, spec, next)
@@ -205,6 +207,28 @@ const injectedMark = "\x00dd-trace-go:injected"
 // injectedCap is the capacity of the slices that headerCarrier.Set writes: their mark survives
 // injectedCap-2 values added by the application.
 const injectedCap = 8
+
+// warnIfHeaderCopiesSlices logs a warning, once, if connect.Header doesn't keep the slices that
+// SetValues is given, spare capacity included, and yield them from All, as connect v2.0.0 documents.
+// The marks would then be lost: clearInjected would leave an earlier call's trace headers in the
+// header of a reused CallInfo. The behaviour belongs to connect.Header, not to a header, so one
+// probe stands for all of them, at no cost per call.
+var warnIfHeaderCopiesSlices = sync.OnceFunc(func() {
+	if !headerKeepsSlices(new(connectrpc.Header)) {
+		instr.Logger().Warn("contrib/connectrpc.com/connect.v2: connect.Header no longer keeps the slices it is given: calls through a reused CallInfo may send the trace headers of an earlier call")
+	}
+})
+
+// headerKeepsSlices reports whether header keeps a slice that SetValues is given, and yields it
+// from All with its spare capacity.
+func headerKeepsSlices(header *connectrpc.Header) bool {
+	values := make([]string, 1, 2)
+	header.SetValues("Probe", values)
+	for _, got := range header.All() {
+		return cap(got) == cap(values) && &got[0] == &values[0]
+	}
+	return false
+}
 
 // isInjected reports whether values start with one that headerCarrier.Set wrote. Any others were
 // added by the application.

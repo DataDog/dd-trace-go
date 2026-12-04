@@ -2019,6 +2019,8 @@ func TestHeaderCarrier(t *testing.T) {
 		}
 		assert.Equal(t, []string{"X-Key"}, keys)
 		assert.Same(t, &values[0], &header.Values("X-Key")[0])
+		// NewClientInterceptor warns if a connect release stops doing so.
+		assert.True(t, headerKeepsSlices(new(connectrpc.Header)))
 	})
 
 	t.Run("removes only what it injected", func(t *testing.T) {
