@@ -54,6 +54,21 @@ func BenchmarkUnaryInterceptor(b *testing.B) {
 		}
 	})
 
+	// A context that can end makes the client call watch it (see connecttrace.ClientCall), as it does
+	// for most real calls, which carry a deadline or a request's context.
+	b.Run("ok_cancellable_context", func(b *testing.B) {
+		client := newClient()
+		cancellable, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if _, err := callUnary(cancellable, client, "hello"); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		for b.Loop() {
+			_, _ = callUnary(cancellable, client, "hello")
+		}
+	})
+
 	b.Run("ok_with_metadata_tags", func(b *testing.B) {
 		client := newClient(WithMetadataTags())
 		requireCall(b, client, "hello", false)
