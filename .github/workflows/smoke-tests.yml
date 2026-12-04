@@ -235,18 +235,20 @@ jobs:
             tar -C "${GITHUB_WORKSPACE}" -xf "${SAFE}/coverage.tar"
           fi
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ env.TEST_RESULTS }}
           tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -263,7 +265,7 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage-contrib-merged.txt
           format: go-coverprofile
 
@@ -272,14 +274,14 @@ jobs:
       # post-sandbox step, and this local action must be no different:
       # loading action code from a tampered workspace with id-token
       # write available would let attacker-controlled steps request an
-      # OIDC token even though the guarded dd-sts step never ran.
+      # OIDC token even though the guarded dd-wif step never ran.
       - name: Report cache metrics to Datadog
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/cache-metrics
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
 
   smoke-test-tracer:
     name: Test dd-trace-go
@@ -326,18 +328,20 @@ jobs:
         if: always()
         uses: ./.github/actions/supported_configurations_validation
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ env.TEST_RESULTS }}
           tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -347,7 +351,7 @@ jobs:
         uses: ./.github/actions/cache-metrics
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
 
   check-gen-files:
     name: Check generated files and go mod files are up-to-date.
