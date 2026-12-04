@@ -86,8 +86,10 @@ telemetry still report the block as applied. fasthttp cannot clear a timeout
 response.
 
 With AppSec disabled, error propagation does not change. Fiber renders returned
-errors after tracing returns. Thus, the span status can show the response before
-the error, not the final status sent to the client.
+errors after tracing returns, so the span reports the status that Fiber's
+default error handler sends: the `*fiber.Error` code, or 500 for any other
+error. The span status can still differ from the final status sent to the
+client if you configure a custom `ErrorHandler` that picks a different status.
 
 ## Panic recovery
 
