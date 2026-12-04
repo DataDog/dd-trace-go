@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -22,13 +23,14 @@ const tableRelPath = ".github/ci-components.yml"
 // component is one row of the table. Ordering is significant: the first
 // component with a matching pattern claims the path.
 type component struct {
-	ID               string   `yaml:"id"`
-	Why              string   `yaml:"why"`
-	Paths            []string `yaml:"paths"`
-	Gates            []string `yaml:"gates"`
-	DependentModules []string `yaml:"dependent-modules"`
-	ModuleScoped     bool     `yaml:"module-scoped"`
-	SelfReference    bool     `yaml:"self-reference"`
+	ID                        string   `yaml:"id"`
+	Why                       string   `yaml:"why"`
+	Paths                     []string `yaml:"paths"`
+	Gates                     []string `yaml:"gates"`
+	DependentModules          []string `yaml:"dependent-modules"`
+	ModuleScoped              bool     `yaml:"module-scoped"`
+	SelfReference             bool     `yaml:"self-reference"`
+	DiscoverOtelcIntegrations bool     `yaml:"discover-otelc-integrations"`
 
 	patterns []pattern
 }
@@ -93,6 +95,34 @@ func loadTable(root string) (*table, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&t); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", tableRelPath, err)
+	}
+	needsDiscovery := slices.ContainsFunc(t.Components, func(c component) bool {
+		return c.DiscoverOtelcIntegrations
+	})
+	needsSuites := len(t.IntegrationSuites.Modules) > 0
+	if needsDiscovery || needsSuites {
+		otelcDirs, err := collectOtelcModuleDirs(root, root)
+		if err != nil {
+			return nil, fmt.Errorf("discover otelc modules for %s: %w", tableRelPath, err)
+		}
+		if needsDiscovery {
+			otelcPaths, err := otelcIntegrationPaths(root, otelcDirs)
+			if err != nil {
+				return nil, fmt.Errorf("discover otelc-integrations paths in %s: %w", tableRelPath, err)
+			}
+			for i := range t.Components {
+				c := &t.Components[i]
+				if !c.DiscoverOtelcIntegrations {
+					continue
+				}
+				c.Paths = append(c.Paths, otelcPaths...)
+				slices.Sort(c.Paths)
+				c.Paths = slices.Compact(c.Paths)
+			}
+		}
+		if needsSuites {
+			expandOtelcModuleSuitesFromDirs(otelcDirs, t.IntegrationSuites.Modules)
+		}
 	}
 	if err := t.compile(); err != nil {
 		return nil, fmt.Errorf("%s: %w", tableRelPath, err)

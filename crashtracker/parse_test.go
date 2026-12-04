@@ -129,6 +129,9 @@ func TestParseCrashDump(t *testing.T) {
 			if r.DDSource != "crashtracker" {
 				t.Errorf("DDSource = %q, want %q", r.DDSource, "crashtracker")
 			}
+			if r.Status != "emergency" {
+				t.Errorf("Status = %q, want %q", r.Status, "emergency")
+			}
 			if r.Timestamp <= 0 {
 				t.Errorf("Timestamp = %d, want > 0", r.Timestamp)
 			}
