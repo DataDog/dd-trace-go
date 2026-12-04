@@ -126,15 +126,19 @@ func getTraceContext(ctx context.Context, span *tracer.Span, destination string,
 		return types.MessageAttributeValue{}, err
 	}
 
-	checkpointCtx, ok := tracer.SetDataStreamsCheckpointWithParams(
-		ctx,
-		options.CheckpointParams{PayloadSize: payloadSize},
-		"direction:out",
-		"type:sns",
-		"topic:"+destination,
-	)
-	if ok {
-		datastreams.InjectToBase64Carrier(checkpointCtx, carrier)
+	// Publishes with no destination (phone numbers, malformed endpoint ARNs) carry only the trace
+	// context, so they don't all share one edge with an empty topic.
+	if destination != "" {
+		checkpointCtx, ok := tracer.SetDataStreamsCheckpointWithParams(
+			ctx,
+			options.CheckpointParams{PayloadSize: payloadSize},
+			"direction:out",
+			"type:sns",
+			"topic:"+destination,
+		)
+		if ok {
+			datastreams.InjectToBase64Carrier(checkpointCtx, carrier)
+		}
 	}
 
 	jsonBytes, err := json.Marshal(carrier)
@@ -218,10 +222,31 @@ func destinationName(topicArn *string, targetArn *string) string {
 	case topicArn != nil && *topicArn != "":
 		return arnResourceName(*topicArn)
 	case targetArn != nil && *targetArn != "":
-		return arnResourceName(*targetArn)
+		return targetName(*targetArn)
 	default:
 		return ""
 	}
+}
+
+// targetName returns the DSM topic for a publish TargetArn, or "" if none can be derived.
+// A mobile platform endpoint ARN (arn:aws:sns:region:account:endpoint/platform/application/id)
+// maps to its platform application: the endpoint id is per device, and using it would make
+// every device its own topic.
+func targetName(arn string) string {
+	resource := arnResourceName(arn)
+	endpoint, ok := strings.CutPrefix(resource, "endpoint/")
+	if !ok {
+		return resource
+	}
+	_, endpoint, ok = strings.Cut(endpoint, "/")
+	if !ok {
+		return ""
+	}
+	application, _, ok := strings.Cut(endpoint, "/")
+	if !ok {
+		return ""
+	}
+	return application
 }
 
 func arnResourceName(arn string) string {
