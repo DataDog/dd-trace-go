@@ -299,8 +299,15 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applyTraceRuleSampling applies trace rule sampling to the span.
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
+// A nil rule indicates the global-rate path. All trace-level checks and
+// updates (lock state, priority, OTel probability, matched rule, and cached
+// limiter rate) run under the trace mutex so concurrent spans on the same
+// trace cannot interleave decisions. When this rule already decided the
+// trace sampling, the existing decision and cached limiter rate are reused
+// without consuming another rate-limiter token, while this span still
+// receives its sampling-rate metrics.
 // Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -308,41 +315,85 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		return false
 	}
 
+	if s.context == nil {
+		return true
+	}
+	if s.context.trace == nil {
+		s.context.trace = newTrace()
+	}
+	s.applyTraceRuleSamplingLocked(s.context.trace, rule, rate, sampler, limiter, now)
+	return true
+}
+
+// +checklocks:s.mu
+func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	reuse := rule != nil && t.matchedSamplingRule == rule
+	if t.locked || reuse {
+		// A sampling decision already exists for this trace. Reuse it without
+		// re-evaluating the rate sampler or consuming another rate-limiter
+		// token. When the decision came from this rule, this span still emits
+		// its sampling-rate metrics using the limiter rate captured when the
+		// rule was first evaluated.
+		if reuse {
+			s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
+			delete(s.metrics, keySamplingPriorityRate)
+			s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
+			if t.matchedLimiterRateSet {
+				s.setMetricLocked(keyRulesSamplerLimiterRate, t.matchedLimiterRate)
+			}
+		}
+		return
+	}
+
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
-	trace := s.context.trace
+
+	var (
+		priority       int
+		limiterRate    float64
+		limiterRateSet bool
+		setOtel        bool
+	)
 	if !sampledByRate(s.traceID, rate) {
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	if limiter == nil {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	sampled, limiterRate := limiter.AllowOne(now)
-	if sampled {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
+		priority = ext.PriorityUserReject
+		setOtel = true
+	} else if limiter == nil {
+		priority = ext.PriorityUserKeep
+		setOtel = true
 	} else {
-		// The Knuth rate would have kept this trace; the limiter is what dropped
-		// it. That is a non-probability outcome, so erase any threshold rather
-		// than encode the configured rate.
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.clearOtelProbability()
+		var sampled bool
+		sampled, limiterRate = limiter.AllowOne(now)
+		limiterRateSet = true
+		if sampled {
+			priority = ext.PriorityUserKeep
+			setOtel = true
+		} else {
+			// The Knuth rate would have kept this trace; the limiter is what dropped
+			// it. That is a non-probability outcome, so erase any threshold rather
+			// than encode the configured rate.
+			priority = ext.PriorityUserReject
 		}
 	}
-	s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
-	return true
+
+	s.setMetricLocked(keySamplingPriority, float64(priority))
+	if t.setSamplingPriorityLocked(priority, sampler) {
+		s.context.updated = true
+	}
+	if setOtel {
+		t.setOtelProbabilityLocked(s.traceID, rate)
+	} else {
+		t.clearOtelProbabilityLocked()
+	}
+	if limiterRateSet {
+		s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
+	}
+	t.matchedSamplingRule = rule
+	t.matchedLimiterRate = limiterRate
+	t.matchedLimiterRateSet = limiterRateSet
 }
 
 // applySingleSpanSamplingWithLock applies single-span sampling rule to the span with the lock held.

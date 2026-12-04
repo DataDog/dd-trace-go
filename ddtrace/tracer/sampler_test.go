@@ -27,6 +27,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/samplingrules"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
 )
 
@@ -1664,9 +1665,9 @@ func TestRulesSamplerInternals(t *testing.T) {
 	t.Run("zero-rate", func(t *testing.T) {
 		assert := assert.New(t)
 		now := time.Now()
-		rs := &rulesSampler{}
 		span := makeSpanAt("http.request", "test-service", now)
-		rs.traces.applyRate(span, 0.0, now, samplernames.RuleRate)
+		// rs.traces is nil here; the call exercises the nil-limiter path.
+		span.applyTraceRuleSampling(nil, 0.0, samplernames.RuleRate, nil, now)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		assert.Equal(float64(0), rate)
 		_, ok := getMetric(span, keyRulesSamplerLimiterRate)
@@ -1685,7 +1686,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 1
 
 		span := makeSpanAt("http.request", "test-service", now)
-		rs.traces.applyRate(span, 1.0, now, samplernames.RuleRate)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		limiterRate, _ := getMetric(span, keyRulesSamplerLimiterRate)
 		assert.Equal(1.0, rate)
@@ -1705,7 +1706,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 2
 		// first span kept, second dropped
 		span := makeSpanAt("http.request", "test-service", now)
-		rs.traces.applyRate(span, 1.0, now, samplernames.RuleRate)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		priority, _ := getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserKeep, priority)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
@@ -1713,7 +1714,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert.Equal(1.0, rate)
 		assert.Equal(1.0, limiterRate)
 		span = makeSpanAt("http.request", "test-service", now)
-		rs.traces.applyRate(span, 1.0, now, samplernames.RuleRate)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		priority, _ = getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserReject, priority)
 		rate, _ = getMetric(span, keyRulesSamplerAppliedRate)
@@ -2448,4 +2449,445 @@ func TestPrioritySamplerRampDefaultRate(t *testing.T) {
 		))))
 		assert.Equal(0.2, ps.getRate(mkSpan("unknown-service", "")))
 	})
+}
+
+func TestRulesSamplerRateLimitNoDoubleConsumption(t *testing.T) {
+	t.Run("single-trace-rate-limit-1", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request")
+		s.Finish()
+
+		priority, ok := getMetric(s, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+
+		limiter := tr.rulesSampling.traces.limiter
+		assert.Equal(t, 1.0, limiter.Seen)
+		assert.Equal(t, 1.0, limiter.Allowed)
+	})
+
+	t.Run("sustained-load-preserves-rate-limit", func(t *testing.T) {
+		const (
+			rateLimit    = 20
+			workers      = 20
+			spansPerWork = 25
+			spanDuration = 5 * time.Millisecond
+			totalSpans   = workers * spansPerWork
+		)
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(rateLimit))
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		// Run 500 overlapping spans across 20 workers.
+		limiter := tr.rulesSampling.traces.limiter
+		initTime := limiter.PrevTime
+		start := time.Now()
+		var wg sync.WaitGroup
+		keptCh := make(chan int, workers)
+		for range workers {
+			wg.Go(func() {
+				kept := 0
+				for range spansPerWork {
+					s := tr.StartSpan("web.request")
+					time.Sleep(spanDuration)
+					s.Finish()
+					if p, ok := s.Context().SamplingPriority(); ok && p == ext.PriorityUserKeep {
+						kept++
+					}
+					time.Sleep(spanDuration)
+				}
+				keptCh <- kept
+			})
+		}
+		wg.Wait()
+		close(keptCh)
+		elapsed := time.Since(start)
+
+		totalKept := 0
+		for k := range keptCh {
+			totalKept += k
+		}
+
+		// The token bucket starts full at rateLimit and refills at rateLimit per second.
+		expectedMax := float64(rateLimit) + elapsed.Seconds()*float64(rateLimit)
+		// Every trace consumes one limiter check, so at least the initial burst stays kept.
+		assert.GreaterOrEqual(t, totalKept, rateLimit,
+			"kept %d traces out of %d in %v (budget ~%.1f)", totalKept, totalSpans, elapsed, expectedMax)
+		assert.LessOrEqual(t, float64(totalKept), expectedMax+2,
+			"kept %d traces out of %d in %v (budget ~%.1f)", totalKept, totalSpans, elapsed, expectedMax)
+
+		if time.Since(initTime) < 1800*time.Millisecond {
+			assert.Equal(t, float64(totalSpans), limiter.PrevSeen+limiter.Seen)
+			assert.Equal(t, float64(totalKept), limiter.PrevAllowed+limiter.Allowed)
+		}
+	})
+
+	t.Run("child-span-does-not-leak-rejected-trace", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		root := tr.StartSpan("web.request")
+		child := tr.StartSpan("db.query", ChildOf(root.Context()))
+		child.Finish()
+		root.Finish()
+
+		priority, ok := root.Context().SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, decisionKeep, root.context.trace.samplingDecision)
+	})
+
+	t.Run("inject-does-not-double-consume-and-locks-trace", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"tags":{"override":"true"},"sample_rate":0},{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		root := tr.StartSpan("web.request")
+		headers := TextMapCarrier(map[string]string{})
+		assert.NoError(t, tr.Inject(root.Context(), headers))
+
+		priority, ok := root.Context().SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+		assert.True(t, root.context.trace.isLocked())
+
+		// Inject locked the trace, so a later matching tag does not override priority.
+		root.SetTag("override", "true")
+		root.Finish()
+
+		priority, ok = root.Context().SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("concurrent-inject-and-finish", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		root := tr.StartSpan("web.request")
+		var wg sync.WaitGroup
+		for range 10 {
+			wg.Go(func() {
+				_ = tr.Inject(root.Context(), TextMapCarrier(map[string]string{}))
+			})
+		}
+		wg.Go(func() {
+			root.Finish()
+		})
+		wg.Wait()
+
+		priority, ok := root.Context().SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("concurrent-inject-and-finish-after-rule-change", func(t *testing.T) {
+		const iterations = 100
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"tags":{"vip":"true"},"sample_rate":1},{"sample_rate":0}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(iterations))
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		limiter := tr.rulesSampling.traces.limiter
+		initTime := limiter.PrevTime
+		for range iterations {
+			root := tr.StartSpan("web.request")
+			root.SetTag("vip", "true")
+
+			headers := TextMapCarrier(map[string]string{})
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				<-start
+				_ = tr.Inject(root.Context(), headers)
+			})
+			wg.Go(func() {
+				<-start
+				root.Finish()
+			})
+			close(start)
+			wg.Wait()
+
+			priority, ok := root.Context().SamplingPriority()
+			assert.True(t, ok)
+			assert.Equal(t, ext.PriorityUserKeep, priority)
+			assert.Equal(t, strconv.Itoa(ext.PriorityUserKeep), headers[DefaultPriorityHeader])
+		}
+		if time.Since(initTime) < 1800*time.Millisecond {
+			assert.Equal(t, float64(iterations), limiter.PrevSeen+limiter.Seen)
+		}
+	})
+}
+
+func TestRulesSamplerLateEvaluationPreserved(t *testing.T) {
+	t.Run("no-match-at-start-matches-tag-on-finish", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"tags":{"env_tag":"match"},"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_SAMPLE_RATE", "0")
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request")
+		priority, _ := s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserReject, priority)
+
+		s.SetTag("env_tag", "match")
+		s.Finish()
+
+		priority, _ = s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		appliedRate, _ := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.Equal(t, 1.0, appliedRate)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("lower-precedence-at-start-higher-precedence-on-finish", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"tags":{"vip":"true"},"sample_rate":1},{"sample_rate":0}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request")
+		priority, _ := s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserReject, priority)
+		assert.Equal(t, 0.0, tr.rulesSampling.traces.limiter.Seen)
+
+		s.SetTag("vip", "true")
+		s.Finish()
+
+		priority, _ = s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		appliedRate, _ := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.Equal(t, 1.0, appliedRate)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("rule-changes-from-keep-to-drop-on-finish", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"resource":"drop_me","sample_rate":0},{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request", ResourceName("keep_me"))
+		priority, _ := s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+
+		s.SetTag(ext.ResourceName, "drop_me")
+		s.Finish()
+
+		priority, _ = s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserReject, priority)
+		appliedRate, _ := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.Equal(t, 0.0, appliedRate)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("remote-config-rule-change-reevaluates-on-finish", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"service":"web","sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request", ServiceName("web"))
+		priority, _ := s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserKeep, priority)
+
+		tr.rulesSampling.traces.setTraceSampleRules(TraceSamplingRules(Rule{ServiceGlob: "web", Rate: 0}))
+		s.Finish()
+
+		priority, _ = s.Context().SamplingPriority()
+		assert.Equal(t, ext.PriorityUserReject, priority)
+		appliedRate, _ := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.Equal(t, 0.0, appliedRate)
+	})
+}
+
+func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
+	t.Run("root-emits-metrics-when-child-applied-the-rule", func(t *testing.T) {
+		// A custom sampler that synchronously starts a child span makes the
+		// child apply the trace sampling rule before root sampling resumes.
+		// The root must still carry its sampling-rate metrics when it reuses
+		// the child's cached decision, without consuming another limiter token.
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		sampler := &childStartingSampler{}
+		tr, _, _, stop, err := startTestTracer(t, WithSampler(sampler))
+		assert.NoError(t, err)
+		defer stop()
+		sampler.tr = tr
+
+		root := tr.StartSpan("web.request")
+		root.Finish()
+		require.NotNil(t, sampler.child)
+
+		priority, ok := getMetric(root, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		appliedRate, ok := getMetric(root, keyRulesSamplerAppliedRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, appliedRate)
+		limiterRate, ok := getMetric(root, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, limiterRate)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("finish-reuses-cached-decision-and-keeps-metrics", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request")
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+		s.Finish()
+
+		// Finish matched the same rule. The cached decision is reused, so the
+		// limiter still counted one token, and the span kept its metrics.
+		priority, ok := getMetric(s, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		appliedRate, ok := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, appliedRate)
+		limiterRate, ok := getMetric(s, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, limiterRate)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("locked-trace-with-different-rule-writes-nothing", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		s := tr.StartSpan("web.request", ResourceName("mine"))
+		s.context.trace.setLocked(true)
+		tr.rulesSampling.traces.setTraceSampleRules(TraceSamplingRules(Rule{ResourceGlob: "mine", Rate: 0}))
+
+		// The rule changed while the trace was locked. Applying the new rule
+		// must not touch the locked trace decision or this span's metrics.
+		assert.True(t, tr.rulesSampling.SampleTrace(s))
+		appliedRate, ok := getMetric(s, keyRulesSamplerAppliedRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, appliedRate)
+		_, ok = getMetric(s, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		priority, ok := getMetric(s, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
+	})
+
+	t.Run("cached-reuse-preserves-original-limiter-rate", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", "0.1")
+		tr, _, _, stop, err := startTestTracer(t)
+		assert.NoError(t, err)
+		defer stop()
+
+		// First trace consumes the single burst token and records _dd.limit_psr=1.
+		s1 := tr.StartSpan("web.request")
+		priority, ok := getMetric(s1, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		limiterRate, ok := getMetric(s1, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, limiterRate)
+
+		// Move the limiter window past two seconds so the next trace rolls the
+		// window, gets rejected, and drives the current effective rate to 0.
+		tr.rulesSampling.traces.limiter.PrevTime = time.Now().Add(-3 * time.Second)
+		s2 := tr.StartSpan("web.request")
+		s2.Finish()
+		p2, ok := getMetric(s2, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserReject, p2)
+		lr2, ok := getMetric(s2, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 0.0, lr2)
+
+		// Finishing s1 reuses the cached decision and must keep the original
+		// limiter rate (1.0) rather than the current window rate (0.0).
+		s1.Finish()
+		p1, ok := getMetric(s1, keySamplingPriority)
+		assert.True(t, ok)
+		assert.EqualValues(t, ext.PriorityUserKeep, p1)
+		lr1, ok := getMetric(s1, keyRulesSamplerLimiterRate)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, lr1)
+	})
+
+	t.Run("concurrent-spans-publish-rule-and-decision-atomically", func(t *testing.T) {
+		const iterations = 100
+		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"name":"child.op","sample_rate":1},{"name":"root.op","sample_rate":0}]`)
+		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(iterations))
+
+		// Custom sampler spawns a goroutine that starts a child span concurrently
+		// before the root receives a priority, so root (rate 0) and child (rate 1)
+		// race in applyTraceRuleSampling under different span mutexes.
+		sampler := &concurrentChildSampler{}
+		tr, _, _, stop, err := startTestTracer(t, WithSampler(sampler))
+		assert.NoError(t, err)
+		defer stop()
+		sampler.tr = tr
+
+		for range iterations {
+			root := tr.StartSpan("root.op")
+			sampler.wg.Wait()
+			root.Finish()
+
+			// Finish re-evaluates root.op (rate 0). Because rule and priority are
+			// published atomically under the trace mutex, Finish can never reuse a
+			// rate-0 rule paired with a child's rate-1 keep priority.
+			priority, ok := root.Context().SamplingPriority()
+			assert.True(t, ok)
+			assert.Equal(t, ext.PriorityUserReject, priority)
+			appliedRate, ok := getMetric(root, keyRulesSamplerAppliedRate)
+			assert.True(t, ok)
+			assert.Equal(t, 0.0, appliedRate)
+		}
+	})
+}
+
+type concurrentChildSampler struct {
+	tr *tracer
+	wg sync.WaitGroup
+}
+
+func (s *concurrentChildSampler) Sample(span *Span) bool {
+	if span.name == "root.op" {
+		s.wg.Go(func() {
+			child := s.tr.StartSpan("child.op", ChildOf(span.Context()))
+			child.Finish()
+		})
+	}
+	return true
 }

@@ -688,6 +688,18 @@ type trace struct {
 	// Writes still happen under mu (because they also touch propagatingTags).
 	// +checkatomic
 	priority atomic.Pointer[float64]
+	// matchedSamplingRule records the last trace sampling rule applied to this trace.
+	// Re-evaluation on Inject or Finish reuses the decision when the match does not change.
+	// +checklocks:mu
+	matchedSamplingRule *SamplingRule
+	// matchedLimiterRate holds the effective limiter rate returned by AllowOne when
+	// matchedSamplingRule was evaluated. It is valid only when matchedLimiterRateSet is true.
+	// +checklocks:mu
+	matchedLimiterRate float64
+	// matchedLimiterRateSet reports whether the rate limiter took part in the
+	// decision cached in matchedSamplingRule.
+	// +checklocks:mu
+	matchedLimiterRateSet bool
 	// specifies if the sampling priority can be altered
 	// +checklocks:mu
 	locked bool
@@ -787,16 +799,21 @@ func (t *trace) setOtelUpstream(rv uint64, rvOK bool, th uint64, thOK bool, unkn
 // was inherited (DD honors it) or when rate is 0 (a rejection with no
 // representable threshold, so nothing is emitted).
 func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.setOtelProbabilityLocked(traceIDLower, rate)
+}
+
+// +checklocks:t.mu
+func (t *trace) setOtelProbabilityLocked(traceIDLower uint64, rate float64) {
 	if rate <= 0 {
 		// A rate-0 decision is a drop with no representable threshold. Clear any
 		// previously derived local (rv, th) so a re-sample (e.g. a trace rule with
 		// sample_rate:0 applied after an earlier agent-rate decision) can't leave a
 		// stale threshold to be injected. Upstream-decided values are preserved.
-		t.clearOtelProbability()
+		t.clearOtelProbabilityLocked()
 		return
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.otel == nil {
 		t.otel = &otelTraceState{}
 	} else if t.otel.hasUpstreamDecision {
@@ -825,6 +842,11 @@ func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
 func (t *trace) clearOtelProbability() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.clearOtelProbabilityLocked()
+}
+
+// +checklocks:t.mu
+func (t *trace) clearOtelProbabilityLocked() {
 	if t.otel == nil || t.otel.hasUpstreamDecision {
 		return
 	}
