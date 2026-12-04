@@ -8,8 +8,8 @@
 // there, and go test never builds one.
 //
 // Each otelc build here recompiles most of the dependency closure, which takes
-// minutes in CI. Only otelc-autostart uses it, for the rules that apply to a
-// package main. Check a rule that applies to every package with a harness test
+// minutes in CI. Only otelc-autostart and profiler-autostart use it, for the
+// rules that apply to a package main. Check a rule that applies to every package with a harness test
 // case instead.
 package maintest
 
@@ -147,6 +147,11 @@ func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string
 	// Workspace mode resolves modules differently from the module graph otelc
 	// analyzes, so both builds are pinned to module mode.
 	build.Env = append(os.Environ(), "GOWORK=off")
+	if !withOtelc {
+		// The orchestrion GOFLAGS lane puts -toolexec in GOFLAGS, which would
+		// instrument the plain build too.
+		build.Env = append(build.Env, "GOFLAGS=")
+	}
 	t.Log("building (slow with otelc: it recompiles the dependency closure)")
 	out, err := build.CombinedOutput()
 	require.NoErrorf(t, err, "build failed:\n%s", out)

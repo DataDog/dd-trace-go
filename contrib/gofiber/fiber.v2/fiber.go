@@ -4,6 +4,10 @@
 // Copyright 2016 Datadog, Inc.
 
 // Package fiber provides tracing functions for tracing the fiber package (https://github.com/gofiber/fiber).
+//
+// With Fiber's default config (Immutable: false), request values are zero-copy
+// views of buffers that fasthttp reuses after the handler returns, so this
+// package copies them before storing them on spans.
 package fiber // import "github.com/DataDog/dd-trace-go/contrib/gofiber/fiber.v2/v2"
 
 import (
