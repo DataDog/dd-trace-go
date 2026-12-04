@@ -1761,6 +1761,9 @@ func TestClientLocalCancellation(t *testing.T) {
 		{name: "local cancellation once the context is canceled", receive: reset, cancel: true},
 		{name: "remote cancellation", receive: remote},
 		{name: "uncoded cancellation", receive: context.Canceled},
+		// What connecthttp returns once an interceptor inside the tracing one has canceled the
+		// context that it passed on.
+		{name: "cancellation within the call", receive: connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled.Error()).WithCause(context.Canceled)},
 	} {
 		for _, rpc := range testRPCs {
 			t.Run(test.name+"/"+rpc.name, func(t *testing.T) {

@@ -566,6 +566,7 @@ func TestIsSuppressedTerminalError(t *testing.T) {
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
 		{name: "remote cancellation of a live call", err: remoteCanceled, mode: FinishMode{liveCall: true}, want: true},
 		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), mode: FinishMode{liveCall: true}, want: true},
+		{name: "cancellation within a live call", err: newTestError(CodeCanceled, "canceled").withCause(context.Canceled), mode: FinishMode{liveCall: true}, want: true},
 		{
 			name: "the error check is not called", err: boom,
 			setters: []func(*Config){errorCheck(func(string, error) bool { panic("error check called") })},
@@ -1034,6 +1035,13 @@ func TestSpanFinishCallContext(t *testing.T) {
 			ctx: context.Background(), setters: []func(*Config){nonErrorCodes(codeNotFound)}, wantError: true,
 		},
 		{name: "uncoded cancellation of a live call", err: context.Canceled, ctx: context.Background(), suppressed: true},
+		// An interceptor inside the tracing one canceled the context that it passed on.
+		{name: "cancellation within a live call", err: newTestError(CodeCanceled, "canceled").withCause(context.Canceled), ctx: context.Background(), suppressed: true},
+		{
+			name: "wrapped cancellation within a live call", err: fmt.Errorf("call: %w", newTestError(CodeCanceled, "canceled").withCause(fmt.Errorf("read: %w", context.Canceled))),
+			ctx: context.Background(), suppressed: true,
+		},
+		{name: "deadline within a live call", err: newTestError(CodeCanceled, "canceled").withCause(context.DeadlineExceeded), ctx: context.Background(), wantError: true},
 		{
 			name: "the error check still applies", err: localCanceled, ctx: context.Background(),
 			setters: []func(*Config){errorCheck(func(string, error) bool { return false })},
@@ -1220,6 +1228,7 @@ func TestClassificationAllocs(t *testing.T) {
 		{name: "uncoded cancellation", err: context.Canceled},
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
 		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), mode: FinishMode{liveCall: true}},
+		{name: "cancellation within a live call", err: newTestError(CodeCanceled, "canceled").withCause(context.Canceled), mode: FinishMode{liveCall: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() {

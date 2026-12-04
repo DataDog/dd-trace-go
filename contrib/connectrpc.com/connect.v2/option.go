@@ -76,8 +76,9 @@ func NoDebugStack() OptionFn {
 // handler's error has the code that the transports send for it: CodeInternal for a remote error,
 // such as the error of a call it made, and, over connecthttp, CodeDeadlineExceeded for an uncoded
 // error that wraps os.ErrDeadlineExceeded, such as a network timeout. On clients, CodeCanceled only
-// suppresses cancellations: a call that returns a CodeCanceled error that is not remote (see
-// connect.Error.IsRemote) while its context isn't done records it, unless WithErrorCheck
+// suppresses cancellations: a call that returns a CodeCanceled error while its context isn't done
+// records it, unless the error is remote (see connect.Error.IsRemote) or wraps context.Canceled, as
+// when an interceptor inside this one cancels the context that it passes on, or WithErrorCheck
 // suppresses it. connecthttp reports a peer's RST_STREAM(CANCEL) with that code, and so do connect
 // v2.0.2 and earlier for a connection reset, a broken pipe or a closed HTTP/2 stream.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {

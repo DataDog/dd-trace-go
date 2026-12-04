@@ -7,6 +7,7 @@ package connecttrace
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -80,10 +81,12 @@ type SpanFinish struct {
 	// CallContext, if set, is the context of the client call that the span is part of. A local
 	// *connect.Error with CodeCanceled, neither remote nor a wire error, that the call returns while
 	// CallContext isn't done is then not the call's cancellation, so the non-error codes don't
-	// suppress it: connect v1 and connecthttp report a peer's RST_STREAM(CANCEL) with that code, and
-	// so do connect v1 since v1.21.1, and connect v2.0.2 and earlier, for a connection reset, a
-	// broken pipe or a closed HTTP/2 stream. A ClientCall initialized with it also records an end of
-	// the stream's context that an operation saw before the context watcher could run.
+	// suppress it, unless it wraps context.Canceled, as when an interceptor inside the tracing one
+	// cancels the context that it passes on: connect v1 and connecthttp report a peer's
+	// RST_STREAM(CANCEL) with that code, and so do connect v1 since v1.21.1, and connect v2.0.2 and
+	// earlier, for a connection reset, a broken pipe or a closed HTTP/2 stream. A ClientCall
+	// initialized with it also records an end of the stream's context that an operation saw before
+	// the context watcher could run.
 	CallContext context.Context
 }
 
@@ -130,7 +133,8 @@ func (c *Config) isSuppressedTerminalError(err error, mode FinishMode) bool {
 }
 
 // isNonErrorCode reports whether code, err's code under mode, is one of the non-error codes, which
-// a local CodeCanceled of a live client call is not (see SpanFinish.CallContext).
+// a local CodeCanceled of a live client call that no cancellation caused is not (see
+// SpanFinish.CallContext).
 func (c *Config) isNonErrorCode(err error, code Code, mode FinishMode) bool {
 	if !c.nonErrorCodes[code] {
 		return false
@@ -139,7 +143,7 @@ func (c *Config) isNonErrorCode(err error, code Code, mode FinishMode) bool {
 		return true
 	}
 	info := c.lib.inspect(err)
-	return !info.Coded || info.Remote || c.lib.isWireError(err)
+	return !info.Coded || info.Remote || errors.Is(err, context.Canceled) || c.lib.isWireError(err)
 }
 
 // IsExpectedStreamEOF reports whether err is connect's normal end-of-stream signal. err must be

@@ -1405,6 +1405,9 @@ func TestClientLocalCancellation(t *testing.T) {
 		// An interceptor inside the tracing one adds context to the server's error.
 		{name: "server's cancellation in another connect error", err: connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", sent))},
 		{name: "uncoded cancellation", err: context.Canceled},
+		// What connect returns once an interceptor inside the tracing one has canceled the context
+		// that it passed on.
+		{name: "cancellation within the call", err: connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled)},
 		{name: "the error check rejects a local cancellation", opts: []Option{rejectAll}, err: reset},
 		{name: "without non-error codes, server's cancellation", opts: []Option{NonErrorCodes()}, err: sent, wantError: true},
 		{
@@ -1557,6 +1560,64 @@ func TestClientLocalCancellation(t *testing.T) {
 		require.Len(t, servers, 1)
 		assert.Equal(t, "canceled", servers[0].Tag(tagConnectErrorCode))
 	})
+}
+
+// cancelWithin is an interceptor that cancels the context that it passes on, as an interceptor
+// that hedges calls or bounds their duration may.
+type cancelWithin struct{}
+
+func (cancelWithin) WrapUnary(next connectrpc.UnaryFunc) connectrpc.UnaryFunc {
+	return func(ctx context.Context, request connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return next(ctx, request)
+	}
+}
+
+func (cancelWithin) WrapStreamingClient(next connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+	return func(ctx context.Context, spec connectrpc.Spec) connectrpc.StreamingClientConn {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return next(ctx, spec)
+	}
+}
+
+func (cancelWithin) WrapStreamingHandler(next connectrpc.StreamingHandlerFunc) connectrpc.StreamingHandlerFunc {
+	return next
+}
+
+// TestClientCancellationWithinCall checks that the client spans of a call don't record the
+// cancellation of the context that an interceptor inside the tracing one passed on, although the
+// call's context is live: it is a cancellation, not a connection failure.
+func TestClientCancellationWithinCall(t *testing.T) {
+	server := newTLSServer(t, recordingHandler(make(chan http.Header, 4)))
+	for _, protocol := range testProtocols {
+		t.Run(protocol.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			opts := append([]connectrpc.ClientOption{connectrpc.WithInterceptors(NewClientInterceptor(), cancelWithin{})}, protocol.opts...)
+			unary := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](server.Client(), server.URL+unaryProcedure, opts...)
+			_, err := unary.CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(err), "%v", err)
+			require.ErrorIs(t, err, context.Canceled)
+			stream := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](server.Client(), server.URL+serverStreamProcedure, opts...)
+			_, err = stream.CallServerStream(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(err), "%v", err)
+			require.ErrorIs(t, err, context.Canceled)
+
+			require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationClient)) == 2 }, 5*time.Second, time.Millisecond)
+			spans := mt.FinishedSpans()
+			require.NotEmpty(t, spansNamed(spans, operationMessage))
+			for _, span := range spans {
+				if protocol.grpc {
+					assert.EqualValues(t, connectrpc.CodeCanceled, span.Tag(tagGRPCStatusCode), span.OperationName())
+				} else {
+					assert.Equal(t, "canceled", span.Tag(tagConnectErrorCode), span.OperationName())
+				}
+				assert.Nil(t, span.Tag(ext.ErrorMsg), span.OperationName())
+			}
+		})
+	}
 }
 
 // TestClientUnknownProtocol checks that a call whose connection reports no protocol has none of the
