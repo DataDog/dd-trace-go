@@ -11,9 +11,12 @@
 // [runtime/debug.SetCrashOutput]. It parses and uploads the report before it
 // exits. With the default client, the upload phase has an overall deadline of
 // 10 seconds, including retries, after a pipe-EOF wait of at most 2 seconds, so
-// the exit takes about 12 seconds at most after a crash. A custom client from
-// WithHTTPClient must honor request contexts for this bound. During that time
-// the supervisor ignores stop signals. A normal exit does not produce a report.
+// the exit takes about 12 seconds at most after a crash. During that time the
+// supervisor ignores stop signals. A custom client from WithHTTPClient must
+// honor request contexts for this bound. The default client limits each attempt
+// to 3 seconds for Agent uploads and 5 seconds for agentless uploads.
+// A custom client keeps its own per-attempt timeout. A normal exit does not
+// produce a report.
 //
 // # Lifecycle
 //
@@ -135,6 +138,19 @@
 // profiler. The application starts both. If supervision fails, Start returns
 // an error, and the tracer and profiler start at the Start call site instead
 // of in init.
+//
+// # otelc
+//
+// The otelc rules in otelc.yaml inject Start as the first statement of main,
+// before the injected tracer start. They are opt-in. The
+// github.com/DataDog/dd-trace-go/otelc/all package does not include them. To
+// enable them, import this package in otel.instrumentation.go:
+//
+//	import _ "github.com/DataDog/dd-trace-go/v2/crashtracker" // integration
+//
+// With otelc, the tracer starts in main after Start, so the supervisor does
+// not start it. A tracer or profiler that an init function of package main
+// starts still runs in both processes.
 //
 // # Goroutine stack completeness
 //

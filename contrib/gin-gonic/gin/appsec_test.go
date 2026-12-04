@@ -490,3 +490,25 @@ func TestBlocking(t *testing.T) {
 		}
 	})
 }
+
+// TestHidesEscapedColon checks that a route that gin reports with more ":name"
+// than gin bound name, as gin (v1.11+) reports an escaped "\:", is not reported.
+func TestHidesEscapedColon(t *testing.T) {
+	for _, tc := range []struct {
+		route  string
+		params gin.Params
+		want   bool
+	}{
+		{"/build:id/:id", gin.Params{{Key: "id", Value: "sample"}}, true},
+		{"/d/:id/:id", gin.Params{{Key: "id", Value: "1"}, {Key: "id", Value: "2"}}, false},
+		{"/actions/build:start", nil, false},
+		{"/users/:id", gin.Params{{Key: "id", Value: "1"}}, false},
+		{"/a:b/:id", gin.Params{{Key: "id", Value: "1"}}, false},
+		{"/build:id/:id/*rest", gin.Params{{Key: "id", Value: "x"}, {Key: "rest", Value: "/y"}}, true},
+		{"/build:id/*id", gin.Params{{Key: "id", Value: "/y"}}, true},
+		{"/files/:dir/*path", gin.Params{{Key: "dir", Value: "a"}, {Key: "path", Value: "/b"}}, false},
+		{"/d/:id/:id/*rest", gin.Params{{Key: "id", Value: "1"}, {Key: "id", Value: "2"}, {Key: "rest", Value: "/z"}}, false},
+	} {
+		require.Equal(t, tc.want, hidesEscapedColon(tc.route, tc.params), tc.route)
+	}
+}

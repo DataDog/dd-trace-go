@@ -8,6 +8,7 @@ package kgo
 import (
 	"context"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -55,6 +56,17 @@ type tracingHook struct {
 	// every record.
 	consumerSpanCfg *tracer.StartSpanConfig
 	producerSpanCfg *tracer.StartSpanConfig
+
+	// disabled is set when another tracing hook on the same client traces
+	// its records (see shadowed).
+	disabled atomic.Bool
+	// bootstrapServers is set in OnNewClient from the client's seed brokers
+	// and read by the record hooks, like group.
+	bootstrapServers atomic.Pointer[string]
+	// client is set in OnNewClient. The cluster ID is looked up with it on
+	// the first produced or consumed record.
+	client    atomic.Pointer[kgo.Client]
+	clusterID clusterIDLookup
 }
 
 func newTracingHook(opts ...Option) *tracingHook {
@@ -92,20 +104,49 @@ func (h *tracingHook) finishAndClearActiveSpans() {
 
 // OnNewClient is a kgo hook called when the client is initialized
 // before any client goroutines are started. It resolves the group name
-// used for DSM.
+// used for DSM and the bootstrap servers tagged on spans, and keeps the
+// client to look up the cluster ID on the first produced or consumed record.
 //
 // The hook holds per-client state. Attach the Opt returned by WithTracing
 // to one client only. A hook attached to two clients logs a warning and
-// reports the group of the client created last for both clients.
+// reports the group and the bootstrap servers of the client created last,
+// and also looks the cluster ID up through the client created last when the
+// first record is produced or consumed, for both clients.
 func (h *tracingHook) OnNewClient(c *kgo.Client) {
-	if !h.clientBound.CompareAndSwap(false, true) {
-		instr.Logger().Warn("contrib/twmb/franz-go: the result of a single WithTracing call was passed to more than one kgo.NewClient call; call WithTracing separately for each client, otherwise Data Streams Monitoring reports the consumer group of the most recently created client for all of them")
+	if shadowed(c, h) {
+		h.disabled.Store(true)
+		return
 	}
+	if !h.clientBound.CompareAndSwap(false, true) {
+		instr.Logger().Warn("contrib/twmb/franz-go: the result of a single WithTracing call was passed to more than one kgo.NewClient call; call WithTracing separately for each client, otherwise spans and Data Streams Monitoring report the consumer group, bootstrap servers and cluster ID of another client")
+	}
+	h.client.Store(c)
 	var g *groupInfo
 	if name, isShareGroup := groupName(c); name != "" {
 		g = &groupInfo{name: name, isShareGroup: isShareGroup}
 	}
 	h.group.Store(g)
+	var bs *string
+	if s := bootstrapServers(c); s != "" {
+		bs = &s
+	}
+	h.bootstrapServers.Store(bs)
+}
+
+// defaultSeedBroker is the seed broker franz-go uses when the client is
+// created without kgo.SeedBrokers.
+const defaultSeedBroker = "127.0.0.1"
+
+// bootstrapServers returns the client's seed brokers as configured, joined
+// with ",". It does not include brokers discovered from the cluster metadata.
+// It returns "" for the franz-go default, which names no cluster, also when
+// the client sets it explicitly with kgo.SeedBrokers("127.0.0.1").
+func bootstrapServers(c optValuer) string {
+	seeds, _ := c.OptValue(kgo.SeedBrokers).([]string)
+	if len(seeds) == 1 && seeds[0] == defaultSeedBroker {
+		return ""
+	}
+	return strings.Join(seeds, ",")
 }
 
 // groupInfo is the consumer or share group a client was configured with.
@@ -151,19 +192,42 @@ func groupName(c optValuer) (name string, isShareGroup bool) {
 // PollRecords call. It finishes the active consume spans from the previous poll
 // before the new ones are created via OnFetchRecordUnbuffered.
 func (h *tracingHook) OnPollStart(_ context.Context) {
+	if h.disabled.Load() {
+		return
+	}
 	h.finishAndClearActiveSpans()
 }
 
 // OnClientClosed is a kgo hook called when the client is closed.
-// It finishes any remaining active consume spans.
+// It stops the cluster ID lookup and finishes any remaining active consume
+// spans.
 func (h *tracingHook) OnClientClosed(*kgo.Client) {
+	if h.disabled.Load() {
+		return
+	}
+	h.clusterID.close()
 	h.finishAndClearActiveSpans()
+}
+
+// startClusterIDLookup starts the cluster ID lookup with the client, if it is
+// known and the lookup was not started yet.
+func (h *tracingHook) startClusterIDLookup() {
+	if h.clusterID.started.Load() {
+		return
+	}
+	if cl := h.client.Load(); cl != nil {
+		h.clusterID.start(cl)
+	}
 }
 
 // OnProduceRecordBuffered is a kgo hook called when a produced record is added
 // to the producer's buffer. It starts the produce span and injects it into the
 // record's headers.
 func (h *tracingHook) OnProduceRecordBuffered(r *kgo.Record) {
+	if h.disabled.Load() {
+		return
+	}
+	h.startClusterIDLookup()
 	span := h.startProduceSpan(r.Context, r)
 	r.Context = tracer.ContextWithSpan(r.Context, span)
 	h.setProduceDSMCheckpoint(r)
@@ -172,6 +236,9 @@ func (h *tracingHook) OnProduceRecordBuffered(r *kgo.Record) {
 // OnProduceRecordUnbuffered is a kgo hook called when a produced record is
 // removed from the producer's buffer. It finishes the produce span.
 func (h *tracingHook) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
+	if h.disabled.Load() {
+		return
+	}
 	span, ok := tracer.SpanFromContext(r.Context)
 	if !ok {
 		return
@@ -186,7 +253,7 @@ func (h *tracingHook) OnProduceRecordUnbuffered(r *kgo.Record, err error) {
 func (h *tracingHook) OnFetchRecordUnbuffered(r *kgo.Record, polled bool) {
 	// We shouldn't start a span if the record is not polled, because it
 	// means it was discarded in some way before reaching user code.
-	if !polled {
+	if !polled || h.disabled.Load() {
 		return
 	}
 
@@ -194,6 +261,7 @@ func (h *tracingHook) OnFetchRecordUnbuffered(r *kgo.Record, polled bool) {
 		r.Context = context.Background()
 	}
 
+	h.startClusterIDLookup()
 	span := h.startConsumeSpan(r.Context, r)
 	r.Context = tracer.ContextWithSpan(r.Context, span)
 	h.setConsumeDSMCheckpoint(r)
@@ -223,6 +291,12 @@ func (h *tracingHook) startConsumeSpan(ctx context.Context, r *kgo.Record) *trac
 		ext.MessagingKafkaPartition:  r.Partition,
 		"offset":                     r.Offset,
 		ext.MessagingDestinationName: r.Topic,
+	}
+	if bs := h.bootstrapServers.Load(); bs != nil {
+		tags[ext.KafkaBootstrapServers] = *bs
+	}
+	if id := h.clusterID.get(); id != "" {
+		tags[ext.MessagingKafkaClusterID] = id
 	}
 	opts := []tracer.StartSpanOption{
 		tracer.WithTags(tags),
@@ -262,6 +336,12 @@ func (h *tracingHook) startProduceSpan(ctx context.Context, r *kgo.Record) *trac
 	tags := map[string]any{
 		ext.ResourceName:             "Produce Topic " + r.Topic,
 		ext.MessagingDestinationName: r.Topic,
+	}
+	if bs := h.bootstrapServers.Load(); bs != nil {
+		tags[ext.KafkaBootstrapServers] = *bs
+	}
+	if id := h.clusterID.get(); id != "" {
+		tags[ext.MessagingKafkaClusterID] = id
 	}
 	opts := []tracer.StartSpanOption{
 		tracer.WithTags(tags),
