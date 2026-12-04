@@ -125,7 +125,8 @@ var messageFinishMode = connecttrace.FinishMode{AllowEOF: true}
 // library describes connect's errors. Before connect v1.21.1, every method of a nil
 // *connectrpc.Error dereferences its receiver, Code included; Details, AddDetail and Meta still
 // do. connect's servers send the code of the *connectrpc.Error that a handler returns, whichever
-// call it comes from, so no error is remote.
+// call it comes from, so no error is remote; a wire error, which a client decoded from the
+// response, is still the server's verdict, even wrapped in another *connectrpc.Error.
 var library = connecttrace.Library{
 	InspectError: func(err error) connecttrace.ErrorInfo {
 		connectErr, ok := errors.AsType[*connectrpc.Error](err)
@@ -139,9 +140,26 @@ var library = connecttrace.Library{
 		}
 	},
 	IsNotModified: connectrpc.IsNotModifiedError,
+	IsWireError:   isWireError,
 	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
 		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
 			connecttrace.TagErrorDetails(tags, connectErr.Details(), (*connectrpc.ErrorDetail).Value)
 		}
 	},
+}
+
+// isWireError reports whether err's chain holds a wire error, even behind another
+// *connectrpc.Error, as an interceptor that adds context to the server's error with
+// connectrpc.NewError(connectrpc.CodeOf(err), err) returns.
+func isWireError(err error) bool {
+	for {
+		connectErr, ok := errors.AsType[*connectrpc.Error](err)
+		if !ok || connectErr == nil {
+			return false
+		}
+		if connectrpc.IsWireError(connectErr) {
+			return true
+		}
+		err = connectErr.Unwrap()
+	}
 }

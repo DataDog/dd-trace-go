@@ -565,6 +565,7 @@ func TestIsSuppressedTerminalError(t *testing.T) {
 		{name: "remote error on a server", err: remoteCanceled, mode: FinishMode{Wire: true}},
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
 		{name: "remote cancellation of a live call", err: remoteCanceled, mode: FinishMode{liveCall: true}, want: true},
+		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), mode: FinishMode{liveCall: true}, want: true},
 		{
 			name: "the error check is not called", err: boom,
 			setters: []func(*Config){errorCheck(func(string, error) bool { panic("error check called") })},
@@ -1026,6 +1027,12 @@ func TestSpanFinishCallContext(t *testing.T) {
 		{name: "local cancellation of a done call", err: localCanceled, ctx: done, suppressed: true},
 		{name: "wrapped local cancellation of a live call", err: fmt.Errorf("read: %w", localCanceled), ctx: context.Background(), wantError: true},
 		{name: "remote cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withRemote(), ctx: context.Background(), suppressed: true},
+		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), ctx: context.Background(), suppressed: true},
+		{name: "wrapped wire cancellation of a live call", err: fmt.Errorf("call: %w", newTestError(CodeCanceled, "canceled").withWire()), ctx: context.Background(), suppressed: true},
+		{
+			name: "wire cancellation without CodeCanceled in the non-error codes", err: newTestError(CodeCanceled, "canceled").withWire(),
+			ctx: context.Background(), setters: []func(*Config){nonErrorCodes(codeNotFound)}, wantError: true,
+		},
 		{name: "uncoded cancellation of a live call", err: context.Canceled, ctx: context.Background(), suppressed: true},
 		{
 			name: "the error check still applies", err: localCanceled, ctx: context.Background(),
@@ -1212,6 +1219,7 @@ func TestClassificationAllocs(t *testing.T) {
 		{name: "uncoded os deadline on an HTTP server", err: fmt.Errorf("query: %w", os.ErrDeadlineExceeded), mode: FinishMode{Wire: true, HTTP: true}},
 		{name: "uncoded cancellation", err: context.Canceled},
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
+		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), mode: FinishMode{liveCall: true}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() {

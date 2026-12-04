@@ -37,6 +37,7 @@ type testError struct {
 	message     string
 	cause       error
 	remote      bool
+	wire        bool
 	notModified bool
 	details     []*testDetail
 }
@@ -82,6 +83,12 @@ func (e *testError) withRemote() *testError {
 	return &clone
 }
 
+func (e *testError) withWire() *testError {
+	clone := *e
+	clone.wire = true
+	return &clone
+}
+
 func (e *testError) withDetails(details ...*testDetail) *testError {
 	clone := *e
 	clone.details = details
@@ -114,6 +121,10 @@ var testLibrary = Library{
 	IsNotModified: func(err error) bool {
 		testErr, ok := errors.AsType[*testError](err)
 		return ok && testErr != nil && testErr.notModified
+	},
+	IsWireError: func(err error) bool {
+		testErr, ok := errors.AsType[*testError](err)
+		return ok && testErr != nil && testErr.wire
 	},
 	ErrorDetails: func(err error, tags ErrorDetailTags) {
 		if testErr, ok := errors.AsType[*testError](err); ok && testErr != nil {
@@ -238,6 +249,8 @@ func TestCodeOf(t *testing.T) {
 		{name: "unknown code beats an os deadline", err: newTestError(CodeUnknown, "query").withCause(osDeadline), want: CodeUnknown, wantWire: CodeUnknown},
 		{name: "cancellation beats an os deadline", err: errors.Join(osDeadline, context.Canceled), want: CodeCanceled, wantWire: CodeCanceled},
 		{name: "remote error caused by an os deadline", err: newTestError(CodeUnknown, "upstream").withCause(osDeadline).withRemote(), want: CodeUnknown, wantWire: CodeInternal},
+		// The server transports forward a wire error as the handler's own.
+		{name: "wire error", err: newTestError(codeNotFound, "upstream").withWire(), want: codeNotFound, wantWire: codeNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.want, testLibrary.codeOf(test.err))
@@ -260,6 +273,7 @@ func TestIsExpectedStreamEOF(t *testing.T) {
 		{name: "coded EOF", err: newTestError(CodeInternal, "EOF").withCause(io.EOF)},
 		{name: "remote error caused by EOF", err: newTestError(CodeUnknown, "").withCause(io.EOF).withRemote()},
 		{name: "wrapped remote error caused by EOF", err: fmt.Errorf("call: %w", newTestError(CodeUnknown, "").withCause(io.EOF).withRemote())},
+		{name: "wire error caused by EOF", err: newTestError(CodeUnknown, "EOF").withCause(io.EOF).withWire(), want: true},
 		{name: "other error", err: errors.New("boom")},
 		{name: "cancellation", err: context.Canceled},
 		{name: "typed nil connect error", err: (*testError)(nil)},
@@ -299,6 +313,7 @@ func TestIsRemoteError(t *testing.T) {
 		{name: "wrapped remote error", err: fmt.Errorf("call: %w", remote), want: true},
 		{name: "local error", err: newTestError(codeNotFound, "nope")},
 		{name: "local error caused by a remote error", err: newTestError(codeUnavailable, "retry").withCause(remote)},
+		{name: "wire error", err: newTestError(codeNotFound, "upstream").withWire()},
 		{name: "other error", err: errors.New("boom")},
 		{name: "typed nil connect error", err: (*testError)(nil)},
 		{name: "nil connect error in the chain", err: nilTestErrorWrapper{}},
@@ -370,7 +385,7 @@ func TestPanicError(t *testing.T) {
 }
 
 // TestLibraryDefaults checks what a Library without functions reports: no error holds a
-// *connect.Error, is a not-modified error or has details.
+// *connect.Error, is a not-modified error or a wire error, or has details.
 func TestLibraryDefaults(t *testing.T) {
 	var lib Library
 	coded := errorWithDetails(codeNotFound)
@@ -379,6 +394,7 @@ func TestLibraryDefaults(t *testing.T) {
 	assert.Equal(t, CodeCanceled, lib.codeOf(newTestError(CodeInternal, "canceled").withCause(context.Canceled)))
 	assert.True(t, lib.isUncodedCancellation(newTestError(CodeInternal, "canceled").withCause(context.Canceled)))
 	assert.False(t, lib.isNotModified(notModifiedError()))
+	assert.False(t, lib.isWireError(newTestError(CodeCanceled, "canceled").withWire()))
 	assert.True(t, lib.isExpectedStreamEOF(newTestError(CodeInternal, "EOF").withCause(io.EOF)))
 
 	mt := startMockTracer(t)

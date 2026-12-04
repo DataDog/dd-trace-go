@@ -10,7 +10,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -1211,6 +1213,348 @@ func TestStreamingClientGoexit(t *testing.T) {
 			assert.Nil(t, calls[0].Tag(tagConnectErrorCode))
 		})
 	}
+}
+
+// resettingListener tracks the connections that it accepts, so that a test can reset them.
+type resettingListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *resettingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.mu.Lock()
+		l.conns = append(l.conns, conn)
+		l.mu.Unlock()
+	}
+	return conn, err
+}
+
+// reset closes the accepted connections with a TCP RST.
+func (l *resettingListener) reset() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, conn := range l.conns {
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0)
+		}
+		_ = conn.Close()
+	}
+	l.conns = nil
+}
+
+// TestClientConnectionReset checks that a client span records the failure of a call whose
+// connection the server resets: connect reports it as CodeCanceled since v1.21.1, although the caller
+// didn't cancel the call.
+func TestClientConnectionReset(t *testing.T) {
+	for _, rpc := range []struct {
+		name string
+		// call makes the RPC and returns the caller's error. reset resets the server's connections;
+		// handling is closed once the unary handler runs.
+		call           func(t *testing.T, rig *testRig, handling <-chan struct{}, reset func()) error
+		failedMessages int
+	}{
+		{
+			name: "unary",
+			call: func(t *testing.T, rig *testRig, handling <-chan struct{}, reset func()) error {
+				go func() {
+					select {
+					case <-handling:
+						reset()
+					case <-t.Context().Done():
+					}
+				}()
+				_, err := rig.client(unaryProcedure).CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+				return err
+			},
+		},
+		{
+			name: "server stream", failedMessages: 1,
+			call: func(t *testing.T, rig *testRig, _ <-chan struct{}, reset func()) error {
+				stream, err := rig.client(serverStreamProcedure).CallServerStream(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+				require.NoError(t, err)
+				require.True(t, stream.Receive(), "%v", stream.Err())
+				reset()
+				require.False(t, stream.Receive())
+				err = stream.Err()
+				_ = stream.Close()
+				return err
+			},
+		},
+	} {
+		for _, protocol := range testProtocols {
+			t.Run(rpc.name+"/"+protocol.name, func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				handling := make(chan struct{})
+				// A transport may retry the request on a new connection.
+				handled := sync.OnceFunc(func() { close(handling) })
+				mux := http.NewServeMux()
+				mux.Handle(unaryProcedure, connectrpc.NewUnaryHandler(unaryProcedure,
+					func(ctx context.Context, _ *connectrpc.Request[wrapperspb.StringValue]) (*connectrpc.Response[wrapperspb.StringValue], error) {
+						handled()
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}))
+				mux.Handle(serverStreamProcedure, connectrpc.NewServerStreamHandler(serverStreamProcedure,
+					func(ctx context.Context, _ *connectrpc.Request[wrapperspb.StringValue], stream *connectrpc.ServerStream[wrapperspb.StringValue]) error {
+						if err := stream.Send(wrapperspb.String("first")); err != nil {
+							return err
+						}
+						<-ctx.Done()
+						return ctx.Err()
+					}))
+				server := httptest.NewUnstartedServer(mux)
+				listener := &resettingListener{Listener: server.Listener}
+				server.Listener = listener
+				server.Config.ErrorLog = log.New(io.Discard, "", 0)
+				rig := &testRig{server: startTLSServer(t, server), protocolOpts: protocol.opts}
+
+				err := rpc.call(t, rig, handling, listener.reset)
+				require.Error(t, err)
+				require.NotErrorIs(t, err, io.EOF)
+				code := connectrpc.CodeOf(err)
+				t.Logf("connect %s: the caller got %q (%v)", connectrpc.Version, err, code)
+
+				spans := mt.FinishedSpans()
+				calls := spansNamed(spans, operationClient)
+				require.Len(t, calls, 1)
+				if protocol.grpc {
+					assert.EqualValues(t, code, calls[0].Tag(tagGRPCStatusCode))
+				} else {
+					assert.Equal(t, code.String(), calls[0].Tag(tagConnectErrorCode))
+				}
+				assert.Equal(t, err.Error(), calls[0].Tag(ext.ErrorMsg))
+				var failedMessages int
+				for _, span := range spansNamed(spans, operationMessage) {
+					if span.Tag(ext.ErrorMsg) != nil {
+						failedMessages++
+					}
+				}
+				assert.Equal(t, rpc.failedMessages, failedMessages, "the Receive that failed")
+			})
+		}
+	}
+}
+
+// rstCancelClient fails every request as net/http does when the peer resets the HTTP/2 stream with
+// CANCEL.
+type rstCancelClient struct{}
+
+func (rstCancelClient) Do(*http.Request) (*http.Response, error) {
+	return nil, errors.New("stream error: stream ID 1; CANCEL; received from peer")
+}
+
+// pastDeadlineContext has a deadline that has passed, but its timer hasn't fired yet: Err is nil.
+type pastDeadlineContext struct{ context.Context }
+
+func (pastDeadlineContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
+
+// TestClientPeerStreamCancel checks that a client span records a peer's RST_STREAM(CANCEL) on a call
+// that the caller didn't cancel, whichever code connect reports it with: CodeCanceled, or since
+// v1.20.0 CodeDeadlineExceeded once the call's deadline has passed.
+func TestClientPeerStreamCancel(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{name: "live call", ctx: context.Background()},
+		{name: "deadline passed, timer not fired", ctx: pastDeadlineContext{context.Background()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](rstCancelClient{}, "http://unused"+unaryProcedure,
+				connectrpc.WithInterceptors(NewClientInterceptor()))
+			_, err := client.CallUnary(test.ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
+			require.Error(t, err)
+			t.Logf("connect %s: the caller got %q (%v)", connectrpc.Version, err, connectrpc.CodeOf(err))
+
+			calls := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, calls, 1)
+			assert.Equal(t, connectrpc.CodeOf(err).String(), calls[0].Tag(tagConnectErrorCode))
+			assert.Equal(t, err.Error(), calls[0].Tag(ext.ErrorMsg))
+		})
+	}
+}
+
+// TestClientLocalCancellation checks that a client span records a CodeCanceled error that the call
+// returns while its context isn't done and that the server didn't send, such as connect v1.21.1's
+// error for a connection reset, and that other cancellations stay suppressed by default.
+func TestClientLocalCancellation(t *testing.T) {
+	reset := connectrpc.NewError(connectrpc.CodeCanceled, errors.New("read tcp: connection reset by peer"))
+	// A server's CodeCanceled, as connect decodes it from the response.
+	sent := connectrpc.NewWireError(connectrpc.CodeCanceled, errors.New("canceled"))
+	rejectAll := WithErrorCheck(func(string, error) bool { return false })
+	for _, test := range []struct {
+		name string
+		opts []Option
+		// err is what the call returns, once it has canceled the call's context if cancel is set.
+		err       error
+		cancel    bool
+		wantError bool
+	}{
+		{name: "local cancellation of a live call", err: reset, wantError: true},
+		{name: "local cancellation once the context is canceled", err: reset, cancel: true},
+		{name: "server's cancellation", err: sent},
+		{name: "wrapped server's cancellation", err: fmt.Errorf("call: %w", sent)},
+		// An interceptor inside the tracing one adds context to the server's error.
+		{name: "server's cancellation in another connect error", err: connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", sent))},
+		{name: "uncoded cancellation", err: context.Canceled},
+		{name: "the error check rejects a local cancellation", opts: []Option{rejectAll}, err: reset},
+		{name: "without non-error codes, server's cancellation", opts: []Option{NonErrorCodes()}, err: sent, wantError: true},
+		{
+			name: "without non-error codes, local cancellation once the context is canceled", opts: []Option{NonErrorCodes()},
+			err: reset, cancel: true, wantError: true,
+		},
+		{
+			name: "other non-error codes, local cancellation once the context is canceled", opts: []Option{NonErrorCodes(connectrpc.CodeNotFound)},
+			err: reset, cancel: true, wantError: true,
+		},
+	} {
+		t.Run(test.name+"/unary", func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fail := connectrpc.UnaryInterceptorFunc(func(connectrpc.UnaryFunc) connectrpc.UnaryFunc {
+				return func(context.Context, connectrpc.AnyRequest) (connectrpc.AnyResponse, error) {
+					if test.cancel {
+						cancel()
+					}
+					return nil, test.err
+				}
+			})
+			// The first interceptor is the outermost, so the tracing one sees the error.
+			client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](
+				inMemoryHTTPClient{handler: http.NotFoundHandler()}, "http://unused"+unaryProcedure,
+				connectrpc.WithInterceptors(NewClientInterceptor(test.opts...), fail))
+			_, err := client.CallUnary(ctx, connectrpc.NewRequest(wrapperspb.String("hello")))
+			require.ErrorIs(t, err, test.err)
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "canceled", spans[0].Tag(tagConnectErrorCode))
+			assert.Equal(t, test.wantError, spans[0].Tag(ext.ErrorMsg) != nil, "error: %v", spans[0].Tag(ext.ErrorMsg))
+		})
+
+		t.Run(test.name+"/stream", func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			conn := newFakeClientConn()
+			conn.receive = func() error {
+				if test.cancel {
+					cancel()
+				}
+				return test.err
+			}
+			traced := traceFakeClient(ctx, conn, test.opts...)
+			require.ErrorIs(t, traced.Receive(&wrapperspb.StringValue{}), test.err)
+
+			spans := mt.FinishedSpans()
+			for _, operation := range []string{operationClient, operationMessage} {
+				named := spansNamed(spans, operation)
+				require.Len(t, named, 1, operation)
+				assert.Equal(t, "canceled", named[0].Tag(tagConnectErrorCode), operation)
+				assert.Equal(t, test.wantError, named[0].Tag(ext.ErrorMsg) != nil, "%s error: %v", operation, named[0].Tag(ext.ErrorMsg))
+			}
+		})
+	}
+
+	// The call span finishes once a Send in flight returns, after the context has been canceled: the
+	// context was live when the Receive returned its error.
+	t.Run("the state of the context when the error is returned decides", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sending := make(chan struct{})
+		conn := newFakeClientConn()
+		conn.send = func() error {
+			close(sending)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		conn.receive = returns(reset)
+		traced := traceFakeClient(ctx, conn, WithStreamMessages(false))
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			sendHello(traced)
+		}()
+		<-sending
+		require.ErrorIs(t, traced.Receive(&wrapperspb.StringValue{}), reset)
+		assert.Empty(t, spansNamed(mt.FinishedSpans(), operationClient), "the call span finished while Send was running")
+		cancel()
+		requireReturns(t, "Send", func() { <-sent })
+
+		calls := spansNamed(mt.FinishedSpans(), operationClient)
+		require.Len(t, calls, 1)
+		assert.Equal(t, "canceled", calls[0].Tag(tagConnectErrorCode))
+		assert.Equal(t, reset.Error(), calls[0].Tag(ext.ErrorMsg))
+	})
+
+	// connect decodes a server's CodeCanceled as a wire error over every protocol and type of call.
+	for _, protocol := range testProtocols {
+		t.Run("server's cancellation over "+protocol.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			rig := newTestRig(t, nil, nil, protocol.opts...)
+			_, err := rig.client(unaryProcedure).CallUnary(context.Background(), connectrpc.NewRequest(wrapperspb.String("canceled")))
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(err), "%v", err)
+			require.True(t, connectrpc.IsWireError(err), "%v", err)
+			stream, err := rig.client(serverStreamProcedure).CallServerStream(context.Background(), connectrpc.NewRequest(wrapperspb.String("canceled")))
+			require.NoError(t, err)
+			require.False(t, stream.Receive())
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(stream.Err()), "%v", stream.Err())
+			require.True(t, connectrpc.IsWireError(stream.Err()), "%v", stream.Err())
+			require.NoError(t, stream.Close())
+			clientStream := rig.client(clientStreamProcedure).CallClientStream(context.Background())
+			require.NoError(t, clientStream.Send(wrapperspb.String("canceled")))
+			_, err = clientStream.CloseAndReceive()
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(err), "%v", err)
+			require.True(t, connectrpc.IsWireError(err), "%v", err)
+			bidi := rig.client(bidiProcedure).CallBidiStream(context.Background())
+			require.NoError(t, bidi.Send(wrapperspb.String("canceled")))
+			require.NoError(t, bidi.CloseRequest())
+			_, err = bidi.Receive()
+			require.Equal(t, connectrpc.CodeCanceled, connectrpc.CodeOf(err), "%v", err)
+			require.True(t, connectrpc.IsWireError(err), "%v", err)
+			require.NoError(t, bidi.CloseResponse())
+
+			// The server's call spans may finish after the client's calls have returned.
+			require.Eventually(t, func() bool {
+				return len(spansNamed(mt.FinishedSpans(), operationServer)) == 4
+			}, 5*time.Second, time.Millisecond)
+			spans := mt.FinishedSpans()
+			require.Len(t, spansNamed(spans, operationClient), 4)
+			for _, span := range spans {
+				assert.Nil(t, span.Tag(ext.ErrorMsg), "%s %s", span.OperationName(), span.Tag(ext.SpanKind))
+			}
+		})
+	}
+
+	// A server reports the client's disconnection as a CodeCanceled that the client didn't send: it
+	// stays a cancellation.
+	t.Run("server", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		conn := newFakeHandlerConn()
+		conn.receive = returns(reset)
+		require.ErrorIs(t, traceFakeHandler(context.Background(), conn, receiveMessage), reset)
+		spans := mt.FinishedSpans()
+		require.NotEmpty(t, spans)
+		for _, span := range spans {
+			assert.Nil(t, span.Tag(ext.ErrorMsg), span.OperationName())
+		}
+		servers := spansNamed(spans, operationServer)
+		require.Len(t, servers, 1)
+		assert.Equal(t, "canceled", servers[0].Tag(tagConnectErrorCode))
+	})
 }
 
 // TestClientUnknownProtocol checks that a call whose connection reports no protocol has none of the

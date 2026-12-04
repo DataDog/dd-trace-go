@@ -29,13 +29,19 @@ type ErrorInfo struct {
 
 // Library describes the errors of a connect major version. An integration declares it once. Its
 // functions are only called with errors that are safe to inspect, or within a recover; a nil
-// function reports an error that holds no *connect.Error, is not a not-modified error, and has no
-// details.
+// function reports an error that holds no *connect.Error, is neither a not-modified error nor a
+// wire error, and has no details.
 type Library struct {
 	// InspectError reports on err's chain.
 	InspectError func(err error) ErrorInfo
 	// IsNotModified reports whether err is connect's not-modified error.
 	IsNotModified func(err error) bool
+	// IsWireError reports whether err's chain holds a peer's verdict that ErrorInfo doesn't report
+	// as Remote, because the server transports forward it as the handler's own: connect v1's wire
+	// errors (see connect.IsWireError), which an interceptor may wrap in a *connect.Error of its
+	// own. It is only called for the rule of SpanFinish.CallContext, as connect v1's IsWireError
+	// allocates.
+	IsWireError func(err error) bool
 	// ErrorDetails tags, with TagErrorDetails, the details of the *connect.Error in err's chain.
 	ErrorDetails func(err error, tags ErrorDetailTags)
 }
@@ -49,6 +55,10 @@ func (l *Library) inspect(err error) ErrorInfo {
 
 func (l *Library) isNotModified(err error) bool {
 	return l.IsNotModified != nil && l.IsNotModified(err)
+}
+
+func (l *Library) isWireError(err error) bool {
+	return l.IsWireError != nil && l.IsWireError(err)
 }
 
 // codeOf returns the code of err: an explicit connect code wins over the context error it wraps.

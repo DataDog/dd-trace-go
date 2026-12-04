@@ -74,7 +74,11 @@ func NoDebugStack() OptionFn {
 // stream messages, is connect's normal end of stream (io.EOF, which connect wraps with
 // CodeUnknown). Any other explicit code takes precedence over the error it wraps. On handlers, an
 // uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout, has the code that
-// connect sends for it, CodeDeadlineExceeded.
+// connect sends for it, CodeDeadlineExceeded. On clients, CodeCanceled only suppresses the call's
+// cancellation: a CodeCanceled error whose chain holds no error that connect decoded from the
+// response (see connect.IsWireError), and that the call returns while its context isn't done, is
+// recorded, unless WithErrorCheck suppresses it. connect reports a peer's RST_STREAM(CANCEL) with that code and,
+// since v1.21.1, a connection reset or a broken pipe.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)

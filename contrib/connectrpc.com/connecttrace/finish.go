@@ -78,12 +78,12 @@ type SpanFinish struct {
 	// Mode selects the non-error outcomes and the reported code.
 	Mode FinishMode
 	// CallContext, if set, is the context of the client call that the span is part of. A local
-	// *connect.Error with CodeCanceled that the call returns while CallContext isn't done is then
-	// not the call's cancellation, so the non-error codes don't suppress it: connecthttp reports a
-	// peer's RST_STREAM(CANCEL) with that code, and so do connect v2.0.2 and earlier for a
-	// connection reset, a broken pipe or a closed HTTP/2 stream. A ClientCall initialized with it
-	// also records an end of the stream's context that an operation saw before the context watcher
-	// could run.
+	// *connect.Error with CodeCanceled, neither remote nor a wire error, that the call returns while
+	// CallContext isn't done is then not the call's cancellation, so the non-error codes don't
+	// suppress it: connect v1 and connecthttp report a peer's RST_STREAM(CANCEL) with that code, and
+	// so do connect v1 since v1.21.1, and connect v2.0.2 and earlier, for a connection reset, a
+	// broken pipe or a closed HTTP/2 stream. A ClientCall initialized with it also records an end of
+	// the stream's context that an operation saw before the context watcher could run.
 	CallContext context.Context
 }
 
@@ -139,7 +139,7 @@ func (c *Config) isNonErrorCode(err error, code Code, mode FinishMode) bool {
 		return true
 	}
 	info := c.lib.inspect(err)
-	return !info.Coded || info.Remote
+	return !info.Coded || info.Remote || c.lib.isWireError(err)
 }
 
 // IsExpectedStreamEOF reports whether err is connect's normal end-of-stream signal. err must be
@@ -148,9 +148,10 @@ func (c *Config) IsExpectedStreamEOF(err error) bool {
 	return c.lib.isExpectedStreamEOF(err)
 }
 
-// IsRemoteError reports whether err is a peer's verdict: a *connect.Error that a transport decoded
-// from the response, or took from the handler of an in-process call. An error that is unsafe to
-// inspect is not.
+// IsRemoteError reports whether err is a peer's verdict that ErrorInfo reports as Remote: a
+// *connect.Error that a transport decoded from the response, or took from the handler of an
+// in-process call, and that server transports don't forward as the handler's own. connect v1's
+// wire errors, which they do forward, are not; neither is an error that is unsafe to inspect.
 func (c *Config) IsRemoteError(err error) bool {
 	return err != nil && c.lib.isSafeToInspect(err) && c.lib.inspect(err).Remote
 }

@@ -23,7 +23,7 @@ func (cfg *config) traceUnaryClient(ctx context.Context, spec connectrpc.Spec, r
 	peer := request.Peer()
 	protocol := connecttrace.ProtocolFor(peer.Protocol)
 	span, ctx := cfg.core.StartCallSpan(ctx, instrumentation.ComponentClient, sharedSpec(spec), protocol, request)
-	finish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol}
+	finish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx}
 	var guard connecttrace.Guard
 	defer cfg.core.FinishOnReturn(&guard, &span, &err, &finish, nil)
 	guard.Run(func() {
@@ -91,12 +91,12 @@ func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.St
 		cfg:                 cfg,
 		spec:                spec,
 		protocol:            protocol,
-		messageFinish:       connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode},
+		messageFinish:       connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
 	}
 	if cfg.core.StreamMessages() {
 		stream.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}
-	stream.call.Init(ctx, cfg.core, span, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol})
+	stream.call.Init(ctx, cfg.core, span, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx})
 	return stream
 }
 

@@ -832,9 +832,9 @@ func (c *endingContext) runCallbacks() {
 // TestClientCallContextEndBeforeWatcher checks the end of the context that an operation sees, and
 // ends the stream with, before the context watcher runs: Go closes a context's Done channel before
 // it runs the context's AfterFunc callbacks, so the operation then stops the watcher before it ran.
-// With a CallContext, as connect.v2 sets it, the call span records the end once, as the watcher
-// would have (see TestClientCallContextWatcher); without one, as for connect v1, only the
-// operations' own errors.
+// With a CallContext, as the integrations set it, the call span records the end once, as the
+// watcher would have (see TestClientCallContextWatcher); without one, only the operations' own
+// errors.
 func TestClientCallContextEndBeforeWatcher(t *testing.T) {
 	endsWithoutError := func(c *ClientCall) { c.End(nil, false, true, false) }
 	endsWithSuppressedError := func(c *ClientCall) {
