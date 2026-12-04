@@ -48,35 +48,75 @@ func isValidPropagatableTag(k, v string) error {
 }
 
 func parsePropagatableTraceTags(s string) (map[string]string, error) {
+	tags, _, err := parsePropagatableTraceTagsWithValidity(s)
+	return tags, err
+}
+
+// parsePropagatableTraceTagsWithValidity parses an x-datadog-tags header value
+// into a tag map and reports whether s is verbatim-valid for direct passthrough
+// on re-injection (all keys/values satisfy isValidPropagatableTag, no duplicate
+// keys, and no W3C header keys that marshalPropagatingTags omits).
+func parsePropagatableTraceTagsWithValidity(s string) (map[string]string, bool, error) {
 	if len(s) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
-	tags := make(map[string]string)
+	var tags map[string]string
+	if n := strings.Count(s, ",") + 1; n > 8 {
+		tags = make(map[string]string, n)
+	} else {
+		tags = make(map[string]string)
+	}
 	searchingKey, start := true, 0
+	verbatimValid := true
 	var key string
-	for i, ch := range s {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
 		switch ch {
 		case '=':
 			if searchingKey {
 				if i-start == 0 {
-					return nil, errors.New("invalid format")
+					return nil, false, errors.New("invalid format")
 				}
 				key = s[start:i]
 				searchingKey, start = false, i+1
 			}
 		case ',':
 			if searchingKey || i-start == 0 {
-				return nil, errors.New("invalid format")
+				return nil, false, errors.New("invalid format")
+			}
+			if verbatimValid {
+				if !isDatadogPropagatingTag(key) {
+					verbatimValid = false
+				} else if _, dup := tags[key]; dup {
+					verbatimValid = false
+				}
 			}
 			tags[key] = s[start:i]
 			searchingKey, start = true, i+1
+		default:
+			if verbatimValid {
+				if searchingKey {
+					if ch < 33 || ch > 126 {
+						verbatimValid = false
+					}
+				} else if ch < 32 || ch > 126 {
+					verbatimValid = false
+				}
+			}
 		}
 	}
 	if searchingKey || len(s)-start == 0 {
-		return nil, errors.New("invalid format")
+		return nil, false, errors.New("invalid format")
+	}
+	if verbatimValid {
+		if !isDatadogPropagatingTag(key) {
+			verbatimValid = false
+		} else if _, dup := tags[key]; dup {
+			verbatimValid = false
+		}
 	}
 	tags[key] = s[start:]
-	return tags, nil
+	return tags, verbatimValid, nil
 }
 
 func dereference(value any) any {
