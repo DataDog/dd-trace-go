@@ -194,9 +194,10 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	if matched == nil {
 		return false
 	}
-	if span.context != nil && span.context.trace != nil && span.context.trace.matchedRule() == matched {
-		return true
-	}
+	// Cached decisions are not short-circuited here: the re-check against the
+	// matched rule and the trace lock must happen in applyTraceRuleSampling
+	// under the span mutex, so a concurrent application of another rule
+	// cannot interleave with this one.
 	sampler := samplernames.RuleRate
 	switch matched.Provenance {
 	case Customer:

@@ -300,8 +300,11 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
 // A nil rule indicates the global-rate path. For non-nil rules, it re-checks
-// trace lock and matched rule under s.mu and records the rule after writes so
-// concurrent Inject cannot lock the trace before priority updates land.
+// trace lock and matched rule under s.mu. When this rule already decided the
+// trace sampling, the existing decision is reused without consuming another
+// rate-limiter token, but this span still receives its sampling-rate metrics.
+// The rule is recorded after the writes so a concurrent Inject cannot lock
+// the trace before the priority updates land.
 // Returns false if span is already finished, true otherwise.
 func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
@@ -316,7 +319,24 @@ func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler 
 		trace = s.context.trace
 	}
 	if rule != nil && trace != nil {
-		if trace.isLocked() || trace.matchedRule() == rule {
+		reuse := trace.matchedRule() == rule
+		if trace.isLocked() || reuse {
+			// A sampling decision already exists for this trace. Reuse it without
+			// re-evaluating the rate sampler or consuming another rate-limiter
+			// token. When the decision came from this rule, this span still emits
+			// its sampling-rate metrics: an earlier or concurrent application of
+			// the same rule may have run on another span of the trace, and this
+			// span must carry _dd.rule_psr and _dd.limit_psr too.
+			if reuse {
+				s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
+				delete(s.metrics, keySamplingPriorityRate)
+				s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
+				if limiter != nil && sampledByRate(s.traceID, rate) {
+					// The rate sampler kept the trace, so the limiter took part
+					// in the original decision. Report its effective rate.
+					s.setMetricLocked(keyRulesSamplerLimiterRate, limiter.EffectiveRate())
+				}
+			}
 			return true
 		}
 	}
