@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/sdk/metric"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -112,6 +113,10 @@ func (h *optOutHarness) evaluate(t *testing.T, subject string, attrs map[string]
 }
 
 func (h *optOutHarness) assertCounts(t *testing.T, evaluations, exposures, spans int) {
+	h.assertCountsWithMetrics(t, evaluations, spans, exposures, spans)
+}
+
+func (h *optOutHarness) assertCountsWithMetrics(t *testing.T, evaluations, metrics, exposures, spans int) {
 	t.Helper()
 	h.provider.flagEvalLoggingWriter.drainAndFlush()
 	h.provider.exposureWriter.flush()
@@ -134,7 +139,9 @@ func (h *optOutHarness) assertCounts(t *testing.T, evaluations, exposures, spans
 	}
 	t.Logf("serialized EVP=%d, metric=%d, enriched spans=%d, exposures=%d, total spans=%d", eventCount, metricCount, enriched, len(h.sink.exposures), len(h.tracer.FinishedSpans()))
 	assert.Equal(t, int64(evaluations), eventCount, "serialized evaluation count")
-	assert.Equal(t, int64(evaluations), metricCount, "evaluation metric count")
+	// The aggregate OTel metric records every evaluation, including subjects whose identifiable
+	// evaluation telemetry is opted out. This harness creates one ordinary span per evaluation.
+	assert.Equal(t, int64(metrics), metricCount, "evaluation metric count")
 	assert.Equal(t, evaluations, enriched, "enriched root span count")
 	assert.Len(t, h.sink.exposures, exposures, "exposure count")
 	assert.Len(t, h.tracer.FinishedSpans(), spans, "ordinary spans remain")
@@ -146,6 +153,38 @@ func TestEvaluationTelemetryOptOut(t *testing.T) {
 	assert.Equal(t, of.StaticReason, details.Reason)
 	h.assertCounts(t, 0, 1, 1)
 	assert.Equal(t, true, h.sink.exposures[0].Subject.Attributes[optOutTestParameter])
+}
+
+func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
+	t.Setenv("OTEL_METRICS_EXEMPLAR_FILTER", "trace_based")
+	traceID := oteltrace.TraceID{1}
+	spanID := oteltrace.SpanID{2}
+	spanContext := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+
+	for _, optedOut := range []bool{false, true} {
+		t.Run(strconv.FormatBool(optedOut), func(t *testing.T) {
+			h := newOptOutHarness(t, ProviderConfig{EnableEvaluationTelemetryOptOutParameter: new(true)})
+			ctx := oteltrace.ContextWithSpanContext(context.Background(), spanContext)
+			details, err := h.client.BooleanValueDetails(ctx, "experiment", false,
+				of.NewEvaluationContext("subject", map[string]any{optOutTestParameter: optedOut}))
+			require.NoError(t, err)
+			require.True(t, details.Value)
+
+			points := findCounter(t, collectMetrics(t, h.reader))
+			require.Len(t, points, 1)
+			if optedOut {
+				assert.Empty(t, points[0].Exemplars)
+				return
+			}
+			require.Len(t, points[0].Exemplars, 1)
+			assert.Equal(t, traceID[:], points[0].Exemplars[0].TraceID)
+			assert.Equal(t, spanID[:], points[0].Exemplars[0].SpanID)
+		})
+	}
 }
 
 func TestEvaluationTelemetryOptOutRemainsTargetingAttribute(t *testing.T) {
@@ -356,7 +395,7 @@ func TestEvaluationTelemetryOptOutProviderNotReady(t *testing.T) {
 	}
 	require.Zero(t, beforeCalls, "the SDK must skip Before hooks on its not-ready path")
 	p.flagEvalLoggingWriter.drainAndFlush()
-	h.assertCounts(t, 1, 0, 2)
+	h.assertCountsWithMetrics(t, 1, 2, 0, 2)
 	assert.Nil(t, h.sink.events[0].Environment, "no configuration was evaluated while the provider was not ready")
 }
 
@@ -372,12 +411,17 @@ func TestEvaluationTelemetryOptOutHooksEmitOnlyInFinally(t *testing.T) {
 	details.FlagKey = "experiment"
 	details.Value = true
 	var hooks []of.Hook
+	var metricsUngated bool
 	for _, hook := range h.provider.hooks {
 		if gate, ok := hook.(evaluationTelemetryOptOutHook); ok {
 			hooks = append(hooks, gate.Hook)
 		}
+		if _, ok := hook.(*flagEvalMetricsHook); ok {
+			metricsUngated = true
+		}
 	}
-	require.Len(t, hooks, 3)
+	require.Len(t, hooks, 2)
+	require.True(t, metricsUngated, "OTel metrics hook must not be behind the opt-out gate")
 	span := tracer.StartSpan("other-hook-stages")
 	ctx := tracer.ContextWithSpan(context.Background(), span)
 	for _, hook := range hooks {
@@ -387,14 +431,14 @@ func TestEvaluationTelemetryOptOutHooksEmitOnlyInFinally(t *testing.T) {
 		hook.Error(ctx, hookContext, errors.New("evaluation failed"), of.HookHints{})
 	}
 	span.Finish()
-	h.assertCounts(t, 0, 0, 1)
+	h.assertCountsWithMetrics(t, 0, 0, 0, 1)
 	span = tracer.StartSpan("finally-hook-stage")
 	ctx = tracer.ContextWithSpan(context.Background(), span)
 	for _, hook := range hooks {
 		hook.Finally(ctx, hookContext, details, of.HookHints{})
 	}
 	span.Finish()
-	h.assertCounts(t, 1, 0, 2)
+	h.assertCountsWithMetrics(t, 1, 0, 0, 2)
 }
 
 func TestEvaluationTelemetryOptOutPreservesQueuedDataAndDeduplication(t *testing.T) {
