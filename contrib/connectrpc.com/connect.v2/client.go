@@ -319,8 +319,8 @@ func (s *clientStream) Receive(message any) (err error) {
 }
 
 // isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status
-// rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as a
-// local error, recognizable only by its message; later versions mark it remote. A panic while
+// rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as
+// a local error, recognizable only by its message; later versions mark it remote. A panic while
 // unwrapping err reports false.
 //
 // TODO: remove once the go.mod minimum of connect marks it remote (connectrpc/connect-go#1055).

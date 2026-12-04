@@ -1248,8 +1248,8 @@ func (l *resettingListener) reset() {
 }
 
 // TestClientConnectionReset checks that a client span records the failure of a call whose
-// connection the server resets: connect reports it as CodeCanceled since v1.21.1, although the caller
-// didn't cancel the call.
+// connection the server resets: connect reports it as CodeCanceled since v1.21.1, although the
+// caller didn't cancel the call.
 func TestClientConnectionReset(t *testing.T) {
 	for _, rpc := range []struct {
 		name string
@@ -1354,9 +1354,9 @@ type pastDeadlineContext struct{ context.Context }
 
 func (pastDeadlineContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Second), true }
 
-// TestClientPeerStreamCancel checks that a client span records a peer's RST_STREAM(CANCEL) on a call
-// that the caller didn't cancel, whichever code connect reports it with: CodeCanceled, or since
-// v1.20.0 CodeDeadlineExceeded once the call's deadline has passed.
+// TestClientPeerStreamCancel checks that a client span records a peer's RST_STREAM(CANCEL) on a
+// call that the caller didn't cancel, whichever code connect reports it with: CodeCanceled, or
+// since v1.20.0 CodeDeadlineExceeded once the call's deadline has passed.
 func TestClientPeerStreamCancel(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -2479,8 +2479,8 @@ func TestStreamingClientPropagatorCarrier(t *testing.T) {
 	}
 }
 
-// noTraceHeadersPropagator injects nothing, as the tracer does with DD_TRACE_PROPAGATION_STYLE_INJECT
-// set to none.
+// noTraceHeadersPropagator injects nothing, as the tracer does with
+// DD_TRACE_PROPAGATION_STYLE_INJECT set to none.
 type noTraceHeadersPropagator struct{}
 
 func (noTraceHeadersPropagator) Inject(*tracer.SpanContext, any) error { return nil }
@@ -2509,8 +2509,8 @@ func TestStreamingClientWithoutTraceHeaders(t *testing.T) {
 	assert.Empty(t, passed.header)
 }
 
-// TestStreamingClientTraceHeadersSpanPool checks that the trace headers of a stream, and of a stream
-// passed through to it, are written once its span has finished without reading the span: the
+// TestStreamingClientTraceHeadersSpanPool checks that the trace headers of a stream, and of a
+// stream passed through to it, are written once its span has finished without reading the span: the
 // tracer recycles it, with the span pool, for the spans that another goroutine starts, so reading
 // it would race them, and inject their traces.
 func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {

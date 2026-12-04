@@ -381,8 +381,9 @@ func (c *streamingClientConn) endAlways(err error, isPanic bool) {
 	c.call.End(err, isPanic, true, false)
 }
 
-// tagMetadata tags the request metadata once per stream (see connecttrace.ClientCall.ClaimMetadata).
-// Once connect has sent it, net/http may modify it while sending.
+// tagMetadata tags the request metadata once per stream (see
+// connecttrace.ClientCall.ClaimMetadata). Once connect has sent it, net/http may modify it while
+// sending.
 func (c *streamingClientConn) tagMetadata(messageSpan *tracer.Span, traced bool) {
 	claimed, span, keep := c.call.ClaimMetadata(messageSpan, traced)
 	if !claimed {
