@@ -33,8 +33,10 @@ func (*TestCaseStatusPrecedence) Setup(_ context.Context, t *testing.T) {
 func (*TestCaseStatusPrecedence) Run(ctx context.Context, t *testing.T) {
 	span, ctx := tracer.StartSpanFromContext(ctx, "dd.status")
 	b1 := oteltrace.SpanFromContext(ctx)
+	require.True(t, b1.IsRecording(), "the bridge returned no Datadog span")
 	b1.SetStatus(otelcodes.Ok, "")
 	b2 := oteltrace.SpanFromContext(ctx)
+	require.True(t, b2.IsRecording(), "the bridge returned no Datadog span")
 	b2.SetStatus(otelcodes.Error, "boom")
 	// The mock agent merges no top-level error field into its tag view, so the
 	// error state is asserted here instead of in ExpectedTraces.
