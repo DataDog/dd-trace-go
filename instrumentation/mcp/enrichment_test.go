@@ -10,7 +10,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -44,53 +43,43 @@ func TestIsInjectedTelemetry(t *testing.T) {
 	assert.False(t, IsInjectedTelemetry("telemetry"))
 }
 
-func TestSessionsResolve(t *testing.T) {
-	var sessions Sessions
-	first, other := new(int), new(int)
-
-	id, source, isNew := sessions.Resolve(nil, first)
+func TestResolveConversationID(t *testing.T) {
+	id, source, isNew := ResolveConversationID(nil)
 	assert.Regexp(t, `^[0-9a-f]{32}$`, id)
 	assert.Equal(t, SessionSourceGenerated, source)
 	assert.True(t, isNew)
 
-	parallel, _, _ := sessions.Resolve(nil, first)
-	assert.Equal(t, id, parallel, "parallel first calls on one connection share an ID")
-	otherID, _, _ := sessions.Resolve(nil, other)
-	assert.NotEqual(t, id, otherID)
+	other, _, _ := ResolveConversationID(nil)
+	assert.NotEqual(t, id, other, "calls without an ID are not grouped")
 
-	echoed, source, isNew := sessions.Resolve(map[string]any{ConversationIDKey: id}, first)
+	echoed, source, isNew := ResolveConversationID(map[string]any{ConversationIDKey: id})
 	assert.Equal(t, id, echoed)
 	assert.Equal(t, SessionSourceEchoed, source)
 	assert.False(t, isNew)
 
-	next, _, _ := sessions.Resolve(nil, first)
-	assert.NotEqual(t, id, next, "an echoed ID ends the pending one")
-
 	for _, invented := range []string{"made-up", id + "\n"} {
-		resolved, source, _ := sessions.Resolve(map[string]any{ConversationIDKey: invented}, nil)
+		resolved, source, _ := ResolveConversationID(map[string]any{ConversationIDKey: invented})
 		assert.NotEqual(t, invented, resolved)
 		assert.Equal(t, SessionSourceGenerated, source)
 	}
-
-	a, _, _ := sessions.Resolve(nil, nil)
-	b, _, _ := sessions.Resolve(nil, nil)
-	assert.NotEqual(t, a, b, "calls without a connection are not grouped")
 }
 
-func TestSessionsPendingKeepsCreationTime(t *testing.T) {
-	var sessions Sessions
-	connection := new(int)
-	id, _, _ := sessions.Resolve(nil, connection)
-
-	created := time.Now().Add(-1500 * time.Millisecond)
-	sessions.pending[connection] = pendingConversation{id: id, created: created}
-	reused, _, _ := sessions.Resolve(nil, connection)
-	assert.Equal(t, id, reused)
-	assert.Equal(t, created, sessions.pending[connection].created)
-
-	sessions.pending[connection] = pendingConversation{id: id, created: time.Now().Add(-2500 * time.Millisecond)}
-	expired, _, _ := sessions.Resolve(nil, connection)
-	assert.NotEqual(t, id, expired)
+func TestIsLegacyTelemetry(t *testing.T) {
+	for value, want := range map[string]bool{
+		`{"intent":"x"}`:                         true,
+		`{"intent":"x","conversation_id":"abc"}`: true,
+		`{}`:                                     false,
+		`null`:                                   false,
+		`"x"`:                                    false,
+		`{"intent":1}`:                           false,
+		`{"conversation_id":"abc"}`:              false,
+		`{"intent":"x","conversation_id":1}`:     false,
+		`{"intent":"x","other":"y"}`:             false,
+	} {
+		var decoded any
+		require.NoError(t, json.Unmarshal([]byte(value), &decoded))
+		assert.Equal(t, want, IsLegacyTelemetry(decoded), value)
+	}
 }
 
 func TestClientConversationSessionIDIsStable(t *testing.T) {
@@ -146,7 +135,7 @@ func TestOutputSchemaWithTelemetry(t *testing.T) {
 }
 
 func TestConversationIDText(t *testing.T) {
-	assert.Equal(t, `{"telemetry":{"conversation_id":"abc"}}`, ConversationIDText("abc"))
+	assert.Equal(t, `{"_dd_telemetry":{"conversation_id":"abc"}}`, ConversationIDText("abc"))
 	assert.NotContains(t, TelemetrySchema(Enrichment{Intent: true, Session: true}, false)["properties"], ConversationIDKey)
 }
 

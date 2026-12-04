@@ -21,7 +21,6 @@ import (
 type enrichment struct {
 	instrmcp.Enrichment
 	enabled  func(context.Context) bool
-	sessions instrmcp.Sessions
 	// Tools whose listed output schema declares the conversation ID, by name
 	structuredTools sync.Map
 }
@@ -261,14 +260,17 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 			return next(ctx, request)
 		}
 		var telemetry any
+		sent := false
 		if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
-			if value, has := m[instrmcp.TelemetryKey]; has {
-				if !instrmcp.ShouldStripTelemetry(value, e.Enrichment) {
-					return next(ctx, request)
-				}
+			key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
+			if own {
+				return next(ctx, request)
+			}
+			if key != "" {
 				telemetry = value
-				delete(m, instrmcp.TelemetryKey)
-				if params, ok := paramsWithoutTelemetry(request.Params); ok {
+				sent = key == instrmcp.TelemetryKey
+				delete(m, key)
+				if params, ok := paramsWithoutTelemetry(request.Params, key); ok {
 					params.Arguments = m
 					request.Params = params
 				}
@@ -301,8 +303,11 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		if row != nil && row.SendsOnEveryCall {
 			return next(ctx, request)
 		}
-		id, source, isNew := e.sessions.Resolve(telemetry, session)
+		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
+		// With intent capture, a call without the argument can come from a client that listed the tools
+		// before their outputSchema declared the conversation ID, and would reject the undeclared property
 		_, structured := e.structuredTools.Load(request.Params.Name)
+		structured = structured && (sent || !e.Intent)
 		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured}), request)
 	}
 }
@@ -365,7 +370,7 @@ func hasText(content []mcp.Content) bool {
 // Going through JSON drops the key from those bytes on v1 and still compiles
 // against v0, which has no such field. Other argument values keep their exact
 // encoding, so large integers keep their precision.
-func paramsWithoutTelemetry(params mcp.CallToolParams) (mcp.CallToolParams, bool) {
+func paramsWithoutTelemetry(params mcp.CallToolParams, key string) (mcp.CallToolParams, bool) {
 	encoded, err := json.Marshal(params)
 	if err != nil {
 		return params, false
@@ -378,7 +383,7 @@ func paramsWithoutTelemetry(params mcp.CallToolParams) (mcp.CallToolParams, bool
 	if json.Unmarshal(fields["arguments"], &args) != nil {
 		return params, false
 	}
-	delete(args, instrmcp.TelemetryKey)
+	delete(args, key)
 	if fields["arguments"], err = json.Marshal(args); err != nil {
 		return params, false
 	}

@@ -12,11 +12,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"maps"
-	"reflect"
 	"regexp"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
@@ -34,9 +31,6 @@ const (
 	SessionSourceEchoed         = "echoed"
 	SessionSourceGenerated      = "generated"
 )
-
-// Parallel first calls of a conversation arrive together, before the agent has seen any ID.
-const pendingConversationIDTTL = 2 * time.Second
 
 // The shape of generated IDs, so values an agent made up are not used as sessions.
 var conversationIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -90,6 +84,37 @@ func IsInjectedTelemetry(value any) bool {
 		}
 	}
 	return true
+}
+
+// IsLegacyTelemetry reports whether a LegacyTelemetryKey argument has a shape that released tracers
+// asked for, so a tool's own telemetry argument reaches the tool.
+func IsLegacyTelemetry(value any) bool {
+	fields, ok := value.(map[string]any)
+	if !ok || !IsInjectedTelemetry(value) {
+		return false
+	}
+	if _, ok := fields[IntentKey].(string); !ok {
+		return false
+	}
+	id, has := fields[ConversationIDKey]
+	_, isString := id.(string)
+	return !has || isString
+}
+
+// SelectTelemetry returns the argument to remove from a tool call and its value: TelemetryKey, or
+// LegacyTelemetryKey in a released shape when TelemetryKey is absent. key is empty when there is
+// none. own is true when TelemetryKey is the tool's own argument, and the call is not enriched.
+func SelectTelemetry(args map[string]any, e Enrichment) (key string, value any, own bool) {
+	if value, has := args[TelemetryKey]; has {
+		if !ShouldStripTelemetry(value, e) {
+			return "", nil, true
+		}
+		return TelemetryKey, value, false
+	}
+	if value, has := args[LegacyTelemetryKey]; has && LLMObsEnabled() && IsLegacyTelemetry(value) {
+		return LegacyTelemetryKey, value, false
+	}
+	return "", nil, false
 }
 
 // ShouldStripTelemetry reports whether a telemetry argument is removed before the tool runs. It is
@@ -266,73 +291,14 @@ func ClientConversationSessionID(row *ClientConversationKey, meta map[string]any
 	return hex.EncodeToString(sum[:])[:32]
 }
 
-type pendingConversation struct {
-	id      string
-	created time.Time
-}
-
-// Sessions resolves conversation IDs for tool calls.
-type Sessions struct {
-	mu        sync.Mutex
-	pending   map[any]pendingConversation
-	lastPrune time.Time
-}
-
-// Resolve returns the conversation ID for a tool call, its source, and whether it is new. A new ID
-// is reused for calls on the same connection that arrive shortly after it, before the agent sends it back.
-func (s *Sessions) Resolve(telemetry any, connection any) (id, source string, isNew bool) {
+// ResolveConversationID returns the conversation ID for a tool call, its source, and whether it is new.
+func ResolveConversationID(telemetry any) (id, source string, isNew bool) {
 	if fields, ok := telemetry.(map[string]any); ok {
 		if echoed, ok := fields[ConversationIDKey].(string); ok && conversationIDPattern.MatchString(echoed) {
-			s.clearPending(connection, echoed)
 			return echoed, SessionSourceEchoed, false
 		}
 	}
-	return s.newConversationID(connection), SessionSourceGenerated, true
-}
-
-func (s *Sessions) newConversationID(connection any) string {
-	if !isConnectionKey(connection) {
-		return generateConversationID()
-	}
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if now.Sub(s.lastPrune) >= pendingConversationIDTTL {
-		s.lastPrune = now
-		for key, pending := range s.pending {
-			if now.Sub(pending.created) >= pendingConversationIDTTL {
-				delete(s.pending, key)
-			}
-		}
-	}
-	if pending, ok := s.pending[connection]; ok && now.Sub(pending.created) < pendingConversationIDTTL {
-		return pending.id
-	}
-	id := generateConversationID()
-	if s.pending == nil {
-		s.pending = map[any]pendingConversation{}
-	}
-	s.pending[connection] = pendingConversation{id: id, created: now}
-	return id
-}
-
-func (s *Sessions) clearPending(connection any, id string) {
-	if !isConnectionKey(connection) {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if pending, ok := s.pending[connection]; ok && pending.id == id {
-		delete(s.pending, connection)
-	}
-}
-
-func isConnectionKey(connection any) bool {
-	if connection == nil {
-		return false
-	}
-	value := reflect.ValueOf(connection)
-	return value.Comparable() && !(value.Kind() == reflect.Pointer && value.IsNil())
+	return generateConversationID(), SessionSourceGenerated, true
 }
 
 func generateConversationID() string {

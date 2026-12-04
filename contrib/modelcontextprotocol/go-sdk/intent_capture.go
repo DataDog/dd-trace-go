@@ -20,7 +20,6 @@ import (
 type enrichment struct {
 	instrmcp.Enrichment
 	enabled  func(context.Context) bool
-	sessions instrmcp.Sessions
 	// Tools whose listed output schema declares the conversation ID, by name
 	structuredTools sync.Map
 }
@@ -128,7 +127,7 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 }
 
 func (e *enrichment) processToolCall(next mcp.MethodHandler, ctx context.Context, method string, req *mcp.CallToolRequest) (mcp.Result, error) {
-	telemetry, ok := takeTelemetry(req, e.Enrichment)
+	telemetry, sent, ok := takeTelemetry(req, e.Enrichment)
 	if !ok || !e.Any() || !instrmcp.LLMObsEnabled() {
 		return next(ctx, method, req)
 	}
@@ -157,9 +156,12 @@ func (e *enrichment) processToolCall(next mcp.MethodHandler, ctx context.Context
 	if row != nil && row.SendsOnEveryCall {
 		return next(ctx, method, req)
 	}
-	id, source, isNew := e.sessions.Resolve(telemetry, req.Session)
+	id, source, isNew := instrmcp.ResolveConversationID(telemetry)
 	annotateSession(toolSpan, id, source)
+	// With intent capture, a call without the argument can come from a client that listed the tools
+	// before their outputSchema declared the conversation ID, and would reject the undeclared property
 	_, structured := e.structuredTools.Load(req.Params.Name)
+	structured = structured && (sent || !e.Intent)
 	res, err := next(ctx, method, req)
 	return withConversationID(res, id, isNew, structured), err
 }
@@ -172,33 +174,41 @@ func annotateSession(span *llmobs.ToolSpan, id, source string) {
 }
 
 // takeTelemetry removes the telemetry argument from the request and returns
-// it. It returns false when the argument is the tool's own.
-func takeTelemetry(req *mcp.CallToolRequest, config instrmcp.Enrichment) (any, bool) {
+// it, and whether it was the TelemetryKey argument. It returns false when the
+// argument is the tool's own.
+func takeTelemetry(req *mcp.CallToolRequest, config instrmcp.Enrichment) (telemetry any, sent, ok bool) {
 	if len(req.Params.Arguments) == 0 {
-		return nil, true
+		return nil, false, true
 	}
 	// Raw values keep the other arguments byte for byte, including large numbers
 	var argsMap map[string]json.RawMessage
 	if err := json.Unmarshal(req.Params.Arguments, &argsMap); err != nil {
 		instr.Logger().Warn("go-sdk enrichment: failed to unmarshal arguments: %v", err)
-		return nil, true
+		return nil, false, true
 	}
-	raw, has := argsMap[instrmcp.TelemetryKey]
-	if !has {
-		return nil, true
+	candidates := map[string]any{}
+	for _, key := range []string{instrmcp.TelemetryKey, instrmcp.LegacyTelemetryKey} {
+		if raw, has := argsMap[key]; has {
+			var value any
+			_ = json.Unmarshal(raw, &value)
+			candidates[key] = value
+		}
 	}
-	var telemetry any
-	if err := json.Unmarshal(raw, &telemetry); err != nil || !instrmcp.ShouldStripTelemetry(telemetry, config) {
-		return nil, false
+	key, telemetry, own := instrmcp.SelectTelemetry(candidates, config)
+	if own {
+		return nil, false, false
 	}
-	delete(argsMap, instrmcp.TelemetryKey)
+	if key == "" {
+		return nil, false, true
+	}
+	delete(argsMap, key)
 	modifiedArgs, err := json.Marshal(argsMap)
 	if err != nil {
 		instr.Logger().Warn("go-sdk enrichment: failed to marshal modified arguments: %v", err)
-		return telemetry, true
+		return telemetry, key == instrmcp.TelemetryKey, true
 	}
 	req.Params.Arguments = modifiedArgs
-	return telemetry, true
+	return telemetry, key == instrmcp.TelemetryKey, true
 }
 
 func telemetryString(telemetry any, key string) string {

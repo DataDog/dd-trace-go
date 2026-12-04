@@ -29,11 +29,13 @@ func main() {
 - **Tool calls**: Creates LLMObs tool spans with input/output annotation for all tool invocations
 - **Session initialization**: Creates LLMObs task spans for session initialization, including client information
 
-MCP enrichment is enabled by default when LLM Observability is enabled. Each tool schema gets a `telemetry` parameter, which is removed before the tool is called:
-- `telemetry.intent`: the client's explanation of why it calls the tool, recorded as the span's intent.
-- `telemetry.conversation_id`: groups tool calls into LLM Observability sessions. A tool call without it gets a generated ID, which its result gives back to the client to send on later calls.
+MCP enrichment is enabled by default when LLM Observability is enabled. Each tool schema gets a `_dd_telemetry` parameter, which is removed before the tool is called:
+- `_dd_telemetry.intent`: the client's explanation of why it calls the tool, recorded as the span's intent.
+- `_dd_telemetry.conversation_id`: groups tool calls into LLM Observability sessions. A tool call without it gets a generated ID, which its result gives back to the client to send on later calls.
 
-The session of a tool call is, in order: the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
+The session of a tool call is, in order: the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `_dd_telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
+
+A `telemetry` argument from clients that kept a tool list from an earlier tracer version is also removed, when it has that version's shape.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment.
 

@@ -92,10 +92,10 @@ func TestEnrichmentSession(t *testing.T) {
 	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
 
 	schema := listedEchoSchema(t, session)
-	telemetry := schema["properties"].(map[string]any)["telemetry"].(map[string]any)
+	telemetry := schema["properties"].(map[string]any)["_dd_telemetry"].(map[string]any)
 	assert.Contains(t, telemetry["properties"], "intent")
 	assert.Contains(t, telemetry["properties"], "conversation_id")
-	assert.Contains(t, schema["required"], "telemetry")
+	assert.Contains(t, schema["required"], "_dd_telemetry")
 
 	first := callEcho(t, session, map[string]any{"q": "x"})
 	require.Len(t, first.Content, 2)
@@ -103,11 +103,11 @@ func TestEnrichmentSession(t *testing.T) {
 	require.Len(t, match, 2)
 	id := match[1]
 
-	echoed := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"intent": "Testing", "conversation_id": id}})
+	echoed := callEcho(t, session, map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "Testing", "conversation_id": id}})
 	assert.Len(t, echoed.Content, 1)
-	assert.NotContains(t, (*received)[1], "telemetry")
+	assert.NotContains(t, (*received)[1], "_dd_telemetry")
 
-	invented := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"conversation_id": "made-up"}})
+	invented := callEcho(t, session, map[string]any{"q": "x", "_dd_telemetry": map[string]any{"conversation_id": "made-up"}})
 	assert.Len(t, invented.Content, 2)
 
 	spans := echoSpans(tt)
@@ -127,10 +127,10 @@ func TestEnrichmentDisabledStillRemovesTelemetry(t *testing.T) {
 	tt := testTracer(t)
 	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"q": {Type: "string"}})
 
-	assert.NotContains(t, listedEchoSchema(t, session)["properties"], "telemetry")
-	res := callEcho(t, session, map[string]any{"q": "x", "telemetry": map[string]any{"intent": "Testing"}})
+	assert.NotContains(t, listedEchoSchema(t, session)["properties"], "_dd_telemetry")
+	res := callEcho(t, session, map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "Testing"}})
 	assert.Len(t, res.Content, 1)
-	assert.NotContains(t, (*received)[0], "telemetry")
+	assert.NotContains(t, (*received)[0], "_dd_telemetry")
 
 	spans := echoSpans(tt)
 	require.Len(t, spans, 1)
@@ -140,18 +140,41 @@ func TestEnrichmentDisabledStillRemovesTelemetry(t *testing.T) {
 
 func TestEnrichmentKeepsOwnTelemetryArgument(t *testing.T) {
 	tt := testTracer(t)
-	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"telemetry": {Type: "object"}})
+	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"_dd_telemetry": {Type: "object"}})
 
-	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["_dd_telemetry"].(map[string]any)
 	assert.NotContains(t, telemetry, "properties")
 
-	res := callEcho(t, session, map[string]any{"telemetry": map[string]any{"event": "click"}})
+	res := callEcho(t, session, map[string]any{"_dd_telemetry": map[string]any{"event": "click"}})
 	assert.Len(t, res.Content, 1)
-	assert.Equal(t, map[string]any{"event": "click"}, (*received)[0]["telemetry"])
+	assert.Equal(t, map[string]any{"event": "click"}, (*received)[0]["_dd_telemetry"])
 
 	spans := echoSpans(tt)
 	require.Len(t, spans, 1)
 	assert.Empty(t, spans[0].SessionID)
+}
+
+func TestEnrichmentLegacyTelemetryArgument(t *testing.T) {
+	tt := testTracer(t)
+	session, received := newEnrichmentServer(t, map[string]*jsonschema.Schema{"telemetry": {Type: "object"}})
+
+	properties := listedEchoSchema(t, session)["properties"].(map[string]any)
+	assert.Contains(t, properties["_dd_telemetry"], "properties", "a tool's own telemetry argument no longer blocks enrichment")
+	assert.NotContains(t, properties["telemetry"], "properties")
+
+	callEcho(t, session, map[string]any{"telemetry": map[string]any{"event": "click"}})
+	callEcho(t, session, map[string]any{"telemetry": map[string]any{"intent": "Old"}})
+	callEcho(t, session, map[string]any{"telemetry": map[string]any{"intent": "Old"}, "_dd_telemetry": map[string]any{"intent": "New"}})
+
+	assert.Equal(t, map[string]any{"event": "click"}, (*received)[0]["telemetry"])
+	assert.NotContains(t, (*received)[1], "telemetry", "a released tracer's argument is removed")
+	assert.Equal(t, map[string]any{"intent": "Old"}, (*received)[2]["telemetry"], "with _dd_telemetry sent, telemetry is the tool's own")
+	spans := echoSpans(tt)
+	require.Len(t, spans, 3)
+	assert.NotContains(t, spans[0].Meta, "intent")
+	assert.NotEmpty(t, spans[0].SessionID)
+	assert.Equal(t, "Old", spans[1].Meta["intent"])
+	assert.Equal(t, "New", spans[2].Meta["intent"])
 }
 
 func TestEnrichmentClientConversationID(t *testing.T) {
@@ -171,7 +194,7 @@ func TestEnrichmentClientConversationID(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Close()
 
-	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["_dd_telemetry"].(map[string]any)
 	assert.NotContains(t, telemetry["properties"], "conversation_id", "clients that send their own ID need no conversation_id")
 
 	meta := mcp.Meta{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}
@@ -209,18 +232,24 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 	require.NoError(t, err)
 	output, ok := listed.Tools[0].OutputSchema.(map[string]any)
 	require.True(t, ok)
-	assert.Contains(t, output["properties"], "telemetry")
+	assert.Contains(t, output["properties"], "_dd_telemetry")
 
-	first, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{}})
+	// A client that listed the tools before enrichment does not send the argument, and would reject the property
+	unenriched, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{}})
+	require.NoError(t, err)
+	assert.NotContains(t, unenriched.StructuredContent, "_dd_telemetry")
+	assert.Len(t, unenriched.Content, 2, "the new ID is still in a text block")
+
+	first, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{"_dd_telemetry": map[string]any{"intent": "Testing"}}})
 	require.NoError(t, err)
 	structured := first.StructuredContent.(map[string]any)
 	assert.Equal(t, "20", fmt.Sprint(structured["temperature"]))
-	id := structured["telemetry"].(map[string]any)["conversation_id"].(string)
+	id := structured["_dd_telemetry"].(map[string]any)["conversation_id"].(string)
 	assert.Regexp(t, `^[0-9a-f]{32}$`, id)
 
-	echoed, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{"telemetry": map[string]any{"conversation_id": id}}})
+	echoed, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "weather", Arguments: map[string]any{"_dd_telemetry": map[string]any{"conversation_id": id}}})
 	require.NoError(t, err)
-	assert.Equal(t, map[string]any{"conversation_id": id}, echoed.StructuredContent.(map[string]any)["telemetry"])
+	assert.Equal(t, map[string]any{"conversation_id": id}, echoed.StructuredContent.(map[string]any)["_dd_telemetry"])
 }
 
 func TestEnrichmentTransportSession(t *testing.T) {
@@ -238,7 +267,7 @@ func TestEnrichmentTransportSession(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Close()
 
-	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["_dd_telemetry"].(map[string]any)
 	assert.NotContains(t, telemetry["properties"], "conversation_id", "stateful servers get no conversation_id")
 	assert.Len(t, callEcho(t, session, map[string]any{}).Content, 1)
 
@@ -266,13 +295,13 @@ func TestEnrichmentStatelessHTTP(t *testing.T) {
 	require.NoError(t, err)
 	defer session.Close()
 
-	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["telemetry"].(map[string]any)
+	telemetry := listedEchoSchema(t, session)["properties"].(map[string]any)["_dd_telemetry"].(map[string]any)
 	assert.Contains(t, telemetry["properties"], "conversation_id")
 
 	first := callEcho(t, session, map[string]any{})
 	require.Len(t, first.Content, 2)
 	id := instructionIDPattern.FindStringSubmatch(first.Content[1].(*mcp.TextContent).Text)[1]
-	callEcho(t, session, map[string]any{"telemetry": map[string]any{"conversation_id": id}})
+	callEcho(t, session, map[string]any{"_dd_telemetry": map[string]any{"conversation_id": id}})
 
 	spans := echoSpans(tt)
 	require.Len(t, spans, 2)
@@ -298,7 +327,7 @@ func TestEnrichmentStatelessWithoutSessionHeader(t *testing.T) {
 	first := postToolCall(t, httpServer.URL, map[string]any{})
 	match := regexp.MustCompile(`conversation_id\W+([0-9a-f]{32})`).FindStringSubmatch(first)
 	require.Len(t, match, 2)
-	postToolCall(t, httpServer.URL, map[string]any{"telemetry": map[string]any{"conversation_id": match[1]}})
+	postToolCall(t, httpServer.URL, map[string]any{"_dd_telemetry": map[string]any{"conversation_id": match[1]}})
 
 	spans := echoSpans(tt)
 	require.Len(t, spans, 2)
@@ -356,10 +385,11 @@ func TestEnrichmentCachedResultUnchanged(t *testing.T) {
 func TestTakeTelemetryKeepsOtherArguments(t *testing.T) {
 	testTracer(t)
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
-		Arguments: json.RawMessage(`{"id":9007199254740993,"telemetry":{"intent":"x"}}`),
+		Arguments: json.RawMessage(`{"id":9007199254740993,"_dd_telemetry":{"intent":"x"}}`),
 	}}
-	telemetry, ok := takeTelemetry(req, instrmcp.Enrichment{Intent: true, Session: true})
+	telemetry, sent, ok := takeTelemetry(req, instrmcp.Enrichment{Intent: true, Session: true})
 	require.True(t, ok)
+	assert.True(t, sent)
 	assert.Equal(t, map[string]any{"intent": "x"}, telemetry)
 	assert.JSONEq(t, `{"id":9007199254740993}`, string(req.Params.Arguments))
 }
