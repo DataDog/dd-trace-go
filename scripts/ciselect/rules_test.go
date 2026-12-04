@@ -363,7 +363,7 @@ var classifyCases = []classifyCase{
 		// apps build check. A new nested module without a published tag is
 		// exactly what that check exists to catch.
 		name:    "a contrib change needs the benchmark apps build",
-		files:   []string{"contrib/cloudevents/sdk-go.v2/cloudevents.go"},
+		files:   []string{"contrib/bradfitz/gomemcache/memcache/memcache.go"},
 		want:    []string{"benchmark-apps"},
 		notWant: []string{"parametric-tests"},
 	},
