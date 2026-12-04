@@ -1,0 +1,337 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+// Package connect provides tracing for connectrpc.com/connect/v2 clients and servers.
+//
+// The interceptors created by NewClientInterceptor and NewServerInterceptor start a
+// "connect.client" or "connect.server" span for every RPC and, for streaming RPCs, a
+// "connect.message" span for every message sent or received (see WithStreamCalls and
+// WithStreamMessages). The rpc.system tag is "grpc" for both gRPC and gRPC-Web, and "connectrpc"
+// for the Connect protocol and for transports without a wire protocol, such as connectinprocess.
+// A client call span starts before the transport opens the stream, so its rpc.system and peer tags
+// are set after it starts. A call that no transport carried, because opening its stream failed or
+// panicked before one did or because an interceptor returned a stream of its own, has none of the
+// rpc.system, rpc.grpc.full_method, rpc.connect_rpc.error_code and rpc.grpc.status_code tags, so
+// the tracer derives no peer.service from its rpc.service; its error is still recorded.
+//
+// A client interceptor injects the trace headers into the CallInfo's request header before the
+// interceptors and transport that it wraps open the stream, as they may send it while opening it,
+// and injects them again once they have opened it if they changed them. A call that they make to
+// the same procedure with the context they are given shares the traced call's CallInfo, and is part
+// of its span rather than traced on its own. Through a CallInfo reused across calls (see
+// connect.NewClientContext), a call removes the trace headers that an earlier call injected, before
+// injecting its own if it is traced. The headers that the application set are kept, unless an
+// injection writes the same keys, and so are up to six values that it adds with Header.Add to the
+// trace headers of an earlier call.
+//
+// A call to another procedure that an interceptor or a stream wrapper makes with the context that
+// it is given shares the CallInfo too, and so the request header: connect sends the outer call's
+// application headers with it, and resets the outer call's CallInfo. Its trace headers replace the
+// outer call's (an untraced call removes them), and application headers that its injection
+// overwrote stay overwritten. The outer call injects its trace headers again once its stream is
+// open and, if the stream is traced (it has a call span or message spans), before its first method
+// that sends the request header. That covers calls made before then, such as by the stream wrapper
+// of an interceptor outside the tracing one, the order Orchestrion and otelc use. It doesn't cover
+// a call that an interceptor within the tracing one makes while it opens the stream, if the
+// request header is sent before the stream is open, nor one that the stream wrapper of such an
+// interceptor makes; nor, for an outer call that is untraced or whose stream isn't traced, a call
+// made once its stream is open. Give such calls a CallInfo of their own with
+// connect.NewClientContext.
+//
+// A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
+// (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
+// client chose their procedure, so their spans have the resource and rpc.method "_OTHER", as
+// OpenTelemetry names such a method, and the requested method as rpc.method_original. So does a
+// server interceptor that another one passed to connect.NewServer applies while SetUnknownHandler
+// wraps the handler, but not one applied later, such as on the first call. Requests that the
+// transport rejects before the interceptor chain runs, such as connecthttp requests with an
+// unsupported HTTP method, content type or compression, or an invalid timeout, have no server
+// span.
+//
+// A client call span finishes once the RPC has reached a terminal state and no other stream method
+// is still running. The terminal states are Close; any Receive error (including io.EOF); the first
+// successful Receive of a client-streaming RPC, which reads its only response; any CloseSend error;
+// a SendHeaders or Send error other than io.EOF, after which Receive reports the server's error, or
+// with connect v2.0.2 and earlier any such error on a unary or server-streaming RPC, as
+// connect.Client then abandons the stream; a failure to open the stream; a panic in a stream
+// method; and the end of the RPC's context, whose error is not recorded if a Receive that was
+// running when it ended returns the end of the stream or the RPC's only response. A successful
+// unary response leaves its span open until Close, which connect.Client.CallUnary returns the error
+// of, or the end of the context: if the context ends first, a Close error is not recorded. Close or
+// drain client streams, or cancel their context, as connect requires, or their spans are never
+// finished. Close abandons a stream: the error of a Receive that returns once Close has been called
+// is not recorded, unless that Receive was running when Close was called and returns the server's
+// verdict: an error whose first *connect.Error, as errors.As finds it, reports IsRemote.
+// connecthttp's error for a response whose HTTP status rejects the call, as a proxy's or a load
+// balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it remote, but its message
+// starts with "HTTP status ". Other local errors that race Close are not recorded, since they
+// cannot be distinguished reliably from teardown errors. With connect v2.0.2 and earlier, whose
+// connectinprocess returns all that the server sends on a client-streaming RPC, a caller that reads
+// past the only response gets results that the call span doesn't record: the generated
+// CloseAndReceive only reads the first.
+//
+// Finished message spans are held in memory until their call span finishes, and the tracer drops
+// traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)
+// or enable partial flushing (DD_TRACE_PARTIAL_FLUSH_ENABLED).
+//
+// With Orchestrion or otelc, direct calls to connect.NewClient and connect.NewServer are
+// instrumented automatically, including generated clients and handlers. Calls through constructor
+// function values are not matched, and earlier interceptors can reject an RPC before tracing runs.
+package connect
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"sync"
+
+	connectrpc "connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+	"connectrpc.com/connect/v2/connectproto"
+
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+)
+
+var instr *instrumentation.Instrumentation
+
+func init() {
+	instr = instrumentation.Load(instrumentation.PackageConnectRPCV2)
+}
+
+// NewClientInterceptor returns an interceptor that traces clients.
+func NewClientInterceptor(opts ...Option) connectrpc.ClientInterceptor {
+	cfg := newInterceptorConfig(opts...)
+	warnIfHeaderCopiesSlices()
+	return func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+		return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+			return cfg.traceClient(ctx, spec, next)
+		}
+	}
+}
+
+// NewServerInterceptor returns an interceptor that traces servers.
+func NewServerInterceptor(opts ...Option) connectrpc.ServerInterceptor {
+	cfg := newInterceptorConfig(opts...)
+	return func(next connectrpc.ServerFunc) connectrpc.ServerFunc {
+		unrecognized := wrapsUnknownHandler()
+		return func(ctx context.Context, spec connectrpc.Spec, stream connectrpc.ServerStream) error {
+			return cfg.traceServer(ctx, spec, unrecognized, stream, next)
+		}
+	}
+}
+
+func newInterceptorConfig(opts ...Option) *config {
+	cfg := newConfig(opts...)
+	instr.Logger().Debug("contrib/connectrpc.com/connect.v2: configuring interceptor: %#v", cfg.core)
+	return cfg
+}
+
+// sharedSpec returns the part of spec that spans are tagged with.
+func sharedSpec(spec connectrpc.Spec) connecttrace.Spec {
+	return connecttrace.Spec{Procedure: spec.Procedure, StreamType: connecttrace.StreamType(spec.StreamType)}
+}
+
+var messageFinishMode = connecttrace.FinishMode{AllowEOF: true}
+
+// transportProtocol returns the protocol of the call that info describes. A transport fills in the
+// Spec of a call that it carries, and its Protocol unless it has no wire protocol, like
+// connectinprocess. Any other call, such as one whose stream an interceptor returned itself, has an
+// unknown protocol.
+func transportProtocol(info *connectrpc.CallInfo) *connecttrace.Protocol {
+	if info.Protocol == "" && info.Spec.Procedure != "" {
+		return connecttrace.InProcessProtocol()
+	}
+	return connecttrace.ProtocolFor(info.Protocol)
+}
+
+// library describes connect's errors. Code and IsRemote report a nil *connectrpc.Error as
+// CodeUnknown and not remote.
+var library = connecttrace.Library{
+	InspectError: func(err error) connecttrace.ErrorInfo {
+		connectErr, ok := errors.AsType[*connectrpc.Error](err)
+		if !ok {
+			return connecttrace.ErrorInfo{}
+		}
+		return connecttrace.ErrorInfo{Coded: true, Nil: connectErr == nil, Code: connecttrace.Code(connectErr.Code()), Remote: connectErr.IsRemote()}
+	},
+	IsNotModified: connecthttp.IsNotModifiedError,
+	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
+		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
+			connecttrace.TagErrorDetails(tags, connectErr.Details(), connectproto.UnmarshalErrorDetail)
+		}
+	},
+}
+
+// cloneHeader copies header, keys and value slices: connect.Header has no Clone method.
+func cloneHeader(header *connectrpc.Header) *connectrpc.Header {
+	clone := new(connectrpc.Header)
+	for key, values := range header.All() {
+		clone.SetValues(key, slices.Clone(values))
+	}
+	return clone
+}
+
+// headerSnapshot copies header's keys and value slices into a map shaped like an http.Header.
+func headerSnapshot(header *connectrpc.Header) map[string][]string {
+	snapshot := make(map[string][]string, header.Len())
+	for key, values := range header.All() {
+		snapshot[key] = slices.Clone(values)
+	}
+	return snapshot
+}
+
+// headerCarrier adapts a connect header to tracer.TextMapWriter and tracer.TextMapReader.
+type headerCarrier struct {
+	header *connectrpc.Header
+}
+
+// Set replaces the values of key with value, marked as injected (see clearInjected), so that
+// injecting into the header of a reused CallInfo doesn't duplicate the trace headers.
+func (c headerCarrier) Set(key, value string) {
+	values := make([]string, 1, injectedCap)
+	values[0] = value
+	values[:injectedCap][injectedCap-1] = injectedMark
+	c.header.SetValues(key, values)
+}
+
+// injectedMark is the last element of the slices that headerCarrier.Set writes, past their length.
+// connect keeps the request header of a reused CallInfo, and connect.Header keeps the slices that
+// SetValues is given and yields them from All: the mark tells the trace headers that an earlier
+// call injected from those of the application. The application's Set or SetValues replaces a
+// marked slice, while its Add appends to it in place, leaving the mark, until the slice is full.
+const injectedMark = "\x00dd-trace-go:injected"
+
+// injectedCap is the capacity of the slices that headerCarrier.Set writes: their mark survives
+// injectedCap-2 values added by the application.
+const injectedCap = 8
+
+// warnIfHeaderCopiesSlices logs a warning, once, if connect.Header doesn't keep the slices that
+// SetValues is given, spare capacity included, and yield them from All, as connect v2.0.0 documents.
+// The marks would then be lost: clearInjected would leave an earlier call's trace headers in the
+// header of a reused CallInfo. The behaviour belongs to connect.Header, not to a header, so one
+// probe stands for all of them, at no cost per call.
+var warnIfHeaderCopiesSlices = sync.OnceFunc(func() {
+	if !headerKeepsSlices(new(connectrpc.Header)) {
+		instr.Logger().Warn("contrib/connectrpc.com/connect.v2: connect.Header no longer keeps the slices it is given: calls through a reused CallInfo may send the trace headers of an earlier call")
+	}
+})
+
+// headerKeepsSlices reports whether header keeps a slice that SetValues is given, and yields it
+// from All with its spare capacity.
+func headerKeepsSlices(header *connectrpc.Header) bool {
+	values := make([]string, 1, 2)
+	header.SetValues("Probe", values)
+	for _, got := range header.All() {
+		return cap(got) == cap(values) && &got[0] == &values[0]
+	}
+	return false
+}
+
+// isInjected reports whether values start with one that headerCarrier.Set wrote. Any others were
+// added by the application.
+func isInjected(values []string) bool {
+	return len(values) > 0 && len(values) < injectedCap && cap(values) == injectedCap &&
+		values[:injectedCap][injectedCap-1] == injectedMark
+}
+
+// clearInjected removes the trace headers that an earlier call injected into header, keeping the
+// values that the application added to them. An injection only replaces the keys that it writes:
+// without this, a call through a reused CallInfo would send those that an earlier call wrote and
+// it doesn't, such as x-datadog-origin or baggage, or all of them if it injects nothing.
+func clearInjected(header *connectrpc.Header) {
+	if header.Len() == 0 {
+		return
+	}
+	for key, values := range header.All() {
+		switch {
+		case !isInjected(values):
+		case len(values) == 1:
+			header.Delete(key)
+		default:
+			header.SetValues(key, slices.Clone(values[1:]))
+		}
+	}
+}
+
+// injectedSlice identifies a value slice that headerCarrier.Set wrote into a header.
+type injectedSlice struct {
+	key string
+	// first is the slice's first element, the injected value.
+	first *string
+}
+
+// injectedSlices returns the value slices of header that headerCarrier.Set wrote.
+func injectedSlices(header *connectrpc.Header) []injectedSlice {
+	var injected []injectedSlice
+	for key, values := range header.All() {
+		if isInjected(values) {
+			if injected == nil {
+				injected = make([]injectedSlice, 0, header.Len())
+			}
+			injected = append(injected, injectedSlice{key: key, first: &values[0]})
+		}
+	}
+	return injected
+}
+
+// restoreInjected replaces the trace headers injected into header with injected, which
+// injectedSlices returned, without reading the span that they were injected from.
+func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
+	clearInjected(header)
+	carrier := headerCarrier{header: header}
+	for _, slice := range injected {
+		carrier.Set(slice.key, *slice.first)
+	}
+}
+
+// injectionChanged reports whether the injected values of header are no longer exactly those of
+// injected, which injectedSlices returned: something replaced, removed or injected some since.
+func injectionChanged(header *connectrpc.Header, injected []injectedSlice) bool {
+	kept, foreign := compareInjected(header, injected)
+	return foreign || kept != len(injected)
+}
+
+// injectionReplaced reports whether a call sharing the CallInfo has replaced the injected values of
+// header since injectedSlices returned injected: it has injected its own, or removed them all as an
+// untraced call does. The application's changes to some of them are not a replacement.
+func injectionReplaced(header *connectrpc.Header, injected []injectedSlice) bool {
+	kept, foreign := compareInjected(header, injected)
+	return foreign || (kept == 0 && len(injected) > 0)
+}
+
+// compareInjected counts the injected values of header that are still those of injected, and
+// reports whether it has others.
+func compareInjected(header *connectrpc.Header, injected []injectedSlice) (kept int, foreign bool) {
+	for key, values := range header.All() {
+		if !isInjected(values) {
+			continue
+		}
+		if !slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
+			return kept, true
+		}
+		kept++
+	}
+	return kept, false
+}
+
+// ForeachKey calls handler with every value of every key, like tracer.HTTPHeadersCarrier.
+func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
+	for key, values := range c.header.All() {
+		for _, value := range values {
+			if err := handler(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// inject replaces the trace headers that an earlier call injected into header with those of the
+// span of ctx, if any.
+func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) {
+	clearInjected(header)
+	cfg.core.Inject(ctx, headerCarrier{header: header})
+}

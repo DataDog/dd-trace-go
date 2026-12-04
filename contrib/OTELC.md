@@ -83,12 +83,24 @@ For `wrap_call` templates:
   [fasthttp](./valyala/fasthttp/otelc/otelc.yaml).
 - Use `{{ .CallArguments }}` to pass all of a call's arguments. A caller may pass a single call
   that returns every argument, which `{{ .CallArgument 1 }}` cannot handle.
+- To add an option to a variadic call, replace the call with a function literal that has the
+  callee's signature and passes it a copy of the options with the new one added (`slices.Concat`),
+  called with `{{ .CallArguments }}`. This compiles for a spread slice, `nil...`, a named slice
+  type, and a single multi-value call, and never writes into a spread slice. `append_args` with
+  `variadic_type` writes into the spare capacity of a spread slice and breaks a multi-value call
+  ([upstream issue](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949)).
+  See [connect.v2](./connectrpc.com/connect.v2/otelc/otelc.yaml).
 - `{{ .CallReceiver }}` rebuilds a method call around a wrapped receiver.
 - Read the caller's context with `{{ .FuncArgumentOfType "context.Context" }}` or
   `{{ .FuncArgumentThatImplements "context.Context" }}`.
 - Give every rule import a private alias, such as `__dd_<name>`. Injected code uses the aliases as
   written, and the build fails when a name at the injection point or a declaration in the user's
   file has the same name as one of them.
+- A replacement that drops the matched call must still use the matched package through a rule
+  alias, and each rule needs its own alias for it. otelc renames the file's import of the package,
+  once the replacements leave it unused, only to an alias the rule adds. Otherwise a file whose
+  only uses of the package are the replaced calls keeps an unused import and fails to build
+  ([proposed upstream fix](https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/pull/1907)).
 
 ## Avoiding double spans
 

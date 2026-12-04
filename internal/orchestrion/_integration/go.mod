@@ -6,11 +6,15 @@ require (
 	cloud.google.com/go/pubsub v1.50.1
 	cloud.google.com/go/pubsub/v2 v2.0.0
 	connectrpc.com/connect v1.21.1
+	connectrpc.com/connect/v2 v2.0.0
+	connectrpc.com/grpchealth/v2 v2.0.0
+	connectrpc.com/grpcreflect/v2 v2.0.0
 	example.com/aerospikedep v0.0.0-00010101000000-000000000000
 	example.com/awsv1dep v0.0.0-00010101000000-000000000000
 	example.com/awsv2dep v0.0.0-00010101000000-000000000000
 	example.com/chidep v0.0.0-00010101000000-000000000000
 	example.com/confluentkafkadep v0.0.0-00010101000000-000000000000
+	example.com/connectv2dep v0.0.0-00010101000000-000000000000
 	example.com/ddspandep v0.0.0-00010101000000-000000000000
 	example.com/echodep v0.0.0-00010101000000-000000000000
 	example.com/elasticsearchdep v0.0.0-00010101000000-000000000000
@@ -50,6 +54,7 @@ require (
 	github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/v2 v2.14.0-dev
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/elastic/go-elasticsearch.v6/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v7/v2 v2.14.0-dev
@@ -83,7 +88,7 @@ require (
 	github.com/DataDog/dd-trace-go/otelc/all/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/v2 v2.14.0-dev
 	github.com/DataDog/go-libddwaf/v5 v5.1.0
-	github.com/DataDog/orchestrion v1.14.0
+	github.com/DataDog/orchestrion v1.15.0
 	github.com/IBM/sarama v1.44.0
 	github.com/Shopify/sarama v1.38.1
 	github.com/aerospike/aerospike-client-go/v7 v7.10.2
@@ -193,7 +198,8 @@ require (
 	github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2 v2.14.0-dev // indirect
-	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2 v2.14.0-dev // indirect
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/otelc/v2 v2.14.0-dev // indirect
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/database/sql/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/elastic/go-elasticsearch.v6/otelc/v2 v2.13.0-dev // indirect
@@ -505,6 +511,7 @@ replace (
 	example.com/awsv2dep => ./internal/awsv2dep
 	example.com/chidep => ./internal/chidep
 	example.com/confluentkafkadep => ./internal/confluentkafkadep
+	example.com/connectv2dep => ./internal/connectv2dep
 	example.com/ddspandep => ./internal/ddspandep
 	example.com/echodep => ./internal/echodep
 	example.com/elasticsearchdep => ./internal/elasticsearchdep
@@ -558,6 +565,8 @@ replace (
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/v2 => ../../../contrib/confluentinc/confluent-kafka-go/kafka.v2
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2 => ../../../contrib/confluentinc/confluent-kafka-go/kafka/otelc
 	github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/v2 => ../../../contrib/confluentinc/confluent-kafka-go/kafka
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/otelc/v2 => ../../../contrib/connectrpc.com/connect.v2/otelc
+	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2 => ../../../contrib/connectrpc.com/connect.v2
 	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2 => ../../../contrib/connectrpc.com/connect
 	github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2 => ../../../contrib/database/sql/otelc
 	github.com/DataDog/dd-trace-go/contrib/database/sql/v2 => ../../../contrib/database/sql

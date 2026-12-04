@@ -120,6 +120,7 @@ integration-suites:
     contrib/confluentinc/confluent-kafka-go/kafka: [ confluent-kafka-go.v1 ]
     contrib/confluentinc/confluent-kafka-go/kafka.v2: [ confluent-kafka-go.v2 ]
     contrib/connectrpc.com/connect: [ connectrpc ]
+    contrib/connectrpc.com/connect.v2: [ connectrpc.v2 ]
     contrib/database/sql: [ sql ]
     contrib/dimfeld/httptreemux.v5: []
     contrib/elastic/go-elasticsearch.v6: [ go-elasticsearch ]
@@ -628,6 +629,17 @@ components:
     gates: [ "@everything" ]
 
   # ----------------------------------------------------------------- contrib
+  - id: connecttrace
+    why: >-
+      Root-module code shared by the connectrpc.com/connect and connect.v2
+      contribs only. Under `contrib` below it would find no go.mod and test
+      every contrib module, so its dependent-modules seed the matrix instead.
+      Suite selection doesn't follow dependent-modules, so it gates otelc
+      itself: the connect.v2/otelc rules inject interceptors built on it.
+    paths: [ contrib/connectrpc.com/connecttrace/** ]
+    dependent-modules: [ contrib/connectrpc.com/connect, contrib/connectrpc.com/connect.v2, contrib/connectrpc.com/connect.v2/otelc, internal/orchestrion/_integration ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests, otelc ]
+
   # Module-scoped: ci_contrib_matrix.go narrows the test matrix to the changed
   # modules and their intra-repo reverse dependencies.
   - id: contrib

@@ -64,6 +64,17 @@ var classifyCases = []classifyCase{
 		wantAll: true,
 	},
 	{
+		// Root-module code under contrib/ too, but only the two connect
+		// contribs import it, so it is not core. It keeps every gate of
+		// `contrib`, and otelc because connect.v2/otelc depends on it and the
+		// suite selection does not follow `dependent-modules`. Only the
+		// contrib matrix narrows (TestSelectContribModules).
+		name:    "the connect contribs' shared package keeps the contrib gates and otelc",
+		files:   []string{"contrib/connectrpc.com/connecttrace/config.go"},
+		want:    []string{"pull-request-tests", "orchestrion", "benchmark-apps", "system-tests", "otelc", "static-lint"},
+		notWant: []string{"parametric-tests"},
+	},
+	{
 		name:    "datastreams/options is reachable from 77 modules",
 		files:   []string{"datastreams/options/options.go"},
 		wantAll: true,
