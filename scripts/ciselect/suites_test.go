@@ -291,14 +291,15 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The os suite is not in the otelc lane's list and nothing in
-			// the otelc lane imports it, so the suite's import closure proves the
-			// otelc lane unaffected: the coarse orchestrion-suite gate is
-			// suppressed instead of failing the lane open.
+			// civisibility_failnow_benchmark needs -bench, so it stays out of
+			// the otelc lane, and nothing in the otelc lane imports it. The
+			// suite's import closure proves the otelc lane unaffected: the
+			// coarse orchestrion-suite gate is suppressed instead of failing the
+			// lane open.
 			name:        "a suite outside the otelc lane does not turn otelc on",
-			files:       []string{"internal/orchestrion/_integration/civisibility/x.go"},
+			files:       []string{"internal/orchestrion/_integration/civisibility_failnow_benchmark/x.go"},
 			otelc:       SuiteVerdict{},
-			orchestrion: SuiteVerdict{Suites: []string{"civisibility"}},
+			orchestrion: SuiteVerdict{Suites: []string{"civisibility_failnow_benchmark"}},
 			wantOrch:    true,
 		},
 		{
