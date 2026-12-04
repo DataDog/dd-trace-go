@@ -52,9 +52,6 @@ func newSpan(name, service, resource string, spanID, traceID, parentID uint64) *
 		start:    now(),
 	}
 	span.context = newSpanContext(span, nil)
-	// Production spans get their snapshot populated by tracer.StartSpan after
-	// all mutations. Test helpers bypass that path, so populate it here so the
-	// span can act as a parent for child spans built via tracer.StartSpan.
 	span.context.setSpanSnapshot(span.spanSnapshot())
 	return span
 }
@@ -166,10 +163,9 @@ func TestSpanFinish(t *testing.T) {
 		assert.NoError(err)
 		span := newRootSpan(tracer, "pylons.request", "pylons", "/")
 
-		// the finish should set finished and the duration
-		time.Sleep(wait) // instant: fake clock advances 2ms
+		time.Sleep(wait)
 		span.Finish()
-		assert.GreaterOrEqual(span.duration, int64(wait)) // fake clock is exact, so duration == wait
+		assert.GreaterOrEqual(span.duration, int64(wait))
 		assert.True(span.finished)
 	})
 }
@@ -182,19 +178,14 @@ func TestSpanFinishTwice(t *testing.T) {
 		tracer, agent, err := bootstrapInspectableTracer(t)
 		assert.NoError(err)
 
-		// the finish must be idempotent
 		span := newRootSpan(tracer, "pylons.request", "pylons", "/")
-		time.Sleep(wait) // instant: fake clock advances 2ms
+		time.Sleep(wait)
 		span.Finish()
 		tracer.Flush()
 
-		// check that the span does not have any span links serialized
-		// spans don't have span links by default and they are serialized in the meta map
-		// as part of the Finish call
 		_, spanLinksStr := getMeta(span, "_dd.span_links")
 		assert.False(spanLinksStr)
 
-		// manipulate the span
 		span.AddLink(SpanLink{
 			TraceID: span.traceID,
 			SpanID:  span.spanID,
@@ -204,7 +195,7 @@ func TestSpanFinishTwice(t *testing.T) {
 		})
 
 		previousDuration := span.duration
-		time.Sleep(wait) // instant: fake clock advances 2ms
+		time.Sleep(wait)
 		span.Finish()
 		tracer.Flush()
 
@@ -799,16 +790,12 @@ func TestTraceManualKeepAndManualDrop(t *testing.T) {
 				trace:   newTrace(),
 			}
 
-			// Set sampling priority (0 = drop decision from upstream) & lock the trace
-			// mimicking inheriting a trace from an upstream service with a drop decision.
 			spanCtx.setSamplingPriority(ext.PriorityAutoReject, samplernames.Unknown)
 			spanCtx.trace.setLocked(true)
 
 			span := tracer.StartSpan("child span with sampling decision", ChildOf(spanCtx))
 			span.SetTag(scenario.tag, true)
 
-			// The sampling decision should be applied as manual sampling takes
-			// precedence over propagated decision
 			span.mu.RLock()
 			result := shouldKeep(span)
 			span.mu.RUnlock()
@@ -825,16 +812,12 @@ func TestTraceManualKeepAndManualDrop(t *testing.T) {
 				trace:   newTrace(),
 			}
 
-			// Set sampling priority (1 = keep decision from upstream) & lock the trace
-			// mimicking inheriting a trace from an upstream service with a keep decision.
 			spanCtx.setSamplingPriority(ext.PriorityAutoKeep, samplernames.Unknown)
 			spanCtx.trace.setLocked(true)
 
 			span := tracer.StartSpan("child span with sampling decision", ChildOf(spanCtx))
 			span.SetTag(scenario.tag, true)
 
-			// The sampling decision should be applied as manual sampling takes
-			// precedence over propagated decision
 			span.mu.RLock()
 			result := shouldKeep(span)
 			span.mu.RUnlock()
@@ -1304,7 +1287,6 @@ func TestUniqueTagKeys(t *testing.T) {
 	assert := assert.New(t)
 	span := newBasicSpan("web.request")
 
-	// check to see if setMeta correctly wipes out a metric tag
 	span.SetTag("foo.bar", 12)
 	span.SetTag("foo.bar", "val")
 
@@ -1312,7 +1294,6 @@ func TestUniqueTagKeys(t *testing.T) {
 	v, _ := span.meta.Get("foo.bar")
 	assert.Equal("val", v)
 
-	// check to see if setMetric correctly wipes out a meta tag
 	span.SetTag("foo.bar", "val")
 	span.SetTag("foo.bar", 12)
 
@@ -1333,8 +1314,6 @@ func TestSpanModifyWhileFlushing(t *testing.T) {
 		go func() {
 			span := tracer.newRootSpan("pylons.request", "pylons", "/")
 			span.Finish()
-			// It doesn't make much sense to update the span after it's been finished,
-			// but an error in a user's code could lead to this.
 			span.SetOperationName("race_test")
 			span.SetTag("race_test", "true")
 			span.SetTag("race_test2", 133.7)
@@ -1499,8 +1478,6 @@ func TestSpanLog(t *testing.T) {
 		assert.Nil(err)
 		span := tracer.StartSpan("test.request")
 		stop()
-		// service is not included: it is cleared when we stop the tracer
-		// env, version are included: it reads the environment variable when there is no tracer
 		expect := fmt.Sprintf(`dd.env=testenv dd.version=1.2.3 dd.trace_id="%s" dd.span_id="%d" dd.parent_id="0"`, span.context.TraceID(), span.spanID)
 		assert.Equal(expect, fmt.Sprintf("%v", span))
 	})
@@ -1519,8 +1496,6 @@ func TestSpanLog(t *testing.T) {
 	})
 
 	t.Run("128-bit-logging-only", func(t *testing.T) {
-		// Logging 128-bit trace ids is enabled, but 128bit format is not present in
-		// the span. So only the lower 64 bits should be logged in decimal form.
 		assert := assert.New(t)
 		tracer, _, _, stop, err := startTestTracer(t, WithService("tracer.test"), WithEnv("testenv"))
 		assert.Nil(err)
@@ -1555,8 +1530,6 @@ func TestSpanLog(t *testing.T) {
 	})
 
 	t.Run("128-bit-logging-with-small-upper-bits", func(t *testing.T) {
-		// Logging 128-bit trace ids is enabled, and a 128-bit trace id, so
-		// a quoted 32 byte hex string should be printed for the dd.trace_id.
 		old := traceID128BitEnabled.Swap(false)
 		defer func(v bool) { traceID128BitEnabled.Store(v) }(old)
 		assert := assert.New(t)
@@ -1572,8 +1545,6 @@ func TestSpanLog(t *testing.T) {
 	})
 
 	t.Run("128-bit-logging-with-empty-upper-bits", func(t *testing.T) {
-		// Logging 128-bit trace ids is enabled, but the upper 64 bits
-		// are empty, so the dd.trace_id should be printed as raw digits (not hex).
 		assert := assert.New(t)
 		tracer, _, _, stop, err := startTestTracer(t, WithService("tracer.test"), WithEnv("testenv"))
 		assert.Nil(err)
@@ -1582,15 +1553,13 @@ func TestSpanLog(t *testing.T) {
 		defer func(v bool) { traceID128BitEnabled.Store(v) }(old)
 		span := tracer.StartSpan("test.request", WithSpanID(87654321))
 		span.Finish()
-		assert.False(span.context.traceID.HasUpper()) // it should not have generated upper bits
+		assert.False(span.context.traceID.HasUpper())
 		assert.Equal(`dd.service=tracer.test dd.env=testenv dd.trace_id="87654321" dd.span_id="87654321" dd.parent_id="0"`, fmt.Sprintf("%v", span))
 		v, _ := getMeta(span, keyTraceID128)
 		assert.Equal("", v)
 	})
 
 	t.Run("128-bit-logging-disabled", func(t *testing.T) {
-		// Only the lower 64 bits should be logged in decimal form.
-		// DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED is true by default
 		t.Setenv("DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED", "false")
 		assert := assert.New(t)
 		tracer, _, _, stop, err := startTestTracer(t, WithService("tracer.test"), WithEnv("testenv"))
@@ -1693,16 +1662,14 @@ func TestRootSpanAccessor(t *testing.T) {
 func TestSpanStartAndFinishLogs(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tp := new(log.RecordLogger)
-		// withNoopInfoHTTPClient intercepts the /info agent-discovery request without DNS/TCP.
-		// withNoopStats prevents the statsd client from doing DNS resolution inside the bubble.
 		tracer, _, _, stop, err := startTestTracer(t, WithLogger(tp), WithDebugMode(true), withNoopInfoHTTPClient(), withNoopStats())
 		assert.Nil(t, err)
 		defer stop()
 
 		span := tracer.StartSpan("op")
-		time.Sleep(time.Millisecond * 2) // instant: fake clock advances 2ms
+		time.Sleep(time.Millisecond * 2)
 		span.Finish()
-		synctest.Wait() // wait for tracer goroutines to process the span
+		synctest.Wait()
 		started, finished := false, false
 		for _, l := range tp.Logs() {
 			if !started {
@@ -1725,14 +1692,12 @@ func TestSetUserPropagatedUserID(t *testing.T) {
 	assert.Nil(t, err)
 	defer stop()
 
-	// Service 1, create span with propagated user
 	s := tracer.StartSpan("op")
 	s.SetUser("userino", WithPropagation())
 	m := make(map[string]string)
 	err = tracer.Inject(s.Context(), TextMapCarrier(m))
 	require.NoError(t, err)
 
-	// Service 2, extract user
 	c, err := tracer.Extract(TextMapCarrier(m))
 	require.NoError(t, err)
 	s = tracer.StartSpan("op", ChildOf(c))
@@ -2159,15 +2124,10 @@ func TestObfuscatedResource(t *testing.T) {
 		resource string
 		want     string
 	}{
-		// single commands
 		{typ: "redis", resource: "SET key value", want: "SET"},
 		{typ: "valkey", resource: "SET key value", want: "SET"},
-		// pipeline / multi-command spans (newline-joined, up to 5 commands) as generated
-		// by the rueidis and valkey-go integrations
 		{typ: "redis", resource: "GET\nSET\nGET\nSET\nGET", want: "GET SET GET ..."},
 		{typ: "valkey", resource: "GET\nSET\nGET\nSET\nGET", want: "GET SET GET ..."},
-		// newline-separated commands — the quantizer recognizes each line as a separate
-		// command and returns them joined with spaces, truncated with "..."
 		{typ: "redis", resource: "GET key1\nSET key2 value", want: "GET SET"},
 		{typ: "redis", resource: "GET key1\nSET key2 value\nGET key3", want: "GET SET GET ..."},
 		{typ: "valkey", resource: "GET key1\nSET key2 value", want: "GET SET"},
@@ -2222,8 +2182,6 @@ func TestSpanFinishedTracingDisabled(t *testing.T) {
 	defer stop()
 	t.Cleanup(func() { internalconfig.CreateNew() })
 
-	// The span must start while tracing is on, because startSpan returns nil
-	// when tracing is already off.
 	s := tracer.StartSpan("op")
 	tracer.config.internalConfig.SetTracingEnabled(false, telemetry.OriginCode, internalconfig.ProductTracer)
 	s.Finish()

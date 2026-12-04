@@ -91,10 +91,6 @@ func newAbandonedSpanCandidate(s *Span, finished bool) *abandonedSpanCandidate {
 	} else {
 		component = "manual"
 	}
-	// finished is explicit instead of implicit as s.finished may be not set
-	// at the moment of calling this method.
-	// Also, locking is not required as it's called while the span is already locked or it's
-	// being initialized.
 	c := &abandonedSpanCandidate{
 		Name:        s.name,
 		TraceID:     s.traceID,
@@ -194,9 +190,6 @@ func (d *abandonedSpansDebugger) Stop() {
 }
 
 func (d *abandonedSpansDebugger) add(s *abandonedSpanCandidate, interval time.Duration) {
-	// Locking was considered in this method and remove method, but it's not required as long
-	// as these methods are called from the single goroutine responsible for debugging
-	// the abandoned spans.
 	bucketSize := interval.Nanoseconds()
 	btime := alignTs(s.Start, bucketSize)
 	b, ok := d.buckets[btime]
@@ -216,10 +209,6 @@ func (d *abandonedSpansDebugger) remove(s *abandonedSpanCandidate, interval time
 	if !ok {
 		return
 	}
-	// If a matching bucket exists, attempt to find the element containing
-	// the finished span, then remove that element from the bucket.
-	// If a bucket becomes empty, also remove that bucket from the
-	// abandoned spans list.
 	b.remove(s.SpanID)
 	atomic.AddUint32(&d.removedSpans, 1)
 	if b.Len() > 0 {
@@ -244,8 +233,6 @@ func (d *abandonedSpansDebugger) log(interval *time.Duration) {
 		return
 	}
 
-	// maps are iterated in random order, and to guarantee that is iterated in
-	// creation order, it's required to sort first the buckets' keys.
 	keys := make([]int64, 0, len(d.buckets))
 	for k := range d.buckets {
 		keys = append(keys, k)
@@ -256,10 +243,6 @@ func (d *abandonedSpansDebugger) log(interval *time.Duration) {
 			break
 		}
 
-		// Since spans are bucketed by time, finding a bucket that is newer
-		// than the allowed time interval means that all spans in this bucket
-		// and future buckets will be younger than `interval`, and thus aren't
-		// worth checking.
 		b := d.buckets[k]
 		if interval != nil && curTime-int64(b.start) < interval.Nanoseconds() {
 			break

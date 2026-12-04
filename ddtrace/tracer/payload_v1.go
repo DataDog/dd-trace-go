@@ -180,15 +180,11 @@ func putPayloadV1(p *payloadV1) {
 // push pushes a new item (a traceChunk) into the payload.
 // +checklocksignore — Post-finish: reads finished span fields during payload encoding.
 func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
-	// We need to hydrate the payload with everything we get from the spans.
-	// Conceptually, our `t spanList` corresponds to one `traceChunk`.
 	if !p.bm.contains(11) && len(t) > 0 {
 		p.bm.set(11)
 		atomic.AddUint32(&p.fields, 1)
 	}
 
-	// For now, we blindly set the origin, priority, and attributes values for the chunk
-	// In the future, attributes should hold values that are shared across all chunks in the payload
 	origin, priority, sm, traceID := "", 0, uint32(0), [16]byte{}
 	clear(p.chunkAttr)
 	for _, span := range t {
@@ -200,8 +196,6 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 			continue
 		}
 
-		// If we haven't seen the service yet, we set it blindly assuming that all the spans created by
-		// a service must share the same value.
 		if _, ok := p.chunkAttr["service"]; !ok && span.Root() != nil {
 			p.chunkAttr["service"] = anyValue{valueType: StringValueType, value: span.Root().service}
 		}
@@ -213,12 +207,10 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 			continue
 		}
 
-		// TODO(darccio): are we sure that priority will be shared across all the spans in the chunk?
 		if prio, ok := span.context.trace.samplingPriority(); ok {
 			priority = prio
 		}
 
-		// TODO(darccio): are we sure that origin will be shared across all the spans in the chunk?
 		origin = span.Context().origin // +checklocksignore - Read-only after init.
 
 		sm = span.context.trace.decisionMaker()
@@ -232,22 +224,15 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 		attributes:        p.chunkAttr,
 	}
 
-	// First push into this payload: set the payload-level native export marker.
-	// The chunk-level marker on each chunk's first span is set in setTraceTagsLocked.
 	if atomic.LoadUint32(&p.count) == 0 {
 		p.attributes[keySDKOTLPExport] = anyValue{valueType: StringValueType, value: "false"}
 	}
-	// Append process tags to the payload attributes
-	// if there are attributes available, set them in our bitmap and increment
-	// the number of fields.
 	p.setProcessTags()
 	if !p.bm.contains(10) && len(p.attributes) > 0 {
 		p.bm.set(10)
 		atomic.AddUint32(&p.fields, 1)
 	}
 
-	// First push: encode static fields (2–10) once and write the array32
-	// placeholder for field 11. Subsequent pushes only append new chunk bytes.
 	if !p.staticEncoded {
 		p.staticEncoded = true
 		if p.st == nil {
@@ -255,10 +240,6 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 		} else {
 			p.st.reset()
 		}
-		// Pre-size buffer based on estimated span encoding size.
-		// 300 is an arbitrary guess for the average span encoding size -- we should measure and update this value.
-		// sizeHint, set by the writer from the previous cycle's real encoded size(), is used
-		// instead whenever it's larger, since it's a more accurate predictor at steady state.
 		if desired := max(len(t)*300, p.sizeHint); cap(p.buf) < desired {
 			p.buf = make([]byte, 0, desired)
 		}
@@ -272,27 +253,21 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 		p.buf = encodeStringField(p.buf, p.bm, 9, p.appVersion, p.st)
 		p.encodeAttributes(p.bm, 10, p.attributes, p.st)
 		if p.bm.contains(11) {
-			p.buf = append(p.buf, 11)               // field ID for chunks
-			p.buf = append(p.buf, 0xdd, 0, 0, 0, 0) // array32 marker + 4-byte count = 0
+			p.buf = append(p.buf, 11)
+			p.buf = append(p.buf, 0xdd, 0, 0, 0, 0)
 			p.chunksCountOff = len(p.buf) - 4
 		}
 		p.staticBufLen = len(p.buf)
 	}
 
-	// Encode the new chunk immediately, synchronously, while spans are still
-	// valid: tracer.processOutChunk calls traceWriter.add (which reaches this
-	// push) before releaseSpans clears and recycles them. payloadV04.push
-	// honors the same contract via its single msgp.Encode call.
 	if p.bm.contains(11) {
 		p.encodeTraceChunk(tc, p.st)
 	}
 
-	// Clear the spans from the trace chunk to allow the spans to be garbage collected.
 	tc.spans = nil
 	p.chunks = append(p.chunks, tc)
 	p.recordItem()
 
-	// Update the chunk count in the array32 header in-place.
 	if p.chunksCountOff > 0 {
 		binary.BigEndian.PutUint32(p.buf[p.chunksCountOff:], atomic.LoadUint32(&p.count))
 	}
@@ -396,11 +371,11 @@ func (p *payloadV1) updateHeader() {
 		p.header[7] = msgpackMapFix + byte(n)
 		p.readOff = 7
 	case n <= 1<<16-1:
-		binary.BigEndian.PutUint64(p.header, uint64(n)) // writes 2 bytes
+		binary.BigEndian.PutUint64(p.header, uint64(n))
 		p.header[5] = msgpackMap16
 		p.readOff = 5
-	default: // n <= 1<<32-1
-		binary.BigEndian.PutUint64(p.header, uint64(n)) // writes 4 bytes
+	default:
+		binary.BigEndian.PutUint64(p.header, uint64(n))
 		p.header[3] = msgpackMap32
 		p.readOff = 3
 	}
@@ -437,12 +412,10 @@ func (p *payloadV1) Write(b []byte) (int, error) {
 
 // Read implements io.Reader. It reads from the msgpack-encoded stream.
 func (p *payloadV1) Read(b []byte) (n int, err error) {
-	// Ensure header and buffer are initialized (handles empty payload case)
 	if len(p.header) == 0 {
 		p.update()
 	}
 	if p.readOff < len(p.header) {
-		// reading header
 		n = copy(b, p.header[p.readOff:])
 		p.readOff += n
 		return n, nil
@@ -546,15 +519,12 @@ func (p *payloadV1) encodeAttributes(bm bitmap, fieldID int, kv map[string]anyVa
 		return false, nil
 	}
 
-	// fieldID values for attributes are 3 (chunk) or 10 (payload), both fixint.
 	p.buf = append(p.buf, byte(fieldID))
-	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(kv)*3)) // number of item pairs in array
+	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(kv)*3))
 
 	for k, v := range kv {
-		// encode msgp key
 		p.buf = st.serialize(k, p.buf)
 
-		// encode value
 		p.buf = v.encode(p.buf, st)
 	}
 	return true, nil
@@ -564,26 +534,18 @@ func (p *payloadV1) encodeAttributes(bm bitmap, fieldID int, kv map[string]anyVa
 // It is called from push() to perform incremental encoding while the spans
 // are still valid (before any span-pool release).
 func (p *payloadV1) encodeTraceChunk(chunk traceChunk, st *stringTable) {
-	// droppedTrace (field 5) is intentionally omitted: it is set by the agent,
-	// not by tracers. Emitting it causes the agent to reject the payload.
-	p.buf = msgp.AppendMapHeader(p.buf, 6) // 6 fields per chunk
+	p.buf = msgp.AppendMapHeader(p.buf, 6)
 
-	// priority
 	p.buf = encodeField(p.buf, fullSetBitmap, 1, chunk.priority, st)
 
-	// origin
 	p.buf = encodeStringField(p.buf, fullSetBitmap, 2, chunk.origin, st)
 
-	// attributes
 	p.encodeAttributes(fullSetBitmap, 3, chunk.attributes, st)
 
-	// spans
 	p.encodeSpans(fullSetBitmap, 4, chunk.spans, st)
 
-	// traceID
 	p.buf = encodeField(p.buf, fullSetBitmap, 6, chunk.traceID, st)
 
-	// samplingMechanism
 	p.buf = encodeField(p.buf, fullSetBitmap, 7, chunk.samplingMechanism, st)
 }
 
@@ -593,9 +555,8 @@ func (p *payloadV1) encodeTraceChunks(bm bitmap, fieldID int, tc []traceChunk, s
 		return false, nil
 	}
 
-	// fieldID is always 11 (chunks) at this site; fits msgp positive fixint.
 	p.buf = append(p.buf, byte(fieldID))
-	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(tc))) // number of chunks
+	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(tc)))
 	for _, chunk := range tc {
 		p.encodeTraceChunk(chunk, st)
 	}
@@ -610,25 +571,20 @@ func (p *payloadV1) encodeSpans(bm bitmap, fieldID int, spans spanList, st *stri
 		return false, nil
 	}
 
-	// fieldID is always 4 (spans) at this site; fits msgp positive fixint.
 	p.buf = append(p.buf, byte(fieldID))
-	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spans))) // number of spans
+	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spans)))
 
 	var scratch []byte
 	for _, span := range spans {
 		if span == nil {
-			// encode an empty map for nil spans
 			p.buf = msgp.AppendMapHeader(p.buf, 0)
 			continue
 		}
-		// component (field 15) span_kind (field 16) are only emitted when they map to known values.
-		// Omit the field and use a 15-field map if it isn't set.
 		component, _ := span.meta.Get(ext.Component)
 		spanKindVal := uint32(0)
 		if sk, ok := span.meta.Get(ext.SpanKind); ok {
 			spanKindVal = getSpanKindValue(sk)
 		}
-		// Increment the number of fields based on the presence of component and span_kind
 		nFields := uint32(14)
 		if component != "" {
 			nFields++
@@ -636,7 +592,7 @@ func (p *payloadV1) encodeSpans(bm bitmap, fieldID int, spans spanList, st *stri
 		if spanKindVal != 0 {
 			nFields++
 		}
-		p.buf = msgp.AppendMapHeader(p.buf, nFields) // number of fields in span
+		p.buf = msgp.AppendMapHeader(p.buf, nFields)
 
 		p.buf = encodeStringField(p.buf, fullSetBitmap, 1, span.service, st)
 		p.buf = encodeStringField(p.buf, fullSetBitmap, 2, span.name, st)
@@ -647,13 +603,7 @@ func (p *payloadV1) encodeSpans(bm bitmap, fieldID int, spans spanList, st *stri
 		p.buf = encodeField(p.buf, fullSetBitmap, 7, span.duration, st)
 		p.buf = encodeField(p.buf, fullSetBitmap, 8, span.error != 0, st)
 
-		// span attributes combine the meta (tags), metrics and meta_struct.
-		// To avoid increased allocations, we serialize attributes immediately without
-		// creating an intermediate map. We write a placeholder for the array header
-		// and write the actual count after writing all attributes.
-		// Promoted attrs (env, version, language) are encoded separately
-		// as fields 13-16 and must not appear in the attributes array.
-		p.buf = append(p.buf, 9) // attributes fieldID (msgp fixint)
+		p.buf = append(p.buf, 9)
 		off := len(p.buf)
 		count := 0
 		p.buf = append(p.buf, msgpackArray32, 0, 0, 0, 0)
@@ -665,15 +615,10 @@ func (p *payloadV1) encodeSpans(bm bitmap, fieldID int, spans spanList, st *stri
 			p.buf = st.serialize(lang, p.buf)
 		}
 
-		// Map(false) returns the underlying flat map directly (no copy, no promoted attrs).
 		for k, v := range span.meta.Map(false) {
-			// Span links are serialized separately in the payload, so
-			// we skip them here to avoid duplication.
 			if k == "_dd.span_links" {
 				continue
 			}
-			// component and span_kind are promoted to dedicated fields (15, 16);
-			// skip them here to avoid encoding them twice.
 			if k == ext.Component || k == ext.SpanKind {
 				continue
 			}
@@ -765,22 +710,20 @@ func (p *payloadV1) encodeSpanLinks(bm bitmap, fieldID int, spanLinks []SpanLink
 	if !bm.contains(uint32(fieldID)) {
 		return false, nil
 	}
-	// fieldID is 11 (span_links) here; fits msgp positive fixint.
 	p.buf = append(p.buf, byte(fieldID))
-	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spanLinks))) // number of span links
+	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spanLinks)))
 
 	for _, link := range spanLinks {
-		p.buf = msgp.AppendMapHeader(p.buf, 5) // number of fields in span link
+		p.buf = msgp.AppendMapHeader(p.buf, 5)
 
-		// Encode traceID field directly to avoid heap allocation.
-		p.buf = append(p.buf, 1)                  // field ID (fixint)
-		p.buf = msgp.AppendBytesHeader(p.buf, 16) // 16-byte traceID
+		p.buf = append(p.buf, 1)
+		p.buf = msgp.AppendBytesHeader(p.buf, 16)
 		p.buf = binary.BigEndian.AppendUint64(p.buf, link.TraceIDHigh)
 		p.buf = binary.BigEndian.AppendUint64(p.buf, link.TraceID)
 		p.buf = encodeField(p.buf, fullSetBitmap, 2, link.SpanID, st)
 
-		p.buf = append(p.buf, 3)                                              // attributes fieldID (fixint)
-		p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(link.Attributes))*3) // number of attributes
+		p.buf = append(p.buf, 3)
+		p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(link.Attributes))*3)
 		for k, v := range link.Attributes {
 			p.buf = st.serialize(k, p.buf)
 			p.buf = append(p.buf, byte(StringValueType))
@@ -798,18 +741,17 @@ func (p *payloadV1) encodeSpanEvents(bm bitmap, fieldID int, spanEvents []spanEv
 	if !bm.contains(uint32(fieldID)) {
 		return false, nil
 	}
-	// fieldID is 12 (span_events) here; fits msgp positive fixint.
 	p.buf = append(p.buf, byte(fieldID))
-	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spanEvents))) // number of span events
+	p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(spanEvents)))
 
 	for _, event := range spanEvents {
-		p.buf = msgp.AppendMapHeader(p.buf, 3) // number of fields in span event
+		p.buf = msgp.AppendMapHeader(p.buf, 3)
 
 		p.buf = encodeField(p.buf, fullSetBitmap, 1, event.TimeUnixNano, st)
 		p.buf = encodeStringField(p.buf, fullSetBitmap, 2, event.Name, st)
 
-		p.buf = append(p.buf, 3)                                               // attributes fieldID (fixint)
-		p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(event.Attributes))*3) // number of attributes
+		p.buf = append(p.buf, 3)
+		p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(event.Attributes))*3)
 		for k, v := range event.Attributes {
 			p.buf = st.serialize(k, p.buf)
 			switch v.Type {
@@ -827,7 +769,6 @@ func (p *payloadV1) encodeSpanEvents(bm bitmap, fieldID int, spanEvents []spanEv
 				p.buf = msgp.AppendBool(p.buf, v.BoolValue)
 			case spanEventAttributeTypeArray:
 				p.buf = append(p.buf, byte(ArrayValueType))
-				// Array format is (type, value) per element; decoder expects len/2 anyValues.
 				p.buf = msgp.AppendArrayHeader(p.buf, uint32(len(v.ArrayValue.Values))*2)
 				for _, v := range v.ArrayValue.Values {
 					p.encodeSpanEventArrayValues(v, st)
@@ -1250,8 +1191,6 @@ func (st *stringTable) reset() {
 // Adds a string to the string table if it does not already exist.
 func (st *stringTable) serialize(value string, buf []byte) []byte {
 	if value == "" {
-		// msgp positive fixint 0 encodes as a single 0x00 byte; bypass the
-		// msgp.AppendUint32 function-call overhead on this hot path.
 		return append(buf, 0)
 	}
 	if idx, ok := st.indices[value]; ok {
@@ -1297,17 +1236,14 @@ func (s *stringTable) read(b []byte) (string, []byte, bool) {
 // 1 if it is an int32, and -1 if it is neither.
 func getStreamingType(b byte) int {
 	switch b {
-	// String formats
-	case 0xd9, 0xda, 0xdb: // str8, str16, str32
+	case 0xd9, 0xda, 0xdb:
 		return 0
-	case 0xcc, 0xcd, 0xce: // uint8, uint16, uint32
+	case 0xcc, 0xcd, 0xce:
 		return 1
 	default:
-		// Check for fixstr
 		if b&0xe0 == 0xa0 {
 			return 0
 		}
-		// Check for positive fixint
 		if b&0x80 == 0 {
 			return 1
 		}

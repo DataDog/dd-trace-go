@@ -31,7 +31,6 @@ func reportTelemetryOnAppStarted(c telemetry.Configuration) {
 // TODO (APMAPI-1771): This function should be deleted once config migration is complete
 func startTelemetry(c *config) telemetry.Client {
 	if telemetry.Disabled() {
-		// Do not do extra work populating config data if instrumentation telemetry is disabled.
 		return nil
 	}
 
@@ -103,7 +102,6 @@ func startTelemetry(c *config) telemetry.Client {
 	// expose the telemetry proxy endpoint (e.g. the Datadog Lambda extension).
 	// When the agent was unreachable at startup, we still set the URL so that
 	// telemetry is attempted rather than silently dropped.
-	// When the spans are emitted on stdout it means there is no agent at all in the env.
 	if (!a.reachable || a.hasTelemetryProxy) && !c.internalConfig.LogToStdout() {
 		cfg.AgentURL = c.internalConfig.AgentURL().String()
 	}
@@ -117,7 +115,6 @@ func startTelemetry(c *config) telemetry.Client {
 	}
 
 	if orchestrion.Enabled() {
-		// If orchestrion is enabled, report it to the back-end via a telemetry metric on every flush.
 		handle := client.Gauge(telemetry.NamespaceTracers, "orchestrion.enabled", []string{"version:" + orchestrion.Version})
 		client.AddFlushTicker(func(_ telemetry.Client) { handle.Submit(1) })
 	}

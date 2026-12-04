@@ -112,17 +112,9 @@ const pushSizeHintPerSpan = 300
 
 // push pushes a new item into the stream.
 func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
-	// sizeHint is only honored on the first push of a cycle; grow() defers the
-	// actual allocation until here so an idle payload never pins a buffer.
 	growTo := max(len(t)*pushSizeHintPerSpan, p.sizeHint)
 	p.sizeHint = 0
 	p.buf.Grow(growTo)
-	// spanList.EncodeMsg (flushed into p.buf through the pooled msgp.Writer)
-	// serializes all of t synchronously before push returns, so
-	// tracer.processOutChunk's traceWriter.add(...) call always completes
-	// encoding before releaseSpans clears and recycles these spans. This is
-	// what makes push safe with the span pool, mirroring payloadV1.push's
-	// incremental chunk encoding.
 	en := msgpWriterPool.Get().(*msgp.Writer)
 	en.Reset(&p.buf)
 	err = t.EncodeMsg(en)
@@ -208,11 +200,11 @@ func (p *payloadV04) updateHeader() {
 		p.header[7] = msgpackArrayFix + byte(n)
 		p.off = 7
 	case n <= 1<<16-1:
-		binary.BigEndian.PutUint64(p.header, n) // writes 2 bytes
+		binary.BigEndian.PutUint64(p.header, n)
 		p.header[5] = msgpackArray16
 		p.off = 5
-	default: // n <= 1<<32-1
-		binary.BigEndian.PutUint64(p.header, n) // writes 4 bytes
+	default:
+		binary.BigEndian.PutUint64(p.header, n)
 		p.header[3] = msgpackArray32
 		p.off = 3
 	}

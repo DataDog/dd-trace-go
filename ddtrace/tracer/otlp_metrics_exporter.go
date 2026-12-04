@@ -47,9 +47,6 @@ func (e *otlpMetricsExporter) export(rms []*otlpmetrics.ResourceMetrics) error {
 	var contentType string
 	var err error
 
-	// e.protocol is validated at config load time to be exactly
-	// "http/json" or "http/protobuf", so the else branch below is not an independent
-	// default — it's the only other value config can hand us.
 	if e.protocol == "http/json" {
 		body, err = marshalExportRequestJSON(rms)
 		contentType = otlpContentTypeJSON

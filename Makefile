@@ -90,6 +90,10 @@ lint/errlog: ## Run SDK logging safety analyzers — constant messages, SafeErro
 	# the root one (e.g. tools/v2fix, internal/orchestrion/_integration).
 	env -u GOROOT go run ./scripts/lint_errlog_workspaces.go
 
+.PHONY: lint/comments
+lint/comments: ## Enforce function body comment budgets across Go files
+	cd scripts/commentlint && GOWORK=off go run . -root ../..
+
 .PHONY: format
 format: tools-install ## Format code
 	$(BIN_PATH) ./scripts/format.sh --all

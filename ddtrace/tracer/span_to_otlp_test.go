@@ -185,27 +185,22 @@ func TestConvertSpan(t *testing.T) {
 	otlp := convertSpan(s, "svc", false, nil)
 	require.NotNil(t, otlp)
 
-	// DD resource → OTLP name (spec: "resource field must be encoded as the OTLP span's name field")
 	assert.Equal(t, "my-resource", otlp.Name)
 
 	assert.Equal(t, uint64(1000), otlp.StartTimeUnixNano)
 	assert.Equal(t, uint64(1100), otlp.EndTimeUnixNano)
 	assert.Equal(t, otlptrace.Span_SPAN_KIND_SERVER, otlp.Kind)
 
-	// parent_span_id
 	assert.Equal(t, uint64(50), binary.BigEndian.Uint64(otlp.ParentSpanId))
 
-	// trace_id and span_id are populated
 	assert.Len(t, otlp.TraceId, 16)
 	assert.Len(t, otlp.SpanId, 8)
 	assert.Equal(t, uint64(100), binary.BigEndian.Uint64(otlp.SpanId))
 
-	// Status
 	require.NotNil(t, otlp.Status)
 	assert.Equal(t, otlptrace.Status_STATUS_CODE_ERROR, otlp.Status.Code)
 	assert.Equal(t, "something failed", otlp.Status.Message)
 
-	// Attributes: meta as strings, metrics as doubles
 	attrs := keyValuesToMap(otlp.Attributes)
 	assert.Equal(t, "meta.val", attrs["meta.key"])
 	assert.Equal(t, 42.5, attrs["metric.key"])
@@ -775,8 +770,6 @@ func TestConvertSpanTraceState(t *testing.T) {
 		s := newSpan("op", "svc", "res", 1, 1, 0)
 		s.context.origin = "rum"
 		s.context.setSamplingPriority(ext.PriorityUserKeep, samplernames.Manual)
-		// The inbound dd= (stale priority/origin) is dropped and rebuilt from
-		// the live context; the foreign vendor is preserved.
 		setPropagatingTag(s.context, tracestateHeader, "dd=s:1;o:stale,othervendor=abc")
 
 		otlpSpan := convertSpan(s, "svc", false, nil)

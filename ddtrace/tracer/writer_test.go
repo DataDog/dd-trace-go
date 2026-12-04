@@ -625,12 +625,6 @@ func BenchmarkJsonEncodeFloat(b *testing.B) {
 }
 
 func TestAgentWriterRaceCondition(t *testing.T) {
-	// This test reproduces a race condition between add() and flush() operations
-	// The race occurs when:
-	// 1. add() loads payload, flush() replaces it before add() can push to it
-	// 2. add() increments tracesQueued while flush() goroutine resets it to 0
-	//
-	// Run with: go test -race -run TestAgentWriterRaceCondition
 
 	assert := assert.New(t)
 	var tg statsdtest.TestStatsdClient
@@ -645,12 +639,10 @@ func TestAgentWriterRaceCondition(t *testing.T) {
 	const numGoroutines = 50
 	const numOperations = 100
 
-	// Channel to coordinate goroutines
 	start := make(chan struct{})
 
 	var wg sync.WaitGroup
 
-	// Spawn goroutines that continuously add traces
 	for range numGoroutines / 2 {
 		wg.Go(func() {
 			<-start // Wait for coordination signal
@@ -662,7 +654,6 @@ func TestAgentWriterRaceCondition(t *testing.T) {
 		})
 	}
 
-	// Spawn goroutines that continuously flush
 	for range numGoroutines / 2 {
 		wg.Go(func() {
 			<-start // Wait for coordination signal
@@ -673,20 +664,12 @@ func TestAgentWriterRaceCondition(t *testing.T) {
 		})
 	}
 
-	// Start all goroutines simultaneously to maximize race condition probability
 	close(start)
 
-	// Wait for all operations to complete
 	wg.Wait()
 
-	// Final flush to process any remaining traces
 	writer.flush()
 	writer.wg.Wait()
-
-	// The race condition might cause:
-	// 1. Traces to be lost (added to old payload after it was flushed)
-	// 2. Incorrect trace counts due to counter races
-	// 3. Data races detected by Go's race detector
 
 	assert.True(true, "Test completed - check for race conditions with -race flag")
 }
@@ -697,7 +680,6 @@ func TestAgentWriterTraceCountAccuracy(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assert := assert.New(t)
 		var tg statsdtest.TestStatsdClient
-		// withNoopInfoHTTPClient prevents DNS resolution for /info agent-discovery inside the bubble.
 		cfg, err := newTestConfig(withStatsdClient(&tg), withNoopInfoHTTPClient())
 		require.NoError(t, err)
 		statsd, err := newStatsdClient(cfg)
@@ -714,10 +696,8 @@ func TestAgentWriterTraceCountAccuracy(t *testing.T) {
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 
-		// Track traces added for verification
 		var tracesAdded atomic.Int32
 
-		// Spawn goroutines that add traces
 		for range numAddGoroutines {
 			wg.Go(func() {
 				<-start
@@ -730,7 +710,6 @@ func TestAgentWriterTraceCountAccuracy(t *testing.T) {
 			})
 		}
 
-		// Spawn goroutines that flush occasionally
 		for range numFlushGoroutines {
 			wg.Go(func() {
 				<-start
@@ -743,23 +722,16 @@ func TestAgentWriterTraceCountAccuracy(t *testing.T) {
 			})
 		}
 
-		// Start all goroutines
 		close(start)
 		wg.Wait()
 
-		// Final flush to ensure all traces are processed
 		writer.flush()
 		writer.wg.Wait()
 
-		// Verify that the number of traces added matches our expectation
 		actualTracesAdded := tracesAdded.Load()
 		assert.Equal(int32(expectedTotalTraces), actualTracesAdded,
 			"Expected %d traces to be added, but got %d", expectedTotalTraces, actualTracesAdded)
 
-		// The race condition could cause:
-		// 1. Loss of traces if they're added to an old payload after flush starts
-		// 2. Incorrect metrics reporting due to counter races
-		// 3. Data corruption in payload structures
 	})
 }
 
@@ -767,7 +739,6 @@ func TestAgentWriterTraceCountAccuracy(t *testing.T) {
 // payload sizes after encoding for both v1 and v0.4.
 func TestPayloadSizeReporting(t *testing.T) {
 	t.Run("v1-size-after-push", func(t *testing.T) {
-		// Reset process tags to ensure deterministic payload sizes
 		t.Setenv("DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED", "false")
 		processtags.Reload()
 
@@ -782,10 +753,7 @@ func TestPayloadSizeReporting(t *testing.T) {
 		_, err = p.push(trace2)
 		assert.NoError(err)
 
-		// With eager encoding, size should be accurate immediately after push
 		statsAfterPush := p.stats()
-		// The initial header size is 8 bytes. To ensure that the payload is encoding
-		// beyond the header, we check that the reported size is greater than 8.
 		assert.Greater(statsAfterPush.size, 8, "v1 payload size should be > 8 immediately after push()")
 		assert.Equal(2, statsAfterPush.itemCount, "should have 2 trace chunks")
 	})
@@ -942,14 +910,9 @@ func TestDowngradeAfterRejectedSendSkipsMetricWhenTelemetryAlreadyReported(t *te
 
 	w := newAgentTraceWriter(cfg, newPrioritySampler(), &tg)
 
-	// withNoopInfoHTTPClient's /info 404s, so startup already resolved to
-	// v0.4 and reported it -- telemetry already holds v0.4 bits.
 	require.False(t, cfg.internalConfig.ReportEffectiveTraceProtocol(traceProtocolV04),
 		"sanity check: telemetry must already reflect v0.4 from startup")
 
-	// Force the precondition: the protocol state is v1, so
-	// downgradeAfterRejectedSend's own advanceTraceProtocolState call below
-	// will be the one that actually performs the v1->v0.4 transition.
 	setTraceProtocolStateForTest(cfg, protoV1)
 	require.Equal(t, traceProtocolV1, cfg.effectiveTraceProtocol(), "sanity check: simulated precondition")
 
@@ -987,17 +950,11 @@ func TestAgentWriterFlushSizeMetrics(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Reset process tags to ensure deterministic payload sizes
 			processtags.Reload()
 
 			assert := assert.New(t)
 			var tg statsdtest.TestStatsdClient
 
-			// Use a simple transport that always succeeds, and pin the effective
-			// protocol to tc.protocol regardless of any real local agent: add()
-			// now rotates an idle payload that disagrees with the live config
-			// (see rotateStalePayload), so the writer's payload must agree with
-			// it up front rather than merely being overridden below.
 			cfg, err := newTestConfig(
 				withNoopInfoHTTPClient(),
 				withStatsdClient(&tg),
@@ -1012,24 +969,18 @@ func TestAgentWriterFlushSizeMetrics(t *testing.T) {
 			require.Equal(t, tc.protocol, cfg.effectiveTraceProtocol(), "sanity check: effective protocol must match the case under test")
 
 			writer := newAgentTraceWriter(cfg, newPrioritySampler(), &tg)
-			// Override the payload with the specific protocol we want to test
 			writer.payload = newPayload(tc.protocol)
 
-			// Add a trace (one call to add = one trace)
-			// Each trace is an array of spans
 			trace := []*Span{makeSpan(10), makeSpan(10), makeSpan(10)}
 			writer.add(trace)
 			writer.flush()
 			writer.wg.Wait()
 
-			// Check that flush_bytes metric was recorded with accurate size
-			// With eager encoding, both protocols report accurate sizes immediately
 			counts := tg.Counts()
 			flushBytes, ok := counts["datadog.tracer.flush_bytes"]
 			assert.True(ok, "flush_bytes metric should be recorded")
 			assert.GreaterOrEqual(flushBytes, tc.size, "flush_bytes should be %d (got %d)", tc.size, flushBytes)
 
-			// Check flush_traces metric - we added one trace
 			flushTraces, ok := counts["datadog.tracer.flush_traces"]
 			assert.True(ok, "flush_traces metric should be recorded")
 			assert.Equal(int64(1), flushTraces, "should report 1 trace flushed")
@@ -1092,13 +1043,11 @@ func TestPayloadSizeConsistency(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// Reset process tags to ensure deterministic payload sizes
 			processtags.Reload()
 
 			assert := assert.New(t)
 			p := tc.newPayload()
 
-			// Add two traces (each push adds one trace)
 			trace1 := []*Span{makeSpan(10)}
 			_, err := p.push(trace1)
 			assert.NoError(err)
@@ -1107,16 +1056,13 @@ func TestPayloadSizeConsistency(t *testing.T) {
 			_, err = p.push(trace2)
 			assert.NoError(err)
 
-			// Get size - both protocols now encode eagerly
 			size1 := p.stats().size
 			assert.GreaterOrEqual(size1, tc.size, "size should match expected value")
 
-			// Reset and check size is still consistent
 			p.reset()
 			size2 := p.stats().size
 			assert.GreaterOrEqual(size1, size2, "size should be consistent after reset")
 
-			// Read a few bytes and reset - size should still be consistent
 			buf := make([]byte, 10)
 			_, _ = p.Read(buf)
 			p.reset()

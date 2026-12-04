@@ -32,9 +32,6 @@ func TestTracestateSizeBounded(t *testing.T) {
 		sctx, err := tr.Extract(headers)
 		require.NoError(t, err)
 
-		// Only the dd= list-member is size-checked today (tracestateDDMaxSize);
-		// a non-dd vendor entry of any size currently passes through verbatim,
-		// so the full attacker payload must not survive into the stored tag.
 		stored := sctx.trace.propagatingTag(tracestateHeader)
 		assert.NotContains(t, stored, oversizedVendor)
 	})
@@ -45,13 +42,6 @@ func TestTracestateSizeBounded(t *testing.T) {
 		require.NoError(t, err)
 		defer tr.Stop()
 
-		// The header's total size is well under tracestateMaxSize (4096), so
-		// only a per-member check -- not the whole-header check -- can catch
-		// this. This must be filtered at parse/store time, not only when the
-		// header is later recomposed for injection: other readers of the
-		// stored tag (e.g. a SpanLink built from a terminated/restarted
-		// extraction, or an inject that reuses a cached tracestate tag
-		// verbatim) never go through composeTracestate at all.
 		oversizedMember := "vendor=" + strings.Repeat("B", 520)
 		raw := "dd=s:2;o:rum," + oversizedMember + ",othervendor=t61rcWkgMzE"
 		require.Less(t, len(raw), tracestateMaxSize)
@@ -107,10 +97,6 @@ func TestTracestateSizeBounded(t *testing.T) {
 		require.NoError(t, err)
 		defer tr.Stop()
 
-		// 8 vendor members, each within tracestateMemberMaxSize (512) on its
-		// own, joined into a tracestate that is itself within
-		// tracestateMaxSize (4096) -- i.e. exactly what parseTracestate would
-		// have accepted and stored on extraction.
 		members := make([]string, 0, 8)
 		for range 8 {
 			members = append(members, "v="+strings.Repeat("A", 500))
@@ -118,11 +104,6 @@ func TestTracestateSizeBounded(t *testing.T) {
 		oldState := strings.Join(members, ",")
 		require.LessOrEqual(t, len(oldState), tracestateMaxSize)
 
-		// composeTracestate always prepends its own dd= member on recompose.
-		// A large origin inflates it enough that dd= + the vendor members
-		// above exceeds tracestateMaxSize, even though neither the dd= member
-		// nor any single vendor member is oversized on its own -- only the
-		// recomposed total is.
 		ctx := &SpanContext{traceID: traceIDFrom64Bits(1), spanID: 1, isRemote: true}
 		ctx.origin = strings.Repeat("x", 100)
 		setPropagatingTag(ctx, tracestateHeader, oldState)
@@ -130,7 +111,6 @@ func TestTracestateSizeBounded(t *testing.T) {
 		out := TextMapCarrier{}
 		require.NoError(t, tr.Inject(ctx, out))
 		assert.LessOrEqual(t, len(out[tracestateHeader]), tracestateMaxSize)
-		// dd= is never dropped to make room; excess vendor members are.
 		assert.True(t, strings.HasPrefix(out[tracestateHeader], "dd=s:"))
 	})
 }
