@@ -75,18 +75,20 @@ func (c *Config) PassedThroughTraced(ctx context.Context, side instrumentation.C
 }
 
 // A PassThroughTarget injects a traced client call's trace headers for the calls that ClaimCall
-// passes through to the call (see PassedThroughTarget). It is the call's open stream or, if the
-// stream failed to open, holds the trace headers that the call injected.
+// passes through to the call (see PassedThroughTarget). It is the call's traced stream or holds the
+// trace headers that the call injected, such as if the stream failed to open.
 type PassThroughTarget interface {
 	// InjectPassedThrough injects the call's trace headers into its request header, which a call
 	// passed through to it shares, once that call's stream is open. It must not read the call span
-	// once the span's finish has been claimed (see ClientCall.Begin).
+	// once the span's finish has been claimed (see ClientCall.Begin), nor the application's span of
+	// a call without one (see MarkHandled), which the application may finish.
 	InjectPassedThrough()
 }
 
 // LinkPassThroughTarget links target to the client call that ctx is marked as handling (see
-// StartCallSpan): the call span may finish while the calls passed through to the call run, so they
-// inject its trace headers with target. A call is linked to at most one target.
+// StartCallSpan and MarkHandled): the call span, or without one the application's span, may finish
+// while the calls passed through to the call run, so they inject its trace headers with target. A
+// call is linked to at most one target.
 func (c *Config) LinkPassThroughTarget(ctx context.Context, target PassThroughTarget) {
 	if marker, ok := ctx.Value(c.callKey(instrumentation.ComponentClient)).(*callMarker); ok && target != nil {
 		marker.target.Store(target)
@@ -111,7 +113,7 @@ func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id a
 type PassThroughHeaderTarget interface {
 	// InjectPassedThroughInto injects the call's trace headers into carrier, the request header of a
 	// call passed through to it. It must not read the call span once the span's finish has been
-	// claimed (see ClientCall.Begin).
+	// claimed (see ClientCall.Begin), nor the application's span of a call without one.
 	InjectPassedThroughInto(carrier tracer.TextMapWriter)
 }
 

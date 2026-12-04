@@ -77,7 +77,9 @@ func (s *ClientCall) Init(ctx context.Context, cfg *Config, span *tracer.Span, f
 
 // Begin starts an operation and reports whether the stream is still traced. Once the call span's
 // finish has been claimed, its trace may have been flushed and recycled by the span pool, so it
-// must not be tagged, injected nor parent message spans.
+// must not be tagged, injected nor parent message spans. A stream without a call span is always
+// traced, but must not inject the application's span once it is open: the application may have
+// finished the span.
 func (s *ClientCall) Begin() (traced bool) {
 	if s.span == nil {
 		return true

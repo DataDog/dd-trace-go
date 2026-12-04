@@ -42,9 +42,10 @@ func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next c
 			if target := cfg.core.PassedThroughTarget(ctx, spec.Procedure, info); target != nil {
 				target.InjectPassedThrough()
 			} else {
-				// The traced call is still opening its stream, so its call span is open: a call
-				// that fails to open links its trace headers first. Or it has no call span, and the
-				// span of ctx is the application's.
+				// Either the traced call is still opening its stream, so the span of ctx, its call
+				// span or the application's, hasn't finished, or ctx has no span to read: an opening
+				// that returns links the call to the trace headers that it injected, except a stream
+				// without spans whose ctx has no span.
 				cfg.inject(ctx, info.RequestHeader())
 			}
 		}
@@ -77,7 +78,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	// Before FinishOnOpenAbort finishes span.
 	defer func() {
 		if !returned {
-			cfg.linkFailedOpen(ctx, span, spec.Procedure, info, header, injected)
+			cfg.linkFailedOpen(ctx, spec.Procedure, info, header, injected)
 		}
 	}()
 	guard.Run(func() {
@@ -101,18 +102,21 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 			cfg.inject(ctx, header)
 			injected = injectedSlices(header)
 		}
+		// The calls passed through to this one get its trace headers from the stream or, without
+		// spans, from the values injected: the call span, or without one the application's span,
+		// may finish while the stream is open.
 		if span != nil || cfg.core.StreamMessages() {
 			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
 			traced.injectCtx, traced.injected = ctx, injected
-			if span != nil {
-				cfg.core.LinkPassThroughTarget(ctx, traced)
-			}
+			cfg.core.LinkPassThroughTarget(ctx, traced)
 			stream = traced
+		} else if _, ok := tracer.SpanFromContext(ctx); ok {
+			cfg.core.LinkPassThroughTarget(ctx, &injectedTarget{header: header, injected: injected})
 		}
 	})
 	returned = true
 	if err != nil {
-		cfg.linkFailedOpen(ctx, span, spec.Procedure, info, header, injected)
+		cfg.linkFailedOpen(ctx, spec.Procedure, info, header, injected)
 		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx})
 	}
 	return stream, err
@@ -120,25 +124,25 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 
 // linkFailedOpen links the trace headers that the call to procedure that ctx is marked as handling
 // injected into header to the call, whose stream failed to open, unless the stream linked itself.
-// The calls passed through to the call then don't read span, its call span, which is about to
-// finish.
-func (cfg *config) linkFailedOpen(ctx context.Context, span *tracer.Span, procedure string, info *connectrpc.CallInfo, header *connectrpc.Header, injected []injectedSlice) {
-	if span == nil || cfg.core.PassedThroughTarget(ctx, procedure, info) != nil {
+// The calls passed through to the call then don't read the span of ctx: the call span, if any, is
+// about to finish, and the application may finish its own before a call is passed through.
+func (cfg *config) linkFailedOpen(ctx context.Context, procedure string, info *connectrpc.CallInfo, header *connectrpc.Header, injected []injectedSlice) {
+	if cfg.core.PassedThroughTarget(ctx, procedure, info) != nil {
 		return
 	}
-	cfg.core.LinkPassThroughTarget(ctx, &failedOpenTarget{header: header, injected: injected})
+	cfg.core.LinkPassThroughTarget(ctx, &injectedTarget{header: header, injected: injected})
 }
 
-// failedOpenTarget is the connecttrace.PassThroughTarget of a client call whose stream failed to
-// open.
-type failedOpenTarget struct {
+// injectedTarget is the connecttrace.PassThroughTarget of a client call without a traced stream:
+// its stream failed to open, or has neither a call span nor message spans.
+type injectedTarget struct {
 	header   *connectrpc.Header
 	injected []injectedSlice
 }
 
 // InjectPassedThrough implements connecttrace.PassThroughTarget: it writes back the values that
 // the call injected.
-func (t *failedOpenTarget) InjectPassedThrough() {
+func (t *injectedTarget) InjectPassedThrough() {
 	restoreInjected(t.header, t.injected)
 }
 
@@ -189,8 +193,9 @@ type clientStream struct {
 	closing         atomic.Bool
 	// prepareOnce runs prepare once, in the first operation that may send the request header.
 	prepareOnce sync.Once
-	// injectCtx holds the span that the trace headers are injected from, and injected the value
-	// slices of header that the injection wrote once the stream was open.
+	// injectCtx holds the call span, if any, that the trace headers are injected from again, and
+	// injected the value slices of header that the injection wrote once the stream was open, which
+	// are written back instead (see injectAgain).
 	injectCtx context.Context
 	injected  []injectedSlice
 	call      connecttrace.ClientCall
@@ -396,11 +401,13 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call
-// sharing the CallInfo. traced is the result of the running operation's Begin: once the call span's
-// finish has been claimed, the span may have been recycled by the span pool, so the values that the
-// stream injected once it was open are written back instead.
+// sharing the CallInfo. traced is the result of the running operation's Begin. The span pool may
+// recycle a finished span, so the values that the stream injected once it was open are written
+// back instead once the call span's finish has been claimed, and always without a call span: they
+// are then those of the application's span, which the application may finish while the stream is
+// open.
 func (s *clientStream) injectAgain(traced bool) {
-	if traced {
+	if traced && s.span != nil {
 		s.cfg.inject(s.injectCtx, s.header)
 		return
 	}
@@ -409,9 +416,9 @@ func (s *clientStream) injectAgain(traced bool) {
 
 // InjectPassedThrough implements connecttrace.PassThroughTarget, for a call to the same procedure
 // that shares the CallInfo. It holds the call span like an operation, so that the span can't finish
-// while the trace headers are injected from it, and releases it even if the injection panics. The
-// panic belongs to the call passed through: the call span records it only if it escapes through an
-// operation of this stream.
+// while the trace headers are injected from it (see injectAgain), and releases it even if the
+// injection panics. The panic belongs to the call passed through: the call span records it only if
+// it escapes through an operation of this stream.
 func (s *clientStream) InjectPassedThrough() {
 	traced := s.call.Begin()
 	defer s.call.End(nil, false, false, false)
