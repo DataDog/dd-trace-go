@@ -2119,3 +2119,45 @@ func TestSetPropagatingTagUnsafePrebuiltDMImmutability(t *testing.T) {
 		assert.Equal(t, "leaked", ctx.trace.propagatingTag("_dd.p.usr.id"))
 	})
 }
+
+func TestConcurrentSetPeerServiceMappingAndSpanFinish(t *testing.T) {
+	tr, _, _, stop, err := startTestTracer(t,
+		WithPeerServiceDefaults(true),
+		WithPeerServiceMapping("initial-peer", "remapped-initial"),
+		WithStatsComputation(true),
+	)
+	require.NoError(t, err)
+	defer stop()
+
+	const workers = 4
+	const iters = 100
+
+	var wg sync.WaitGroup
+	wg.Add(workers + 1)
+
+	go func() {
+		defer wg.Done()
+		for i := range iters {
+			tr.config.internalConfig.SetPeerServiceMapping(
+				fmt.Sprintf("peer-%d", i),
+				fmt.Sprintf("mapped-%d", i),
+				telemetry.OriginCode,
+			)
+		}
+	}()
+
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for i := range iters {
+				sp := tr.StartSpan("http.client",
+					Tag(ext.SpanKind, ext.SpanKindClient),
+					Tag(ext.PeerService, fmt.Sprintf("peer-%d", i)),
+				)
+				sp.Finish()
+			}
+		}()
+	}
+
+	wg.Wait()
+}
