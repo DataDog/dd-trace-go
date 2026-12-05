@@ -104,9 +104,11 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			err := next(c)
 			var echoStatus int
 			// errIgnored is set when WithErrorCheck excludes err. The status is still
-			// the one err produces, only the error is not reported.
+			// the one err produces, only the error is not reported. A response that
+			// is already committed keeps its status, because echo's error handler
+			// leaves it unchanged and the client sees that status.
 			errIgnored := err != nil && shouldIgnoreError(cfg, err)
-			if err != nil {
+			if err != nil && !(errIgnored && c.Response().Committed) {
 				// It is impossible to determine what the final status code of a request is in echo.
 				// This is the best we can do.
 				if echoErr, ok := cfg.translateError(err); ok {

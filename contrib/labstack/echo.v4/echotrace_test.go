@@ -1375,3 +1375,29 @@ func TestIgnoredErrorKeepsStatus(t *testing.T) {
 		})
 	}
 }
+
+// TestIgnoredErrorAfterCommitKeepsCommittedStatus checks that an error excluded by
+// WithErrorCheck does not replace the status of a response that was already written.
+func TestIgnoredErrorAfterCommitKeepsCommittedStatus(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	router := echo.New()
+	router.Use(Middleware(WithErrorCheck(func(error) bool { return false })))
+	router.GET("/created", func(c echo.Context) error {
+		if err := c.JSON(http.StatusCreated, map[string]string{"ok": "true"}); err != nil {
+			return err
+		}
+		return errors.New("after commit")
+	})
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/created", nil))
+	require.Equal(t, http.StatusCreated, w.Code)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "201", spans[0].Tag(ext.HTTPCode))
+	assert.NotContains(t, spans[0].Tags(), ext.ErrorMsg)
+	assert.NotContains(t, spans[0].Tags(), ext.ErrorNoStackTrace)
+}
