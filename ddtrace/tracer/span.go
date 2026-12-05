@@ -742,6 +742,7 @@ func (s *Span) StartChild(operationName string, opts ...StartSpanOption) *Span {
 	if s == nil {
 		return nil
 	}
+	s.finished = false // TEMP: testing only
 	opts = append(opts, ChildOf(s.Context()))
 	return getGlobalTracer().StartSpan(operationName, opts...)
 }
