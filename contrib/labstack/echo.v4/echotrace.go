@@ -103,18 +103,23 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			// serve the request to the next middleware
 			err := next(c)
 			var echoStatus int
-			if err != nil && !shouldIgnoreError(cfg, err) {
+			// errIgnored is set when WithErrorCheck excludes err. The status is still
+			// the one err produces, only the error is not reported. A response that
+			// is already committed keeps its status, because echo's error handler
+			// leaves it unchanged and the client sees that status.
+			errIgnored := err != nil && shouldIgnoreError(cfg, err)
+			if err != nil && !(errIgnored && c.Response().Committed) {
 				// It is impossible to determine what the final status code of a request is in echo.
 				// This is the best we can do.
 				if echoErr, ok := cfg.translateError(err); ok {
-					if cfg.isStatusError(echoErr.Code) {
+					if !errIgnored && cfg.isStatusError(echoErr.Code) {
 						finishOpts = append(finishOpts, tracer.WithError(err))
 					}
 					echoStatus = echoErr.Code
 
 				} else {
 					// Any error that is not an *echo.HTTPError will be treated as an error with 500 status code.
-					if cfg.isStatusError(500) {
+					if !errIgnored && cfg.isStatusError(500) {
 						finishOpts = append(finishOpts, tracer.WithError(err))
 					}
 					echoStatus = 500
@@ -136,7 +141,7 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			}
 			defer func() {
 				finishSpans(echoStatus, func(status int) bool {
-					if cfg.isStatusError(status) {
+					if !errIgnored && cfg.isStatusError(status) {
 						if statusErr := errorFromStatusCode(status); !shouldIgnoreError(cfg, statusErr) {
 							return true
 						}
