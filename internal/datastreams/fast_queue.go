@@ -13,15 +13,27 @@ import (
 
 const defaultQueueSize = 10000
 
+// queueSlot holds one entry in fastQueue's bounded ring buffer.
+// seq coordinates slot ownership between writers and the single reader:
+//   - seq == pos:        free for the writer that claims writePos == pos
+//   - seq == pos + 1:    published and ready for readPos == pos
+//   - seq == pos + size: consumed and released for the next ring cycle
+type queueSlot struct {
+	seq   atomic.Int64
+	input processorInput
+}
+
 // there are many writers, there is only 1 reader.
 // each value will be read at most once.
 // reader will stop if it catches up with writer
-// if reader is too slow, there is no guarantee in which order values will be dropped.
+// if reader is too slow, new values are dropped without blocking writers.
 type fastQueue struct {
-	elements []atomic.Pointer[processorInput]
-	size     int64
 	writePos atomic.Int64
+	_        [56]byte // avoid false sharing between writePos and readPos
 	readPos  atomic.Int64
+	_        [56]byte // avoid false sharing between readPos and read-only metadata
+	elements []queueSlot
+	size     int64
 }
 
 // newFastQueue creates a fastQueue with room for size elements. A
@@ -30,35 +42,56 @@ func newFastQueue(size int) *fastQueue {
 	if size <= 0 {
 		size = defaultQueueSize
 	}
+	elements := make([]queueSlot, size)
+	for i := range elements {
+		elements[i].seq.Store(int64(i))
+	}
 	return &fastQueue{
-		elements: make([]atomic.Pointer[processorInput], size),
+		elements: elements,
 		size:     int64(size),
 	}
 }
 
 func (q *fastQueue) push(p *processorInput) (dropped bool) {
-	nextPos := q.writePos.Add(1)
-	// l is the length of the queue after the element has been added, and before the next element has been read.
-	l := nextPos - q.readPos.Load()
-	p.queuePos = nextPos - 1
-	q.elements[(nextPos-1)%q.size].Store(p)
-	return l > q.size
+	for {
+		pos := q.writePos.Load()
+		slot := &q.elements[pos%q.size]
+		seq := slot.seq.Load()
+		diff := seq - pos
+		if diff == 0 {
+			if q.writePos.CompareAndSwap(pos, pos+1) {
+				slot.input = *p
+				slot.seq.Store(pos + 1)
+				return false
+			}
+			continue
+		}
+		if diff < 0 {
+			return true
+		}
+		// diff > 0: another writer already advanced writePos and published this slot; retry.
+	}
+}
+
+func (q *fastQueue) popInto(out *processorInput) bool {
+	pos := q.readPos.Load()
+	slot := &q.elements[pos%q.size]
+	if slot.seq.Load() != pos+1 {
+		return false
+	}
+	*out = slot.input
+	slot.input = processorInput{}
+	slot.seq.Store(pos + q.size)
+	q.readPos.Store(pos + 1)
+	return true
 }
 
 func (q *fastQueue) pop() *processorInput {
-	writePos := q.writePos.Load()
-	readPos := q.readPos.Load()
-	if writePos <= readPos {
+	var in processorInput
+	if !q.popInto(&in) {
 		return nil
 	}
-	loaded := q.elements[readPos%q.size].Load()
-	if loaded == nil || loaded.queuePos < readPos {
-		// the write started, but hasn't finished yet, the element we read
-		// is the one from the previous cycle.
-		return nil
-	}
-	q.readPos.Add(1)
-	return loaded
+	return &in
 }
 
 func (q *fastQueue) poll(timeout time.Duration) *processorInput {
@@ -79,9 +112,9 @@ func (q *fastQueue) poll(timeout time.Duration) *processorInput {
 // are left in the queue.
 func (q *fastQueue) drain(deadline time.Time, fn func(*processorInput)) {
 	end := q.writePos.Load()
+	var in processorInput
 	for processed := int64(0); processed < q.size && q.readPos.Load() < end; {
-		p := q.pop()
-		if p == nil {
+		if !q.popInto(&in) {
 			// A writer has reserved this slot but not stored its element yet.
 			if time.Now().After(deadline) {
 				return
@@ -89,7 +122,7 @@ func (q *fastQueue) drain(deadline time.Time, fn func(*processorInput)) {
 			runtime.Gosched()
 			continue
 		}
-		fn(p)
+		fn(&in)
 		processed++
 	}
 }

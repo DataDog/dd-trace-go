@@ -87,10 +87,10 @@ type Pathway struct {
 	// hash is the hash of the current node, of the parent node, and of the edge that connects the parent node
 	// to this node.
 	hash uint64
-	// pathwayStart is the start of the first node in the Pathway
-	pathwayStart time.Time
-	// edgeStart is the start of the previous node.
-	edgeStart time.Time
+	// pathwayStart is the start of the first node in the Pathway (Unix nanoseconds).
+	pathwayStart int64
+	// edgeStart is the start of the previous node (Unix nanoseconds).
+	edgeStart int64
 }
 
 // Merge merges multiple pathways into one.
@@ -112,9 +112,9 @@ func (p Pathway) GetHash() uint64 {
 
 // PathwayStart returns the start timestamp of the pathway
 func (p Pathway) PathwayStart() time.Time {
-	return p.pathwayStart
+	return time.Unix(0, p.pathwayStart)
 }
 
 func (p Pathway) EdgeStart() time.Time {
-	return p.edgeStart
+	return time.Unix(0, p.edgeStart)
 }
