@@ -30,6 +30,7 @@ setup:
 
 default_level: gate
 presets:
+  # Setup-smoke preset (LLMVAL_SETUP_PRESET in .gitlab-ci.yml): one case per setup file plus two controls.
   setup-calibration:
     cases:
       - dd-trace-go-general-code-coverage-flags-cap       # AGENTS.md
@@ -57,7 +58,7 @@ presets:
       - dd-trace-go-civisibility-close-action-order        # internal/civisibility/AGENTS.md
       - dd-trace-go-orchestrion-build-time-enabled-check   # contrib/ORCHESTRION.md
     runs: 3
-  # Three cases per monitored file (the gate case plus two additional ones).
+  # Up to three cases per monitored file, plus control cases.
   minimum:
     cases:
       - dd-trace-go-general-code-coverage-flags-cap
