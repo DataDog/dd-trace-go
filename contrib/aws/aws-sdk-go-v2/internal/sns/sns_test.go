@@ -207,6 +207,9 @@ func TestDestinationName(t *testing.T) {
 		{name: "FCM endpoint", targetArn: aws.String(prefix + "endpoint/GCM/my-app/5e3e9847"), want: "my-app"},
 		{name: "endpoint without application", targetArn: aws.String(prefix + "endpoint/APNS"), want: ""},
 		{name: "endpoint without id", targetArn: aws.String(prefix + "endpoint/APNS/my-app"), want: ""},
+		{name: "endpoint with empty platform", targetArn: aws.String(prefix + "endpoint//my-app/1a2b"), want: ""},
+		{name: "endpoint with trailing slash", targetArn: aws.String(prefix + "endpoint/APNS/my-app/"), want: ""},
+		{name: "endpoint with extra segment", targetArn: aws.String(prefix + "endpoint/APNS/my-app/1a2b/extra"), want: ""},
 		{name: "empty topic ARN falls back to target ARN", topicArn: aws.String(""), targetArn: aws.String(prefix + "endpoint/GCM/my-app/1a2b"), want: "my-app"},
 		{name: "no ARN", want: ""},
 	}

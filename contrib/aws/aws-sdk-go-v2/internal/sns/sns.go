@@ -238,12 +238,12 @@ func targetName(arn string) string {
 	if !ok {
 		return resource
 	}
-	_, endpoint, ok = strings.Cut(endpoint, "/")
-	if !ok {
+	platform, endpoint, ok := strings.Cut(endpoint, "/")
+	if !ok || platform == "" {
 		return ""
 	}
-	application, _, ok := strings.Cut(endpoint, "/")
-	if !ok {
+	application, id, ok := strings.Cut(endpoint, "/")
+	if !ok || id == "" || strings.Contains(id, "/") {
 		return ""
 	}
 	return application
