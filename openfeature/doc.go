@@ -294,8 +294,8 @@
 // matching doLog=false allocation in the configuration received by the SDK.
 // Immediate withdrawal can change an enrolled subject's experience without notifying
 // experiment analysis. Customers must account for that change in their analysis.
-// No withdrawal event is emitted. Evaluation telemetry remains enabled unless separately
-// suppressed with the evaluation telemetry opt-out parameter.
+// No withdrawal event is emitted. Experimentation opt-out does not suppress evaluation
+// events or automatic span enrichment; the evaluation telemetry opt-out parameter does.
 //
 // To continue older experiments, set the environment value to "future_experiments_only"
 // or configure ExperimentationOptOutFutureExperimentsOnly. Use the same subject attribute.

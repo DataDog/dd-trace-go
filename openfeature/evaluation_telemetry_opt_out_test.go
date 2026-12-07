@@ -112,7 +112,10 @@ func (h *optOutHarness) evaluate(t *testing.T, subject string, attrs map[string]
 	return details
 }
 
+// assertCounts expects the counter total to equal the span count: each caller
+// runs one evaluation per span, and opted-out evaluations are still counted.
 func (h *optOutHarness) assertCounts(t *testing.T, evaluations, exposures, spans int) {
+	t.Helper()
 	h.assertCountsWithMetrics(t, evaluations, spans, exposures, spans)
 }
 
@@ -165,18 +168,28 @@ func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
 		TraceFlags: oteltrace.FlagsSampled,
 	})
 
-	for _, optedOut := range []bool{false, true} {
-		t.Run(strconv.FormatBool(optedOut), func(t *testing.T) {
-			h := newOptOutHarness(t, ProviderConfig{EnableEvaluationTelemetryOptOutParameter: new(true)})
+	for _, tc := range []struct {
+		name            string
+		enabled         bool
+		optedOut        bool
+		wantNoExemplars bool
+	}{
+		{name: "enabled/false", enabled: true, optedOut: false},
+		{name: "enabled/true", enabled: true, optedOut: true, wantNoExemplars: true},
+		// With the parameter disabled, the attribute must not change metric behaviour.
+		{name: "disabled/true", enabled: false, optedOut: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newOptOutHarness(t, ProviderConfig{EnableEvaluationTelemetryOptOutParameter: new(tc.enabled)})
 			ctx := oteltrace.ContextWithSpanContext(context.Background(), spanContext)
 			details, err := h.client.BooleanValueDetails(ctx, "experiment", false,
-				of.NewEvaluationContext("subject", map[string]any{optOutTestParameter: optedOut}))
+				of.NewEvaluationContext("subject", map[string]any{optOutTestParameter: tc.optedOut}))
 			require.NoError(t, err)
 			require.True(t, details.Value)
 
 			points := findCounter(t, collectMetrics(t, h.reader))
 			require.Len(t, points, 1)
-			if optedOut {
+			if tc.wantNoExemplars {
 				assert.Empty(t, points[0].Exemplars)
 				return
 			}
