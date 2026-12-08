@@ -19,9 +19,34 @@ variables:
   SKIP_SHARED_PIPELINE: "true"
   REPO_NOTIFICATION_CHANNEL: "#guild-dd-trace-go-notifications"
 
+# Every pipeline is still created: the rules below only set the Speedlab run
+# variables. Speedlab macrobenchmark cadence:
+# - graphite-base/* and mq-working-branch/*: manual.
+# - main schedule (daily) and release-v* branches: all benchmark jobs start.
+# - other main pipelines: go-prof-app and the stable matrix jobs start; the
+#   rest stay manual.
+# - anything else (PRs, tags): manual.
+# Pipeline variables override these: a pipeline run with SPEEDLAB_RUN=true
+# starts the jobs on any branch. On main it still gets the SPEEDLAB_RUN_JOBS
+# subset below unless SPEEDLAB_RUN_JOBS is also set (e.g. /.*/).
+# See .gitlab/benchmarks/README.md.
 workflow:
   auto_cancel:
     on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^graphite-base\/.*$/ || $CI_COMMIT_BRANCH =~ /^mq-working-branch\/.*$/
+      when: always
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH == "main"
+      variables:
+        SPEEDLAB_RUN: "true"
+        SPEEDLAB_RUN_JOBS: /^speedlab-go-go-prof-app(-matrix-stable-.*)?$/
+    - when: always
 
 # Config Registry CI Jobs - Extended from one-pipeline
 validate_supported_configurations_v2_local_file:
@@ -49,6 +74,33 @@ include:
   - project: 'DataDog/apm-reliability/apm-sdks-benchmarks'
     file: '.gitlab/ci-go-go-prof-app-parallel.yml'
     ref: 'main'
+  # Speedlab macrobenchmarks measuring this pipeline's commit; allowed to fail, started per
+  # the workflow:rules above.
+  # See .gitlab/benchmarks/README.md.
+  - project: 'DataDog/apm-reliability/speedlab'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+    file: '.gitlab/ci-sdk-go-go-prof-app.yml'
+    inputs:
+      stage: macrobenchmarks
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+  - project: 'DataDog/apm-reliability/speedlab'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+    file: '.gitlab/ci-sdk-go-go-prof-app-matrix.yml'
+    inputs:
+      stage: macrobenchmarks
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+  - project: 'DataDog/apm-reliability/speedlab'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+    file: '.gitlab/ci-sdk-go-envoy-ext-proc.yml'
+    inputs:
+      stage: macrobenchmarks
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+  - project: 'DataDog/apm-reliability/speedlab'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
+    file: '.gitlab/ci-sdk-go-haproxy-spoa.yml'
+    inputs:
+      stage: macrobenchmarks
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
   # LLM Validation gate: reusable job shipped by the platform repo — only the local .llm-validation/ suite
   # stays in this repo. The job auto-skips when no monitored file changed; a FAIL blocks the merge.
   - project: 'ddoghq/llm-validation-platform'
