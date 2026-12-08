@@ -9,6 +9,7 @@ import (
 	"context"
 	"maps"
 	"strconv"
+	"sync"
 
 	"github.com/streadway/amqp"
 
@@ -76,9 +77,31 @@ func ContextFromDelivery(ctx context.Context, d amqp.Delivery) context.Context {
 	return datastreams.ExtractFromBase64Carrier(ctx, carrier)
 }
 
+var (
+	closeNotificationsMu sync.Mutex
+	closeNotifications   = make(map[*amqp.Channel]chan *amqp.Error)
+)
+
+func sharedCloseNotification(ch *amqp.Channel) <-chan *amqp.Error {
+	closeNotificationsMu.Lock()
+	defer closeNotificationsMu.Unlock()
+	if closed, ok := closeNotifications[ch]; ok {
+		return closed
+	}
+	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
+	closeNotifications[ch] = closed
+	go func() {
+		<-closed
+		closeNotificationsMu.Lock()
+		delete(closeNotifications, ch)
+		closeNotificationsMu.Unlock()
+	}()
+	return closed
+}
+
 func traceDeliveries(ctx context.Context, cfg *config, queue string, ch *amqp.Channel, in <-chan amqp.Delivery) <-chan amqp.Delivery {
 	out := make(chan amqp.Delivery)
-	closed := ch.NotifyClose(make(chan *amqp.Error, 1))
+	closed := sharedCloseNotification(ch)
 	go func() {
 		defer close(out)
 		for d := range in {
