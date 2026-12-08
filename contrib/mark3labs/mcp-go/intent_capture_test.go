@@ -22,7 +22,7 @@ import (
 func TestIntentCapture(t *testing.T) {
 	tt := testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	var receivedArgs map[string]any
 	var receivedIntent string
@@ -152,10 +152,9 @@ func TestIntentCaptureEnabledFunc(t *testing.T) {
 	assert.NotContains(t, seenArgs, "_dd_telemetry")
 }
 
-func TestIntentCaptureEnabledFuncOverridesBool(t *testing.T) {
-	// When both static bool and the predicate are set, the predicate wins.
+func TestIntentCaptureEnabledFuncFalse(t *testing.T) {
+	// A predicate that returns false leaves the request untouched.
 	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{
-		IntentCaptureEnabled:     true,
 		IntentCaptureEnabledFunc: func(context.Context) bool { return false },
 	}))
 
@@ -174,7 +173,7 @@ func TestIntentCaptureEnabledFuncOverridesBool(t *testing.T) {
 func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	modelTool := mcp.NewTool("model_tool",
 		mcp.WithDescription("model-callable"),
@@ -235,7 +234,7 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 func TestIntentCaptureStripsBoundArguments(t *testing.T) {
 	tt := testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	type echoArgs struct {
 		Text      string         `json:"text"`
@@ -283,7 +282,7 @@ func TestIntentFromContext(t *testing.T) {
 func TestIntentFromContext_AbsentWhenNoTelemetry(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	var receivedIntent string
 	var receivedIntentOK bool
@@ -316,7 +315,7 @@ func TestIntentCaptureRawInputSchemaViaNewToolListsWithoutConflict(t *testing.T)
 	// schema when it keeps the raw one.
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 	srv.AddTool(mcp.NewTool("raw_tool",
 		mcp.WithDescription("raw"),
 		mcp.WithRawInputSchema(json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`)),
@@ -340,7 +339,7 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 	// intent capture must not silently strip those when injecting telemetry.
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 	srv.AddTool(mcp.NewToolWithRawSchema("raw_tool", "raw", json.RawMessage(`{
 		"type": "object",
 		"properties": {"app_id": {"type": "string"}},
@@ -365,7 +364,7 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 func TestIntentCaptureRawInputSchema(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	rawSchema := json.RawMessage(`{
 		"type": "object",
@@ -409,7 +408,7 @@ func TestIntentCaptureRawInputSchema(t *testing.T) {
 func TestIntentCaptureConcurrentListTools(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	calcTool := mcp.NewTool("calculator",
 		mcp.WithDescription("A simple calculator"),
@@ -443,7 +442,7 @@ func TestIntentCaptureConcurrentListTools(t *testing.T) {
 func TestIntentCaptureConcurrentListToolsRawInputSchema(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	rawSchema := json.RawMessage(`{
 		"type": "object",

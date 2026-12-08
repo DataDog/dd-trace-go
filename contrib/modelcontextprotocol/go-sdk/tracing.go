@@ -26,7 +26,7 @@ func AddTracing(server *mcp.Server, opts ...Option) {
 	// Middleware run in the order of this slice. Enrichment runs after tracing so it can annotate the existing span.
 	server.AddReceivingMiddleware(
 		tracingMiddleware,
-		enrichmentReceivingMiddlewareFor(instrmcp.EnrichmentFromEnv(), cfg.intentCapturePredicate),
+		enrichmentReceivingMiddlewareFor(instrmcp.EnrichmentEnabled(), cfg.intentCapturePredicate),
 	)
 }
 

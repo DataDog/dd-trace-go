@@ -36,8 +36,8 @@ MCP enrichment is enabled by default when LLM Observability is enabled. Each too
 - `_dd_telemetry.intent`: the client's explanation of why it calls the tool, recorded as the span's intent.
 - `_dd_telemetry.conversation_id`: groups tool calls into LLM Observability sessions. A tool call without it gets a generated ID, which its result gives back to the client to send on later calls.
 
-The session of a tool call is, in order: the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `_dd_telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
+The session of a tool call is, in order: a session the tool span gets from a parent LLM Observability span, the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `_dd_telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
 
-A `telemetry` argument from clients that kept a tool list from an earlier tracer version is also removed, when it has that version's shape.
+A `_dd_telemetry` argument is removed even when enrichment or LLM Observability is off, since a client can keep a tool list from when they were on. A `telemetry` argument from clients that kept a tool list from an earlier tracer version is also removed, when it has that version's shape.
 
-Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment.
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or set `IntentCaptureEnabledFunc` to turn it off per request. Enrichment controls the `_dd_telemetry` parameter and the changes to tool results. With it off, tool spans still get the transport session ID of stateful servers as their session, as before.

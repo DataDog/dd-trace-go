@@ -94,7 +94,7 @@ func TestIntentCapturePreservesUnknownSchemaKeywords(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	server.AddTool(&mcp.Tool{
 		Name:        "raw_tool",
@@ -140,7 +140,7 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	addTool := func(name string, visibility []any) {
 		tool := &mcp.Tool{
@@ -195,7 +195,7 @@ func TestIntentCapture(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	type CalcArgs struct {
 		Operation string  `json:"operation"`

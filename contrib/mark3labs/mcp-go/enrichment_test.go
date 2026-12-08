@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
 	instrmcp "github.com/DataDog/dd-trace-go/v2/instrumentation/mcp"
+	"github.com/DataDog/dd-trace-go/v2/llmobs"
 )
 
 var instructionIDPattern = regexp.MustCompile(`"([0-9a-f]{32})"`)
@@ -96,7 +97,7 @@ func TestEnrichmentKeepsTransportSession(t *testing.T) {
 
 func TestEnrichmentClientConversationID(t *testing.T) {
 	testTracer(t)
-	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
+	e := newEnrichment(true, nil, nil)
 	var got conversation
 	next := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		got, _ = ctx.Value(conversationCtxKey{}).(conversation)
@@ -168,7 +169,7 @@ func TestEnrichmentStructuredOutput(t *testing.T) {
 
 func TestEnrichmentClientsWithOwnIDGetNoConversationID(t *testing.T) {
 	testTracer(t)
-	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
+	e := newEnrichment(true, nil, nil)
 	for _, userAgent := range []string{"openai-mcp/1.0.0 (ChatGPT)", "codex-mcp-client/0.161.0", "claude-code/2.1.333"} {
 		result := &mcp.ListToolsResult{Tools: []mcp.Tool{mcp.NewTool("echo", mcp.WithString("q"))}}
 		e.listToolsHook(context.Background(), 1, &mcp.ListToolsRequest{Header: http.Header{"User-Agent": {userAgent}}}, result)
@@ -242,7 +243,7 @@ func TestEnrichmentStructuredOutputWithoutToolsList(t *testing.T) {
 
 func TestEnrichmentRemovesTelemetryBeforeValidation(t *testing.T) {
 	testTracer(t)
-	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
+	e := newEnrichment(true, nil, nil)
 	request := mcp.CallToolRequest{}
 	request.Params.Name = "echo"
 	request.Params.Arguments = map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "Testing"}}
@@ -265,4 +266,21 @@ func TestEnrichmentRemovesTelemetryBeforeValidation(t *testing.T) {
 
 	afterCallTool(context.Background(), 1, &request, mcp.NewToolResultText("ok"))
 	assert.NotContains(t, request.Params.Meta.AdditionalFields, telemetryMetaKey)
+}
+
+func TestEnrichmentKeepsInheritedSession(t *testing.T) {
+	tt := testTracer(t)
+	for _, sessionID := range []string{"stdio", "transport-session"} {
+		srv, ctx, _ := newEnrichmentServer(sessionID)
+		parent, ctx := llmobs.StartWorkflowSpan(ctx, "parent", llmobs.WithSessionID("parent-session"))
+		content := callEcho(t, srv, ctx, map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "Testing"}})
+		parent.Finish()
+		assert.Len(t, content, 1, "no conversation ID is given to the agent")
+	}
+	spans := echoSpans(tt)
+	require.Len(t, spans, 2)
+	for _, span := range spans {
+		assert.Equal(t, "parent-session", span.SessionID)
+		assert.Equal(t, "Testing", span.Meta["intent"])
+	}
 }

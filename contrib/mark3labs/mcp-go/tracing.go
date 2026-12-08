@@ -52,7 +52,7 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 		conv, hasConversation := ctx.Value(conversationCtxKey{}).(conversation)
 		if hasConversation {
 			startOpts = append(startOpts, llmobs.WithSessionID(conv.id))
-		} else if session := server.ClientSessionFromContext(ctx); session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
+		} else if session := server.ClientSessionFromContext(ctx); session != nil && instrmcp.IsTransportSessionID(session.SessionID()) && instrmcp.InheritedSessionID(ctx) == "" {
 			startOpts = append(startOpts, llmobs.WithSessionID(session.SessionID()))
 		}
 		toolSpan, ctx := llmobs.StartToolSpan(ctx, request.Params.Name, startOpts...)

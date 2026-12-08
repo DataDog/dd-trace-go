@@ -13,9 +13,11 @@ type config struct {
 
 type Option func(*config)
 
-// WithIntentCapture is kept for compatibility. Intent capture is enabled by
+// WithIntentCapture has no effect.
+//
+// Deprecated: MCP enrichment (intent and session capture) is enabled by
 // default, and is controlled with the DD_MCP_ENRICHMENT_ENABLED environment
-// variable.
+// variable or WithIntentCapturePredicate.
 func WithIntentCapture() Option {
 	return func(*config) {}
 }

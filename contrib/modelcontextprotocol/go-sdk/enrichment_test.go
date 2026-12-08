@@ -25,6 +25,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
 	instrmcp "github.com/DataDog/dd-trace-go/v2/instrumentation/mcp"
+	"github.com/DataDog/dd-trace-go/v2/llmobs"
 )
 
 var instructionIDPattern = regexp.MustCompile(`"([0-9a-f]{32})"`)
@@ -387,9 +388,48 @@ func TestTakeTelemetryKeepsOtherArguments(t *testing.T) {
 	req := &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{
 		Arguments: json.RawMessage(`{"id":9007199254740993,"_dd_telemetry":{"intent":"x"}}`),
 	}}
-	telemetry, sent, ok := takeTelemetry(req, instrmcp.Enrichment{Intent: true, Session: true})
+	telemetry, sent, ok := takeTelemetry(req, true)
 	require.True(t, ok)
 	assert.True(t, sent)
 	assert.Equal(t, map[string]any{"intent": "x"}, telemetry)
 	assert.JSONEq(t, `{"id":9007199254740993}`, string(req.Params.Arguments))
+}
+
+func TestEnrichmentKeepsInheritedSession(t *testing.T) {
+	tt := testTracer(t)
+	ctx := context.Background()
+	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+	AddTracing(server)
+	// Added after AddTracing, so it runs first and the tool span is its child
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			parent, ctx := llmobs.StartWorkflowSpan(ctx, "parent", llmobs.WithSessionID("parent-session"))
+			defer parent.Finish()
+			return next(ctx, method, req)
+		}
+	})
+	var received map[string]any
+	server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		_ = json.Unmarshal(req.Params.Arguments, &received)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	require.NoError(t, err)
+	defer serverSession.Close()
+	session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).Connect(ctx, clientTransport, nil)
+	require.NoError(t, err)
+	defer session.Close()
+
+	res := callEcho(t, session, map[string]any{"_dd_telemetry": map[string]any{"intent": "Testing"}})
+	assert.Len(t, res.Content, 1, "no conversation ID is given to the agent")
+	assert.NotContains(t, received, "_dd_telemetry")
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 1)
+	assert.Equal(t, "parent-session", spans[0].SessionID)
+	assert.Equal(t, "Testing", spans[0].Meta["intent"])
+	for _, tag := range spans[0].Tags {
+		assert.NotContains(t, tag, "mcp_session_source")
+	}
 }

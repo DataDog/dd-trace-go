@@ -18,13 +18,13 @@ import (
 )
 
 type enrichment struct {
-	instrmcp.Enrichment
+	on      bool
 	enabled func(context.Context) bool
 	server  *server.MCPServer
 }
 
-func newEnrichment(config instrmcp.Enrichment, enabled func(context.Context) bool, srv *server.MCPServer) *enrichment {
-	return &enrichment{Enrichment: config, enabled: enabled, server: srv}
+func newEnrichment(on bool, enabled func(context.Context) bool, srv *server.MCPServer) *enrichment {
+	return &enrichment{on: on, enabled: enabled, server: srv}
 }
 
 // structuredTool reports whether tools/list adds the conversation ID to the
@@ -59,7 +59,7 @@ func extendsOutputSchema(t mcp.Tool) bool {
 // into the schemas of model-callable tools, unless the predicate is set and
 // returns false for the request's context.
 func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.ListToolsRequest, result *mcp.ListToolsResult) {
-	if (e.enabled != nil && !e.enabled(ctx)) || !e.Any() || !instrmcp.LLMObsEnabled() || result == nil || result.Tools == nil {
+	if (e.enabled != nil && !e.enabled(ctx)) || !e.on || !instrmcp.LLMObsEnabled() || result == nil || result.Tools == nil {
 		return
 	}
 	var userAgent string
@@ -69,11 +69,8 @@ func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.List
 	session := server.ClientSessionFromContext(ctx)
 	row := instrmcp.RecognizeClient(userAgent, clientName(ctx, nil))
 	// Stateful transports have a session of their own, and clients that send their own ID on every call need no conversation_id
-	useConversationID := e.Session && !(session != nil && instrmcp.IsTransportSessionID(session.SessionID())) && (row == nil || !row.SendsOnEveryCall)
-	telemetrySchema := instrmcp.TelemetrySchema(e.Enrichment, useConversationID)
-	if len(telemetrySchema["properties"].(map[string]any)) == 0 {
-		return
-	}
+	useConversationID := !(session != nil && instrmcp.IsTransportSessionID(session.SessionID())) && (row == nil || !row.SendsOnEveryCall)
+	telemetrySchema := instrmcp.TelemetrySchema(useConversationID)
 
 	// The server reuses tools across requests. Slices and nested objects are cloned to avoid concurrent writes.
 	result.Tools = slices.Clone(result.Tools)
@@ -92,7 +89,7 @@ func (e *enrichment) listToolsHook(ctx context.Context, _ any, message *mcp.List
 		if !instrmcp.IsModelCallable(toolMeta) {
 			continue
 		}
-		if !injectTelemetryIntoInputSchema(t, telemetrySchema, e.Intent) {
+		if !injectTelemetryIntoInputSchema(t, telemetrySchema, true) {
 			continue
 		}
 		if useConversationID {
@@ -285,7 +282,7 @@ func (e *enrichment) beforeCallTool(ctx context.Context, _ any, request *mcp.Cal
 	if !ok || m == nil {
 		return
 	}
-	key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
+	key, value, own := instrmcp.SelectTelemetry(m, e.on)
 	if own || key == "" {
 		return
 	}
@@ -370,7 +367,7 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		if taken != nil {
 			telemetry, sent = taken.value, taken.sent
 		} else if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
-			key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
+			key, value, own := instrmcp.SelectTelemetry(m, e.on)
 			if own {
 				return next(ctx, request)
 			}
@@ -384,15 +381,16 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 				}
 			}
 		}
-		if !e.Any() || !instrmcp.LLMObsEnabled() {
+		if !e.on || !instrmcp.LLMObsEnabled() {
 			return next(ctx, request)
 		}
-		if telemetryMap, ok := telemetry.(map[string]any); ok && e.Intent {
+		if telemetryMap, ok := telemetry.(map[string]any); ok {
 			if intent := extractIntent(telemetryMap); intent != "" {
 				ctx = ContextWithIntent(ctx, intent)
 			}
 		}
-		if !e.Session {
+		// The tool span gets this session from its parent span when it starts
+		if instrmcp.InheritedSessionID(ctx) != "" {
 			return next(ctx, request)
 		}
 		session := server.ClientSessionFromContext(ctx)
@@ -412,9 +410,9 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 			return next(ctx, request)
 		}
 		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
-		// With intent capture, a call without the argument can come from a client that listed the tools
-		// before their outputSchema declared the conversation ID, and would reject the undeclared property
-		structured := (sent || !e.Intent) && e.structuredTool(ctx, request.Params.Name)
+		// A call without the argument can come from a client that listed the tools before their
+		// outputSchema declared the conversation ID, and would reject the undeclared property
+		structured := sent && e.structuredTool(ctx, request.Params.Name)
 		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured, taken: taken}), request)
 	}
 }

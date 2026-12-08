@@ -21,9 +21,11 @@ type TracingConfig struct {
 	// If nil, only Datadog tracing hooks will be added and any custom hooks provided via server.WithHooks(...) will be removed.
 	// If provided, your custom hooks will be executed alongside Datadog tracing hooks.
 	Hooks *server.Hooks
-	// IntentCaptureEnabled is kept for compatibility. MCP enrichment (intent and
-	// session capture) is enabled by default, and is controlled with the
-	// DD_MCP_ENRICHMENT_ENABLED environment variable.
+	// IntentCaptureEnabled has no effect.
+	//
+	// Deprecated: MCP enrichment (intent and session capture) is enabled by
+	// default, and is controlled with the DD_MCP_ENRICHMENT_ENABLED environment
+	// variable or IntentCaptureEnabledFunc.
 	IntentCaptureEnabled bool
 	// IntentCaptureEnabledFunc is a per-request predicate that gates MCP enrichment
 	// (intent and session capture). It is consulted on every tools/list and
@@ -78,7 +80,7 @@ func WithMCPServerTracing(options *TracingConfig) server.ServerOption {
 		// mcp-go runs middleware in registration order (first registered runs first).
 		// Enrichment runs first so the span records the request without the telemetry
 		// parameter, and toolHandlerMiddleware annotates the intent and session from ctx.
-		e := newEnrichment(instrmcp.EnrichmentFromEnv(), options.IntentCaptureEnabledFunc, s)
+		e := newEnrichment(instrmcp.EnrichmentEnabled(), options.IntentCaptureEnabledFunc, s)
 		hooks.AddAfterListTools(e.listToolsHook)
 		hooks.AddBeforeCallTool(e.beforeCallTool)
 		hooks.AddAfterCallTool(afterCallTool)

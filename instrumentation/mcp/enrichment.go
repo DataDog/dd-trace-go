@@ -7,6 +7,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,34 +36,27 @@ const (
 // The shape of generated IDs, so values an agent made up are not used as sessions.
 var conversationIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
-// Enrichment holds which MCP server tool call enrichments are enabled.
-type Enrichment struct {
-	Intent  bool
-	Session bool
-}
+// EnrichmentEnabled reads DD_MCP_ENRICHMENT_ENABLED (default true), which turns on intent and
+// session capture.
+func EnrichmentEnabled() bool { return internal.BoolEnv("DD_MCP_ENRICHMENT_ENABLED", true) }
 
-// EnrichmentFromEnv reads DD_MCP_ENRICHMENT_ENABLED (default true), which turns on
-// intent and session capture.
-func EnrichmentFromEnv() Enrichment {
-	enabled := internal.BoolEnv("DD_MCP_ENRICHMENT_ENABLED", true)
-	return Enrichment{Session: enabled, Intent: enabled}
+// InheritedSessionID returns the session of the active LLM Observability span in ctx, which a span
+// gets from its parent when it starts. MCP enrichment does not replace it.
+func InheritedSessionID(ctx context.Context) string {
+	if span, ok := illmobs.ActiveLLMSpanFromContext(ctx); ok {
+		return span.SessionID()
+	}
+	return ""
 }
-
-// Any reports whether any enrichment is enabled.
-func (e Enrichment) Any() bool { return e.Intent || e.Session }
 
 // LLMObsEnabled reports whether LLM Observability is running.
 func LLMObsEnabled() bool { return illmobs.Enabled() }
 
 // TelemetrySchema returns the JSON schema of the telemetry argument added to tool input schemas.
-func TelemetrySchema(e Enrichment, includeConversationID bool) map[string]any {
-	properties := map[string]any{}
-	required := []any{}
-	if e.Intent {
-		properties[IntentKey] = map[string]any{"type": "string", "description": IntentPrompt}
-		required = append(required, IntentKey)
-	}
-	if e.Session && includeConversationID {
+func TelemetrySchema(includeConversationID bool) map[string]any {
+	properties := map[string]any{IntentKey: map[string]any{"type": "string", "description": IntentPrompt}}
+	required := []any{IntentKey}
+	if includeConversationID {
 		properties[ConversationIDKey] = map[string]any{"type": "string", "description": ConversationIDPrompt}
 	}
 	return map[string]any{"type": "object", "properties": properties, "required": required, "additionalProperties": false}
@@ -104,9 +98,9 @@ func IsLegacyTelemetry(value any) bool {
 // SelectTelemetry returns the argument to remove from a tool call and its value: TelemetryKey, or
 // LegacyTelemetryKey in a released shape when TelemetryKey is absent. key is empty when there is
 // none. own is true when TelemetryKey is the tool's own argument, and the call is not enriched.
-func SelectTelemetry(args map[string]any, e Enrichment) (key string, value any, own bool) {
+func SelectTelemetry(args map[string]any, enabled bool) (key string, value any, own bool) {
 	if value, has := args[TelemetryKey]; has {
-		if !ShouldStripTelemetry(value, e) {
+		if !ShouldStripTelemetry(value, enabled) {
 			return "", nil, true
 		}
 		return TelemetryKey, value, false
@@ -117,14 +111,15 @@ func SelectTelemetry(args map[string]any, e Enrichment) (key string, value any, 
 	return "", nil, false
 }
 
-// ShouldStripTelemetry reports whether a telemetry argument is removed before the tool runs. It is
-// removed even when enrichment is off, since clients can keep a schema listed while it was on. Such
-// clients send at least one field, so an empty value is left for the tool in that case.
-func ShouldStripTelemetry(value any, e Enrichment) bool {
-	if !LLMObsEnabled() || !IsInjectedTelemetry(value) {
+// ShouldStripTelemetry reports whether a TelemetryKey argument is removed before the tool runs. It is
+// removed even when enrichment or LLM Observability is off, since clients can keep a schema listed
+// while both were on, or from another server process. Such clients send at least one field, so an
+// empty value is left for the tool in that case.
+func ShouldStripTelemetry(value any, enabled bool) bool {
+	if !IsInjectedTelemetry(value) {
 		return false
 	}
-	if !e.Any() {
+	if !enabled || !LLMObsEnabled() {
 		fields, _ := value.(map[string]any)
 		return len(fields) > 0
 	}

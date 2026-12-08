@@ -15,14 +15,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestEnrichmentFromEnv(t *testing.T) {
+func TestEnrichmentEnabled(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		env  map[string]string
-		want Enrichment
+		want bool
 	}{
-		{name: "default", want: Enrichment{Intent: true, Session: true}},
-		{name: "disabled", env: map[string]string{"DD_MCP_ENRICHMENT_ENABLED": "false"}, want: Enrichment{}},
+		{name: "default", want: true},
+		{name: "disabled", env: map[string]string{"DD_MCP_ENRICHMENT_ENABLED": "false"}, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "")
@@ -30,7 +30,7 @@ func TestEnrichmentFromEnv(t *testing.T) {
 			for key, value := range tc.env {
 				t.Setenv(key, value)
 			}
-			assert.Equal(t, tc.want, EnrichmentFromEnv())
+			assert.Equal(t, tc.want, EnrichmentEnabled())
 		})
 	}
 }
@@ -136,7 +136,7 @@ func TestOutputSchemaWithTelemetry(t *testing.T) {
 
 func TestConversationIDText(t *testing.T) {
 	assert.Equal(t, `{"_dd_telemetry":{"conversation_id":"abc"}}`, ConversationIDText("abc"))
-	assert.NotContains(t, TelemetrySchema(Enrichment{Intent: true, Session: true}, false)["properties"], ConversationIDKey)
+	assert.NotContains(t, TelemetrySchema(false)["properties"], ConversationIDKey)
 }
 
 func TestJSONObjectKeepsNumbers(t *testing.T) {
@@ -154,4 +154,13 @@ func TestIsTransportSessionID(t *testing.T) {
 	assert.False(t, IsTransportSessionID("has space"))
 	assert.False(t, IsTransportSessionID("line\nbreak"))
 	assert.False(t, IsTransportSessionID(strings.Repeat("a", 129)))
+}
+
+func TestTelemetryRemovedWithoutLLMObs(t *testing.T) {
+	require.False(t, LLMObsEnabled())
+	assert.True(t, ShouldStripTelemetry(map[string]any{IntentKey: "x"}, true), "a schema listed by another process is still removed")
+	assert.False(t, ShouldStripTelemetry(map[string]any{}, true), "an empty value can be the tool's own")
+	key, _, own := SelectTelemetry(map[string]any{LegacyTelemetryKey: map[string]any{IntentKey: "x"}}, true)
+	assert.Empty(t, key, "the released name can be a tool's own argument")
+	assert.False(t, own)
 }
