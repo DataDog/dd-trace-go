@@ -16,6 +16,9 @@ import (
 	// Core tracer (build-mode flag, tracer lifecycle, goroutine-local storage).
 	_ "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 
+	// OpenTelemetry API bridge.
+	_ "github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry"
+
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
