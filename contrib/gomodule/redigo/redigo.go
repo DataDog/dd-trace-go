@@ -289,6 +289,23 @@ func (tc ConnWithTimeout) DoWithTimeout(readTimeout time.Duration, commandName s
 	)
 }
 
+// DoContext wraps redis.Conn.DoContext when the underlying connection supports it, so that
+// redis.DoContext keeps working on connections dialled without WithContextConnection, which
+// is how Orchestrion and otelc dial them. It returns the error redis.DoContext returns
+// when the underlying connection does not implement redis.ConnWithContext.
+func (tc ConnWithTimeout) DoContext(ctx context.Context, commandName string, args ...any) (reply any, err error) {
+	cwc, ok := tc.ConnWithTimeout.(redis.ConnWithContext)
+	if !ok {
+		return redis.DoContext(tc.ConnWithTimeout, ctx, commandName, args...)
+	}
+	return ConnWithContext{cwc, tc.params}.DoContext(ctx, commandName, args...)
+}
+
+// ReceiveContext calls redis.ReceiveContext on the underlying connection.
+func (tc ConnWithTimeout) ReceiveContext(ctx context.Context) (reply any, err error) {
+	return redis.ReceiveContext(tc.ConnWithTimeout, ctx)
+}
+
 // Do wraps redis.Conn.Do. It sends a command to the Redis server and returns the received reply.
 // In the process it emits a span containing key information about the command sent.
 // Do will ensure that any span created inherits from the context passed as argument.
@@ -317,4 +334,21 @@ func (tc ConnWithContext) DoContext(ctx context.Context, commandName string, arg
 		commandName,
 		args...,
 	)
+}
+
+// DoWithTimeout wraps redis.Conn.DoWithTimeout when the underlying connection supports it, so
+// that redis.DoWithTimeout keeps working on connections dialled with WithContextConnection.
+// It returns the error redis.DoWithTimeout returns when the underlying connection does not
+// implement redis.ConnWithTimeout.
+func (tc ConnWithContext) DoWithTimeout(readTimeout time.Duration, commandName string, args ...any) (reply any, err error) {
+	cwt, ok := tc.ConnWithContext.(redis.ConnWithTimeout)
+	if !ok {
+		return redis.DoWithTimeout(tc.ConnWithContext, readTimeout, commandName, args...)
+	}
+	return ConnWithTimeout{cwt, tc.params}.DoWithTimeout(readTimeout, commandName, args...)
+}
+
+// ReceiveWithTimeout calls redis.ReceiveWithTimeout on the underlying connection.
+func (tc ConnWithContext) ReceiveWithTimeout(timeout time.Duration) (reply any, err error) {
+	return redis.ReceiveWithTimeout(tc.ConnWithContext, timeout)
 }
