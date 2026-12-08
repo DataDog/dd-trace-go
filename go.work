@@ -23,6 +23,7 @@ use (
 	./contrib/cloud.google.com/go/pubsub.v2
 	./contrib/cloud.google.com/go/pubsub.v2/otelc
 	./contrib/cloudevents/sdk-go.v2
+	./contrib/cloudevents/sdk-go.v2/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka
 	./contrib/confluentinc/confluent-kafka-go/kafka/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2
