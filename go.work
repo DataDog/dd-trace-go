@@ -29,6 +29,7 @@ use (
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc
 	./contrib/connectrpc.com/connect
+	./contrib/connectrpc.com/connect/otelc
 	./contrib/database/sql
 	./contrib/database/sql/otelc
 	./contrib/dimfeld/httptreemux.v5
