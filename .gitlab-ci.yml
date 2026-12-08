@@ -52,7 +52,7 @@ include:
   # LLM Validation gate: reusable job shipped by the platform repo — only the local .llm-validation/ suite
   # stays in this repo. The job auto-skips when no monitored file changed; a FAIL blocks the merge.
   - project: 'ddoghq/llm-validation-platform'
-    ref: 745818b5d65805d5852b07cbdf4d09c29b3da6c9 # v0.1.6
+    ref: 67d266eebd5d89bf53c06879ffe12d759253d9bd # v0.1.7
     file: '/ci/llm-validation.gitlab-ci.yml'
 
 # Pin the benchmarking-platform image for the go-go-prof-app-parallel jobs
@@ -63,7 +63,7 @@ linux-go-go-prof-app-parallel:
 "llm validation":
   variables:
     LLMVAL_PLATFORM_PROJECT: "ddoghq/llm-validation-platform"
-    LLMVAL_PLATFORM_REF: "745818b5d65805d5852b07cbdf4d09c29b3da6c9" # v0.1.6
+    LLMVAL_PLATFORM_REF: "67d266eebd5d89bf53c06879ffe12d759253d9bd" # v0.1.7
     LLMVAL_BASE_REF: "main"   # must be job-level, not top-level `variables:` — see ci/README.md
 
 # Setup mode: Disabled by default. Enable on demand or in a schedule
