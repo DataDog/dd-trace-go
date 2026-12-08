@@ -31,19 +31,24 @@ func init() {
 	instr = instrumentation.Load(instrumentation.PackageRedigo)
 }
 
-// Conn is an implementation of the redis.Conn interface that supports tracing
+// Conn is a traced [redis.Conn]. It is returned when dialling with [WithDefaultConnection], or
+// when the underlying connection does not implement the interface the other options ask for.
 type Conn struct {
 	redis.Conn
 	*params
 }
 
-// ConnWithTimeout is an implementation of the redis.ConnWithTimeout interface that supports tracing
+// ConnWithTimeout is a traced [redis.ConnWithTimeout]. It is returned by default, and when
+// dialling with [WithTimeoutConnection]. It also implements [redis.ConnWithContext]; see
+// [ConnWithTimeout.DoContext].
 type ConnWithTimeout struct {
 	redis.ConnWithTimeout
 	*params
 }
 
-// ConnWithContext is an implementation of the redis.ConnWithContext interface that supports tracing
+// ConnWithContext is a traced [redis.ConnWithContext]. It is returned when dialling with
+// [WithContextConnection]. It also implements [redis.ConnWithTimeout]; see
+// [ConnWithContext.DoWithTimeout].
 type ConnWithContext struct {
 	redis.ConnWithContext
 	*params
@@ -123,14 +128,14 @@ func wrapConn(c redis.Conn, p *params) redis.Conn {
 	return Conn{c, p}
 }
 
-// Dial dials into the network address and returns a traced redis.Conn.
-// The set of supported options must be either of type redis.DialOption or this package's DialOption.
+// Dial dials into the network address using [redis.DialContext] and returns a traced [redis.Conn].
+// Each option must be either a [redis.DialOption] or a [DialOption].
 func Dial(network, address string, options ...interface{}) (redis.Conn, error) {
 	return DialContext(context.Background(), network, address, options...)
 }
 
-// DialContext dials into the network address using redis.DialContext and returns a traced redis.Conn.
-// The set of supported options must be either of type redis.DialOption or this package's DialOption.
+// DialContext dials into the network address using [redis.DialContext] and returns a traced [redis.Conn].
+// Each option must be either a [redis.DialOption] or a [DialOption].
 func DialContext(ctx context.Context, network, address string, options ...interface{}) (redis.Conn, error) {
 	dialOpts, cfg := parseOptions(options...)
 	instr.Logger().Debug("contrib/gomodule/redigo: Dialing with context %s %s, %#v", network, address, cfg)
@@ -154,17 +159,21 @@ func DialContext(ctx context.Context, network, address string, options ...interf
 }
 
 // DialURL connects to a Redis server at the given URL using the Redis
-// URI scheme. URLs should follow the draft IANA specification for the
-// scheme (https://www.iana.org/assignments/uri-schemes/prov/redis).
-// The returned redis.Conn is traced.
+// URI scheme. URLs should follow the [draft IANA specification] for the
+// scheme. The returned [redis.Conn] is traced. Each option must be either a
+// [redis.DialOption] or a [DialOption].
+//
+// [draft IANA specification]: https://www.iana.org/assignments/uri-schemes/prov/redis
 func DialURL(rawurl string, options ...interface{}) (redis.Conn, error) {
 	return DialURLContext(context.Background(), rawurl, options...)
 }
 
 // DialURLContext connects to a Redis server at the given URL using the Redis
-// URI scheme. URLs should follow the draft IANA specification for the
-// scheme (https://www.iana.org/assignments/uri-schemes/prov/redis).
-// The returned redis.Conn is traced.
+// URI scheme. URLs should follow the [draft IANA specification] for the
+// scheme. The returned [redis.Conn] is traced. Each option must be either a
+// [redis.DialOption] or a [DialOption].
+//
+// [draft IANA specification]: https://www.iana.org/assignments/uri-schemes/prov/redis
 func DialURLContext(ctx context.Context, rawurl string, options ...interface{}) (redis.Conn, error) {
 	dialOpts, cfg := parseOptions(options...)
 	instr.Logger().Debug("contrib/gomodule/redigo: Dialing %s, %#v", rawurl, cfg)
@@ -245,9 +254,9 @@ func withSpan(ctx context.Context, do func(commandName string, args ...interface
 	return do(commandName, args...)
 }
 
-// Do wraps redis.Conn.Do. It sends a command to the Redis server and returns the received reply.
+// Do wraps [redis.Conn.Do]. It sends a command to the Redis server and returns the received reply.
 // In the process it emits a span containing key information about the command sent.
-// When passed a context.Context as the final argument, Do will ensure that any span created
+// When passed a [context.Context] as the final argument, Do will ensure that any span created
 // inherits from this context. The rest of the arguments are passed through to the Redis server unchanged.
 func (tc Conn) Do(commandName string, args ...interface{}) (reply interface{}, err error) {
 	return withSpan(
@@ -259,9 +268,9 @@ func (tc Conn) Do(commandName string, args ...interface{}) (reply interface{}, e
 	)
 }
 
-// Do wraps redis.Conn.Do. It sends a command to the Redis server and returns the received reply.
+// Do wraps [redis.Conn.Do]. It sends a command to the Redis server and returns the received reply.
 // In the process it emits a span containing key information about the command sent.
-// When passed a context.Context as the final argument, Do will ensure that any span created
+// When passed a [context.Context] as the final argument, Do will ensure that any span created
 // inherits from this context. The rest of the arguments are passed through to the Redis server unchanged.
 func (tc ConnWithTimeout) Do(commandName string, args ...interface{}) (reply interface{}, err error) {
 	return withSpan(
@@ -273,10 +282,11 @@ func (tc ConnWithTimeout) Do(commandName string, args ...interface{}) (reply int
 	)
 }
 
-// DoWithTimeout wraps redis.Conn.DoWithTimeout. It sends a command to the Redis server and returns the received reply.
-// In the process it emits a span containing key information about the command sent.
-// When passed a context.Context as the final argument, Do will ensure that any span created
-// inherits from this context. The rest of the arguments are passed through to the Redis server unchanged.
+// DoWithTimeout wraps [redis.ConnWithTimeout.DoWithTimeout]. It sends a command to the Redis server
+// and returns the received reply. In the process it emits a span containing key information about the
+// command sent. When passed a [context.Context] as the final argument, DoWithTimeout will ensure that
+// any span created inherits from this context. The rest of the arguments are passed through to the
+// Redis server unchanged.
 func (tc ConnWithTimeout) DoWithTimeout(readTimeout time.Duration, commandName string, args ...interface{}) (reply interface{}, err error) {
 	return withSpan(
 		context.Background(),
@@ -289,10 +299,11 @@ func (tc ConnWithTimeout) DoWithTimeout(readTimeout time.Duration, commandName s
 	)
 }
 
-// DoContext wraps redis.Conn.DoContext when the underlying connection supports it, so that
-// redis.DoContext keeps working on connections dialled without WithContextConnection, which
-// is how Orchestrion and otelc dial them. It returns the error redis.DoContext returns
-// when the underlying connection does not implement redis.ConnWithContext.
+// DoContext behaves like [ConnWithContext.DoContext] when the underlying connection implements
+// [redis.ConnWithContext]. This keeps [redis.DoContext] working, including on connections from
+// [redis.Pool.GetContext], when they were dialled without [WithContextConnection], which is how
+// Orchestrion and otelc dial them. When the underlying connection does not implement [redis.ConnWithContext], DoContext
+// returns the same error as [redis.DoContext] and emits no span.
 func (tc ConnWithTimeout) DoContext(ctx context.Context, commandName string, args ...any) (reply any, err error) {
 	cwc, ok := tc.ConnWithTimeout.(redis.ConnWithContext)
 	if !ok {
@@ -301,15 +312,15 @@ func (tc ConnWithTimeout) DoContext(ctx context.Context, commandName string, arg
 	return ConnWithContext{cwc, tc.params}.DoContext(ctx, commandName, args...)
 }
 
-// ReceiveContext calls redis.ReceiveContext on the underlying connection.
+// ReceiveContext calls [redis.ReceiveContext] on the underlying connection. It emits no span.
 func (tc ConnWithTimeout) ReceiveContext(ctx context.Context) (reply any, err error) {
 	return redis.ReceiveContext(tc.ConnWithTimeout, ctx)
 }
 
-// Do wraps redis.Conn.Do. It sends a command to the Redis server and returns the received reply.
+// Do wraps [redis.Conn.Do]. It sends a command to the Redis server and returns the received reply.
 // In the process it emits a span containing key information about the command sent.
-// Do will ensure that any span created inherits from the context passed as argument.
-// The rest of the arguments are passed through to the Redis server unchanged.
+// When passed a [context.Context] as the final argument, Do will ensure that any span created
+// inherits from this context. The rest of the arguments are passed through to the Redis server unchanged.
 func (tc ConnWithContext) Do(commandName string, args ...interface{}) (reply interface{}, err error) {
 	return withSpan(
 		context.Background(),
@@ -320,10 +331,11 @@ func (tc ConnWithContext) Do(commandName string, args ...interface{}) (reply int
 	)
 }
 
-// DoContext wraps redis.Conn.DoContext. It sends a command to the Redis server and returns the received reply.
-// In the process it emits a span containing key information about the command sent.
-// Do will ensure that any span created inherits from the context passed as argument.
-// The rest of the arguments are passed through to the Redis server unchanged.
+// DoContext wraps [redis.ConnWithContext.DoContext]. It sends a command to the Redis server and
+// returns the received reply. In the process it emits a span containing key information about the
+// command sent. DoContext will ensure that any span created inherits from ctx, unless a
+// [context.Context] is passed as the final argument, in which case that one is used. The rest of the
+// arguments are passed through to the Redis server unchanged.
 func (tc ConnWithContext) DoContext(ctx context.Context, commandName string, args ...interface{}) (reply interface{}, err error) {
 	return withSpan(
 		ctx,
@@ -336,10 +348,11 @@ func (tc ConnWithContext) DoContext(ctx context.Context, commandName string, arg
 	)
 }
 
-// DoWithTimeout wraps redis.Conn.DoWithTimeout when the underlying connection supports it, so
-// that redis.DoWithTimeout keeps working on connections dialled with WithContextConnection.
-// It returns the error redis.DoWithTimeout returns when the underlying connection does not
-// implement redis.ConnWithTimeout.
+// DoWithTimeout behaves like [ConnWithTimeout.DoWithTimeout] when the underlying connection
+// implements [redis.ConnWithTimeout]. This keeps [redis.DoWithTimeout] working on connections dialled
+// with [WithContextConnection]. When the underlying connection does not implement
+// [redis.ConnWithTimeout], DoWithTimeout returns the same error as [redis.DoWithTimeout] and emits
+// no span.
 func (tc ConnWithContext) DoWithTimeout(readTimeout time.Duration, commandName string, args ...any) (reply any, err error) {
 	cwt, ok := tc.ConnWithContext.(redis.ConnWithTimeout)
 	if !ok {
@@ -348,7 +361,7 @@ func (tc ConnWithContext) DoWithTimeout(readTimeout time.Duration, commandName s
 	return ConnWithTimeout{cwt, tc.params}.DoWithTimeout(readTimeout, commandName, args...)
 }
 
-// ReceiveWithTimeout calls redis.ReceiveWithTimeout on the underlying connection.
+// ReceiveWithTimeout calls [redis.ReceiveWithTimeout] on the underlying connection. It emits no span.
 func (tc ConnWithContext) ReceiveWithTimeout(timeout time.Duration) (reply any, err error) {
 	return redis.ReceiveWithTimeout(tc.ConnWithContext, timeout)
 }
