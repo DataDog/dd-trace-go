@@ -7,6 +7,7 @@ package sarama
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -512,4 +513,19 @@ func TestBootstrapServers(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSetConsumeCheckpointCommitOffset(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	setConsumeCheckpoint(true, "group-1", "", &sarama.ConsumerMessage{Topic: "orders", Partition: 0, Offset: 79})
+
+	var commits []int64
+	for _, b := range mt.SentDSMBacklogs() {
+		if slices.Contains(b.Tags, "type:kafka_commit") {
+			commits = append(commits, b.Value)
+		}
+	}
+	assert.Equal(t, []int64{80}, commits)
 }
