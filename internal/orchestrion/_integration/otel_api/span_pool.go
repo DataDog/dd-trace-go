@@ -17,6 +17,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseSpanPool checks that a span that the OpenTelemetry API borrowed does not go back to the
@@ -30,8 +31,8 @@ func (*TestCaseSpanPool) PreBootstrap(_ context.Context, t *testing.T) {
 }
 
 func (*TestCaseSpanPool) Setup(_ context.Context, t *testing.T) {
-	if !built.WithOrchestrion {
-		t.Skip("orchestrion weaves the OpenTelemetry API bridge")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("orchestrion or otelc weaves the OpenTelemetry API bridge")
 	}
 }
 

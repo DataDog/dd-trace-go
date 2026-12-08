@@ -196,7 +196,7 @@ type SpanContext struct {
 	// +checklocks:mu
 	spanLinks []SpanLink
 
-	// bridgeOwner is the span of this context. Only builds made with Orchestrion set it. The
+	// bridgeOwner is the span of this context. Only builds made with Orchestrion or otelc set it. The
 	// OpenTelemetry bridge uses it to get the span from the context snapshot. Unlike spanSnapshot,
 	// it keeps the whole span alive as long as the context lives.
 	bridgeOwner *Span
