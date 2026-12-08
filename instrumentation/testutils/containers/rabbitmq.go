@@ -10,6 +10,9 @@ package containers
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -21,10 +24,12 @@ import (
 func StartRabbitMQTestContainer(t testing.TB) (testcontainers.Container, string) {
 	ctx := context.Background()
 	const port = "5672/tcp"
+	name := "rabbitmq-" + strings.TrimSuffix(filepath.Base(os.Args[0]), ".test")
 
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        Image("rabbitmq"),
+			Name:         name,
 			ExposedPorts: []string{port},
 			WaitingFor: wait.ForAll(
 				wait.ForListeningPort(port),
@@ -32,6 +37,7 @@ func StartRabbitMQTestContainer(t testing.TB) (testcontainers.Container, string)
 			),
 		},
 		Started: true,
+		Reuse:   true,
 		Logger:  tclog.TestLogger(t),
 	})
 	AssertTestContainersError(t, err)
