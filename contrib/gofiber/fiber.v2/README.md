@@ -88,7 +88,8 @@ response.
 With AppSec disabled, error propagation does not change. Fiber renders returned
 errors after tracing returns, so the span reports the status that Fiber's
 default error handler sends: the `*fiber.Error` code, or 500 for any other
-error. The span status can still differ from the final status sent to the
+error. If a handler sets a 4xx or 5xx status before it returns an error, the
+span keeps the status that the handler set. The span status can still differ from the final status sent to the
 client if you configure a custom `ErrorHandler` that picks a different status.
 
 ## Panic recovery
