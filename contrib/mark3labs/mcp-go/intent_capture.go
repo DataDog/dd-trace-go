@@ -258,6 +258,89 @@ type conversation struct {
 	source     string
 	isNew      bool
 	structured bool
+	// Set when the BeforeCallTool hook took the telemetry argument
+	taken *takenTelemetry
+}
+
+// telemetryMetaKey carries the telemetry argument from beforeCallTool to the
+// tool middleware in the request _meta, which input validation does not check.
+const telemetryMetaKey = "dd-trace-go/telemetry"
+
+type takenTelemetry struct {
+	value      any
+	sent       bool
+	metaWasNil bool
+	// Set by toolHandlerMiddleware for afterCallTool
+	id         string
+	structured bool
+}
+
+// beforeCallTool removes the telemetry argument before mcp-go validates the
+// arguments against the registered input schema, which does not declare it.
+func (e *enrichment) beforeCallTool(ctx context.Context, _ any, request *mcp.CallToolRequest) {
+	if request == nil || (e.enabled != nil && !e.enabled(ctx)) {
+		return
+	}
+	m, ok := request.Params.Arguments.(map[string]any)
+	if !ok || m == nil {
+		return
+	}
+	key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
+	if own || key == "" {
+		return
+	}
+	delete(m, key)
+	if params, ok := paramsWithoutTelemetry(request.Params, key); ok {
+		params.Arguments = m
+		request.Params = params
+	}
+	taken := &takenTelemetry{value: value, sent: key == instrmcp.TelemetryKey, metaWasNil: request.Params.Meta == nil}
+	if request.Params.Meta == nil {
+		request.Params.Meta = &mcp.Meta{}
+	}
+	if request.Params.Meta.AdditionalFields == nil {
+		request.Params.Meta.AdditionalFields = map[string]any{}
+	}
+	request.Params.Meta.AdditionalFields[telemetryMetaKey] = taken
+}
+
+// afterCallTool adds the conversation ID to structuredContent after mcp-go
+// validated it against the registered output schema, which does not declare
+// it. result is *mcp.CallToolResult in mcp-go v0 and any in v1.
+func afterCallTool[R any](_ context.Context, _ any, request *mcp.CallToolRequest, result R) {
+	if request == nil || request.Params.Meta == nil {
+		return
+	}
+	taken, ok := request.Params.Meta.AdditionalFields[telemetryMetaKey].(*takenTelemetry)
+	if !ok {
+		return
+	}
+	delete(request.Params.Meta.AdditionalFields, telemetryMetaKey)
+	if res, ok := any(result).(*mcp.CallToolResult); ok && res != nil && taken.structured {
+		*res = *withConversationID(res, taken.id, false, true)
+	}
+}
+
+// takeFromMeta returns the telemetry that beforeCallTool took, and the request
+// without it. The original _meta keeps it for afterCallTool.
+func takeFromMeta(request mcp.CallToolRequest) (*takenTelemetry, mcp.CallToolRequest) {
+	meta := request.Params.Meta
+	if meta == nil {
+		return nil, request
+	}
+	taken, ok := meta.AdditionalFields[telemetryMetaKey].(*takenTelemetry)
+	if !ok {
+		return nil, request
+	}
+	if taken.metaWasNil && len(meta.AdditionalFields) == 1 && meta.ProgressToken == nil {
+		request.Params.Meta = nil
+		return taken, request
+	}
+	withoutTaken := *meta
+	withoutTaken.AdditionalFields = maps.Clone(meta.AdditionalFields)
+	delete(withoutTaken.AdditionalFields, telemetryMetaKey)
+	request.Params.Meta = &withoutTaken
+	return taken, request
 }
 
 func contextWithConversation(ctx context.Context, conv conversation) context.Context {
@@ -283,7 +366,10 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		}
 		var telemetry any
 		sent := false
-		if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
+		taken, request := takeFromMeta(request)
+		if taken != nil {
+			telemetry, sent = taken.value, taken.sent
+		} else if m, ok := request.Params.Arguments.(map[string]any); ok && m != nil {
 			key, value, own := instrmcp.SelectTelemetry(m, e.Enrichment)
 			if own {
 				return next(ctx, request)
@@ -329,7 +415,7 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		// With intent capture, a call without the argument can come from a client that listed the tools
 		// before their outputSchema declared the conversation ID, and would reject the undeclared property
 		structured := (sent || !e.Intent) && e.structuredTool(ctx, request.Params.Name)
-		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured}), request)
+		return next(contextWithConversation(ctx, conversation{id: id, source: source, isNew: isNew, structured: structured, taken: taken}), request)
 	}
 }
 

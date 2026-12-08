@@ -239,3 +239,30 @@ func TestEnrichmentStructuredOutputWithoutToolsList(t *testing.T) {
 	require.NotNil(t, registered)
 	assert.NotContains(t, string(mustMarshal(registered.Tool)), "_dd_telemetry", "the registered tool is not changed")
 }
+
+func TestEnrichmentRemovesTelemetryBeforeValidation(t *testing.T) {
+	testTracer(t)
+	e := newEnrichment(instrmcp.Enrichment{Intent: true, Session: true}, nil, nil)
+	request := mcp.CallToolRequest{}
+	request.Params.Name = "echo"
+	request.Params.Arguments = map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "Testing"}}
+
+	// mcp-go v1 validates arguments after BeforeCallTool hooks and before tool middleware
+	e.beforeCallTool(context.Background(), 1, &request)
+	assert.Equal(t, map[string]any{"q": "x"}, request.Params.Arguments)
+
+	var handlerMeta *mcp.Meta
+	var intent string
+	next := func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		handlerMeta = r.Params.Meta
+		intent, _ = IntentFromContext(ctx)
+		return mcp.NewToolResultText("ok"), nil
+	}
+	_, err := e.toolMiddleware(next)(context.Background(), request)
+	require.NoError(t, err)
+	assert.Nil(t, handlerMeta, "the handler does not see the carried telemetry")
+	assert.Equal(t, "Testing", intent)
+
+	afterCallTool(context.Background(), 1, &request, mcp.NewToolResultText("ok"))
+	assert.NotContains(t, request.Params.Meta.AdditionalFields, telemetryMetaKey)
+}

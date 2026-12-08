@@ -64,7 +64,7 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 			toolSpan.Annotate(llmobs.WithAnnotatedTags(map[string]string{instrmcp.MCPSessionSourceTag: conv.source}))
 		}
 
-		var result *mcp.CallToolResult
+		var result, recorded *mcp.CallToolResult
 		var err error
 
 		defer func() {
@@ -74,11 +74,14 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 			}
 			_, redact := ctx.Value(redactToolOutputKey{}).(struct{})
 			var outputText string
-			if result != nil {
+			if recorded == nil {
+				recorded = result
+			}
+			if recorded != nil {
 				if redact {
 					outputText = "[REDACTED]"
 				} else {
-					resultJSON, marshalErr := json.Marshal(result)
+					resultJSON, marshalErr := json.Marshal(recorded)
 					if marshalErr != nil {
 						instr.Logger().Warn("mcp-go: failed to marshal tool result: %v", marshalErr)
 					}
@@ -108,7 +111,15 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 
 		result, err = next(ctx, request)
 		if hasConversation {
-			result = withConversationID(result, conv.id, conv.isNew, conv.structured)
+			recorded = withConversationID(result, conv.id, conv.isNew, conv.structured)
+			if conv.taken != nil && conv.structured {
+				// mcp-go validates structuredContent against the registered output schema after the middleware,
+				// so afterCallTool adds it. The span records what the agent receives.
+				conv.taken.id, conv.taken.structured = conv.id, true
+				result = withConversationID(result, conv.id, conv.isNew, false)
+			} else {
+				result = recorded
+			}
 		}
 
 		return result, err

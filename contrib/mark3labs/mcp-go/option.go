@@ -80,6 +80,8 @@ func WithMCPServerTracing(options *TracingConfig) server.ServerOption {
 		// parameter, and toolHandlerMiddleware annotates the intent and session from ctx.
 		e := newEnrichment(instrmcp.EnrichmentFromEnv(), options.IntentCaptureEnabledFunc, s)
 		hooks.AddAfterListTools(e.listToolsHook)
+		hooks.AddBeforeCallTool(e.beforeCallTool)
+		hooks.AddAfterCallTool(afterCallTool)
 		server.WithToolHandlerMiddleware(e.toolMiddleware)(s)
 
 		// The redaction middleware sets its ctx flag before toolHandlerMiddleware
