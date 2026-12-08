@@ -214,6 +214,13 @@ var classifyCases = []classifyCase{
 		notWant: []string{"system-tests", "parametric-tests"},
 	},
 	{
+		// crashtracker/otelc.yaml holds otelc rules for package main.
+		name:    "crashtracker otelc rules gate the otelc lane",
+		files:   []string{"crashtracker/otelc.yaml"},
+		want:    []string{"otelc"},
+		notWant: []string{"system-tests", "parametric-tests"},
+	},
+	{
 		// Public wrapper with no aspect file and no weblog behind it.
 		name:    "the civisibility wrapper needs unit tests only",
 		files:   []string{"civisibility/linker.go"},
@@ -356,7 +363,7 @@ var classifyCases = []classifyCase{
 		// apps build check. A new nested module without a published tag is
 		// exactly what that check exists to catch.
 		name:    "a contrib change needs the benchmark apps build",
-		files:   []string{"contrib/cloudevents/sdk-go.v2/cloudevents.go"},
+		files:   []string{"contrib/bradfitz/gomemcache/memcache/memcache.go"},
 		want:    []string{"benchmark-apps"},
 		notWant: []string{"parametric-tests"},
 	},

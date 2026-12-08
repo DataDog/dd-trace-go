@@ -19,14 +19,19 @@ import (
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
+	// Profiler lifecycle.
+	_ "github.com/DataDog/dd-trace-go/v2/profiler"
+
 	// Integrations.
 	_ "github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/IBM/sarama/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/aerospike/aerospike-client-go.v7/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v1/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2"
@@ -39,6 +44,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/go-redis/redis/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go.mongodb.org/mongo-driver.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go.mongodb.org/mongo-driver/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/go.uber.org/zap/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gocql/gocql/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gofiber/fiber.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/otelc/v2"
@@ -55,6 +61,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/labstack/echo.v5/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/log/slog/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/net/http/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/os/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/redis/go-redis.v9/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/redis/rueidis/otelc/v2"
@@ -62,6 +69,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/segmentio/kafka-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/sirupsen/logrus/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/twitchtv/twirp/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/twmb/franz-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/valkey-io/valkey-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/valyala/fasthttp/otelc/v2"
 )

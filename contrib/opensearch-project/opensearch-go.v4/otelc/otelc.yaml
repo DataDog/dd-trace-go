@@ -1,0 +1,47 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# Call-site rules, not hooks: the rewritten package imports this module, so the
+# contrib is initialized before a client built in a package-level var or init.
+# Only the root library package is excluded, since rewriting it would import it
+# back. The library's other packages build their opensearch.Client with these
+# calls too (opensearchapi, the plugins), so they are covered, as in
+# Orchestrion. The contrib is excluded because its constructors trace the
+# client already. The rules keep the original call and trace a copy of the
+# client it returns, which leaves the original untouched for node discovery
+# that may already run.
+opensearch_new_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/v4"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearch.Client, __dd_err error) (*__dd_opensearch.Client, error) {
+            return __dd_opensearchotelc.TraceCopy(__dd_c), __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearch: github.com/opensearch-project/opensearch-go/v4
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2
+
+opensearch_new_default_client:
+  target:
+    - "**"
+    - not: "github.com/opensearch-project/opensearch-go/v4"
+    - not: "github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/**"
+  where:
+    function_call: github.com/opensearch-project/opensearch-go/v4.NewDefaultClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_c *__dd_opensearch.Client, __dd_err error) (*__dd_opensearch.Client, error) {
+            return __dd_opensearchotelc.TraceCopy(__dd_c), __dd_err
+          })({{ . }})
+  imports:
+    __dd_opensearch: github.com/opensearch-project/opensearch-go/v4
+    __dd_opensearchotelc: github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2

@@ -27,10 +27,11 @@ import (
 // and consumer group to avoid cross-test pollution.
 
 type TestCase struct {
-	kafka *kafkatest.KafkaContainer
-	addr  string
-	topic string
-	group string
+	kafka   *kafkatest.KafkaContainer
+	addr    string
+	topic   string
+	group   string
+	closers map[*kgo.Client]func()
 }
 
 func (tc *TestCase) setup(t *testing.T, topic, group string) {

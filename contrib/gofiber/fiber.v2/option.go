@@ -7,6 +7,7 @@ package fiber
 
 import (
 	"math"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
@@ -98,7 +99,9 @@ func WithStatusCheck(fn func(statusCode int) bool) OptionFn {
 // as input
 func WithResourceNamer(fn func(*fiber.Ctx) string) OptionFn {
 	return func(cfg *config) {
-		cfg.resourceNamer = fn
+		// fn may return a zero-copy Fiber value such as c.Path(), which
+		// fasthttp overwrites on a later request before the span is encoded.
+		cfg.resourceNamer = func(c *fiber.Ctx) string { return strings.Clone(fn(c)) }
 	}
 }
 
