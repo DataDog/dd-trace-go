@@ -396,6 +396,7 @@ jobs:
         run: make lint/errlog
 
       - name: Get GitHub Token via dd-octo-sts
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         id: generate-token
         uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         with:
@@ -405,7 +406,7 @@ jobs:
       - name: shellcheck
         uses: reviewdog/action-shellcheck@950c9d71535c8c49e5c029c33a438ade63b9009c # v1.35.1
         with:
-          github_token: ${{ steps.generate-token.outputs.token }}
+          github_token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
           reporter: github-pr-review
           fail_level: warning
           path: ./scripts
