@@ -125,7 +125,7 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 					echoStatus = 500
 				}
 			} else if status := c.Response().Status; status > 0 {
-				if cfg.isStatusError(status) {
+				if !errIgnored && cfg.isStatusError(status) {
 					if statusErr := errorFromStatusCode(status); !shouldIgnoreError(cfg, statusErr) && !cfg.otelEnabled {
 						finishOpts = append(finishOpts, tracer.WithError(statusErr))
 					}

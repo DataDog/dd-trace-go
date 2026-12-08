@@ -1401,3 +1401,48 @@ func TestIgnoredErrorAfterCommitKeepsCommittedStatus(t *testing.T) {
 	assert.NotContains(t, spans[0].Tags(), ext.ErrorMsg)
 	assert.NotContains(t, spans[0].Tags(), ext.ErrorNoStackTrace)
 }
+
+// TestSelectiveErrorCheckAfterCommittedServerError checks that a WithErrorCheck that
+// ignores one error keeps that error off the span after a committed 5xx response,
+// while a different error returned in the same situation is still reported.
+func TestSelectiveErrorCheckAfterCommittedServerError(t *testing.T) {
+	errIgnoredByCheck := errors.New("ignore me")
+	errReported := errors.New("report me")
+	check := WithErrorCheck(func(err error) bool { return !errors.Is(err, errIgnoredByCheck) })
+
+	for name, tt := range map[string]struct {
+		err       error
+		wantError bool
+	}{
+		"ignored error":  {err: errIgnoredByCheck, wantError: false},
+		"reported error": {err: errReported, wantError: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			router := echo.New()
+			router.Use(Middleware(check))
+			router.GET("/fail", func(c echo.Context) error {
+				if err := c.String(http.StatusInternalServerError, "failed"); err != nil {
+					return err
+				}
+				return tt.err
+			})
+
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/fail", nil))
+			require.Equal(t, http.StatusInternalServerError, w.Code)
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+			if tt.wantError {
+				assert.Contains(t, spans[0].Tags(), ext.ErrorMsg)
+			} else {
+				assert.NotContains(t, spans[0].Tags(), ext.ErrorMsg)
+				assert.NotContains(t, spans[0].Tags(), ext.ErrorNoStackTrace)
+			}
+		})
+	}
+}
