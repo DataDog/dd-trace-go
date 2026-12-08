@@ -93,8 +93,8 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    # The dd-sts step below needs an OIDC token to mint a short-lived
-    # Datadog API key. Nothing else in this job needs more than read access.
+    # The dd-wif step below needs an OIDC token to obtain a managed Datadog
+    # intake API key. Nothing else in this job needs more than read access.
     permissions:
       contents: read
       id-token: write
@@ -133,17 +133,19 @@ jobs:
             -- -tags depgraph \
             -run TestDependentModulesAreAccurate ./scripts/ciselect/
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ env.TEST_RESULTS }}
           tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
