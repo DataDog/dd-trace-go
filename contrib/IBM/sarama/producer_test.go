@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,7 +145,7 @@ func TestSyncProducerSendMessagesPartialFailure(t *testing.T) {
 
 	cfg := sarama.NewConfig()
 	cfg.Version = sarama.V0_11_0_0
-	producer := WrapSyncProducer(cfg, inner)
+	producer := WrapSyncProducer(cfg, inner, WithDataStreams())
 	err := producer.SendMessages([]*sarama.ProducerMessage{ok1, bad, ok2})
 	require.Error(t, err)
 
@@ -159,6 +160,17 @@ func TestSyncProducerSendMessagesPartialFailure(t *testing.T) {
 		default:
 			t.Fatalf("unexpected span %v", s.Tag(ext.ResourceName))
 		}
+	}
+
+	// Only the messages that were sent get a produce offset backlog. The
+	// failed message must not produce one.
+	var tags []string
+	for _, b := range mt.SentDSMBacklogs() {
+		tags = append(tags, strings.Join(b.Tags, ","))
+	}
+	assert.Contains(t, tags, "partition:0,topic:ok-topic,type:kafka_produce")
+	for _, tg := range tags {
+		assert.NotContains(t, tg, "bad-topic")
 	}
 }
 
