@@ -49,12 +49,11 @@ variables per pipeline:
 
 Convert and check jobs run after their benchmark job succeeds.
 
-To start them on another pipeline, trigger it with
-`/ddci trigger --variable SPEEDLAB_RUN=true`, optionally adding
-`--variable SPEEDLAB_RUN_JOBS=/regex/` to start only the matching jobs.
-Pipeline variables take precedence over the `workflow:rules` ones; on `main`,
-a triggered pipeline still gets the `SPEEDLAB_RUN_JOBS` subset above unless it
-also passes `--variable SPEEDLAB_RUN_JOBS=/.*/`.
+To start them on another pipeline, run it with the pipeline variable
+`SPEEDLAB_RUN=true`, optionally with `SPEEDLAB_RUN_JOBS=/regex/` to start only
+the matching jobs. Pipeline variables take precedence over the `workflow:rules`
+ones; on `main`, such a pipeline still gets the `SPEEDLAB_RUN_JOBS` subset above
+unless it also sets `SPEEDLAB_RUN_JOBS=/.*/`.
 
 `speedlab-check-*` jobs compare `go-prof-app` and the
 `cgo-cpu-bound` matrix families with thresholds committed in Speedlab.

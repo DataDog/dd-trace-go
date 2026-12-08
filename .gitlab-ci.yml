@@ -22,10 +22,9 @@ variables:
 # - other main pipelines: go-prof-app and the stable matrix jobs start; the
 #   rest stay manual.
 # - anything else (PRs, tags): manual.
-# Pipeline variables override these, so
-# `/ddci trigger --variable SPEEDLAB_RUN=true` starts the jobs on any branch.
-# On main such a pipeline still gets the SPEEDLAB_RUN_JOBS subset below unless
-# the trigger also passes SPEEDLAB_RUN_JOBS (e.g. /.*/).
+# Pipeline variables override these: a pipeline run with SPEEDLAB_RUN=true
+# starts the jobs on any branch. On main it still gets the SPEEDLAB_RUN_JOBS
+# subset below unless SPEEDLAB_RUN_JOBS is also set (e.g. /.*/).
 # See .gitlab/benchmarks/README.md.
 workflow:
   auto_cancel:
