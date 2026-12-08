@@ -12,7 +12,9 @@ require (
 	github.com/IBM/sarama v1.44.0
 	github.com/Shopify/sarama v1.38.1
 	github.com/aerospike/aerospike-client-go/v7 v7.10.2
-	github.com/aws/aws-lambda-go v1.46.0
+	// v1.55.1 sets Transport on its http.Client literals, so the otelc rule in
+	// contrib/aws/datadog-lambda-go/otelc/otelc.yaml exercises the override path.
+	github.com/aws/aws-lambda-go v1.55.1
 	github.com/aws/aws-sdk-go v1.55.6
 	github.com/aws/aws-sdk-go-v2 v1.43.2
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.44.0
@@ -336,7 +338,7 @@ require (
 )
 
 require (
-	github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2 v2.0.0-00010101000000-000000000000 // indirect
+	github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/v2 v2.14.0-dev // indirect
