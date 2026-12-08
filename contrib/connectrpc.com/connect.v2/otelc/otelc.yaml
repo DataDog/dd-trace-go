@@ -1,0 +1,57 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# The interceptor goes last, innermost, so one the application added itself
+# takes precedence. The contrib is excluded because it creates a client itself,
+# in probeSendEOF, and its tests create clients and servers: rewriting those
+# would import the contrib into itself.
+#
+# TODO: a same-signature wrapper adds the interceptor, because append_args
+# writes into the spare capacity of a spread slice and breaks a call that
+# passes one multi-value call. Switch to append_args once both are fixed:
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
+#
+# TODO: each rule imports connect under its own alias. otelc renames the
+# file's import of connect, once the replacements leave it unused, only to an
+# alias the rule adds, so with one shared alias a file that calls both
+# NewClient and NewServer, and uses connect for nothing else, keeps an unused
+# import. Share one alias once OTELC_VERSION includes the fix, which also
+# covers this case:
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/pull/1907
+new_client:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/**"
+  where:
+    function_call: connectrpc.com/connect/v2.NewClient
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_transport __dd_connect_client.Transport, __dd_interceptors ...__dd_connect_client.ClientInterceptor) *__dd_connect_client.Client {
+            return __dd_connect_client.NewClient(__dd_transport, __dd_slices.Concat(__dd_interceptors, []__dd_connect_client.ClientInterceptor{__dd_connecttrace.NewClientInterceptor()})...)
+          })({{ .CallArguments }})
+  imports:
+    __dd_connect_client: connectrpc.com/connect/v2
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    __dd_slices: slices
+
+new_server:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/**"
+  where:
+    function_call: connectrpc.com/connect/v2.NewServer
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_interceptors ...__dd_connect_server.ServerInterceptor) *__dd_connect_server.Server {
+            return __dd_connect_server.NewServer(__dd_slices.Concat(__dd_interceptors, []__dd_connect_server.ServerInterceptor{__dd_connecttrace.NewServerInterceptor()})...)
+          })({{ .CallArguments }})
+  imports:
+    __dd_connect_server: connectrpc.com/connect/v2
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    __dd_slices: slices

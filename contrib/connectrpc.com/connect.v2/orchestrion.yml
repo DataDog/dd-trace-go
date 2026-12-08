@@ -1,0 +1,68 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026 Datadog, Inc.
+---
+# yaml-language-server: $schema=https://datadoghq.dev/orchestrion/schema.json
+meta:
+  name: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+  description: |-
+    Connect is an RPC framework built on Protocol Buffers and net/http.
+
+    ### Details & Caveats
+    - Direct calls to `connect.NewClient` and `connect.NewServer` are instrumented, including
+      generated clients, `grpchealth` and `grpcreflect` clients, and registered services. The
+      in-process transport (`connectinprocess`) is supported.
+    - Calls routed to the unknown handler (`connect.Server.SetUnknownHandler`) are traced as
+      `bidi_streaming` RPCs of an unrecognized method: the client chose their procedure, so their
+      server spans have the resource and `rpc.method` `_OTHER`, and the requested method as
+      `rpc.method_original`.
+    - The default unknown-method response bypasses server interceptors and is not traced.
+    - The interceptor is appended last, so it is the innermost one: RPCs rejected by earlier
+      interceptors produce no span from it, and RPCs that the server transport rejects before the
+      interceptor chain runs (for example a `connecthttp` request with an unsupported HTTP method,
+      content type or compression, or an invalid timeout) produce no server span.
+    - Calls through function values, such as `f := connect.NewClient`, are not matched.
+    - Opt a call out with an `//orchestrion:ignore` comment.
+
+aspects:
+  - id: Client
+    join-point:
+      all-of:
+        - function-call: connectrpc.com/connect/v2.NewClient
+        - not:
+            import-path: connectrpc.com/connect/v2
+        - not:
+            import-path: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    advice:
+      # The same-signature wrapper preserves multi-value calls and copies spread slices. The
+      # interceptor is innermost so a manually configured tracing interceptor takes precedence.
+      - wrap-expression:
+          imports:
+            connect: connectrpc.com/connect/v2
+            connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+            slices: slices
+          template: |-
+            func(transport connect.Transport, interceptors ...connect.ClientInterceptor) *connect.Client {
+              return connect.NewClient(transport, slices.Concat(interceptors, []connect.ClientInterceptor{connecttrace.NewClientInterceptor()})...)
+            }({{ range $index, $arg := .AST.Args }}{{ if $index }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
+
+  - id: Server
+    join-point:
+      all-of:
+        - function-call: connectrpc.com/connect/v2.NewServer
+        - not:
+            import-path: connectrpc.com/connect/v2
+        - not:
+            import-path: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    advice:
+      # See the Client aspect.
+      - wrap-expression:
+          imports:
+            connect: connectrpc.com/connect/v2
+            connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+            slices: slices
+          template: |-
+            func(interceptors ...connect.ServerInterceptor) *connect.Server {
+              return connect.NewServer(slices.Concat(interceptors, []connect.ServerInterceptor{connecttrace.NewServerInterceptor()})...)
+            }({{ range $index, $arg := .AST.Args }}{{ if $index }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})

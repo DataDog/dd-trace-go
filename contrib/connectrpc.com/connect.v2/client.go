@@ -1,0 +1,490 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package connect
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	connectrpc "connectrpc.com/connect/v2"
+
+	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+)
+
+func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next connectrpc.ClientFunc) (connectrpc.ClientStream, error) {
+	info, ok := connectrpc.CallInfoForClientContext(ctx)
+	if !ok {
+		// Only outside of a connect.Client call: attach the CallInfo that the transport fills in
+		// and that the call span is injected into.
+		ctx, info = connectrpc.NewClientContext(ctx)
+	}
+	ctx, traced := cfg.core.ClaimCall(ctx, instrumentation.ComponentClient, spec.Procedure, info)
+	if !traced {
+		// A call to the same procedure that shares the CallInfo, such as one opened through another
+		// client with the traced call's context, is passed through too: keep it in the trace. A call
+		// to an untraced procedure sends no trace headers.
+		passedThrough := cfg.core.PassedThroughTraced(ctx, instrumentation.ComponentClient, spec.Procedure, info)
+		if !passedThrough {
+			clearInjected(info.RequestHeader())
+		}
+		stream, err := next(ctx, spec)
+		if err == nil && passedThrough {
+			if target := cfg.core.PassedThroughTarget(ctx, spec.Procedure, info); target != nil {
+				target.InjectPassedThrough()
+			} else {
+				// Either the traced call is still opening its stream, so the span of ctx, its call
+				// span or the application's, hasn't finished, or ctx has no span to read: an opening
+				// that returns links the call to the trace headers that it injected, except a stream
+				// without spans whose ctx has no span.
+				cfg.inject(ctx, info.RequestHeader())
+			}
+		}
+		return stream, err
+	}
+	return cfg.traceClientCall(ctx, spec, info, next)
+}
+
+func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, info *connectrpc.CallInfo, next connectrpc.ClientFunc) (stream connectrpc.ClientStream, err error) {
+	unary := spec.StreamType == connectrpc.StreamTypeUnary
+	var span *tracer.Span
+	if unary || cfg.core.StreamCalls() {
+		// The protocol is only known once the transport has opened the stream, and the span must
+		// start before: the in-process transport serves the call on the context passed to next.
+		span, ctx = cfg.core.StartCallSpan(ctx, instrumentation.ComponentClient, sharedSpec(spec), nil, info)
+	} else {
+		ctx = cfg.core.MarkHandled(ctx, instrumentation.ComponentClient, spec.Procedure, info)
+	}
+	var protocol *connecttrace.Protocol
+	var guard connecttrace.Guard
+	defer cfg.core.FinishOnOpenAbort(&guard, &span, func() *connecttrace.Protocol {
+		if protocol == nil {
+			protocol = openedProtocol(span, spec, info)
+		}
+		return protocol
+	}, spec.Procedure)
+	header := info.RequestHeader()
+	var injected []injectedSlice
+	returned := false
+	// Before FinishOnOpenAbort finishes span.
+	defer func() {
+		if !returned {
+			cfg.linkFailedOpen(ctx, spec.Procedure, info, header, injected)
+		}
+	}()
+	guard.Run(func() {
+		// The interceptors and transport that next wraps may send the request header while they
+		// open the stream: inject first, replacing the trace headers of an earlier call.
+		cfg.inject(ctx, header)
+		injected = injectedSlices(header)
+		stream, err = next(ctx, spec)
+		protocol = openedProtocol(span, spec, info)
+		if err != nil {
+			// No stream, so no Close: connect.Client returns the error as is.
+			stream = nil
+			return
+		}
+		peer := connecttrace.NewPeerTags(info.PeerAddr)
+		peer.Set(span)
+		// An interceptor within this one, or a call that it made sharing the CallInfo, may have
+		// changed the trace headers. The transport sends them at the first SendHeaders, Send or
+		// CloseSend.
+		if injectionChanged(header, injected) {
+			cfg.inject(ctx, header)
+			injected = injectedSlices(header)
+		}
+		// The calls passed through to this one get its trace headers from the stream or, without
+		// spans, from the values injected: the call span, or without one the application's span,
+		// may finish while the stream is open.
+		if span != nil || cfg.core.StreamMessages() {
+			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
+			traced.injectCtx, traced.injected = ctx, injected
+			cfg.core.LinkPassThroughTarget(ctx, traced)
+			stream = traced
+		} else if _, ok := tracer.SpanFromContext(ctx); ok {
+			cfg.core.LinkPassThroughTarget(ctx, &injectedTarget{header: header, injected: injected})
+		}
+	})
+	returned = true
+	if err != nil {
+		cfg.linkFailedOpen(ctx, spec.Procedure, info, header, injected)
+		cfg.core.FinishSpan(span, err, connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx})
+	}
+	return stream, err
+}
+
+// linkFailedOpen links the trace headers that the call to procedure that ctx is marked as handling
+// injected into header to the call, whose stream failed to open, unless the stream linked itself.
+// The calls passed through to the call then don't read the span of ctx: the call span, if any, is
+// about to finish, and the application may finish its own before a call is passed through.
+func (cfg *config) linkFailedOpen(ctx context.Context, procedure string, info *connectrpc.CallInfo, header *connectrpc.Header, injected []injectedSlice) {
+	if cfg.core.PassedThroughTarget(ctx, procedure, info) != nil {
+		return
+	}
+	cfg.core.LinkPassThroughTarget(ctx, &injectedTarget{header: header, injected: injected})
+}
+
+// injectedTarget is the connecttrace.PassThroughTarget of a client call without a traced stream:
+// its stream failed to open, or has neither a call span nor message spans.
+type injectedTarget struct {
+	header   *connectrpc.Header
+	injected []injectedSlice
+}
+
+// InjectPassedThrough implements connecttrace.PassThroughTarget: it writes back the values that
+// the call injected.
+func (t *injectedTarget) InjectPassedThrough() {
+	restoreInjected(t.header, t.injected)
+}
+
+// openedProtocol returns the protocol of the call that next opened a stream for, or failed or
+// panicked opening one, and sets its tags on span. It is read once, by the goroutine that opens the
+// stream: a later call that reuses the CallInfo resets it. A call that failed to open has a
+// protocol only if a transport carried it: an interceptor within this one may fail it before the
+// transport runs, or after it opened the stream.
+func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo) *connecttrace.Protocol {
+	protocol := transportProtocol(info)
+	connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
+	return protocol
+}
+
+// clientStream traces the operations of a client stream. Its call finishes the call span once the
+// RPC has reached a terminal state (or its context is done) and no operation is in flight.
+type clientStream struct {
+	// stream is not embedded, so that no method skips the bookkeeping.
+	stream connectrpc.ClientStream
+	cfg    *config
+	// span is nil with WithStreamCalls(false).
+	span *tracer.Span
+	spec connectrpc.Spec
+	// header is the CallInfo's request header. No other CallInfo field is read once the stream is
+	// open: a later call that reuses the CallInfo resets them.
+	header   *connectrpc.Header
+	protocol *connecttrace.Protocol
+	// traceMessages is false for unary RPCs, which have no message spans.
+	traceMessages bool
+	// singleRequest and singleResponse are set when the caller sends, or receives, a single
+	// message, as connect.Client does for unary and server-streaming, or unary and
+	// client-streaming RPCs.
+	singleRequest, singleResponse bool
+	// sendEOFEnds is set on a single-request stream whose caller abandons it once SendHeaders or
+	// Send returns io.EOF (see abandonsAfterSendEOF): the EOF is then the call's error. Otherwise,
+	// as on other streams, Receive reports why the server ended the call.
+	sendEOFEnds   bool
+	messages      connecttrace.ClientMessages
+	messageFinish connecttrace.SpanFinish
+	// singleFinish classifies the message spans of the Send of a stream with sendEOFEnds, and of a
+	// single-response stream's first Receive: they carry the call's only request or response, so
+	// an io.EOF is an error.
+	singleFinish connecttrace.SpanFinish
+	// receiveStarted is set by the first Receive of a single-response stream. Only that Receive
+	// uses responseDropped, which it sets if Close made it drop its error: it read no response.
+	receiveStarted  atomic.Bool
+	responseDropped bool
+	closing         atomic.Bool
+	// prepareOnce runs prepare once, in the first operation that may send the request header.
+	prepareOnce sync.Once
+	// injectCtx holds the call span, if any, that the trace headers are injected from again, and
+	// injected the value slices of header that the injection wrote once the stream was open, which
+	// are written back instead (see injectAgain).
+	injectCtx context.Context
+	injected  []injectedSlice
+	call      connecttrace.ClientCall
+}
+
+func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientStream, span *tracer.Span, spec connectrpc.Spec, header *connectrpc.Header, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *clientStream {
+	unary := spec.StreamType == connectrpc.StreamTypeUnary
+	s := &clientStream{
+		stream:         stream,
+		cfg:            cfg,
+		span:           span,
+		spec:           spec,
+		header:         header,
+		protocol:       protocol,
+		traceMessages:  !unary && cfg.core.StreamMessages(),
+		singleRequest:  unary || spec.StreamType == connectrpc.StreamTypeServer,
+		singleResponse: unary || spec.StreamType == connectrpc.StreamTypeClient,
+		messageFinish:  connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
+		singleFinish:   connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx},
+	}
+	s.sendEOFEnds = s.singleRequest && abandonsAfterSendEOF(spec.StreamType)
+	if s.traceMessages {
+		s.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
+	}
+	callFinish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, CallContext: ctx}
+	if unary {
+		// connecthttp reports a not-modified error only for a Connect GET answered with a 304, so
+		// the request's HTTP method is GET whenever one is reported.
+		callFinish.Mode = connecttrace.UnaryFinishMode(protocol, http.MethodGet, false)
+	}
+	s.call.Init(ctx, cfg.core, span, callFinish)
+	return s
+}
+
+func (s *clientStream) SendHeaders() (err error) {
+	traced := s.call.Begin()
+	var noSpan *tracer.Span
+	var guard connecttrace.Guard
+	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endWrite)
+	guard.Run(func() {
+		s.prepare(nil, traced)
+		err = s.stream.SendHeaders()
+	})
+	return err
+}
+
+func (s *clientStream) Send(message any) (err error) {
+	traced := s.call.Begin()
+	var span *tracer.Span
+	finish := &s.messageFinish
+	if s.sendEOFEnds {
+		finish = &s.singleFinish
+	}
+	var guard connecttrace.Guard
+	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, finish, s.endWrite)
+	guard.Run(func() {
+		switch {
+		case !traced:
+		case s.spec.StreamType == connectrpc.StreamTypeUnary:
+			s.cfg.core.SetRequestTags(s.span, message, s.protocol)
+		case message != nil && s.traceMessages:
+			// Send(nil) only flushes the request headers.
+			span = s.messages.Start()
+			s.cfg.core.SetRequestTags(span, message, s.protocol)
+		}
+		s.prepare(span, traced)
+		err = s.stream.Send(message)
+	})
+	return err
+}
+
+func (s *clientStream) CloseSend() (err error) {
+	traced := s.call.Begin()
+	var noSpan *tracer.Span
+	var guard connecttrace.Guard
+	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endCloseSend)
+	guard.Run(func() {
+		s.prepare(nil, traced)
+		err = s.stream.CloseSend()
+	})
+	return err
+}
+
+func (s *clientStream) Receive(message any) (err error) {
+	traced := s.call.Begin()
+	var span *tracer.Span
+	// outcome is the error that the spans see.
+	var outcome error
+	response := s.singleResponse && !s.receiveStarted.Swap(true)
+	finish, end := &s.messageFinish, s.endReceive
+	if response {
+		finish, end = &s.singleFinish, s.endResponse
+	}
+	var guard connecttrace.Guard
+	defer s.cfg.core.FinishOnReturn(&guard, &span, &outcome, finish, end)
+	guard.Run(func() {
+		if traced && s.traceMessages {
+			span = s.messages.Start()
+		}
+		if s.protocol == connecttrace.InProcessProtocol() {
+			s.prepare(span, traced)
+		}
+		closedBefore := s.closing.Load()
+		err = s.stream.Receive(message)
+		// Close unblocks a pending Receive, which then fails because the stream was torn down: like
+		// canceling the context, abandoning a stream with Close is not an error. A server's verdict
+		// comes from the response, which Close only discards, so a Receive that was running before
+		// Close keeps it, and so does connecthttp's error for a rejecting HTTP status (see
+		// isHTTPStatusError). Other errors are dropped: telling them from the teardown would mean
+		// reading connecthttp's ClientInfo, which in connect v2.0.1 and earlier races the transport
+		// unless the transport's own Receive has returned, and an interceptor within this one may
+		// fail the Receive without calling it.
+		if !s.closing.Load() || (!closedBefore && (s.cfg.core.IsRemoteError(err) || isHTTPStatusError(err))) {
+			outcome = err
+		} else if response && err != nil {
+			s.responseDropped = true
+		}
+		s.call.TagPendingMetadata(span)
+	})
+	return err
+}
+
+// isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status
+// rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as
+// a local error, recognizable only by its message; later versions mark it remote. A panic while
+// unwrapping err reports false.
+//
+// TODO: remove once the go.mod minimum of connect marks it remote (connectrpc/connect-go#1055).
+func isHTTPStatusError(err error) (rejected bool) {
+	defer func() { _ = recover() }()
+	connectErr, ok := errors.AsType[*connectrpc.Error](err)
+	return ok && connectErr != nil && strings.HasPrefix(connectErr.Message(), "HTTP status ")
+}
+
+func (s *clientStream) Close() (err error) {
+	s.call.Begin()
+	var noSpan *tracer.Span
+	var guard connecttrace.Guard
+	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endAlways)
+	guard.Run(func() {
+		s.closing.Store(true)
+		err = s.stream.Close()
+	})
+	return err
+}
+
+// endWrite ends SendHeaders and Send. An error wrapping io.EOF means the server ended the stream,
+// and Receive reports why. A stream with sendEOFEnds is different: its caller abandons it after any
+// failed write, so every error ends it, and an EOF is an error.
+func (s *clientStream) endWrite(err error, isPanic bool) {
+	s.call.End(err, isPanic, err != nil && (s.sendEOFEnds || !s.cfg.core.IsExpectedStreamEOF(err)), s.sendEOFEnds)
+}
+
+func (s *clientStream) endCloseSend(err error, isPanic bool) {
+	s.call.End(err, isPanic, err != nil, s.singleRequest)
+}
+
+func (s *clientStream) endReceive(err error, isPanic bool) {
+	s.call.EndReceive(err, isPanic, false)
+}
+
+// endResponse ends the first Receive of a single-response stream, which reads its only response:
+// an io.EOF means that the server sent none. A client stream ends there, as its caller may never
+// call Close (the generated CloseAndReceive doesn't). A unary stream's response doesn't end it:
+// connect.Client.CallUnary always calls Close, and returns its error too. A Receive whose error
+// Close made it drop read no response either: it ends the stream as Close does, so that the end of
+// the context while it ran is still recorded.
+func (s *clientStream) endResponse(err error, isPanic bool) {
+	switch {
+	case s.responseDropped:
+		s.endAlways(err, isPanic)
+	case s.spec.StreamType == connectrpc.StreamTypeUnary:
+		s.call.EndUnaryReceive(err, isPanic)
+	default:
+		s.call.EndReceive(err, isPanic, true)
+	}
+}
+
+func (s *clientStream) endAlways(err error, isPanic bool) {
+	s.call.End(err, isPanic, true, false)
+}
+
+// prepare runs once per stream, in the first operation that may send the request header: the
+// write-side operations, SendHeaders, Send and CloseSend, and Receive on a transport without a wire
+// protocol, which dispatches the request on its first one. It injects the trace headers again if a
+// call sharing the CallInfo replaced them since the stream opened, such as one that a stream
+// wrapper made from Send, and tags the request metadata (see
+// connecttrace.ClientCall.ClaimMetadata). Receive doesn't run it on other transports, as it may
+// run concurrently with the application setting the request header.
+func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
+	s.prepareOnce.Do(func() {
+		if s.injectCtx != nil && injectionReplaced(s.header, s.injected) {
+			s.injectAgain(traced)
+		}
+		switch _, span, keep := s.call.ClaimMetadata(messageSpan, traced); {
+		case span != nil:
+			s.cfg.core.SetMetadataTags(span, s.header.All())
+		case keep:
+			s.call.KeepMetadata(headerSnapshot(s.header))
+		}
+	})
+	s.call.TagPendingMetadata(messageSpan)
+}
+
+// injectAgain injects the trace headers into the request header again, replacing those of a call
+// sharing the CallInfo. traced is the result of the running operation's Begin. The span pool may
+// recycle a finished span, so the values that the stream injected once it was open are written
+// back instead once the call span's finish has been claimed, and always without a call span: they
+// are then those of the application's span, which the application may finish while the stream is
+// open.
+func (s *clientStream) injectAgain(traced bool) {
+	if traced && s.span != nil {
+		s.cfg.inject(s.injectCtx, s.header)
+		return
+	}
+	restoreInjected(s.header, s.injected)
+}
+
+// InjectPassedThrough implements connecttrace.PassThroughTarget, for a call to the same procedure
+// that shares the CallInfo. It holds the call span like an operation, so that the span can't finish
+// while the trace headers are injected from it (see injectAgain), and releases it even if the
+// injection panics. The panic belongs to the call passed through: the call span records it only if
+// it escapes through an operation of this stream.
+func (s *clientStream) InjectPassedThrough() {
+	traced := s.call.Begin()
+	defer s.call.End(nil, false, false, false)
+	s.injectAgain(traced)
+}
+
+// abandonsAfterSendEOF reports whether connect.Client abandons the stream of a unary or
+// server-streaming RPC once the Send of its request returns io.EOF, which means that the server
+// has already ended the call. connect v2.0.2 and earlier do: CallUnary returns Send's error and
+// closes the stream, and CallServerStream returns the error without the stream, which nothing then
+// closes, so the call span must finish at the Send. Later versions close the send side and return
+// the server's response or error from Receive, which the call span then records.
+//
+// connect.Client is probed once rather than its version compared, so that a fork or a backport is
+// traced by what it does. If the probe panics, the stream is taken to be abandoned: the call span
+// then still finishes.
+//
+// TODO: remove once the go.mod minimum of connect keeps the stream (connectrpc/connect-go#1047).
+func abandonsAfterSendEOF(streamType connectrpc.StreamType) bool {
+	unary, server := sendEOFProbe()
+	if streamType == connectrpc.StreamTypeUnary {
+		return unary
+	}
+	return server
+}
+
+var sendEOFProbe = sync.OnceValues(func() (unary, server bool) {
+	return probeSendEOF(connectrpc.StreamTypeUnary), probeSendEOF(connectrpc.StreamTypeServer)
+})
+
+func probeSendEOF(streamType connectrpc.StreamType) (abandons bool) {
+	defer func() {
+		if recover() != nil {
+			abandons = true
+		}
+	}()
+	probe := new(sendEOFStream)
+	client := connectrpc.NewClient(probe)
+	spec := connectrpc.Spec{StreamType: streamType, Procedure: "/dd-trace-go.probe/SendEOF"}
+	var message struct{}
+	if streamType == connectrpc.StreamTypeUnary {
+		_ = client.CallUnary(context.Background(), spec, &message, &message)
+		return !probe.received
+	}
+	stream, err := client.CallServerStream(context.Background(), spec, &message)
+	if stream != nil {
+		_ = stream.Close()
+	}
+	return err != nil || stream == nil
+}
+
+// sendEOFStream is a transport whose streams report, from Send, that the server has ended the call.
+type sendEOFStream struct {
+	received bool
+}
+
+func (s *sendEOFStream) NewClientStream(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+	return s, nil
+}
+
+func (*sendEOFStream) SendHeaders() error { return nil }
+func (*sendEOFStream) Send(any) error     { return io.EOF }
+func (*sendEOFStream) CloseSend() error   { return nil }
+func (*sendEOFStream) Close() error       { return nil }
+
+func (s *sendEOFStream) Receive(any) error {
+	s.received = true
+	return io.EOF
+}
