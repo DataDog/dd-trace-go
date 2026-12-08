@@ -70,29 +70,29 @@ include:
   # the workflow:rules above.
   # See .gitlab/benchmarks/README.md.
   - project: 'DataDog/apm-reliability/speedlab'
-    ref: 'fayssal/sdk-ci-repos'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
     file: '.gitlab/ci-sdk-go-go-prof-app.yml'
     inputs:
       stage: macrobenchmarks
-      speedlab_ref: 'fayssal/sdk-ci-repos'
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
   - project: 'DataDog/apm-reliability/speedlab'
-    ref: 'fayssal/sdk-ci-repos'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
     file: '.gitlab/ci-sdk-go-go-prof-app-matrix.yml'
     inputs:
       stage: macrobenchmarks
-      speedlab_ref: 'fayssal/sdk-ci-repos'
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
   - project: 'DataDog/apm-reliability/speedlab'
-    ref: 'fayssal/sdk-ci-repos'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
     file: '.gitlab/ci-sdk-go-envoy-ext-proc.yml'
     inputs:
       stage: macrobenchmarks
-      speedlab_ref: 'fayssal/sdk-ci-repos'
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
   - project: 'DataDog/apm-reliability/speedlab'
-    ref: 'fayssal/sdk-ci-repos'
+    ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
     file: '.gitlab/ci-sdk-go-haproxy-spoa.yml'
     inputs:
       stage: macrobenchmarks
-      speedlab_ref: 'fayssal/sdk-ci-repos'
+      speedlab_ref: 'a66a5d18ef5669bbd6ec100dfac7a0d2a583734b'
   # LLM Validation gate: reusable job shipped by the platform repo — only the local .llm-validation/ suite
   # stays in this repo. The job auto-skips when no monitored file changed; a FAIL blocks the merge.
   - project: 'ddoghq/llm-validation-platform'
