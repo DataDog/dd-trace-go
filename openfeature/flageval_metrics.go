@@ -39,13 +39,12 @@ var (
 // completes, including type conversion errors and "not ready" state evaluations.
 type flagEvalMetricsHook struct {
 	of.UnimplementedHook
-	metrics                *flagEvalMetrics
-	telemetryOptOutEnabled bool
+	metrics *flagEvalMetrics
 }
 
 // newFlagEvalMetricsHook creates a new flag evaluation metrics hook.
-func newFlagEvalMetricsHook(m *flagEvalMetrics, telemetryOptOutEnabled bool) *flagEvalMetricsHook {
-	return &flagEvalMetricsHook{metrics: m, telemetryOptOutEnabled: telemetryOptOutEnabled}
+func newFlagEvalMetricsHook(m *flagEvalMetrics) *flagEvalMetricsHook {
+	return &flagEvalMetricsHook{metrics: m}
 }
 
 // Finally is called after every flag evaluation (success or error).
@@ -58,11 +57,6 @@ func (h *flagEvalMetricsHook) Finally(
 ) {
 	if h.metrics == nil {
 		return
-	}
-	if h.telemetryOptOutEnabled && evaluationTelemetryOptedOut(hookContext) {
-		// Preserve the aggregate count without attaching a trace-correlated exemplar
-		// to an evaluation whose identifiable telemetry is opted out.
-		ctx = context.Background()
 	}
 	h.metrics.record(ctx, hookContext.FlagKey(), details)
 }

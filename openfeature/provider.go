@@ -66,7 +66,7 @@ type ProviderConfig struct {
 	// dd_evaluation_telemetry_opt_out context parameter. Only boolean true
 	// suppresses evaluation events and automatic span enrichment. The aggregate
 	// feature_flag.evaluations OpenTelemetry metric still counts opted-out
-	// evaluations, but their measurements carry no trace-correlated exemplar.
+	// evaluations using the ordinary OpenTelemetry context.
 	// Flag results and experiment exposures are unchanged.
 	// The attribute remains available to targeting rules and exposure reporting.
 	// Nil uses DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED,
@@ -361,7 +361,7 @@ func newDatadogProviderWithSourceAndEVP(
 		if err != nil {
 			handleFlagEvalMetricsCreationError(err)
 		}
-		evalMetricsHook = newFlagEvalMetricsHook(metrics, telemetryOptOutEnabled)
+		evalMetricsHook = newFlagEvalMetricsHook(metrics)
 	}
 
 	// Conditionally construct the EVP flagevaluation writer + hook.
@@ -388,8 +388,6 @@ func newDatadogProviderWithSourceAndEVP(
 		hooks = append(hooks, exposureLoggingHook)
 	}
 	if evalMetricsHook != nil {
-		// The metrics hook applies opt-out itself: it keeps the aggregate count and
-		// records opted-out evaluations without a trace-correlated exemplar.
 		hooks = append(hooks, evalMetricsHook)
 	}
 	if evalLoggingHook != nil {

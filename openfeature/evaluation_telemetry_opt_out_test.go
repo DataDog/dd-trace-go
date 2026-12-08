@@ -158,7 +158,7 @@ func TestEvaluationTelemetryOptOut(t *testing.T) {
 	assert.Equal(t, true, h.sink.exposures[0].Subject.Attributes[optOutTestParameter])
 }
 
-func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
+func TestEvaluationTelemetryOptOutPreservesMetricContext(t *testing.T) {
 	t.Setenv("OTEL_METRICS_EXEMPLAR_FILTER", "trace_based")
 	traceID := oteltrace.TraceID{1}
 	spanID := oteltrace.SpanID{2}
@@ -169,13 +169,12 @@ func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name            string
-		enabled         bool
-		optedOut        bool
-		wantNoExemplars bool
+		name     string
+		enabled  bool
+		optedOut bool
 	}{
 		{name: "enabled/false", enabled: true, optedOut: false},
-		{name: "enabled/true", enabled: true, optedOut: true, wantNoExemplars: true},
+		{name: "enabled/true", enabled: true, optedOut: true},
 		// With the parameter disabled, the attribute must not change metric behaviour.
 		{name: "disabled/true", enabled: false, optedOut: true},
 	} {
@@ -189,10 +188,6 @@ func TestEvaluationTelemetryOptOutMetricExemplars(t *testing.T) {
 
 			points := findCounter(t, collectMetrics(t, h.reader))
 			require.Len(t, points, 1)
-			if tc.wantNoExemplars {
-				assert.Empty(t, points[0].Exemplars)
-				return
-			}
 			require.Len(t, points[0].Exemplars, 1)
 			assert.Equal(t, traceID[:], points[0].Exemplars[0].TraceID)
 			assert.Equal(t, spanID[:], points[0].Exemplars[0].SpanID)
