@@ -877,10 +877,9 @@ func TestJoinJobsRejectDependencyInducedSkips(t *testing.T) {
 			job:      "system-tests-done",
 			strict:   []string{"needs.changes.outputs.system-tests == 'true'"},
 			deps: []string{
-				"changes", "warm-repo-cache", "build-weblog-images",
+				"changes", "build-system-tests-binaries",
 				"build-service-extensions-callout", "build-haproxy",
-				"build-apim-callout", "system-tests", "build-system-tests-binaries",
-				"tracer-release",
+				"build-apim-callout", "system-tests", "callouts", "tracer-release",
 			},
 		},
 		{

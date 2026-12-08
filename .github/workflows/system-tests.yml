@@ -56,345 +56,182 @@ jobs:
       - name: Detect
         id: detect
         uses: ./.github/actions/changed-components
-  warm-repo-cache:
+
+  # The binaries artifact the official DataDog/system-tests workflow tests:
+  # binaries/dd-trace-go is the tracer source the weblogs are built from.
+  build-system-tests-binaries:
     needs:
       - changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.system-tests == 'true'
+    if: >-
+      (github.event_name != 'pull_request'
+        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+            && needs.changes.outputs.system-tests == 'true'))
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     outputs:
-      sha: ${{ steps.pin.outputs.sha }}
+      # `with:` of a reusable workflow call cannot read `env`, so the ref is
+      # passed through this output.
+      system-tests-ref: ${{ steps.ref.outputs.ref }}
     steps:
-      - name: Checkout system-tests
+      - name: Checkout dd-trace-go
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.branch_ref || github.sha }}
+          path: 'binaries/dd-trace-go'
+
+      - name: Resolve the system-tests ref
+        id: ref
+        env:
+          REF: ${{ inputs.ref || env.SYSTEM_TESTS_REF }}
+        run: echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      # Only the nightly runs the callout weblogs through the official
+      # workflow: it is the only event where the build-* jobs push the :dev
+      # images these pointers name.
+      - name: Pin agent and callout image names
+        if: github.event_name == 'schedule'
+        run: |
+          # Keep testing against the agent's main branch, as dev mode did.
+          echo "datadog/agent-dev:master-py3" > binaries/agent-image
+          echo "ghcr.io/datadog/dd-trace-go/service-extensions-callout:dev" > binaries/golang-service-extensions-callout-image
+          echo "ghcr.io/datadog/dd-trace-go/haproxy-spoa:dev" > binaries/golang-haproxy-spoa-image
+          echo "ghcr.io/datadog/dd-trace-go/apim-callout:dev" > binaries/golang-apim-callout-image
+
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: system_tests_binaries
+          path: binaries/
+          if-no-files-found: error
+          retention-days: 1
+
+  # Pull request and merge queue set, run by the official workflow. Each entry
+  # runs its scenarios on each of its weblogs that supports them, so the
+  # entries split the set where a scenario must not run on every weblog.
+  system-tests:
+    needs:
+      - build-system-tests-binaries
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: core
+            weblogs: net-http,echo,chi,gin,uds-echo
+            scenarios: >-
+              DEFAULT,INTEGRATIONS,CROSSED_TRACING_LIBRARIES,EVERYTHING_DISABLED,
+              APPSEC_BLOCKING,APPSEC_BLOCKING_FULL_DENYLIST,APPSEC_API_SECURITY,
+              APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,APPSEC_RUNTIME_ACTIVATION,
+              APM_TRACING_E2E_SINGLE_SPAN,APM_TRACING_E2E_OTEL,
+              TRACING_CONFIG_NONDEFAULT,TRACING_CONFIG_NONDEFAULT_2,TRACING_CONFIG_NONDEFAULT_3,
+              TRACE_STATS_COMPUTATION
+          # Scenarios that don't depend on the integrations.
+          - name: net-http
+            weblogs: net-http
+            scenarios: >-
+              REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES,REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING,
+              REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD,
+              APPSEC_RATE_LIMITER,APPSEC_CUSTOM_RULES,APPSEC_MISSING_RULES,APPSEC_CORRUPTED_RULES,
+              APPSEC_LOW_WAF_TIMEOUT,APPSEC_STANDALONE,APPSEC_META_STRUCT_DISABLED,
+              APPSEC_CUSTOM_OBFUSCATION,APPSEC_WAF_TELEMETRY,
+              TELEMETRY_APP_STARTED_PRODUCTS_DISABLED,TELEMETRY_LOG_GENERATION_DISABLED,
+              TELEMETRY_METRIC_GENERATION_DISABLED,AGENT_SUPPORTING_SPAN_EVENTS,
+              APM_TRACING_EFFICIENT_PAYLOAD,FEATURE_FLAGGING_AND_EXPERIMENTATION,
+              TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE
+          # The GraphQL weblogs only support GRAPHQL_APPSEC here, and the RASP
+          # LFI and CMDi detection on net-http-orchestrion requires orchestrion.
+          - name: graphql-orchestrion
+            weblogs: graph-gophers,graphql-go,gqlgen,net-http-orchestrion
+            scenarios: GRAPHQL_APPSEC,APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD
+    name: System Tests (${{ matrix.name }})
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      library: golang
+      ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
+      weblogs: ${{ matrix.weblogs }}
+      scenarios: ${{ matrix.scenarios }}
+      binaries_artifact: system_tests_binaries
+      push_to_test_optimization: true
+      desired_execution_time: 600
+
+  # The official workflow pulls the callout images from a registry, and the
+  # build-* jobs push them only on main. Until pull requests can hand it their
+  # own images, these weblogs run here on the images the build-* jobs export.
+  callouts:
+    needs:
+      - changes
+      - build-service-extensions-callout
+      - build-haproxy
+      - build-apim-callout
+    if: >-
+      github.event_name != 'schedule'
+      && (github.event_name != 'pull_request'
+        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+            && needs.changes.outputs.system-tests == 'true'))
+    runs-on: ubuntu-latest
+    # Without this the job inherits GitHub's 360-minute default, so a hung
+    # scenario holds the merge queue for hours.
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        weblog-variant: [envoy, haproxy, apim]
+        scenario: [DEFAULT, APPSEC_BLOCKING]
+        include:
+          - weblog-variant: envoy
+            image_artifact: service-extensions-image-linux-amd64
+            image_name: service-extensions-callout
+          - weblog-variant: haproxy
+            image_artifact: haproxy-spoa-image-linux-amd64
+            image_name: haproxy-spoa
+          - weblog-variant: apim
+            image_artifact: apim-callout-image-linux-amd64
+            image_name: apim-callout
+    env:
+      SYSTEM_TESTS_WEBLOG: ${{ matrix.weblog-variant }}
+    name: Test (${{ matrix.weblog-variant }}, ${{ matrix.scenario }})
+    steps:
+      - name: Checkout system tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           repository: 'DataDog/system-tests'
           ref: ${{ inputs.ref || env.SYSTEM_TESTS_REF }}
-      - name: Pin exact commit SHA for system-tests
-        id: pin
-        run: |
-          echo "sha=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
-      - name: Cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .git
-          key: gitdb-system-tests-${{ steps.pin.outputs.sha }}
-  build-weblog-images:
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
-    runs-on: ubuntu-latest
-    needs:
-      - changes
-      - warm-repo-cache
-    strategy:
-      fail-fast: false
-      matrix:
-        weblog-variant:
-          - net-http
-          - echo
-          - chi
-          - gin
-          - uds-echo
-          - graph-gophers
-          - graphql-go
-          - gqlgen
-          - net-http-orchestrion
-    name: Build weblog (${{ matrix.weblog-variant }})
-    steps:
-      - name: Restore repo cache
-        id: restore-repo-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .git
-          key: gitdb-system-tests-${{ needs.warm-repo-cache.outputs.sha }}
 
-      - name: Checkout system tests (using cache)
-        if: steps.restore-repo-cache.outcome == 'success' && steps.restore-repo-cache.outputs.cache-hit == 'true'
-        shell: bash
-        run: |
-          git config safe.directory "$GITHUB_WORKSPACE"
-          git checkout -f ${{ needs.warm-repo-cache.outputs.sha }}
-
-      # Fall back in case of a cache miss, which can occur when retrying old runs.
-      - name: Checkout system tests (cache miss)
-        if: steps.restore-repo-cache.outcome == 'failure' || steps.restore-repo-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          repository: 'DataDog/system-tests'
-          ref: ${{ needs.warm-repo-cache.outputs.sha }}
-
-      - name: Checkout dd-trace-go
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.branch_ref || github.ref }}
-          path: 'binaries/dd-trace-go'
-
-      - name: Build and save weblog image
-        env:
-          # build.sh retries on failure but defaults to a single attempt, so any
-          # transient module-proxy hiccup during the in-image go mod download fails
-          # the whole aggregated System Tests check.
-          SYSTEM_TEST_BUILD_ATTEMPTS: "3"
-        run: ./build.sh golang -i weblog -w ${{ matrix.weblog-variant }} --save-to-binaries
-
-      - name: Upload weblog image artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: weblog-image-${{ matrix.weblog-variant }}
-          path: binaries/golang-${{ matrix.weblog-variant }}-weblog.tar.zst
-          retention-days: 1
-
-  system-tests:
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
-    # Note: Not using large runners because the jobs spawned by this pipeline
-    # don't seem to get a noticable speedup from using larger runners.
-    runs-on: ubuntu-latest
-    # Without this the job inherits GitHub's 360-minute default, so a hung
-    # scenario holds the merge queue for hours. A healthy scenario takes under
-    # 16 minutes (p99 about 12).
-    timeout-minutes: 30
-    needs:
-      - changes
-      - warm-repo-cache
-      - build-weblog-images
-      - build-service-extensions-callout
-      - build-haproxy
-      - build-apim-callout
-    strategy:
-      matrix:
-        weblog-variant:
-          - net-http
-          - echo
-          - chi
-          - gin
-          - uds-echo
-        scenario:
-          - DEFAULT
-          - INTEGRATIONS
-          - CROSSED_TRACING_LIBRARIES
-          - APPSEC_DISABLED
-          - APPSEC_BLOCKING
-          - APPSEC_BLOCKING_FULL_DENYLIST
-          - APPSEC_API_SECURITY
-          - APPSEC_RASP
-          - APPSEC_RASP_NON_BLOCKING
-          - APPSEC_RUNTIME_ACTIVATION
-          - APM_TRACING_E2E_SINGLE_SPAN
-          - APM_TRACING_E2E_OTEL
-          - TRACING_CONFIG_SCENARIOS
-        include:
-          - weblog-variant: net-http
-            scenario: REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES
-          - weblog-variant: net-http
-            scenario: REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING
-          - weblog-variant: net-http
-            scenario: REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD
-          # AppSec scenarios that don't depend on the integrations, so we just run on the net/http variant
-          - weblog-variant: net-http
-            scenario: APPSEC_RATE_LIMITER
-          - weblog-variant: net-http
-            scenario: APPSEC_CUSTOM_RULES
-          - weblog-variant: net-http
-            scenario: APPSEC_MISSING_RULES
-          - weblog-variant: net-http
-            scenario: APPSEC_CORRUPTED_RULES
-          - weblog-variant: net-http
-            scenario: APPSEC_LOW_WAF_TIMEOUT
-          - weblog-variant: net-http
-            scenario: APPSEC_STANDALONE
-          - weblog-variant: net-http
-            scenario: APPSEC_STANDALONE_V2
-          - weblog-variant: net-http
-            scenario: APPSEC_META_STRUCT_DISABLED
-          - weblog-variant: net-http
-            scenario: APPSEC_CUSTOM_OBFUSCATION
-          - weblog-variant: net-http
-            scenario: APPSEC_WAF_TELEMETRY
-          # APM scenarios requiring specific environment settings
-          - scenario: APM_TRACING_E2E_SINGLE_SPAN
-            env:
-              DD_API_KEY=$DD_API_KEY
-              DD_APPLICATION_KEY=$DD_APP_KEY
-              DD_SITE="datadoghq.com"
-          - scenario: APM_TRACING_E2E_OTEL
-            env:
-              DD_API_KEY=$DD_API_KEY
-              DD_APPLICATION_KEY=$DD_APP_KEY
-              DD_SITE="datadoghq.com"
-          # GraphQL System Tests
-          - scenario: GRAPHQL_APPSEC
-            weblog-variant: graph-gophers
-          - scenario: GRAPHQL_APPSEC
-            weblog-variant: graphql-go
-          - scenario: GRAPHQL_APPSEC
-            weblog-variant: gqlgen
-          # Telemetry
-          - weblog-variant: net-http
-            scenario: TELEMETRY_APP_STARTED_PRODUCTS_DISABLED
-          - weblog-variant: net-http
-            scenario: TELEMETRY_LOG_GENERATION_DISABLED
-          - weblog-variant: net-http
-            # TELEMETRY_METRIC_GENERATION_ENABLED scenario merged into AGENT_SUPPORTING_SPAN_EVENTS
-            scenario: AGENT_SUPPORTING_SPAN_EVENTS
-          - weblog-variant: net-http
-            scenario: TELEMETRY_METRIC_GENERATION_DISABLED
-          - weblog-variant: net-http
-            scenario: APM_TRACING_EFFICIENT_PAYLOAD
-          - weblog-variant: net-http
-            scenario: FEATURE_FLAGGING_AND_EXPERIMENTATION
-          # Client-side stats — run across all weblogs, plus the client_drop_p0s variant on net-http
-          - weblog-variant: net-http
-            scenario: TRACE_STATS_COMPUTATION
-          - weblog-variant: echo
-            scenario: TRACE_STATS_COMPUTATION
-          - weblog-variant: chi
-            scenario: TRACE_STATS_COMPUTATION
-          - weblog-variant: gin
-            scenario: TRACE_STATS_COMPUTATION
-          - weblog-variant: uds-echo
-            scenario: TRACE_STATS_COMPUTATION
-          - weblog-variant: net-http
-            scenario: TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE
-          # RASP scenarios run on net-http-orchestrion because LFI and CMDi detection require orchestrion
-          - weblog-variant: net-http-orchestrion
-            scenario: APPSEC_RASP
-          - weblog-variant: net-http-orchestrion
-            scenario: APPSEC_RASP_NON_BLOCKING
-          - weblog-variant: net-http-orchestrion
-            scenario: REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD
-          - weblog-variant: envoy
-            scenario: DEFAULT
-            image_artifact: service-extensions-image-linux-amd64
-            image_name: service-extensions-callout
-          - weblog-variant: envoy
-            scenario: APPSEC_BLOCKING
-            image_artifact: service-extensions-image-linux-amd64
-            image_name: service-extensions-callout
-          - weblog-variant: haproxy
-            scenario: DEFAULT
-            image_artifact: haproxy-spoa-image-linux-amd64
-            image_name: haproxy-spoa
-          - weblog-variant: haproxy
-            scenario: APPSEC_BLOCKING
-            image_artifact: haproxy-spoa-image-linux-amd64
-            image_name: haproxy-spoa
-          - weblog-variant: apim
-            scenario: DEFAULT
-            image_artifact: apim-callout-image-linux-amd64
-            image_name: apim-callout
-          - weblog-variant: apim
-            scenario: APPSEC_BLOCKING
-            image_artifact: apim-callout-image-linux-amd64
-            image_name: apim-callout
-      fail-fast: false
-    env:
-      SYSTEM_TESTS_WEBLOG: ${{ matrix.weblog-variant }}
-    name: Test (${{ matrix.weblog-variant }}, ${{ matrix.scenario }})
-    steps:
-      - name: Restore repo cache
-        id: restore-repo-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .git
-          key: gitdb-system-tests-${{ needs.warm-repo-cache.outputs.sha }}
-
-      - name: Checkout system tests (using cache)
-        if: steps.restore-repo-cache.outcome == 'success' && steps.restore-repo-cache.outputs.cache-hit == 'true'
-        shell: bash
-        run: |
-          git config safe.directory "$GITHUB_WORKSPACE"
-          git checkout -f ${{ needs.warm-repo-cache.outputs.sha }}
-
-      # Fall back in case of a cache miss, which can occur when retrying old runs.
-      - name: Checkout system tests (cache miss)
-        if: steps.restore-repo-cache.outcome == 'failure' || steps.restore-repo-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          repository: 'DataDog/system-tests'
-          ref: ${{ needs.warm-repo-cache.outputs.sha }}
-
-      - name: Checkout dd-trace-go
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ inputs.branch_ref || github.ref }}
-          path: 'binaries/dd-trace-go'
-
-      # Use the app key policy to obtain DD_APP_KEY
-      - name: Get Datadog credentials
-        id: dd-sts
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
-        with:
-          policy: dd-trace-go-app-key
-
-      - name: Set credentials
-        run: |
-          echo "DD_API_KEY=${{ steps.dd-sts.outputs.api_key }}" >> "$GITHUB_ENV"
-          echo "DD_APP_KEY=${{ steps.dd-sts.outputs.app_key }}" >> "$GITHUB_ENV"
-
-      - name: Cache npm packages for datadog-ci
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm
-          key: npm-datadog-ci-${{ runner.os }}-v1
-          restore-keys: |
-            npm-datadog-ci-${{ runner.os }}-
-
-      # Pre-install datadog-ci early so the action's npm install is instant.
-      # continue-on-error: the action has its own retry; this is best-effort.
-      - name: Pre-install datadog-ci
-        continue-on-error: true
-        run: npm install -g @datadog/datadog-ci
-
-      - name: Download pre-built weblog image
-        if: ${{ matrix.weblog-variant != 'envoy' && matrix.weblog-variant != 'haproxy' && matrix.weblog-variant != 'apim' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: weblog-image-${{ matrix.weblog-variant }}
-          path: binaries/
-
-      - name: Display the content of binaries folder
-        run: ls -la binaries
-
-      - name: Build weblog
-        if: ${{ matrix.weblog-variant != 'envoy' && matrix.weblog-variant != 'haproxy' && matrix.weblog-variant != 'apim' }}
-        env:
-          SYSTEM_TEST_BUILD_ATTEMPTS: "3"
-        run: ./build.sh golang -i weblog -w ${{ matrix.weblog-variant }}
+      # Must run before any image is pulled, built or loaded.
+      - name: Disable the containerd image store
+        uses: ./.github/actions/disable_containerd_image_store
 
       - name: Download ${{ matrix.weblog-variant }} artifacts
-        if: ${{ github.ref != 'refs/heads/main'  && (matrix.weblog-variant == 'envoy' || matrix.weblog-variant == 'haproxy' || matrix.weblog-variant == 'apim') }}
+        if: ${{ github.ref != 'refs/heads/main' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.image_artifact }}
 
       - name: Load ${{ matrix.weblog-variant }} image
-        if: ${{ github.ref != 'refs/heads/main'  && (matrix.weblog-variant == 'envoy' || matrix.weblog-variant == 'haproxy' || matrix.weblog-variant == 'apim') }}
+        if: ${{ github.ref != 'refs/heads/main' }}
         run: docker load -i ${{ matrix.image_artifact }}.tar
 
       - name: Set ${{ matrix.image_name }} image name
-        if: ${{ matrix.weblog-variant == 'envoy' || matrix.weblog-variant == 'haproxy' || matrix.weblog-variant == 'apim' }}
-        run: echo "ghcr.io/datadog/dd-trace-go/${{ matrix.image_name }}:dev" > binaries/golang-${{ matrix.image_name }}-image
+        run: |
+          mkdir -p binaries
+          echo "ghcr.io/datadog/dd-trace-go/${{ matrix.image_name }}:dev" > binaries/golang-${{ matrix.image_name }}-image
 
       - name: Build runner
         uses: ./.github/actions/install_runner
 
       - name: Run
-        shell: bash
-        run: |
-          env ${{ matrix.env }} ./run.sh ${{ matrix.scenario }}
+        run: ./run.sh ${{ matrix.scenario }}
 
       - name: Upload test results to Test Optimization
         if: ${{ always() }}
-        uses: DataDog/system-tests/.github/actions/datadog_ci@24a28b649fb74c109ee0401f5051ef89c8009ff9
+        uses: ./.github/actions/datadog_ci
         with:
           push_to_test_optimization: true
 
@@ -474,36 +311,6 @@ jobs:
       push: ${{ github.ref == 'refs/heads/main' }}
       platforms: '["linux/amd64"]'
 
-  build-system-tests-binaries:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout dd-trace-go
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
-          path: 'binaries/dd-trace-go'
-
-      - name: Pin agent and callout image names
-        run: |
-          # Keep testing against the agent's main branch, as dev mode did.
-          echo "datadog/agent-dev:master-py3" > binaries/agent-image
-          echo "ghcr.io/datadog/dd-trace-go/service-extensions-callout:dev" > binaries/golang-service-extensions-callout-image
-          echo "ghcr.io/datadog/dd-trace-go/haproxy-spoa:dev" > binaries/golang-haproxy-spoa-image
-          echo "ghcr.io/datadog/dd-trace-go/apim-callout:dev" > binaries/golang-apim-callout-image
-
-      - name: Upload binaries artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: system_tests_binaries
-          path: binaries/
-          if-no-files-found: error
-          retention-days: 1
-
   tracer-release:
     if: github.event_name == 'schedule'
     needs:
@@ -522,19 +329,18 @@ jobs:
       binaries_artifact: system_tests_binaries
       push_to_test_optimization: true
       desired_execution_time: 300
-      ref: e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
+      ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
 
   system-tests-done:
     name: System Tests
     needs:
       - changes
-      - warm-repo-cache
-      - build-weblog-images
+      - build-system-tests-binaries
       - build-service-extensions-callout
       - build-haproxy
       - build-apim-callout
       - system-tests
-      - build-system-tests-binaries
+      - callouts
       - tracer-release
     runs-on: ubuntu-latest
     if: '!cancelled()'
@@ -542,29 +348,28 @@ jobs:
       # 'skipped' is only a pass when the classifier actually turned the suite
       # off. GitHub applies an implicit success() to every `needs:`, so a job
       # whose prerequisite failed also reports 'skipped': a failing
-      # build-haproxy would skip system-tests, and accepting that skip would
-      # carry this gate green. Every image build is therefore a dependency here,
-      # and when the gate is on the system-tests job must have really succeeded.
-      #
-      # build-system-tests-binaries and tracer-release need no strict clause
-      # -- they are schedule-only, so their skip is legitimate and the
-      # allowlist below is enough.
+      # build-haproxy would skip callouts, and accepting that skip would
+      # carry this gate green. Every prerequisite is therefore a dependency
+      # here, and when the gate is on the jobs of the event must have really
+      # succeeded: tracer-release on the nightly, system-tests and callouts
+      # otherwise.
       - name: Failure
         if: >-
           needs.changes.result != 'success'
-          || contains(fromJSON('["failure", "cancelled"]'), needs.warm-repo-cache.result)
-          || contains(fromJSON('["failure", "cancelled"]'), needs.build-weblog-images.result)
+          || contains(fromJSON('["failure", "cancelled"]'), needs.build-system-tests-binaries.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.build-service-extensions-callout.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.build-haproxy.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.build-apim-callout.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.system-tests.result)
-          || contains(fromJSON('["failure", "cancelled"]'), needs.build-system-tests-binaries.result)
+          || contains(fromJSON('["failure", "cancelled"]'), needs.callouts.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.tracer-release.result)
           || (needs.changes.outputs.system-tests == 'true'
-              && needs.system-tests.result != 'success')
+              && github.event_name != 'schedule'
+              && (needs.system-tests.result != 'success' || needs.callouts.result != 'success'))
+          || (github.event_name == 'schedule' && needs.tracer-release.result != 'success')
         run: echo "Failure!" && exit 1
       - name: Skipped
-        if: needs.system-tests.result == 'skipped'
+        if: needs.system-tests.result == 'skipped' && github.event_name != 'schedule'
         run: echo "No changed path requires system tests (see .github/ci-components.yml)."
       - name: Success
         run: echo "Success!"
