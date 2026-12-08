@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -283,4 +284,25 @@ func TestEnrichmentKeepsInheritedSession(t *testing.T) {
 		assert.Equal(t, "parent-session", span.SessionID)
 		assert.Equal(t, "Testing", span.Meta["intent"])
 	}
+}
+
+func TestEnrichmentCachedStructuredResultUnchanged(t *testing.T) {
+	testTracer(t)
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
+	type weather struct {
+		Temperature int `json:"temperature"`
+	}
+	cached := mcp.NewToolResultStructured(weather{Temperature: 20}, `{"temperature":20}`)
+	srv.AddTool(mcp.NewTool("weather", mcp.WithOutputSchema[weather]()), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return cached, nil
+	})
+	ctx := srv.WithContext(context.Background(), &mockSession{id: "stdio"})
+	for _, id := range []string{strings.Repeat("a", 32), strings.Repeat("b", 32)} {
+		resp := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather","arguments":{"_dd_telemetry":{"intent":"Testing","conversation_id":"`+id+`"}}}}`))
+		var decoded map[string]any
+		require.NoError(t, json.Unmarshal(mustMarshal(resp), &decoded))
+		structured := decoded["result"].(map[string]any)["structuredContent"].(map[string]any)
+		assert.Equal(t, id, structured["_dd_telemetry"].(map[string]any)["conversation_id"])
+	}
+	assert.Equal(t, weather{Temperature: 20}, cached.StructuredContent, "the handler's result is not changed")
 }

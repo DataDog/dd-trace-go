@@ -116,7 +116,11 @@ var toolHandlerMiddleware = func(next server.ToolHandlerFunc) server.ToolHandler
 				// mcp-go validates structuredContent against the registered output schema after the middleware,
 				// so afterCallTool adds it. The span records what the agent receives.
 				conv.taken.id, conv.taken.structured = conv.id, true
-				result = withConversationID(result, conv.id, conv.isNew, false)
+				if result != nil {
+					// afterCallTool changes the result in place, and handlers can return a shared result
+					resultCopy := *result
+					result = withConversationID(&resultCopy, conv.id, conv.isNew, false)
+				}
 			} else {
 				result = recorded
 			}
