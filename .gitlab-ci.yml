@@ -15,9 +15,35 @@ variables:
   SKIP_SHARED_PIPELINE: "true"
   REPO_NOTIFICATION_CHANNEL: "#guild-dd-trace-go-notifications"
 
+# Every pipeline is still created: the rules below only set the Speedlab run
+# variables. Speedlab macrobenchmark cadence:
+# - graphite-base/* and mq-working-branch/*: manual.
+# - main schedule (daily) and release-v* branches: all benchmark jobs start.
+# - other main pipelines: go-prof-app and the stable matrix jobs start; the
+#   rest stay manual.
+# - anything else (PRs, tags): manual.
+# Pipeline variables override these, so
+# `/ddci trigger --variable SPEEDLAB_RUN=true` starts the jobs on any branch.
+# On main such a pipeline still gets the SPEEDLAB_RUN_JOBS subset below unless
+# the trigger also passes SPEEDLAB_RUN_JOBS (e.g. /.*/).
+# See .gitlab/benchmarks/README.md.
 workflow:
   auto_cancel:
     on_new_commit: interruptible
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^graphite-base\/.*$/ || $CI_COMMIT_BRANCH =~ /^mq-working-branch\/.*$/
+      when: always
+    - if: $CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "schedule"
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/
+      variables:
+        SPEEDLAB_RUN: "true"
+    - if: $CI_COMMIT_BRANCH == "main"
+      variables:
+        SPEEDLAB_RUN: "true"
+        SPEEDLAB_RUN_JOBS: /^speedlab-go-go-prof-app(-matrix-stable-.*)?$/
+    - when: always
 
 # Config Registry CI Jobs - Extended from one-pipeline
 validate_supported_configurations_v2_local_file:
@@ -41,7 +67,8 @@ include:
   - local: ".gitlab/benchmarks/test-apps/test-apps.yml"
   - local: ".gitlab/docker-images-reliability-env.yml"
   - local: ".gitlab/one-pipeline.locked.yml"
-  # Speedlab macrobenchmarks measuring this pipeline's commit; manual and allowed to fail.
+  # Speedlab macrobenchmarks measuring this pipeline's commit; allowed to fail, started per
+  # the workflow:rules above.
   # See .gitlab/benchmarks/README.md.
   - project: 'DataDog/apm-reliability/speedlab'
     ref: 'fayssal/sdk-ci-repos'
