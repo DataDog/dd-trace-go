@@ -390,7 +390,7 @@ func (h *tracingHook) setConsumeDSMCheckpoint(r *kgo.Record) {
 	// several members, out of order and with redeliveries. Reporting consumed
 	// offsets as commit offsets would produce a misleading consumer lag.
 	if g != nil && !g.isShareGroup {
-		tracer.TrackKafkaCommitOffset(g.name, r.Topic, r.Partition, r.Offset)
+		tracer.TrackKafkaCommitOffset(g.name, r.Topic, r.Partition, r.Offset+1)
 	}
 }
 

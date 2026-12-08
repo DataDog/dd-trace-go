@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/net"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCase checks that the OpenTelemetry API bridge does nothing when DD_TRACE_OTEL_ENABLED is
@@ -38,8 +39,8 @@ func (*TestCase) PreBootstrap(_ context.Context, t *testing.T) {
 }
 
 func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
-	if !built.WithOrchestrion {
-		t.Skip("orchestrion weaves the OpenTelemetry API bridge")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("orchestrion or otelc weaves the OpenTelemetry API bridge")
 	}
 
 	ln := net.FreeListener(t)

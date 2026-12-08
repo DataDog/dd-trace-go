@@ -16,6 +16,9 @@ import (
 	// Core tracer (build-mode flag, tracer lifecycle, goroutine-local storage).
 	_ "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 
+	// OpenTelemetry API bridge.
+	_ "github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry"
+
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
@@ -34,8 +37,10 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v1/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/elastic/go-elasticsearch.v6/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/otelc/v2"

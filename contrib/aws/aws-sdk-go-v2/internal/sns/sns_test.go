@@ -72,6 +72,55 @@ func TestEnrichOperation(t *testing.T) {
 			},
 		},
 		{
+			name:      "Publish to platform endpoint",
+			operation: "Publish",
+			input: middleware.InitializeInput{
+				Parameters: &sns.PublishInput{
+					Message:   aws.String("test message"),
+					TargetArn: aws.String("arn:aws:sns:us-east-1:123456789012:endpoint/APNS/my-app/5e3e9847-3183-3f18-a7e8-671c3a57d4b3"),
+				},
+			},
+			check: func(t *testing.T, in middleware.InitializeInput, span *tracer.Span, spanCtx context.Context) {
+				params, ok := in.Parameters.(*sns.PublishInput)
+				require.True(t, ok)
+				require.Contains(t, params.MessageAttributes, datadogKey)
+
+				expectedCtx, ok := tracer.SetDataStreamsCheckpointWithParams(
+					spanCtx,
+					options.CheckpointParams{PayloadSize: int64(publishInputSize(params))},
+					"direction:out",
+					"type:sns",
+					"topic:my-app",
+				)
+				require.True(t, ok)
+				expectedPathway, ok := datastreams.PathwayFromContext(expectedCtx)
+				require.True(t, ok)
+				assertInjectedPathway(t, params.MessageAttributes[datadogKey].BinaryValue, expectedPathway, span)
+			},
+		},
+		{
+			name:      "Publish to phone number",
+			operation: "Publish",
+			input: middleware.InitializeInput{
+				Parameters: &sns.PublishInput{
+					Message:     aws.String("test message"),
+					PhoneNumber: aws.String("+19995550123"),
+				},
+			},
+			check: func(t *testing.T, in middleware.InitializeInput, span *tracer.Span, _ context.Context) {
+				params, ok := in.Parameters.(*sns.PublishInput)
+				require.True(t, ok)
+				require.Contains(t, params.MessageAttributes, datadogKey)
+
+				carrier := tracer.TextMapCarrier{}
+				require.NoError(t, json.Unmarshal(params.MessageAttributes[datadogKey].BinaryValue, &carrier))
+				extractedSpanContext, err := tracer.Extract(carrier)
+				require.NoError(t, err)
+				assert.Equal(t, span.Context().SpanID(), extractedSpanContext.SpanID())
+				assert.NotContains(t, carrier, pathwayContextKey)
+			},
+		},
+		{
 			name:      "PublishBatch",
 			operation: "PublishBatch",
 			input: middleware.InitializeInput{
@@ -139,6 +188,60 @@ func TestEnrichOperation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDestinationName(t *testing.T) {
+	const prefix = "arn:aws:sns:us-east-1:123456789012:"
+	tests := []struct {
+		name      string
+		topicArn  *string
+		targetArn *string
+		want      string
+	}{
+		{name: "topic ARN", topicArn: aws.String(prefix + "orders"), want: "orders"},
+		{name: "FIFO topic ARN", topicArn: aws.String(prefix + "orders.fifo"), want: "orders.fifo"},
+		{name: "topic ARN wins over target ARN", topicArn: aws.String(prefix + "orders"), targetArn: aws.String(prefix + "endpoint/APNS/my-app/1a2b"), want: "orders"},
+		{name: "topic ARN as target", targetArn: aws.String(prefix + "orders"), want: "orders"},
+		{name: "APNS endpoint", targetArn: aws.String(prefix + "endpoint/APNS/my-app/1a2b-3c4d"), want: "my-app"},
+		{name: "APNS sandbox endpoint", targetArn: aws.String(prefix + "endpoint/APNS_SANDBOX/my-app/1a2b"), want: "my-app"},
+		{name: "FCM endpoint", targetArn: aws.String(prefix + "endpoint/GCM/my-app/5e3e9847"), want: "my-app"},
+		{name: "endpoint without application", targetArn: aws.String(prefix + "endpoint/APNS"), want: ""},
+		{name: "endpoint without id", targetArn: aws.String(prefix + "endpoint/APNS/my-app"), want: ""},
+		{name: "endpoint with empty platform", targetArn: aws.String(prefix + "endpoint//my-app/1a2b"), want: ""},
+		{name: "endpoint with trailing slash", targetArn: aws.String(prefix + "endpoint/APNS/my-app/"), want: ""},
+		{name: "endpoint with extra segment", targetArn: aws.String(prefix + "endpoint/APNS/my-app/1a2b/extra"), want: ""},
+		{name: "empty topic ARN falls back to target ARN", topicArn: aws.String(""), targetArn: aws.String(prefix + "endpoint/GCM/my-app/1a2b"), want: "my-app"},
+		{name: "no ARN", want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, destinationName(tt.topicArn, tt.targetArn))
+		})
+	}
+}
+
+func TestPublishToPlatformEndpointsSharesPathway(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	ctx, _ := tracer.SetDataStreamsCheckpoint(context.Background(), "direction:in", "topic:upstream", "type:kafka")
+	span, spanCtx := tracer.StartSpanFromContext(ctx, "test-span")
+
+	hashes := make(map[uint64]struct{})
+	for _, device := range []string{"1a2b", "3c4d", "5e6f"} {
+		params := &sns.PublishInput{
+			Message:   aws.String("test message"),
+			TargetArn: aws.String("arn:aws:sns:us-east-1:123456789012:endpoint/GCM/my-app/" + device),
+		}
+		NewEnricher(true).EnrichOperation(spanCtx, span, middleware.InitializeInput{Parameters: params}, "Publish")
+
+		carrier := tracer.TextMapCarrier{}
+		require.NoError(t, json.Unmarshal(params.MessageAttributes[datadogKey].BinaryValue, &carrier))
+		pathway, ok := datastreams.PathwayFromContext(datastreams.ExtractFromBase64Carrier(context.Background(), carrier))
+		require.True(t, ok)
+		hashes[pathway.GetHash()] = struct{}{}
+	}
+	assert.Len(t, hashes, 1, "every device endpoint of one application should share one DSM edge")
 }
 
 func TestPublishSizeLimit(t *testing.T) {

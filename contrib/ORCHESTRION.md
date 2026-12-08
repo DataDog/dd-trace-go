@@ -30,8 +30,10 @@ References:
 
 ## orchestrion.yml
 
-An `orchestrion.yml` contains aspects. Each aspect is a join point (where to act) and advice (what to
-inject).
+An `orchestrion.yml` has a `meta` section and an `aspects` section. `meta` is required and must have a
+`name` (by convention, the module path of the integration) and a `description`. A file can use
+`extends` to load other files in place of, or in addition to, its own `aspects`. Each aspect has an `id`,
+a join point (where to act) and advice (what to inject).
 
 Advice templates are rendered with Go `text/template`, where `.` gives access to the matched code and
 its surroundings:
@@ -45,9 +47,11 @@ its surroundings:
   nodes and fields.
 - `{{ .Function }}`: the function enclosing the matched node, available when the match is inside a
   function body (for example a `function-body` join point). Its accessors return an error when they
-  do not apply: `{{ .Function.Receiver }}` fails if the function is not a method,
-  `{{ .Function.Argument 0 }}` fails if there is no such argument. Also `Name`, `Result`,
-  `ArgumentOfType`, `ResultOfType`.
+  do not apply: `{{ .Function.Receiver }}` fails if the function is not a method, and
+  `{{ .Function.Argument 0 }}` fails if there is no such argument. It also has `Name` and `Result`.
+  `{{ .Function.ArgumentOfType "context.Context" }}` and `ResultOfType` return the name of the first
+  argument or result of that type. If no argument or result has that type, they return an empty
+  string, not an error. Use `{{ if }}` to check the value before you use it.
 - `{{ .DirectiveArgs "name" }}`: the arguments of a matching directive comment.
 - `{{ Version }}`: the version of Orchestrion weaving the build, as a plain function call.
 
