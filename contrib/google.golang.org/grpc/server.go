@@ -9,7 +9,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 
 	"google.golang.org/grpc"
@@ -42,13 +41,12 @@ func (ss *serverStream) RecvMsg(m interface{}) (err error) {
 	if ss.cfg.traceStreamMessages && !um {
 		span, _ := startSpanFromContext(
 			ss.ctx,
+			ss.cfg,
 			ss.method,
 			"grpc.message",
-			ss.cfg.serviceName.String(),
-			ss.cfg.serviceSource,
-			ss.cfg.startSpanOptions(tracer.Measured())...,
+			serverMessageSpanBase,
+			true,
 		)
-		span.SetTag(ext.Component, componentName)
 		defer func() {
 			withMetadataTags(ss.ctx, ss.cfg, span)
 			withRequestTags(ss.cfg, m, span)
@@ -64,13 +62,12 @@ func (ss *serverStream) SendMsg(m interface{}) (err error) {
 	if ss.cfg.traceStreamMessages && !um {
 		span, _ := startSpanFromContext(
 			ss.ctx,
+			ss.cfg,
 			ss.method,
 			"grpc.message",
-			ss.cfg.serviceName.String(),
-			ss.cfg.serviceSource,
-			ss.cfg.startSpanOptions(tracer.Measured())...,
+			serverMessageSpanBase,
+			true,
 		)
-		span.SetTag(ext.Component, componentName)
 		defer func() { finishWithError(span, err, ss.method, ss.cfg) }()
 	}
 	err = ss.ServerStream.SendMsg(m)
@@ -84,6 +81,7 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 	for _, fn := range opts {
 		fn.apply(cfg)
 	}
+	cfg.finalize()
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring StreamServerInterceptor: %#v", cfg)
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 		ctx := ss.Context()
@@ -93,13 +91,11 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 			var span *tracer.Span
 			span, ctx = startSpanFromContext(
 				ctx,
+				cfg,
 				info.FullMethod,
 				cfg.spanName,
-				cfg.serviceName.String(),
-				cfg.serviceSource,
-				cfg.startSpanOptions(tracer.Measured(),
-					tracer.Tag(ext.Component, componentName),
-					tracer.Tag(ext.SpanKind, ext.SpanKindServer))...,
+				serverStreamCallSpanBase,
+				true,
 			)
 			switch {
 			case info.IsServerStream && info.IsClientStream:
@@ -133,6 +129,7 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 	for _, fn := range opts {
 		fn.apply(cfg)
 	}
+	cfg.finalize()
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring UnaryServerInterceptor: %#v", cfg)
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		_, um := cfg.untracedMethods[info.FullMethod]
@@ -141,15 +138,12 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 		}
 		span, ctx := startSpanFromContext(
 			ctx,
+			cfg,
 			info.FullMethod,
 			cfg.spanName,
-			cfg.serviceName.String(),
-			cfg.serviceSource,
-			cfg.startSpanOptions(tracer.Measured(),
-				tracer.Tag(ext.Component, componentName),
-				tracer.Tag(ext.SpanKind, ext.SpanKindServer))...,
+			serverUnarySpanBase,
+			true,
 		)
-		span.SetTag(tagMethodKind, methodKindUnary)
 		withMetadataTags(ctx, cfg, span)
 		withRequestTags(cfg, req, span)
 		if instr.AppSecEnabled() {
