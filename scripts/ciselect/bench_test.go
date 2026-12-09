@@ -841,6 +841,9 @@ func TestRunBenchmarksFullReason(t *testing.T) {
 	if len(sel.Selected) != sel.Registered {
 		t.Errorf("selected %d of %d registered benchmarks, want all", len(sel.Selected), sel.Registered)
 	}
+	if sel.BaseGraph || sel.MergeBase != "" {
+		t.Errorf("a full run loaded the merge base %q, want no merge-base graph", sel.MergeBase)
+	}
 }
 
 // TestRunBenchmarksMergeBase compares HEAD with itself. The diff is empty, so

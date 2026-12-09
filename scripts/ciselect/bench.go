@@ -740,9 +740,12 @@ func runBenchmarks(root string, opts benchOptions, stdout io.Writer) error {
 		mergeBase, hsha string
 		diffErr         error
 	)
-	if opts.Target != "" {
+	switch {
+	case opts.FullReason != "":
+		// A full run ignores the diff, so skip the merge-base graph.
+	case opts.Target != "":
 		fileList, base, mergeBase, hsha, diffErr = diffAgainst(root, opts.Target)
-	} else {
+	default:
 		paths, err := readPaths(opts.Changes)
 		if err != nil {
 			return err
