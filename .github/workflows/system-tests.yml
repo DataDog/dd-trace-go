@@ -92,11 +92,9 @@ jobs:
       # Only main (the nightly and pushes) runs the callout weblogs through
       # the official workflow: it is the only ref where the build-* jobs push
       # the :dev images these pointers name.
-      - name: Pin agent and callout image names
+      - name: Pin callout image names
         if: github.ref == 'refs/heads/main'
         run: |
-          # Keep testing against the agent's main branch, as dev mode did.
-          echo "datadog/agent-dev:master-py3" > binaries/agent-image
           echo "ghcr.io/datadog/dd-trace-go/service-extensions-callout:dev" > binaries/golang-service-extensions-callout-image
           echo "ghcr.io/datadog/dd-trace-go/haproxy-spoa:dev" > binaries/golang-haproxy-spoa-image
           echo "ghcr.io/datadog/dd-trace-go/apim-callout:dev" > binaries/golang-apim-callout-image
