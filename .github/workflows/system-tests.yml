@@ -9,6 +9,7 @@ on:
         type: string
   push:
     branches:
+      - main
       - release-v*
       - mq-working-branch-**
     tags-ignore:
@@ -88,11 +89,11 @@ jobs:
           REF: ${{ inputs.ref || env.SYSTEM_TESTS_REF }}
         run: echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
-      # Only the nightly runs the callout weblogs through the official
-      # workflow: it is the only event where the build-* jobs push the :dev
-      # images these pointers name.
+      # Only main (the nightly and pushes) runs the callout weblogs through
+      # the official workflow: it is the only ref where the build-* jobs push
+      # the :dev images these pointers name.
       - name: Pin agent and callout image names
-        if: github.event_name == 'schedule'
+        if: github.ref == 'refs/heads/main'
         run: |
           # Keep testing against the agent's main branch, as dev mode did.
           echo "datadog/agent-dev:master-py3" > binaries/agent-image
@@ -108,45 +109,14 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Pull request and merge queue set, run by the official workflow. Each entry
-  # runs its scenarios on each of its weblogs that supports them, so the
-  # entries split the set where a scenario must not run on every weblog.
+  # Every ref but main (pull requests, merge queue, release branches): these
+  # scenarios on every weblog. The official workflow runs each scenario only on
+  # the weblogs that support it.
   system-tests:
     needs:
       - build-system-tests-binaries
-    if: github.event_name != 'schedule'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: core
-            weblogs: net-http,echo,chi,gin,uds-echo
-            scenarios: >-
-              DEFAULT,INTEGRATIONS,CROSSED_TRACING_LIBRARIES,EVERYTHING_DISABLED,
-              APPSEC_BLOCKING,APPSEC_BLOCKING_FULL_DENYLIST,APPSEC_API_SECURITY,
-              APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,APPSEC_RUNTIME_ACTIVATION,
-              APM_TRACING_E2E_SINGLE_SPAN,APM_TRACING_E2E_OTEL,
-              TRACING_CONFIG_NONDEFAULT,TRACING_CONFIG_NONDEFAULT_2,TRACING_CONFIG_NONDEFAULT_3,
-              TRACE_STATS_COMPUTATION
-          # Scenarios that don't depend on the integrations.
-          - name: net-http
-            weblogs: net-http
-            scenarios: >-
-              REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES,REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING,
-              REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD,
-              APPSEC_RATE_LIMITER,APPSEC_CUSTOM_RULES,APPSEC_MISSING_RULES,APPSEC_CORRUPTED_RULES,
-              APPSEC_LOW_WAF_TIMEOUT,APPSEC_STANDALONE,APPSEC_META_STRUCT_DISABLED,
-              APPSEC_CUSTOM_OBFUSCATION,APPSEC_WAF_TELEMETRY,
-              TELEMETRY_APP_STARTED_PRODUCTS_DISABLED,TELEMETRY_LOG_GENERATION_DISABLED,
-              TELEMETRY_METRIC_GENERATION_DISABLED,AGENT_SUPPORTING_SPAN_EVENTS,
-              APM_TRACING_EFFICIENT_PAYLOAD,FEATURE_FLAGGING_AND_EXPERIMENTATION,
-              TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE
-          # The GraphQL weblogs only support GRAPHQL_APPSEC here, and the RASP
-          # LFI and CMDi detection on net-http-orchestrion requires orchestrion.
-          - name: graphql-orchestrion
-            weblogs: graph-gophers,graphql-go,gqlgen,net-http-orchestrion
-            scenarios: GRAPHQL_APPSEC,APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD
-    name: System Tests (${{ matrix.name }})
+    if: github.ref != 'refs/heads/main'
+    name: System Tests (pull request set)
     uses: DataDog/system-tests/.github/workflows/system-tests.yml@e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
@@ -154,14 +124,27 @@ jobs:
     with:
       library: golang
       ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
-      weblogs: ${{ matrix.weblogs }}
-      scenarios: ${{ matrix.scenarios }}
+      scenarios: >-
+        DEFAULT,INTEGRATIONS,CROSSED_TRACING_LIBRARIES,EVERYTHING_DISABLED,
+        APPSEC_BLOCKING,APPSEC_BLOCKING_FULL_DENYLIST,APPSEC_API_SECURITY,
+        APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,APPSEC_RUNTIME_ACTIVATION,
+        APPSEC_RATE_LIMITER,APPSEC_CUSTOM_RULES,APPSEC_MISSING_RULES,APPSEC_CORRUPTED_RULES,
+        APPSEC_LOW_WAF_TIMEOUT,APPSEC_STANDALONE,APPSEC_META_STRUCT_DISABLED,
+        APPSEC_CUSTOM_OBFUSCATION,APPSEC_WAF_TELEMETRY,GRAPHQL_APPSEC,
+        REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES,REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING,
+        REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD,
+        APM_TRACING_E2E_SINGLE_SPAN,APM_TRACING_E2E_OTEL,APM_TRACING_EFFICIENT_PAYLOAD,
+        TRACING_CONFIG_NONDEFAULT,TRACING_CONFIG_NONDEFAULT_2,TRACING_CONFIG_NONDEFAULT_3,
+        TRACE_STATS_COMPUTATION,TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE,
+        TELEMETRY_APP_STARTED_PRODUCTS_DISABLED,TELEMETRY_LOG_GENERATION_DISABLED,
+        TELEMETRY_METRIC_GENERATION_DISABLED,AGENT_SUPPORTING_SPAN_EVENTS,
+        FEATURE_FLAGGING_AND_EXPERIMENTATION
       binaries_artifact: system_tests_binaries
       push_to_test_optimization: true
       desired_execution_time: 600
 
   # The official workflow pulls the callout images from a registry, and the
-  # build-* jobs push them only on main. Until pull requests can hand it their
+  # build-* jobs push them only on main. Until other refs can hand it their
   # own images, these weblogs run here on the images the build-* jobs export.
   callouts:
     needs:
@@ -170,7 +153,7 @@ jobs:
       - build-haproxy
       - build-apim-callout
     if: >-
-      github.event_name != 'schedule'
+      github.ref != 'refs/heads/main'
       && (github.event_name != 'pull_request'
         || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
             && needs.changes.outputs.system-tests == 'true'))
@@ -209,13 +192,11 @@ jobs:
         uses: ./.github/actions/disable_containerd_image_store
 
       - name: Download ${{ matrix.weblog-variant }} artifacts
-        if: ${{ github.ref != 'refs/heads/main' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.image_artifact }}
 
       - name: Load ${{ matrix.weblog-variant }} image
-        if: ${{ github.ref != 'refs/heads/main' }}
         run: docker load -i ${{ matrix.image_artifact }}.tar
 
       - name: Set ${{ matrix.image_name }} image name
@@ -311,8 +292,9 @@ jobs:
       push: ${{ github.ref == 'refs/heads/main' }}
       platforms: '["linux/amd64"]'
 
+  # main (the nightly and pushes): the official tracer-release set.
   tracer-release:
-    if: github.event_name == 'schedule'
+    if: github.ref == 'refs/heads/main'
     needs:
       - build-system-tests-binaries
       # The callout images are pulled through the :dev tags these jobs push.
@@ -351,7 +333,7 @@ jobs:
       # build-haproxy would skip callouts, and accepting that skip would
       # carry this gate green. Every prerequisite is therefore a dependency
       # here, and when the gate is on the jobs of the event must have really
-      # succeeded: tracer-release on the nightly, system-tests and callouts
+      # succeeded: tracer-release on main, system-tests and callouts
       # otherwise.
       - name: Failure
         if: >-
@@ -364,12 +346,12 @@ jobs:
           || contains(fromJSON('["failure", "cancelled"]'), needs.callouts.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.tracer-release.result)
           || (needs.changes.outputs.system-tests == 'true'
-              && github.event_name != 'schedule'
+              && github.ref != 'refs/heads/main'
               && (needs.system-tests.result != 'success' || needs.callouts.result != 'success'))
-          || (github.event_name == 'schedule' && needs.tracer-release.result != 'success')
+          || (github.ref == 'refs/heads/main' && needs.tracer-release.result != 'success')
         run: echo "Failure!" && exit 1
       - name: Skipped
-        if: needs.system-tests.result == 'skipped' && github.event_name != 'schedule'
+        if: needs.system-tests.result == 'skipped' && github.ref != 'refs/heads/main'
         run: echo "No changed path requires system tests (see .github/ci-components.yml)."
       - name: Success
         run: echo "Success!"
