@@ -30,8 +30,8 @@ type TracingConfig struct {
 	// IntentCaptureEnabledFunc is a per-request predicate that gates MCP enrichment
 	// (intent and session capture). It is consulted on every tools/list and
 	// tools/call: if it returns false, that request is not enriched (no schema
-	// injection, no telemetry stripping, no intent or session). The environment
-	// variables can still turn enrichment off.
+	// injection, no telemetry stripping, no intent or session).
+	// DD_MCP_ENRICHMENT_ENABLED=false still turns enrichment off.
 	IntentCaptureEnabledFunc func(ctx context.Context) bool
 	// RedactToolOutput replaces the tool result body sent to LLMObs with a
 	// fixed "[REDACTED]" string. Use this when data access control policies
