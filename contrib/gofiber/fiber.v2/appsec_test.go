@@ -251,8 +251,12 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	t.Setenv("DD_API_SECURITY_ENABLED", "true")
 	testutils.StartAppSec(t)
 
+	// The Static routes serve a directory index, not a file: fiber v2 Static
+	// rewrites every path with a trailing "/", which fasthttp v1.82.0 and later
+	// answer with a 404 for a file (fixed in fiber v3 only).
 	static := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(static, "app.css"), []byte("body{}"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(static, "app"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(static, "app", "index.html"), []byte("ok"), 0o600))
 	routes := func(app *fiber.App) *fiber.App {
 		// A middleware that renders the router's 404 itself: its route is not the
 		// route of the request.
@@ -388,10 +392,10 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 		{"GET", "/RR/Item", http.StatusOK, "/rr/{id}/", []string{"Restart"}},
 		{"GET", "/tpx", http.StatusOK, "/tp/{id}/", []string{"Wrap"}},
 		{"GET", "/tpx", http.StatusOK, "", []string{"Middleware", "UnescapePath"}},
-		{"GET", "/assets:v1/app.css", http.StatusOK, "/assets%3Av1/{param1}", nil},
+		{"GET", "/assets:v1/app", http.StatusOK, "/assets%3Av1/{param1}", nil},
 		{"GET", "/grp/missing", http.StatusNotFound, "", nil},
 		{"GET", "/w/x/fixed/rest", http.StatusOK, "/w/{param1}/fixed/{param2}", nil},
-		{"GET", "/static/app.css", http.StatusOK, "/static/{param1}", nil},
+		{"GET", "/static/app", http.StatusOK, "/static/{param1}", nil},
 		// fiber matches the escaped path, or the unescaped path with UnescapePath.
 		{"GET", "/a%2Fb", http.StatusOK, "/a%2Fb", []string{"Wrap", "Middleware"}},
 		{"GET", "/a%252Fb", http.StatusOK, "/a%252Fb", []string{"UnescapePath"}},
