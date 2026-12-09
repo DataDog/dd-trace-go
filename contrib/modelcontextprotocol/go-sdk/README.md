@@ -37,7 +37,7 @@ The session of a tool call is, in order: a session the tool span gets from a par
 
 A `_dd_telemetry` argument is removed even when enrichment or LLM Observability is off, since a client can keep a tool list from when they were on. A `telemetry` argument from clients that kept a tool list from an earlier tracer version is also removed, when it has that version's shape.
 
-Tools with an output schema also get the conversation ID in `structuredContent`. go-sdk has no public way to look up registered tools, so each server process learns these tools when it serves `tools/list`. With several server processes behind a load balancer, a process that did not serve the client's `tools/list` leaves the ID out of `structuredContent`. The text content still has it.
+Tools with an output schema also get the conversation ID in `structuredContent`. go-sdk has no public way to look up registered tools, so each server process learns these tools when it serves `tools/list`. With several server processes behind a load balancer, a process that did not serve the client's `tools/list` leaves the ID out of `structuredContent`. A new ID is still in the text content.
 
 Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or use `WithIntentCapturePredicate` to turn it off per request.
 
