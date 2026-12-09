@@ -868,3 +868,61 @@ func TestRunCheckBenchResults(t *testing.T) {
 		t.Errorf("output does not report the missing manifests:\n%s", stdout.String())
 	}
 }
+
+// TestBenchmarkChangesCoverEveryInput checks the coarse `changes:` filter in
+// the microbenchmark pipeline. If the filter does not cover a new package
+// directory, the benchmarks of that directory never run.
+func TestBenchmarkChangesCoverEveryInput(t *testing.T) {
+	root, jobs := microPipeline(t)
+	block, _ := jobs[".benchmark-changes"].(map[string]any)
+	var patterns []string
+	for _, p := range needsList(block["paths"]) {
+		if !gitlabGlobSupported(p) {
+			t.Errorf(".benchmark-changes path %q uses a form that this test cannot check", p)
+		}
+		patterns = append(patterns, p)
+	}
+	if len(patterns) == 0 {
+		t.Fatal("no .benchmark-changes paths found")
+	}
+
+	// With an empty package graph, every path that is not documentation,
+	// workflow configuration, or repository metadata is a benchmark input.
+	graphs := []*benchGraph{{}}
+	for _, f := range trackedFiles(t, root) {
+		switch classifyBenchPath(f, graphs).Class {
+		case "doc", "workflow", "metadata":
+			continue
+		}
+		if !slices.ContainsFunc(patterns, func(p string) bool { return gitlabGlobMatch(p, f) }) {
+			t.Errorf("%s can select benchmarks, but no .benchmark-changes path covers it", f)
+		}
+	}
+}
+
+// gitlabGlobSupported reports whether p uses one of the forms that
+// gitlabGlobMatch implements.
+func gitlabGlobSupported(p string) bool {
+	if prefix, ok := strings.CutSuffix(p, "/**/*"); ok {
+		return !strings.Contains(prefix, "*")
+	}
+	if i := strings.Index(p, "**/"); i >= 0 {
+		rest := p[i+len("**/"):]
+		return !strings.Contains(p[:i], "*") && !strings.Contains(rest, "/")
+	}
+	return !strings.Contains(path.Dir(p), "*")
+}
+
+// gitlabGlobMatch matches f against p the way GitLab `changes:` does, for the
+// forms that gitlabGlobSupported accepts.
+func gitlabGlobMatch(p, f string) bool {
+	if prefix, ok := strings.CutSuffix(p, "/**/*"); ok {
+		return strings.HasPrefix(f, prefix+"/")
+	}
+	if i := strings.Index(p, "**/"); i >= 0 {
+		ok, _ := path.Match(p[i+len("**/"):], path.Base(f))
+		return ok && strings.HasPrefix(f, p[:i])
+	}
+	ok, _ := path.Match(p, f)
+	return ok
+}

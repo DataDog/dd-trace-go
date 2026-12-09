@@ -21,8 +21,44 @@ variables:
   # "true" selects every registered benchmark.
   BENCHMARK_FULL_RUN: "false"
 
-  # The selection compares with this branch. bp-runner uses it as the baseline.
   BENCHMARK_TARGET_BRANCH: "main"
+
+# A development-branch pipeline that does not change one of 
+# `benchmark-changes` creates no benchmark job.
+.benchmark-changes: &benchmark-changes
+  paths:
+    - go.mod
+    - go.sum
+    - go.work
+    - go.work.sum
+    - "*.go"
+    - "**/go.mod"
+    - "**/go.sum"
+    - Makefile
+    - docker-compose.yaml
+    - .gitattributes
+    - .gitmodules
+    - .orchestrion-version
+    - .gitlab/benchmarks/**/*
+    - .github/workflows/apps/**/*
+    - .github/**/*.go
+    - _tools/**/*
+    - appsec/**/*
+    - civisibility/**/*
+    - contrib/**/*
+    - crashtracker/**/*
+    - datastreams/**/*
+    - ddtrace/**/*
+    - instrumentation/**/*
+    - internal/**/*
+    - llmobs/**/*
+    - openfeature/**/*
+    - orchestrion/**/*
+    - otelc/**/*
+    - profiler/**/*
+    - scripts/**/*
+    - tools/**/*
+  compare_to: 'refs/heads/main'
 
 .benchmark-rules: &benchmark-rules
   - if: '$CI_COMMIT_TAG =~ /^.*\/v\d+\.\d+\.\d+(?:-.*\.\d+)?$/'
@@ -34,9 +70,13 @@ variables:
   - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/'
     when: always
     interruptible: false
-  # microbenchmarks-selection decides which benchmarks run.
-  - when: always
+  - if: '$BENCHMARK_FULL_RUN == "true"'
+    when: always
     interruptible: true
+  - changes: *benchmark-changes
+    when: always
+    interruptible: true
+  - when: never
 
 # Writes benchmark-selection/<job>.items for each microbenchmarks-N job.
 microbenchmarks-selection:

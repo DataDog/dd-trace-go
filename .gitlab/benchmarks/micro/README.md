@@ -30,7 +30,10 @@ Files in this directory:
 
 Execution flow on each PR:
 
-1. The `microbenchmarks-selection` job runs `ciselect -benchmarks`. It compares
+1. GitLab CI checks the `.benchmark-changes` paths in `gitlab-ci.yml`. If the
+   change touches none of them, the pipeline has no benchmark job.
+   `BENCHMARK_FULL_RUN` skips this check.
+2. The `microbenchmarks-selection` job runs `ciselect -benchmarks`. It compares
    the change with its merge base on `main`. It uses the Go package graph to
    find the registered benchmarks that the change can affect. It writes one
    `benchmark-selection/<job>.items` file for each group.
@@ -48,13 +51,13 @@ Execution flow on each PR:
    go build -o /tmp/ciselect ./scripts/ciselect
    GOOS=linux GOARCH=arm64 CGO_ENABLED=1 /tmp/ciselect -benchmarks -base-ref origin/main
    ```
-2. GitLab CI starts one `microbenchmarks-N` job per group. Each job sources
+3. GitLab CI starts one `microbenchmarks-N` job per group. Each job sources
    `apply-selection.sh`. A job with no selected item ends there.
-3. Each other job invokes `bp-runner bp-runner.yml`, which runs the candidate
+4. Each other job invokes `bp-runner bp-runner.yml`, which runs the candidate
    commit and the baseline (`main`) for each selected benchmark.
-4. The `analyze_microbenchmarks` step parses results and uploads them to S3
+5. The `analyze_microbenchmarks` step parses results and uploads them to S3
    and the BP API.
-5. The `pr-performance-gates` job waits for every benchmark group. It runs
+6. The `pr-performance-gates` job waits for every benchmark group. It runs
    `ciselect -bench-check-results` to make sure that each item in each manifest
    has a result. If no benchmark was selected, the gate stops there. Otherwise,
    it evaluates regressions against `pr-gate.thresholds.yml` and posts a PR
