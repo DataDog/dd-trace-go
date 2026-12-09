@@ -44,6 +44,7 @@ func (tc *TestCaseAppendArgsEdgeCases) Setup(_ context.Context, t *testing.T) {
 	tc.opts = make([]connect.HandlerOption, 1, 2)
 	tc.opts[0] = tc.countingOption()
 	opts := tc.opts
+	//orchestrion:ignore
 	tc.serve(t, map[rpc]http.Handler{
 		ctorUnaryRPC:              connect.NewUnaryHandler(unaryHandlerArgs()),
 		ctorUnarySimpleRPC:        connect.NewUnaryHandlerSimple[stringValue, stringValue](ctorUnarySimpleRPC.procedure, echoSimpleGeneric, opts...),
