@@ -131,7 +131,7 @@ jobs:
           mkdir -p "$TEST_RESULTS"
           gotestsum --junitfile "${TEST_RESULTS}/gotestsum-report-depgraph.xml" \
             -- -tags depgraph \
-            -run TestDependentModulesAreAccurate ./scripts/ciselect/
+            -run 'TestDependentModulesAreAccurate|TestRunBenchmarks' ./scripts/ciselect/
       - name: Get Datadog credentials
         id: dd-sts
         if: always()
