@@ -21,8 +21,8 @@ variables:
   # "true" selects every registered benchmark.
   BENCHMARK_FULL_RUN: "false"
 
-  # TEMP: testing only
-  BENCHMARK_TARGET_BRANCH: "hannahkm/benchmarking-rnd"
+  # The selection compares with this branch. bp-runner uses it as the baseline.
+  BENCHMARK_TARGET_BRANCH: "main"
 
 .benchmark-rules: &benchmark-rules
   - if: '$CI_COMMIT_TAG =~ /^.*\/v\d+\.\d+\.\d+(?:-.*\.\d+)?$/'
