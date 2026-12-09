@@ -157,7 +157,7 @@ pr-performance-gates:
     # Every manifest item needs a candidate result.
     - ./ciselect -bench-check-results artifacts -bench-manifests benchmark-run -bench-pipeline "$CI_PIPELINE_ID" | tee result-check.txt
     - |
-      if grep -q '^expected=0 ' result-check.txt; then
+      if grep -qx 'expected=0 missing=0' result-check.txt; then
         echo "No benchmarks selected. Skipping the performance gate."
         exit 0
       fi

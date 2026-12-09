@@ -35,15 +35,18 @@ Execution flow on each PR:
    find the registered benchmarks that the change can affect. It writes one
    `benchmark-selection/<job>.items` file for each group.
    - A change to these selects every registered benchmark: module files,
-     benchmark configuration, the selector, and paths that no package owns.
-   - A change to documentation, CI workflows, or repository metadata selects no
-     benchmark.
+     files under `.gitlab/benchmarks/` (docs included), `go-retry.sh`, the
+     selector, and paths that no package owns. `BENCHMARK_FULL_RUN`,
+     `BP_EXTERNAL_S3_URL`, and a selector error also select every benchmark.
+   - Other documentation, CI workflow, or repository metadata changes select
+     no benchmark.
    - If the selection job fails, each group runs its full `BENCHMARKS` list.
 
    To see the selection for your branch, run this command from the repository root:
 
    ```bash
-   GOOS=linux GOARCH=arm64 CGO_ENABLED=1 go run ./scripts/ciselect -benchmarks -base-ref origin/main
+   go build -o /tmp/ciselect ./scripts/ciselect
+   GOOS=linux GOARCH=arm64 CGO_ENABLED=1 /tmp/ciselect -benchmarks -base-ref origin/main
    ```
 2. GitLab CI starts one `microbenchmarks-N` job per group. Each job sources
    `apply-selection.sh`. A job with no selected item ends there.

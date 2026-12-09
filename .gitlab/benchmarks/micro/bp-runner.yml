@@ -44,6 +44,7 @@ experiments:
           # Runs a "dir.BenchmarkName" item in dir only.
           bench_loop_x10_package () {
             [ -d "$TEST_DIR" ] || { echo "skipping: $TEST_DIR is not a valid directory"; return; }
+            grep -qs "func ${TEST_NAME}(b \*testing.B)" "$TEST_DIR"/*_test.go || { echo "skipping: $TEST_NAME is not in $TEST_DIR"; return; }
             cd "$TEST_DIR"
             for run in $(seq 1 $REPETITIONS); do
               echo "Running benchmark $TEST_DIR.$TEST_NAME (run $run / $REPETITIONS)"
@@ -94,7 +95,7 @@ experiments:
           IFS=, read -r -a DIRS <<< "$oneline"
 
           # $PARALLEL_ITEM is "BenchmarkName" or "dir.BenchmarkName", e.g. "ddtrace/tracer.BenchmarkStartSpan".
-          # RESULT_ID must match benchResultName in scripts/ciselect/bench_ci.go.
+          # RESULT_ID must match benchResultName in scripts/ciselect/bench.go.
           export TEST_NAME="${PARALLEL_ITEM##*.}"
           export TEST_DIR=""
           if [ "$TEST_NAME" != "$PARALLEL_ITEM" ]; then TEST_DIR="${PARALLEL_ITEM%.*}"; fi
