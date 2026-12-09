@@ -44,6 +44,7 @@ Execution flow on each PR:
    - Other documentation, CI workflow, or repository metadata changes select
      no benchmark.
    - If the selection job fails, each group runs its full `BENCHMARKS` list.
+     The job fails when a `BENCHMARKS` entry does not resolve to one benchmark.
 
    To see the selection for your branch, run this command from the repository root:
 

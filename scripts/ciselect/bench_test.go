@@ -869,6 +869,17 @@ func TestRunCheckBenchResults(t *testing.T) {
 	}
 }
 
+func TestRegistrationError(t *testing.T) {
+	if err := registrationError(&benchSelection{}); err != nil {
+		t.Errorf("registrationError() with no errors = %v, want nil", err)
+	}
+	sel := &benchSelection{RegistrationErrors: []registration{{Entry: "BenchmarkGone", Error: "unresolved"}}}
+	err := registrationError(sel)
+	if err == nil || !strings.Contains(err.Error(), "BenchmarkGone (unresolved)") {
+		t.Errorf("registrationError() = %v, want an error that names BenchmarkGone", err)
+	}
+}
+
 // TestBenchmarkChangesCoverEveryInput checks the coarse `changes:` filter in
 // the microbenchmark pipeline. If the filter does not cover a new package
 // directory, the benchmarks of that directory never run.

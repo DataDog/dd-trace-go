@@ -772,7 +772,11 @@ func runBenchmarks(root string, opts benchOptions, stdout io.Writer) error {
 	if opts.Validate {
 		sel.Validation = validateBenchmarks(root, head)
 	}
-	if opts.OutDir != "" {
+	// Write no selection files when an entry does not resolve. The group jobs
+	// then run their full BENCHMARKS lists, and the gate reports the entry
+	// that has no result.
+	regErr := registrationError(sel)
+	if opts.OutDir != "" && regErr == nil {
 		if err := writeSelectionFiles(opts.OutDir, sel, head); err != nil {
 			return err
 		}
@@ -781,10 +785,26 @@ func runBenchmarks(root string, opts benchOptions, stdout io.Writer) error {
 	if opts.JSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(sel)
+		if err := enc.Encode(sel); err != nil {
+			return err
+		}
+	} else {
+		writeBenchExplain(stdout, sel)
 	}
-	writeBenchExplain(stdout, sel)
-	return nil
+	return regErr
+}
+
+// registrationError returns an error that names each BENCHMARKS entry that
+// does not resolve to exactly one benchmark, or nil.
+func registrationError(sel *benchSelection) error {
+	if len(sel.RegistrationErrors) == 0 {
+		return nil
+	}
+	entries := make([]string, 0, len(sel.RegistrationErrors))
+	for _, r := range sel.RegistrationErrors {
+		entries = append(entries, r.Entry+" ("+r.Error+")")
+	}
+	return fmt.Errorf("%d BENCHMARKS entries do not resolve: %s", len(entries), strings.Join(entries, ", "))
 }
 
 // selectFullSuite switches sel to the full suite.
