@@ -332,6 +332,8 @@ var SupportedConfigurations = map[string]struct{}{
 	"OTEL_EXPORTER_OTLP_METRICS_PROTOCOL":                                     {},
 	"OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE":                       {},
 	"OTEL_EXPORTER_OTLP_METRICS_TIMEOUT":                                      {},
+	"OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT":                                    {},
+	"OTEL_EXPORTER_OTLP_PROFILES_HEADERS":                                     {},
 	"OTEL_EXPORTER_OTLP_PROTOCOL":                                             {},
 	"OTEL_EXPORTER_OTLP_TIMEOUT":                                              {},
 	"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":                                      {},
@@ -341,6 +343,7 @@ var SupportedConfigurations = map[string]struct{}{
 	"OTEL_METRICS_EXPORTER":                                                   {},
 	"OTEL_METRIC_EXPORT_INTERVAL":                                             {},
 	"OTEL_METRIC_EXPORT_TIMEOUT":                                              {},
+	"OTEL_PROFILES_EXPORTER":                                                  {},
 	"OTEL_PROPAGATORS":                                                        {},
 	"OTEL_RESOURCE_ATTRIBUTES":                                                {},
 	"OTEL_SDK_DISABLED":                                                       {},
@@ -361,6 +364,8 @@ var SensitiveConfigurations = map[string]struct{}{
 	"OTEL_EXPORTER_OTLP_HEADERS":                               {},
 	"OTEL_EXPORTER_OTLP_LOGS_HEADERS":                          {},
 	"OTEL_EXPORTER_OTLP_METRICS_HEADERS":                       {},
+	"OTEL_EXPORTER_OTLP_PROFILES_ENDPOINT":                     {},
+	"OTEL_EXPORTER_OTLP_PROFILES_HEADERS":                      {},
 	"OTEL_EXPORTER_OTLP_TRACES_HEADERS":                        {},
 }
 

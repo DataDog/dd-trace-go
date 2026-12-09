@@ -126,8 +126,8 @@ func Stop() {
 type profiler struct {
 	cfg         *config        // profile configuration
 	out         chan batch     // upload queue
-	exit        chan struct{}  // exit signals the profiler to stop; it is closed after stopping
-	stopOnce    sync.Once      // stopOnce ensures the profiler is stopped exactly once.
+	exit        chan struct{}  // closed to tell the profiler to stop
+	stopOnce    sync.Once      // ensures exit is closed exactly once
 	wg          sync.WaitGroup // wg waits for all goroutines to exit when stopping.
 	met         *metrics       // metric collector state
 	deltas      map[ProfileType]*fastDeltaProfiler
@@ -142,6 +142,8 @@ type profiler struct {
 	compressionBuilder compressionPipelineBuilder
 	seq                uint64         // seq is the value of the profile_seq tag
 	pendingProfiles    sync.WaitGroup // signal that profile collection is done, for stopping CPU profiling
+
+	otlpExporter *otlpProfileExporter
 
 	// lastTrace is the last time an execution trace was collected
 	lastTrace time.Time
@@ -192,9 +194,20 @@ func newProfiler(opts ...Option) (*profiler, error) {
 		cfg.addProfileType(GoroutineLeakProfile)
 	}
 
+	for pt := range cfg.types {
+		if _, ok := profileTypes[pt]; !ok {
+			return nil, fmt.Errorf("unknown profile type: %d", pt)
+		}
+	}
+	var otlpExporter *otlpProfileExporter
 	// Agentless upload is disabled by default as of v1.30.0, but
 	// DD_PROFILING_AGENTLESS can be set to enable it for testing and debugging.
-	if cfg.agentless {
+	if cfg.otlp {
+		otlpExporter, err = configureOTLPProfiles(cfg)
+		if err != nil {
+			return nil, err
+		}
+	} else if cfg.agentless {
 		if !internal.IsAPIKeyValid(cfg.apiKey) {
 			return nil, errAgentlessUploadRequiresAPIKey
 		}
@@ -213,7 +226,7 @@ func newProfiler(opts ...Option) (*profiler, error) {
 		}
 		cfg.targetURL = cfg.agentURL
 	}
-	if cfg.hostname == "" {
+	if !cfg.otlp && cfg.hostname == "" {
 		hostname, err := os.Hostname()
 		if err != nil {
 			if cfg.targetURL == cfg.apiURL {
@@ -233,11 +246,6 @@ func newProfiler(opts ...Option) (*profiler, error) {
 	// see similar discussion: https://github.com/golang/go/issues/39177
 	if cfg.uploadTimeout <= 0 {
 		return nil, fmt.Errorf("invalid upload timeout, must be > 0: %s", cfg.uploadTimeout)
-	}
-	for pt := range cfg.types {
-		if _, ok := profileTypes[pt]; !ok {
-			return nil, fmt.Errorf("unknown profile type: %d", pt)
-		}
 	}
 	if cfg.cpuDuration > cfg.period {
 		cfg.cpuDuration = cfg.period
@@ -267,12 +275,13 @@ func newProfiler(opts ...Option) (*profiler, error) {
 	cfg.tags = immutable.NewStringSlice(tags)
 
 	p := profiler{
-		cfg:         cfg,
-		out:         make(chan batch, outChannelSize),
-		exit:        make(chan struct{}),
-		met:         newMetrics(),
-		deltas:      make(map[ProfileType]*fastDeltaProfiler),
-		compressors: make(map[ProfileType]compressor),
+		cfg:          cfg,
+		out:          make(chan batch, outChannelSize),
+		exit:         make(chan struct{}),
+		met:          newMetrics(),
+		deltas:       make(map[ProfileType]*fastDeltaProfiler),
+		compressors:  make(map[ProfileType]compressor),
+		otlpExporter: otlpExporter,
 	}
 	types := slices.Collect(maps.Keys(cfg.types))
 	// We need to manually add executionTrace to the list of profile types to be
@@ -537,6 +546,17 @@ func (p *profiler) send() {
 				log.Error("Failed to output profile to dir: %s", err.Error())
 			}
 			if err := p.upload(bat); err != nil {
+				if errors.Is(err, errOTLPProfilesUnsupported) {
+					log.Warn("Stopping profiler: %s. Verify the profiles endpoint before restarting.", err.Error())
+					p.requestStop()
+					// Discard queued batches and any final batch from the collector,
+					// even when flushing on exit is enabled.
+					for range p.out {
+					}
+					// Start waits for this run before setting the flag for a new one.
+					traceprof.SetProfilerEnabled(false)
+					return
+				}
 				log.Error("Failed to upload profile: %s", err.Error())
 			}
 		}
@@ -577,11 +597,15 @@ func (p *profiler) interruptibleSleep(d time.Duration) bool {
 	}
 }
 
-// stop stops the profiler.
-func (p *profiler) stop() {
+func (p *profiler) requestStop() {
 	p.stopOnce.Do(func() {
 		close(p.exit)
 	})
+}
+
+// stop stops the profiler.
+func (p *profiler) stop() {
+	p.requestStop()
 	p.wg.Wait()
 	if p.cfg.logStartup {
 		log.Info("Profiling stopped")

@@ -41,11 +41,18 @@ const (
 var errOldAgent = errors.New("Datadog Agent is not accepting profiles. Agent-based profiling deployments " +
 	"require Datadog Agent >= 7.20")
 
+// A preparedUpload holds the encoded batch and is reused across retries.
+type preparedUpload struct {
+	body        []byte
+	contentType string
+}
+
 // upload tries to upload a batch of profiles. It has retry and backoff mechanisms.
 func (p *profiler) upload(bat batch) error {
 	statsd := p.cfg.statsd
+	var payload *preparedUpload
 	var err error
-	for range maxRetries {
+	for n := range maxRetries {
 		select {
 		case <-p.exit:
 			if !p.cfg.flushOnExit {
@@ -54,10 +61,28 @@ func (p *profiler) upload(bat batch) error {
 		default:
 		}
 
-		err = p.doRequest(bat)
+		if payload == nil {
+			payload, err = p.prepareUpload(bat)
+			if err != nil {
+				statsd.Count("datadog.profiling.go.upload_error", 1, nil, 1)
+				return err
+			}
+			if payload == nil {
+				return nil // no exportable profiles
+			}
+		}
+		err = p.tryUpload(payload)
 		if rerr, ok := err.(*retriableError); ok {
 			statsd.Count("datadog.profiling.go.upload_retry", 1, nil, 1)
-			wait := time.Duration(rand.Int63n(p.cfg.period.Nanoseconds())) * time.Nanosecond
+			if n == maxRetries-1 {
+				break
+			}
+			var wait time.Duration
+			if rerr.retryAfter != nil {
+				wait = *rerr.retryAfter
+			} else {
+				wait = time.Duration(rand.Int63n(p.cfg.period.Nanoseconds())) * time.Nanosecond
+			}
 			log.Error("Uploading profile failed: %s. Trying again in %s...", rerr.Error(), wait)
 			p.interruptibleSleep(wait)
 			continue
@@ -78,32 +103,48 @@ func (p *profiler) upload(bat batch) error {
 }
 
 // retriableError is an error returned by the server which may be retried at a later time.
-type retriableError struct{ err error }
+type retriableError struct {
+	err        error
+	retryAfter *time.Duration
+}
 
 // Error implements error.
 func (e retriableError) Error() string { return e.err.Error() }
 
-// doRequest makes an HTTP POST request to the Datadog Profiling API with the
-// given profile.
-func (p *profiler) doRequest(bat batch) error {
+func (p *profiler) prepareUpload(bat batch) (*preparedUpload, error) {
+	if p.cfg.otlp {
+		return p.otlpExporter.prepare(bat)
+	}
+	return p.prepareDatadogUpload(bat)
+}
+
+func (p *profiler) tryUpload(payload *preparedUpload) error {
+	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.uploadTimeout)
+	defer cancel()
+	if !p.cfg.flushOnExit {
+		go func() {
+			select {
+			case <-p.exit:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	if p.cfg.otlp {
+		return p.otlpExporter.send(ctx, payload.body)
+	}
+	return p.sendDatadogUpload(ctx, payload.contentType, bytes.NewReader(payload.body))
+}
+
+func (p *profiler) prepareDatadogUpload(bat batch) (*preparedUpload, error) {
 	contentType, body, err := encode(bat, p.cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	funcExit := make(chan struct{})
-	defer close(funcExit)
-	// uploadTimeout is guaranteed to be >= 0, see newProfiler.
-	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.uploadTimeout)
-	go func() {
-		select {
-		case <-p.exit:
-			if p.cfg.flushOnExit {
-				return
-			}
-		case <-funcExit:
-		}
-		cancel()
-	}()
+	return &preparedUpload{body: body.Bytes(), contentType: contentType}, nil
+}
+
+func (p *profiler) sendDatadogUpload(ctx context.Context, contentType string, body io.Reader) error {
 	req, err := http.NewRequestWithContext(ctx, "POST", p.cfg.targetURL, body)
 	if err != nil {
 		return err
@@ -123,12 +164,12 @@ func (p *profiler) doRequest(bat batch) error {
 
 	resp, err := p.cfg.httpClient.Do(req)
 	if err != nil {
-		return &retriableError{err}
+		return &retriableError{err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode/100 == 5 {
 		// 5xx can be retried
-		return &retriableError{errors.New(resp.Status)}
+		return &retriableError{err: errors.New(resp.Status)}
 	}
 	if resp.StatusCode == 404 && p.cfg.targetURL == p.cfg.agentURL {
 		// 404 from the agent means we have an old agent version without profiling endpoint
@@ -169,7 +210,7 @@ type profilerInfo struct {
 }
 
 // encode encodes the profile as a multipart mime request.
-func encode(bat batch, cfg *config) (contentType string, body io.Reader, err error) {
+func encode(bat batch, cfg *config) (contentType string, body *bytes.Buffer, err error) {
 	tags := append(cfg.tags.Slice(),
 		"service:"+cfg.service,
 		// The profile_seq tag can be used to identify the first profile

@@ -116,6 +116,8 @@ var profileTypes = map[ProfileType]profileType{
 			p.pendingProfiles.Wait()
 			pprof.StopCPUProfile()
 
+			// TODO: Avoid rewriting and recompressing pprof in OTLP mode only to
+			// decompress and decode it again during OTLP conversion.
 			stripLabels := appsecEnabled()
 			c := p.compressors[CPUProfile]
 			if stripLabels {

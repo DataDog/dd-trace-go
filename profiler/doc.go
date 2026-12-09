@@ -3,6 +3,6 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2016 Datadog, Inc.
 
-// Package profiler periodically collects and sends profiles to the Datadog API.
-// Use Start to start the profiler.
+// Package profiler periodically collects and sends Go runtime profiles. Use
+// Start to start the profiler.
 package profiler
