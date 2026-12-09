@@ -338,6 +338,8 @@ jobs:
 
       - name: Get Datadog credentials
         id: dd-wif
+        # Also when the tests fail: the upload below needs the key to report those failures
+        if: always()
         continue-on-error: true
         uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
