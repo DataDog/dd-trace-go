@@ -1,0 +1,184 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# inject_code, not hooks: gotesting imports testing, so code in testing can only
+# reach it through //go:linkname. otelc_testing.go declares those links, and
+# this package imports gotesting so the linker keeps the targets.
+#
+# The init in otelc_testing.go marks testing as woven before any test runs.
+gotesting_testing_links:
+  target: testing
+  do:
+    - add_file:
+        file: otelc_testing.go
+        path: github.com/DataDog/dd-trace-go/v2/civisibility
+
+# The deferred function must call recover itself to see a panic from the tests,
+# so a hook cannot do this.
+gotesting_m_run:
+  target: testing
+  where:
+    func: Run
+    recv: "*M"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $code := .FuncReturn 0 -}}
+          __dd_proceed, __dd_exitFunc := __dd_civisibility_instrumentTestingMWithControl({{ .Receiver }})
+          if !__dd_proceed {
+            return __dd_exitFunc(1)
+          }
+          defer func() {
+            if __dd_panicData := recover(); __dd_panicData != nil {
+              _ = __dd_exitFunc(__dd_civisibility_instrumentTestingMAbnormalExitCode())
+              panic(__dd_panicData)
+            }
+            {{ $code }} = __dd_exitFunc({{ $code }})
+          }()
+
+# Definition-side rules on testing, not method_call rules on the call sites:
+# they also reach t.Run calls inside dependencies such as testify/suite, and they
+# add no work to the build of other packages
+# (https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1897).
+gotesting_t_run:
+  target: testing
+  where:
+    func: Run
+    recv: "*T"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $f := .FuncArgument 1 -}}
+          {{ $f }} = __dd_civisibility_instrumentTestingTFunc({{ $f }})
+
+gotesting_b_run:
+  target: testing
+  where:
+    func: Run
+    recv: "*B"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $name := .FuncArgument 0 -}}
+          {{- $f := .FuncArgument 1 -}}
+          {{ $name }}, {{ $f }} = __dd_civisibility_instrumentTestingBFunc({{ .Receiver }}, {{ $name }}, {{ $f }})
+
+gotesting_f_fuzz:
+  target: testing
+  where:
+    func: Fuzz
+    recv: "*F"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $ff := .FuncArgument 0 -}}
+          {{ $ff }} = __dd_civisibility_instrumentTestingFuzzFunc({{ $ff }})
+
+gotesting_t_parallel:
+  target: testing
+  where:
+    func: Parallel
+    recv: "*T"
+  do:
+    - inject_code:
+        raw: |-
+          if __dd_civisibility_instrumentTestingParallel({{ .Receiver }}) {
+            return
+          }
+
+# Fail, FailNow and SkipNow are methods of the unexported testing.common, which
+# T and B embed. *T and *B declare no such methods, and calls through
+# testing.TB (testify's require, for example) never match a call-site rule, so
+# the rules target the common methods directly.
+gotesting_common_fail:
+  target: testing
+  where:
+    func: Fail
+    recv: "*common"
+  do:
+    - inject_code:
+        raw: |-
+          __dd_civisibility_instrumentSetErrorInfo({{ .Receiver }}, "Fail", "failed test", 0)
+
+gotesting_common_fail_now:
+  target: testing
+  where:
+    func: FailNow
+    recv: "*common"
+  do:
+    - inject_code:
+        raw: |-
+          __dd_civisibility_instrumentSetErrorInfo({{ .Receiver }}, "FailNow", "failed test", 0)
+
+gotesting_common_skip_now:
+  target: testing
+  where:
+    func: SkipNow
+    recv: "*common"
+  do:
+    - inject_code:
+        raw: |-
+          __dd_civisibility_instrumentSkipNow({{ .Receiver }})
+
+# Error, Fatal and Skip (and their f variants) format their arguments once and
+# pass the result to common.log. Wrapping that fmt call records the message
+# without formatting it again, which would call String methods a second time.
+# Every other fmt.Sprintln and fmt.Sprintf call in testing keeps {{ . }}.
+#
+# Every fmt.Sprintln and fmt.Sprintf call in testing sits inside a function, so
+# .FuncName always has a function to read
+# (https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1895).
+gotesting_common_formatted_sprintln:
+  target: testing
+  where:
+    function_call: fmt.Sprintln
+  do:
+    - wrap_call:
+        replace: |-
+          {{- $name := .FuncName -}}
+          {{- if or (eq $name "Error") (eq $name "Fatal") -}}
+            __dd_civisibility_instrumentCaptureFormattedError({{ .Receiver }}, {{ printf "%q" $name }}, {{ . }}, 0)
+          {{- else if eq $name "Skip" -}}
+            __dd_civisibility_instrumentCaptureFormattedSkip({{ .Receiver }}, {{ printf "%q" $name }}, {{ . }})
+          {{- else -}}
+            {{ . }}
+          {{- end -}}
+
+gotesting_common_formatted_sprintf:
+  target: testing
+  where:
+    function_call: fmt.Sprintf
+  do:
+    - wrap_call:
+        replace: |-
+          {{- $name := .FuncName -}}
+          {{- if or (eq $name "Errorf") (eq $name "Fatalf") -}}
+            __dd_civisibility_instrumentCaptureFormattedError({{ .Receiver }}, {{ printf "%q" $name }}, {{ . }}, 0)
+          {{- else if eq $name "Skipf" -}}
+            __dd_civisibility_instrumentCaptureFormattedSkip({{ .Receiver }}, {{ printf "%q" $name }}, {{ . }})
+          {{- else -}}
+            {{ . }}
+          {{- end -}}
+
+# A definition-side rule, not a call-site one: the injected code reaches
+# gotesting through //go:linkname, so no application package has to import an
+# internal dd-trace-go package, and the rule only touches testify/suite.
+gotesting_testify_suite_links:
+  target: github.com/stretchr/testify/suite
+  do:
+    - add_file:
+        file: otelc_testify.go
+        path: github.com/DataDog/dd-trace-go/v2/civisibility
+
+gotesting_testify_suite_run:
+  target: github.com/stretchr/testify/suite
+  where:
+    func: Run
+    signature:
+      args: ["*testing.T", TestingSuite]
+  do:
+    - inject_code:
+        raw: |-
+          __dd_civisibility_instrumentTestifySuiteRun({{ .FuncArgument 0 }}, {{ .FuncArgument 1 }})
