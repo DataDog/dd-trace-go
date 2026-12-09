@@ -475,8 +475,7 @@ type benchSelection struct {
 	Moved              []string       `json:"moved"`
 
 	// Impact maps each package to the registered benchmarks that depend on it.
-	Impact     map[string][]string `json:"impact"`
-	Validation []string            `json:"validation,omitempty"`
+	Impact map[string][]string `json:"impact"`
 }
 
 // registeredBenchmarks returns the resolved registered benchmarks of g, sorted.
@@ -722,9 +721,8 @@ type benchOptions struct {
 	// FullReason, when set, selects every registered benchmark.
 	FullReason string
 	// OutDir, when set, receives the files that writeSelectionFiles writes.
-	OutDir   string
-	Validate bool
-	JSON     bool
+	OutDir string
+	JSON   bool
 }
 
 // runBenchmarks writes the benchmark selection report.
@@ -772,9 +770,6 @@ func runBenchmarks(root string, opts benchOptions, stdout io.Writer) error {
 		sel.GOOS, sel.GOARCH, sel.GoVersion = f[0], f[1], f[2]
 	}
 
-	if opts.Validate {
-		sel.Validation = validateBenchmarks(root, head)
-	}
 	// Write no selection files when an entry does not resolve. The group jobs
 	// then run their full BENCHMARKS lists, and the gate reports the entry
 	// that has no result.
@@ -852,33 +847,6 @@ func diffAgainst(root, target string) (changes []fileChange, base *benchGraph, m
 	return changes, base, mergeBase, head, nil
 }
 
-// validateBenchmarks compares the registered benchmarks with `go test -list`.
-func validateBenchmarks(root string, g *benchGraph) []string {
-	want := map[string][]string{}
-	for _, b := range registeredBenchmarks(g) {
-		want[b.Package] = append(want[b.Package], b.Function)
-	}
-	var problems []string
-	for _, pkg := range slices.Sorted(maps.Keys(want)) {
-		out, err := goOutput(root, "test", "-run=^$", "-list", "^Benchmark", pkg)
-		if err != nil {
-			problems = append(problems, pkg+": "+err.Error())
-			continue
-		}
-		listed := strings.Fields(string(out))
-		if !slices.ContainsFunc(listed, isBenchmarkName) {
-			problems = append(problems, pkg+": go test -list lists no benchmarks. TestMain can exit before it lists them.")
-			continue
-		}
-		for _, fn := range want[pkg] {
-			if !slices.Contains(listed, fn) {
-				problems = append(problems, fmt.Sprintf("%s: go test -list does not list %s", pkg, fn))
-			}
-		}
-	}
-	return problems
-}
-
 func writeBenchExplain(w io.Writer, sel *benchSelection) {
 	fmt.Fprintf(w, "Benchmark selection: %s\n", sel.Mode)
 	for _, r := range sel.Reasons {
@@ -917,9 +885,6 @@ func writeBenchExplain(w io.Writer, sel *benchSelection) {
 			locs = append(locs, l.Dir)
 		}
 		fmt.Fprintf(w, "  %s (%s): %s %s\n", r.Entry, r.Group, r.Error, strings.Join(locs, ", "))
-	}
-	for _, v := range sel.Validation {
-		fmt.Fprintf(w, "  validation: %s\n", v)
 	}
 }
 

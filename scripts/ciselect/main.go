@@ -67,7 +67,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	asListOtelcSuites := fs.Bool("list-otelc-suites", false, "emit the full otelc suite list, one per line, and exit")
 	asBenchmarks := fs.Bool("benchmarks", false, "report the registered benchmarks that the change set requires, and exit")
 	baseRef := fs.String("base-ref", "", "with -benchmarks, compare HEAD with its merge base against this ref")
-	benchValidate := fs.Bool("bench-validate", false, "with -benchmarks, compare the registrations with go test -list")
 	benchFull := fs.String("bench-full", "", "with -benchmarks, select every registered benchmark for this reason")
 	benchOut := fs.String("bench-out", "", "with -benchmarks, write the selection files to this directory")
 	benchCheck := fs.String("bench-check-results", "", "check the benchmark results in this directory, and exit")
@@ -123,7 +122,6 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			Changes:    src,
 			FullReason: *benchFull,
 			OutDir:     *benchOut,
-			Validate:   *benchValidate,
 			JSON:       *asJSON,
 		}, stdout)
 	}
