@@ -803,12 +803,11 @@ func TestRegistrationError(t *testing.T) {
 func TestBenchmarkChangesCoverEveryInput(t *testing.T) {
 	root, jobs := microPipeline(t)
 	block, _ := jobs[".benchmark-changes"].(map[string]any)
-	var patterns []string
-	for _, p := range needsList(block["paths"]) {
+	patterns := needsList(block["paths"])
+	for _, p := range patterns {
 		if !gitlabGlobSupported(p) {
 			t.Errorf(".benchmark-changes path %q uses a form that this test cannot check", p)
 		}
-		patterns = append(patterns, p)
 	}
 	if len(patterns) == 0 {
 		t.Fatal("no .benchmark-changes paths found")
@@ -834,9 +833,8 @@ func gitlabGlobSupported(p string) bool {
 	if prefix, ok := strings.CutSuffix(p, "/**/*"); ok {
 		return !strings.Contains(prefix, "*")
 	}
-	if i := strings.Index(p, "**/"); i >= 0 {
-		rest := p[i+len("**/"):]
-		return !strings.Contains(p[:i], "*") && !strings.Contains(rest, "/")
+	if prefix, rest, ok := strings.Cut(p, "**/"); ok {
+		return !strings.Contains(prefix, "*") && !strings.Contains(rest, "/")
 	}
 	return !strings.Contains(path.Dir(p), "*")
 }
@@ -847,9 +845,9 @@ func gitlabGlobMatch(p, f string) bool {
 	if prefix, ok := strings.CutSuffix(p, "/**/*"); ok {
 		return strings.HasPrefix(f, prefix+"/")
 	}
-	if i := strings.Index(p, "**/"); i >= 0 {
-		ok, _ := path.Match(p[i+len("**/"):], path.Base(f))
-		return ok && strings.HasPrefix(f, p[:i])
+	if prefix, rest, ok := strings.Cut(p, "**/"); ok {
+		matched, _ := path.Match(rest, path.Base(f))
+		return matched && strings.HasPrefix(f, prefix)
 	}
 	ok, _ := path.Match(p, f)
 	return ok
