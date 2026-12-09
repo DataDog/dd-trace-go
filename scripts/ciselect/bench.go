@@ -33,6 +33,9 @@ import (
 const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
 
 var (
+	// Registered benchmarks in these packages run for every non-documentation change.
+	benchHotPathDirs = []string{"ddtrace/tracer"}
+
 	// Changes to these paths select every registered benchmark. Test files are
 	// not included: they do not change which benchmarks run or how they run.
 	benchFullSuitePaths = []string{
@@ -641,6 +644,9 @@ func owningPackage(p string, graphs []*benchGraph) (pkg, reason string, ok bool)
 // benchReasons returns why id must run, or nil.
 func benchReasons(id benchmarkID, graphs []*benchGraph, changedPkgs map[string]bool) []string {
 	var reasons []string
+	if slices.Contains(benchHotPathDirs, id.Dir) {
+		reasons = append(reasons, "hot path")
+	}
 	if changedPkgs[id.Package] {
 		reasons = append(reasons, "changed package")
 	}

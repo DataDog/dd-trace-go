@@ -116,16 +116,16 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "documentation and code",
 			changes:  changesOf("README.md", "openfeature/provider.go"),
 			wantMode: benchModeSelected,
-			want:     []string{openfeature},
+			want:     []string{tracer, openfeature},
 		},
 		{
 			name:     "benchmark package",
 			changes:  changesOf("contrib/redis/rueidis/rueidis.go"),
 			wantMode: benchModeSelected,
-			want:     []string{rueidis},
+			want:     []string{rueidis, tracer},
 		},
 		{
-			name:     "tracer package",
+			name:     "hot-path package",
 			changes:  changesOf("ddtrace/tracer/span.go"),
 			wantMode: benchModeSelected,
 			want:     all,
@@ -140,29 +140,31 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "code that no registered benchmark depends on",
 			changes:  changesOf("internal/unrelated/x.go"),
 			wantMode: benchModeSelected,
+			want:     []string{tracer},
 		},
 		{
 			name:     "import only in test files",
 			changes:  changesOf("internal/testonly/helper.go"),
 			wantMode: benchModeSelected,
-			want:     []string{openfeature},
+			want:     []string{tracer, openfeature},
 		},
 		{
 			name:     "benchmark test file",
 			changes:  changesOf("openfeature/bench_test.go"),
 			wantMode: benchModeSelected,
-			want:     []string{openfeature},
+			want:     []string{tracer, openfeature},
 		},
 		{
 			name:     "embedded file",
 			changes:  changesOf("openfeature/testdata/flags.json"),
 			wantMode: benchModeSelected,
-			want:     []string{openfeature},
+			want:     []string{tracer, openfeature},
 		},
 		{
 			name:     "doc.go fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/doc.go"),
 			wantMode: benchModeSelected,
+			want:     []string{tracer},
 		},
 		{
 			name:     "embedded Markdown is not documentation",
@@ -174,12 +176,13 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "Markdown fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/golden.md"),
 			wantMode: benchModeSelected,
+			want:     []string{tracer},
 		},
 		{
 			name:     "rename into a benchmark package",
 			changes:  []fileChange{{Status: "R", Old: "internal/unrelated/x.go", Path: "contrib/redis/rueidis/x.go"}},
 			wantMode: benchModeSelected,
-			want:     []string{rueidis},
+			want:     []string{rueidis, tracer},
 		},
 		{
 			name:     "nested module file",
@@ -215,6 +218,7 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "selector test file",
 			changes:  changesOf("scripts/ciselect/workflows_test.go"),
 			wantMode: benchModeSelected,
+			want:     []string{tracer},
 		},
 		{
 			name:     "repository metadata",
@@ -240,7 +244,7 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "workflow file and code",
 			changes:  changesOf(".github/workflows/otelc.yml", "openfeature/provider.go"),
 			wantMode: benchModeSelected,
-			want:     []string{openfeature},
+			want:     []string{tracer, openfeature},
 		},
 		{
 			name:     "Go file in the GitHub directory without a package",
@@ -293,7 +297,7 @@ func TestSelectBenchmarks(t *testing.T) {
 func TestSelectBenchmarksReasons(t *testing.T) {
 	sel := selectBenchmarks(fakeBenchGraph(), nil, changesOf("ddtrace/tracer/span.go"))
 	want := map[string][]string{
-		"ddtrace/tracer.BenchmarkStartSpan":         {"changed package"},
+		"ddtrace/tracer.BenchmarkStartSpan":         {"hot path", "changed package"},
 		"openfeature.BenchmarkEvaluation":           {"dependency " + modRoot + "/ddtrace/tracer"},
 		"contrib/redis/rueidis.BenchmarkStartSpan":  {"dependency " + modRoot + "/ddtrace/tracer"},
 		"contrib/go-redis/redis.BenchmarkStartSpan": {"dependency " + modRoot + "/ddtrace/tracer"},
@@ -333,7 +337,7 @@ func TestSelectBenchmarksUsesTheMergeBaseGraph(t *testing.T) {
 	if sel.Mode != benchModeSelected {
 		t.Fatalf("mode = %q, want selected (reasons %v)", sel.Mode, sel.Reasons)
 	}
-	want := []string{"openfeature.BenchmarkEvaluation"}
+	want := []string{"ddtrace/tracer.BenchmarkStartSpan", "openfeature.BenchmarkEvaluation"}
 	if got := selectedNames(sel); !slices.Equal(got, want) {
 		t.Errorf("selected = %v, want %v", got, want)
 	}
@@ -634,7 +638,7 @@ func TestWriteSelectionFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	for file, want := range map[string]string{
-		"microbenchmarks-1.items": "openfeature.BenchmarkEvaluation",
+		"microbenchmarks-1.items": "ddtrace/tracer.BenchmarkStartSpan|openfeature.BenchmarkEvaluation",
 		"microbenchmarks-2.items": "",
 	} {
 		got, err := os.ReadFile(filepath.Join(dir, file))
