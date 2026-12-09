@@ -89,6 +89,14 @@ integration-suites:
     - otel_api_disabled
     - otel_api_provider
     - profiler-autostart
+    # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
+    # civisibility_failnow_benchmark needs -bench and is in neither lane.
+    - civisibility
+    - civisibility_failnow
+    - civisibility_failnow_retry
+    - gotesting
+    - parallel_testing_retries
+    - retryprocess
   # Modules so cross-cutting that a change affects suites which never import
   # them: the weavers inject `net/http` spans into more than 20 suites, and
   # the `slog` aspect and otelc rules link `WrapHandler` into every
@@ -515,10 +523,12 @@ components:
     gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, otelc ]
 
   - id: civisibility
-    why: Public wrapper. internal/civisibility is core and matched by `core`.
+    why: >-
+      Public wrapper, and the otelc rules for the testing package.
+      internal/civisibility is core and matched by `core`.
     paths: [ civisibility/** ]
     dependent-modules: []
-    gates: [ "@go-hygiene", pull-request-tests ]
+    gates: [ "@go-hygiene", pull-request-tests, otelc ]
 
   - id: civisibility-fixtures
     why: >-
