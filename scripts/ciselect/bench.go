@@ -33,7 +33,8 @@ import (
 const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
 
 var (
-	// Registered benchmarks in these packages run for every non-documentation change.
+	// When a change selects at least one benchmark, every registered benchmark
+	// in these packages also runs.
 	benchHotPathDirs = []string{"ddtrace/tracer"}
 
 	// Changes to these paths select every registered benchmark. Test files are
@@ -557,8 +558,18 @@ func selectBenchmarks(head, base *benchGraph, changes []fileChange) *benchSelect
 	default:
 		sel.Mode = benchModeSelected
 		sel.Reasons = []string{fmt.Sprintf("%d changed packages", len(changedPkgs))}
-		for _, b := range candidates {
-			if b.Reasons = benchReasons(b.benchmarkID, graphs, changedPkgs); len(b.Reasons) > 0 {
+		reasons := make([][]string, len(candidates))
+		matched := false
+		for i, b := range candidates {
+			reasons[i] = benchReasons(b.benchmarkID, graphs, changedPkgs)
+			matched = matched || len(reasons[i]) > 0
+		}
+		// Add the hot-path set only when the change reaches a benchmark
+		for i, b := range candidates {
+			if matched && slices.Contains(benchHotPathDirs, b.Dir) {
+				reasons[i] = append([]string{"hot path"}, reasons[i]...)
+			}
+			if b.Reasons = reasons[i]; len(b.Reasons) > 0 {
 				sel.Selected = append(sel.Selected, b)
 			}
 		}
@@ -644,9 +655,6 @@ func owningPackage(p string, graphs []*benchGraph) (pkg, reason string, ok bool)
 // benchReasons returns why id must run, or nil.
 func benchReasons(id benchmarkID, graphs []*benchGraph, changedPkgs map[string]bool) []string {
 	var reasons []string
-	if slices.Contains(benchHotPathDirs, id.Dir) {
-		reasons = append(reasons, "hot path")
-	}
 	if changedPkgs[id.Package] {
 		reasons = append(reasons, "changed package")
 	}

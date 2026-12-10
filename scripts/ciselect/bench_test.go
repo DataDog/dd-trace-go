@@ -140,7 +140,6 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "code that no registered benchmark depends on",
 			changes:  changesOf("internal/unrelated/x.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "import only in test files",
@@ -164,7 +163,6 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "doc.go fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/doc.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "embedded Markdown is not documentation",
@@ -176,7 +174,6 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "Markdown fixture is not documentation",
 			changes:  changesOf("internal/unrelated/testdata/golden.md"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "rename into a benchmark package",
@@ -218,7 +215,6 @@ func TestSelectBenchmarks(t *testing.T) {
 			name:     "selector test file",
 			changes:  changesOf("scripts/ciselect/workflows_test.go"),
 			wantMode: benchModeSelected,
-			want:     []string{tracer},
 		},
 		{
 			name:     "repository metadata",
