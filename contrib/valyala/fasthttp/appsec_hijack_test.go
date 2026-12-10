@@ -748,6 +748,7 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 		name       string
 		head       bool
 		nested     bool
+		timeout    bool
 		block      bool
 		hijack     bool
 		wantClose  bool
@@ -756,7 +757,9 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 		{name: "block-after-hijack", block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "head-block-after-hijack", head: true, block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "nested-block-after-hijack", nested: true, block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "timeout-block-after-hijack", timeout: true, block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "block-without-hijack", block: true},
+		{name: "timeout-block-without-hijack", timeout: true, block: true},
 		{name: "no-block-after-hijack", hijack: true, wantHijack: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -782,6 +785,9 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 			if tc.nested {
 				h = WrapHandler(h)
 			}
+			if tc.timeout {
+				h = TimeoutHandler(h, time.Hour, "timeout")
+			}
 			h(&fctx)
 
 			require.Equal(t, tc.wantClose, fctx.Response.ConnectionClose())
@@ -801,6 +807,7 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 			// The hijacked handler can still read the user values of a detached
 			// context, so the scope must not restore them.
 			require.Equal(t, detached != nil, fctx.UserValue(handlerScopeKey{}) != nil)
+			require.Equal(t, tc.timeout && detached != nil, fctx.UserValue(timeoutContextKey{}) != nil)
 			require.False(t, ran.Load(), "no test code runs a hijack handler")
 			if tc.block {
 				require.Equal(t, http.StatusForbidden, fctx.Response.StatusCode())

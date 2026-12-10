@@ -328,7 +328,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				for _, scope := range slices.Backward(l.scopes) {
 					scope.restore()
 				}
-				l.ctx.RemoveUserValue(timeoutContextKey{})
+				l.removeContextValue()
 			}
 			<-workers
 			close(l.workerExited)
@@ -421,7 +421,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				l.rootWorker.finishAppSec(&l.ctx.Response)
 				l.rootWorker.restore()
 			}
-			l.ctx.RemoveUserValue(timeoutContextKey{})
+			l.removeContextValue()
 			if l.rootWorker != nil {
 				l.rootWorker.finishSpan(&l.ctx.Response)
 			}
@@ -504,6 +504,22 @@ func (l *timeoutLayer) earliestDeadline() *timeoutDeadline {
 		}
 	}
 	return earliest
+}
+
+// removeContextValue removes the layer from the context user values. It does
+// nothing when a scope of this layer detached a block: a hijacked handler can
+// still read the user values, and fasthttp never reuses that context. See
+// handlerScope.restore.
+func (l *timeoutLayer) removeContextValue() {
+	if l.rootWorker != nil && l.rootWorker.detached {
+		return
+	}
+	for _, scope := range l.scopes {
+		if scope.detached {
+			return
+		}
+	}
+	l.ctx.RemoveUserValue(timeoutContextKey{})
 }
 
 func (l *timeoutLayer) finishScope(scope *handlerScope, response *fasthttp.Response, restore bool) {
