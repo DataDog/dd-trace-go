@@ -77,6 +77,7 @@ func (tc *streamTestCase) runStream(t *testing.T, consume func(io.ReadCloser)) {
 	require.NoError(t, err)
 	resp, err := client.Do(req)
 	require.NoError(t, err)
+	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
 	consume(resp.Body)
@@ -171,6 +172,8 @@ func (tc *TestCase) Run(_ context.Context, t *testing.T) {
 		data, err := io.ReadAll(body)
 		require.NoError(t, err)
 		require.NotEmpty(t, data)
+		_, active := tracer.SpanFromContext(context.Background())
+		assert.False(t, active, "the otelhttp client span must leave the goroutine-local stack at EOF")
 	})
 }
 
