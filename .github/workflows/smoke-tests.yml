@@ -195,6 +195,7 @@ jobs:
             # - github.com/valyala/fasthttp@v1.82.0 releases a hijacked RequestCtx when the
             #   response closes the connection (valyala/fasthttp#2557), which
             #   TestAppSecHijackAdaptorKeepsContext catches.
+            # This workaround is only necessary until valyala/fasthttp#2653 is fixed:
             contribs=${{ toJson(matrix.chunk) }}
             for contrib in $contribs; do
               go mod edit -exclude=github.com/valyala/fasthttp@v1.82.0 "${contrib%/}/go.mod" || exit 1
