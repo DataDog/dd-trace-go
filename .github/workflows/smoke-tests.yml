@@ -188,18 +188,6 @@ jobs:
             # second, outer retry_on_corruption: that would re-run every contrib in the chunk,
             # including ones that already succeeded, on top of the inner retries — multiplying
             # both work and cache-wipe churn instead of just retrying the one command that failed.
-            #
-            # Dependency versions `go get -u` must not upgrade to: it picks the latest version
-            # that is not excluded, so later releases are still tested. Remove an entry once a
-            # later release fixes it.
-            # - github.com/valyala/fasthttp@v1.82.0 releases a hijacked RequestCtx when the
-            #   response closes the connection (valyala/fasthttp#2557), which
-            #   TestAppSecHijackAdaptorKeepsContext catches.
-            # This workaround is only necessary until valyala/fasthttp#2653 is fixed:
-            contribs=${{ toJson(matrix.chunk) }}
-            for contrib in $contribs; do
-              go mod edit -exclude=github.com/valyala/fasthttp@v1.82.0 "${contrib%/}/go.mod" || exit 1
-            done
             ./scripts/ci_test_contrib.sh smoke ${{ toJson(matrix.chunk) }}
       - name: Stage sandbox artifacts outside workspace
         # Move the test results and coverage files to RUNNER_TEMP so the

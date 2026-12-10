@@ -49,15 +49,27 @@ else
   echo "Running standard contrib tests"
 fi
 
+smoke_upgrade() {
+  # set +e is in effect, so capture dependency-upgrade/tidy failures explicitly — otherwise a
+  # failed `go get -u` (the whole point of smoke mode) would be silently ignored as long as the
+  # tests still happen to pass.
+  #
+  # Dependency versions `go get -u` must not upgrade to: it picks the latest version
+  # that is not excluded, so later releases are still tested. Remove an entry once a
+  # later release fixes it.
+  # - github.com/valyala/fasthttp@v1.82.0 releases a hijacked RequestCtx when the
+  #   response closes the connection (valyala/fasthttp#2653), which
+  #   TestAppSecHijackAdaptorKeepsContext catches.
+  go mod edit -exclude=github.com/valyala/fasthttp@v1.82.0 go.mod || report_error=1
+  retry_on_corruption go get -u -t ./... || report_error=1
+}
+
 for contrib in $CONTRIBS; do
   echo "Testing contrib module: $contrib"
   contrib_id=$(echo "$contrib" | sed 's/^\.\///g;s/[\/\.]/_/g')
   cd "$contrib" || exit 1
   if [[ "$1" = "smoke" ]]; then
-    # set +e is in effect, so capture dependency-upgrade/tidy failures explicitly — otherwise a
-    # failed `go get -u` (the whole point of smoke mode) would be silently ignored as long as the
-    # tests still happen to pass.
-    retry_on_corruption go get -u -t ./... || report_error=1
+    smoke_upgrade
   fi
   if [[ "$1" = "smoke" && "$contrib" = "./contrib/k8s.io/client-go/" ]]; then
     # This is a temporary workaround due to this issue in apimachinery: https://github.com/kubernetes/apimachinery/issues/190
@@ -82,7 +94,7 @@ for mod in $INSTRUMENTATION_SUBMODULES; do
   mod_id=$(echo "$mod" | sed 's/^\.\///g;s/[\/\.]/_/g')
   cd "$mod" || exit 1
   if [[ "$1" = "smoke" ]]; then
-    retry_on_corruption go get -u -t ./... || report_error=1
+    smoke_upgrade
   fi
   retry_on_corruption gotestsum ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$mod_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$mod_id.txt" -covermode=atomic
   test_exit=$?

@@ -252,8 +252,8 @@ func TestAppSecNormalizedRoute(t *testing.T) {
 	testutils.StartAppSec(t)
 
 	// The Static routes serve a directory index, not a file: fiber v2 Static
-	// rewrites every path with a trailing "/", which fasthttp v1.82.0 and later
-	// answer with a 404 for a file (fixed in fiber v3 only).
+	// appends a trailing "/" to every path, so a directory index keeps this
+	// test independent of how fasthttp handles a trailing slash on a file.
 	static := t.TempDir()
 	require.NoError(t, os.Mkdir(filepath.Join(static, "app"), 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(static, "app", "index.html"), []byte("ok"), 0o600))
