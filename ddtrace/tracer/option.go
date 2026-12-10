@@ -1747,6 +1747,18 @@ func WithSpanPool(enabled bool) StartOption {
 	}
 }
 
+// WithFreeDrop controls whether child spans of traces whose drop is already
+// final start as non-recording spans. Off by default. It only takes effect
+// where the agent already lets the client drop P0s, and it disengages under
+// AppSec, single-span sampling rules, LLMObs, CI Visibility, abandoned-span
+// debugging, and OTLP export.
+// This is equivalent to the DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED environment variable.
+func WithFreeDrop(enabled bool) StartOption {
+	return func(c *config) {
+		c.internalConfig.SetFreeDropEnabled(enabled, telemetry.OriginCode, internalconfig.ProductTracer)
+	}
+}
+
 // Mock Transport with a real Encoder
 type dummyTransport struct {
 	mu         locking.RWMutex

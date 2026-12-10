@@ -1156,6 +1156,16 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 		}
 
 	}
+	// Free drop dry run: count child spans that would start non-recording.
+	// Evaluated only when the experimental flag is on; the span is built
+	// exactly as before either way.
+	if context != nil && !context.baggageOnly && context.trace != nil && context.trace.root != nil { // +checklocksignore - Read-only after init.
+		// Free drop requires the real tracer; under a mock or CI Visibility
+		// router the assertion fails and nothing is counted.
+		if t, ok := getGlobalTracer().(*tracer); ok && t.config.internalConfig.FreeDropEnabled() {
+			t.countFreeDropEligibility(context)
+		}
+	}
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
 	// context.trace.root = span, making the nil check unreliable afterward.
 	isRootSpan := context == nil || context.trace == nil || context.trace.root == nil

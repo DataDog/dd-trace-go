@@ -367,6 +367,9 @@ type Config struct {
 	flaggingProviderInitTimeout time.Duration
 	// spanPoolEnabled enables the experimental span pool.
 	spanPoolEnabled bool
+	// freeDropEnabled enables the experimental free drop of non-recording
+	// spans on traces whose drop is already final.
+	freeDropEnabled bool
 	// llmObsEnabled controls if LLM Observability is enabled
 	llmObsEnabled bool
 	// llmObsMLApp is the ML App for LLM Observability
@@ -618,6 +621,7 @@ func loadConfig() *Config {
 	cfg.experimentalFlaggingProviderEnabled = legacyFlaggingProviderEnabled
 	cfg.experimentalFlaggingProviderEnabledSet = legacyFlaggingProviderOrigin != telemetry.OriginDefault
 	cfg.spanPoolEnabled = p.GetBool("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", false)
+	cfg.freeDropEnabled = p.GetBool("DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED", false)
 
 	featureFlagsEnabled, featureFlagsEnabledOrigin := p.GetBoolWithOrigin("DD_FEATURE_FLAGS_ENABLED", true)
 	if featureFlagsEnabledOrigin != telemetry.OriginDefault {
@@ -2547,6 +2551,24 @@ func (c *Config) SetSpanPoolEnabled(enabled bool, origin telemetry.Origin, produ
 	}
 	c.spanPoolEnabled = enabled
 	configtelemetry.Report("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", enabled, origin)
+}
+
+// FreeDropEnabled returns DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED.
+func (c *Config) FreeDropEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.freeDropEnabled
+}
+
+// SetFreeDropEnabled sets DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED.
+func (c *Config) SetFreeDropEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict("DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED", origin, enabled, product...) {
+		return
+	}
+	c.freeDropEnabled = enabled
+	configtelemetry.Report("DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED", enabled, origin)
 }
 
 // LLMObsEnabled returns DD_LLMOBS_ENABLED.

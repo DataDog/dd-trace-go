@@ -1,0 +1,169 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package tracer
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+)
+
+// p0Root starts a root span and forces its trace's priority to 0, standing in
+// for an agent-rate-sampled P0 trace (no user trace rules configured).
+func p0Root(t *testing.T, trc *tracer) *Span {
+	t.Helper()
+	root := trc.StartSpan("root")
+	root.context.setSamplingPriority(0, samplernames.AgentRate)
+	return root
+}
+
+func TestFreeDropEligible(t *testing.T) {
+	t.Run("hard drop", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), WithSamplerRate(0))
+		assert.Nil(t, err)
+		defer stop()
+		root := trc.StartSpan("root")
+		assert.True(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("keep all", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		root := trc.StartSpan("root")
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("p0 no rules", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		root := p0Root(t, trc)
+		assert.True(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("p0 global rate not final", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		assert.True(t, trc.rulesSampling.traces.setGlobalSampleRate(0))
+		root := trc.StartSpan("root")
+		// The global rate makes trace rules enabled, so the priority can be
+		// resampled at root finish: not final at child start.
+		p, ok := root.context.SamplingPriority()
+		assert.True(t, ok)
+		assert.LessOrEqual(t, p, 0)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("p0 rules locked", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		assert.True(t, trc.rulesSampling.traces.setGlobalSampleRate(0))
+		root := trc.StartSpan("root")
+		root.context.trace.setLocked(true)
+		assert.True(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("agent cannot drop p0s", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		af := trc.config.agent.load()
+		af.Stats = false
+		af.DropP0s = false
+		trc.config.agent.store(af)
+		root := p0Root(t, trc)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("span rules", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}),
+			WithSamplingRules(SpanSamplingRules(Rule{Rate: 1.})))
+		assert.Nil(t, err)
+		defer stop()
+		root := p0Root(t, trc)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("ci visibility", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		trc.config.internalConfig.SetCIVisibilityEnabled(true, telemetry.OriginCode)
+		root := p0Root(t, trc)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("abandoned spans debug", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), WithDebugSpansMode(time.Minute))
+		assert.Nil(t, err)
+		defer stop()
+		root := p0Root(t, trc)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("otlp export", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		trc.otlpExportMode = true
+		root := p0Root(t, trc)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("rescuing", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		root := p0Root(t, trc)
+		root.context.trace.rescuing.Store(1)
+		assert.False(t, trc.freeDropEligible(root.context))
+	})
+
+	t.Run("no trace", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		assert.False(t, trc.freeDropEligible(&SpanContext{}))
+	})
+
+	t.Run("no priority", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		assert.False(t, trc.freeDropEligible(&SpanContext{trace: newTrace()}))
+	})
+}
+
+// TestFreeDropDryRunKeepsSpansRecording pins the dry-run contract: with the
+// flag on, child spans are built exactly as before.
+func TestFreeDropDryRunKeepsSpansRecording(t *testing.T) {
+	trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), WithSamplerRate(0), WithFreeDrop(true))
+	assert.Nil(t, err)
+	defer stop()
+	assert.True(t, trc.config.internalConfig.FreeDropEnabled())
+
+	root := trc.StartSpan("root")
+	child := trc.StartSpan("child", ChildOf(root.Context()))
+	child.SetTag("k", "v")
+	child.Finish()
+
+	tr := root.context.trace
+	tr.mu.RLock()
+	n := len(tr.spans)
+	tr.mu.RUnlock()
+	assert.Equal(t, 2, n)
+	v, ok := child.meta.Get("k")
+	assert.True(t, ok)
+	assert.Equal(t, "v", v)
+}
