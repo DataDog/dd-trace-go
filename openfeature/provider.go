@@ -64,8 +64,10 @@ type ProviderConfig struct {
 
 	// EnableEvaluationTelemetryOptOutParameter enables the per-evaluation
 	// dd_evaluation_telemetry_opt_out context parameter. Only boolean true
-	// suppresses evaluation events, evaluation metrics, and automatic span
-	// enrichment. Flag results and experiment exposures are unchanged.
+	// suppresses evaluation events and automatic span enrichment. The aggregate
+	// feature_flag.evaluations OpenTelemetry metric still counts opted-out
+	// evaluations using the ordinary OpenTelemetry context.
+	// Flag results and experiment exposures are unchanged.
 	// The attribute remains available to targeting rules and exposure reporting.
 	// Nil uses DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED,
 	// which defaults to false. A non-nil value overrides the environment setting.
@@ -386,7 +388,7 @@ func newDatadogProviderWithSourceAndEVP(
 		hooks = append(hooks, exposureLoggingHook)
 	}
 	if evalMetricsHook != nil {
-		hooks = append(hooks, withEvaluationTelemetryOptOut(evalMetricsHook, telemetryOptOutEnabled))
+		hooks = append(hooks, evalMetricsHook)
 	}
 	if evalLoggingHook != nil {
 		hooks = append(hooks, withEvaluationTelemetryOptOut(evalLoggingHook, telemetryOptOutEnabled))

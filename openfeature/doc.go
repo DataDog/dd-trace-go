@@ -154,7 +154,10 @@
 // An explicit new(true) or new(false) option overrides the environment setting.
 // Activation defaults to false. The provider copies the resolved value at construction.
 // When enabled, only boolean true in the final merged context suppresses new
-// evaluation events, evaluation metrics, and automatic flag span enrichment.
+// evaluation events and automatic flag span enrichment. The aggregate
+// feature_flag.evaluations OpenTelemetry metric remains active because it does
+// not contain subject identifiers or evaluation context. Opt-out does not alter
+// the OpenTelemetry context used to record the metric.
 // Missing values, false, null, strings, and numbers preserve existing behavior.
 // The provider reads the parameter on every evaluation. It does not remember a
 // subject's decision. Supply the parameter before each evaluation, either in its
@@ -291,8 +294,8 @@
 // matching doLog=false allocation in the configuration received by the SDK.
 // Immediate withdrawal can change an enrolled subject's experience without notifying
 // experiment analysis. Customers must account for that change in their analysis.
-// No withdrawal event is emitted. Evaluation telemetry remains enabled unless separately
-// suppressed with the evaluation telemetry opt-out parameter.
+// No withdrawal event is emitted. Experimentation opt-out does not suppress evaluation
+// events or automatic span enrichment; the evaluation telemetry opt-out parameter does.
 //
 // To continue older experiments, set the environment value to "future_experiments_only"
 // or configure ExperimentationOptOutFutureExperimentsOnly. Use the same subject attribute.
