@@ -23,8 +23,6 @@ func SkipIfProviderIsNotHealthy(t *testing.T) {
 	t.Helper()
 
 	if _, ci := env.Lookup("CI"); ci && runtime.GOOS == "linux" {
-		// We never want to skip tests on Linux CI, as this could lead to not noticing the tests are not
-		// running at all, resulting in usurped confidence in the (un)tested code.
 		return
 	}
 

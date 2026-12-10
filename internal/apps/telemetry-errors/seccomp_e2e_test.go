@@ -112,9 +112,6 @@ func TestSeccompMemfdBlocked_ReportsWellFormedErrors(t *testing.T) {
 	seccompPath := filepath.Join(tempDir, "no-memfd-seccomp.json")
 	require.NoError(t, os.WriteFile(seccompPath, []byte(seccompProfile), 0o644))
 
-	// Always cross-compile for Linux regardless of host OS — the target is
-	// always a Linux container, matching the runner's own architecture so
-	// Docker runs it natively (no DOCKER_DEFAULT_PLATFORM override needed).
 	build := exec.Command("go", "build", "-o", binaryPath, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+runtime.GOARCH)
 	if out, err := build.CombinedOutput(); err != nil {
@@ -125,34 +122,16 @@ func TestSeccompMemfdBlocked_ReportsWellFormedErrors(t *testing.T) {
 	run := exec.Command(dockerPath, "run", "--rm",
 		"--name", containerName,
 		"--security-opt", "seccomp="+seccompPath,
-		// Run as the host's UID:GID rather than the image default (root).
-		// On native Linux Docker (unlike Docker Desktop's macOS VM, which
-		// transparently remaps bind-mount ownership) the container's root user
-		// is the host's root, so files it writes into the bind-mounted outDir
-		// come back owned by root and t.TempDir()'s cleanup — running as the
-		// unprivileged test user — fails with "permission denied" on RemoveAll.
-		// memfd_create/seccomp need no elevated privileges, so this changes
-		// nothing about what's under test.
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		"-e", "DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES=true",
 		"-e", "TEST_UNDECLARED_OUTPUTS_DIR=/out",
 		"-e", "DD_TELEMETRY_HEARTBEAT_INTERVAL=2",
-		// internal/log.Error aggregates and only flushes to stderr once per
-		// DD_LOGGING_RATE seconds (default 60s) or on Stop(); this run's window
-		// is much shorter than that, so without this the memfd site's local log
-		// line would never appear in time for the assertion below.
 		"-e", "DD_LOGGING_RATE=0",
 		"-v", binaryPath+":/telemetry-errors-linux:ro",
 		"-v", outDir+":/out",
 		"--entrypoint", "/telemetry-errors-linux",
 		"alpine:latest", "-http", "127.0.0.1:8080",
 	)
-	// run.Stderr is written by os/exec's internal copying goroutine for as
-	// long as the container process is alive; bytes.Buffer isn't safe for
-	// concurrent read/write, so nothing may read stderr.String() until that
-	// goroutine has stopped. Guard the buffer so a safety-net Cleanup (in
-	// case the test exits early, e.g. via t.Fatal before the synchronous
-	// stop below runs) can never race the primary read either.
 	stderr := &syncBuffer{}
 	run.Stderr = stderr
 	require.NoError(t, run.Start(), "starting container")
@@ -165,54 +144,28 @@ func TestSeccompMemfdBlocked_ReportsWellFormedErrors(t *testing.T) {
 		_ = exec.Command(dockerPath, "stop", containerName).Run()
 		_ = run.Wait()
 	}
-	// Safety net only: if the test exits before the synchronous stopAndWait
-	// call below runs (e.g. a t.Fatal in the wait loop), this still reclaims
-	// the container. stopAndWait's stopped guard makes calling it twice safe.
 	t.Cleanup(stopAndWait)
 
-	// storeConfig fires unconditionally at tracer startup, and the flush
-	// ticker (sped up via DD_TELEMETRY_HEARTBEAT_INTERVAL) drains it shortly
-	// after — but the two sites can land in different flushes (see the
-	// README's "Known gaps"), so wait out the full window before reading
-	// whatever payload files exist, rather than stopping at the first one.
 	payloadsDir := filepath.Join(outDir, "payloads", "telemetry")
 	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if entries, _ := os.ReadDir(payloadsDir); len(entries) > 0 {
-			time.Sleep(3 * time.Second) // give a same-run second flush a chance to land too
+			time.Sleep(3 * time.Second)
 			break
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	// The harness binary runs as a long-lived HTTP server, so it never exits
-	// on its own: stop the container and wait for the process synchronously
-	// here, before reading stderr below, rather than leaving that to the
-	// deferred Cleanup above (which would race the exec-internal goroutine
-	// still copying the child's stderr into the buffer).
 	stopAndWait()
 
-	// The memfd site is expected to fail locally (seccomp blocks
-	// memfd_create) but not report to Error Tracking, so payload files may
-	// legitimately never appear if the OTel process-context site also never
-	// fires on this kernel (see below) — don't require any payload file to
-	// exist.
 	entries, _ := os.ReadDir(payloadsDir)
 	logs := readAllLogMessages(t, payloadsDir, entries)
 
-	// The deterministic assertion this test can make: memfd_create being
-	// blocked by seccomp must produce a local log line, but never a telemetry
-	// report for it.
 	assert.Contains(t, stderr.String(), "failed to store the configuration",
 		"memfd_create being blocked by seccomp must still be visible in the local log")
 	assert.Nil(t, findLogMessage(logs, "failed to store the configuration"),
 		"the memfd site must not report to Error Tracking (customer-environment condition, not an SDK defect)")
 
-	// Best-effort only: this second site additionally needs the mmap/prctl
-	// fallback to also fail, which depends on the runner's own kernel — a
-	// modern CI kernel may well support PR_SET_VMA and make that fallback
-	// succeed, in which case this message legitimately never appears. Do
-	// not turn this into a hard assertion without first resolving that gap.
 	if otelMsg := findLogMessage(logs, "failed to publish the OTEL process context"); otelMsg != nil {
 		assert.Contains(t, otelMsg.Message, "error.error_type=")
 		assert.Equal(t, "ERROR", otelMsg.Level)

@@ -51,9 +51,6 @@ func jsonExporterURL(cfg *config.Config) string {
 		if err != nil {
 			return raw
 		}
-		// Same as the upstream exporter: TLS only for https, plain http for any
-		// other scheme (the endpoint may be a grpc:// URL shared with other signals),
-		// and the decoded path is the one that is sent.
 		if u.Scheme != "" && u.Scheme != "https" {
 			u.Scheme = "http"
 		}

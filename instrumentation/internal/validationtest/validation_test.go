@@ -257,9 +257,6 @@ func tracerHTTPClient() *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	return &http.Client{
-		// We copy the transport to avoid using the default one, as it might be
-		// augmented with tracing and we don't want these calls to be recorded.
-		// See https://golang.org/pkg/net/http/#DefaultTransport .
 		Transport: &testAgentRoundTripper{
 			base: &http.Transport{
 				Proxy:                 http.ProxyFromEnvironment,

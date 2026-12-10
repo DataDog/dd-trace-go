@@ -46,13 +46,6 @@ func TestTelemetryEnabled(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// One workspace-wide go list replaces one go list per contrib module: each
-	// per-module invocation reloaded the whole workspace module graph, which
-	// dominated this test's runtime. The pattern resolves only through the
-	// workspace: the root module is github.com/DataDog/dd-trace-go/v2, so
-	// module mode (GOWORK=off, a missing go.work) matches no contrib
-	// packages and the guards below fail the test instead of passing it
-	// vacuously.
 	cmd := exec.Command("go", "list", "-json", "github.com/DataDog/dd-trace-go/contrib/...")
 	cmd.Dir = root
 	var stderr bytes.Buffer
@@ -81,9 +74,6 @@ func TestTelemetryEnabled(t *testing.T) {
 		}
 		modules[pkg.Module.Dir] = append(modules[pkg.Module.Dir], pkg)
 	}
-	// The workspace pattern only sees modules in go.work's use list. Compare
-	// against the go.mod files on disk, so a module missing from go.work
-	// cannot silently leave the checked set.
 	eligible := make(map[string]struct{})
 	err = filepath.WalkDir(filepath.Join(root, "contrib"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -143,15 +133,12 @@ func testTelemetryEnabled(t *testing.T, contribPath string, packages []contribPk
 		if strings.Contains(pkg.ImportPath, "/test") || strings.Contains(pkg.ImportPath, "/internal") {
 			continue
 		}
-		// Skip AWS SDK v2 subpackages
 		if strings.Contains(pkg.ImportPath, "aws-sdk-go-v2/") && !strings.HasSuffix(pkg.ImportPath, "/aws") {
 			continue
 		}
-		// Skip command subpackages
 		if strings.Contains(pkg.ImportPath, "/cmd/") {
 			continue
 		}
-		// Skip net/http subpackages
 		if strings.Contains(pkg.ImportPath, "/net/http/v2") {
 			continue
 		}

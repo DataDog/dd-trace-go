@@ -65,8 +65,6 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	if ddtags == "" {
 		t.Error("ddtags is empty")
 	}
-	// data_schema_version, incomplete, is_crash, and uuid travel as ddtags
-	// entries, not top-level fields (see report.go's dataSchemaVersion doc).
 	const wantSchemaVersion = "1.8"
 	if !strings.Contains(ddtags, "data_schema_version:"+wantSchemaVersion) {
 		t.Errorf("ddtags = %q, want it to contain %q", ddtags, "data_schema_version:"+wantSchemaVersion)
@@ -98,12 +96,6 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	if _, ok := errObj["type"]; !ok {
 		t.Error("error.type missing")
 	}
-	// A report is permitted to have no primary stack at all (crashingThread
-	// returns nil for a dump with zero parsed threads) or a present-but-empty
-	// one (reportIncomplete's Stack.Incomplete case, when parseFrames bails
-	// before capturing a single frame): asserting non-empty frames
-	// unconditionally would fail on a shape production is allowed to emit.
-	// Only assert format/frames when the stack is both present and complete.
 	if stack, ok := errObj["stack"].(map[string]any); ok && incompleteVal != "true" {
 		if stack["format"] != "Datadog Crashtracker 1.0" {
 			t.Errorf("error.stack.format = %v, want Datadog Crashtracker 1.0", stack["format"])

@@ -69,14 +69,13 @@ func createOtelProcessContextMapping(data []byte) error {
 	headerSize := int(unsafe.Sizeof(processContextHeader{}))
 	otelContextMappingSize := roundUpToPageSize(max(minOtelContextMappingSize, len(data)+headerSize))
 
-	// Try memfd_create first; fall back to anonymous mapping
 	mappingBytes, memfdErr := tryCreateMemfdMapping(otelContextMappingSize)
 	if memfdErr != nil {
 		var err error
 		mappingBytes, err = unix.Mmap(
-			-1,                     // fd = -1 for an anonymous mapping
-			0,                      // offset
-			otelContextMappingSize, // length
+			-1,
+			0,
+			otelContextMappingSize,
 			unix.PROT_READ|unix.PROT_WRITE,
 			unix.MAP_PRIVATE|unix.MAP_ANONYMOUS,
 		)
@@ -110,7 +109,6 @@ func createOtelProcessContextMapping(data []byte) error {
 	prctlErr := setAnonymousMappingName(mappingBytes, otelContextSignature)
 
 	// Either memfd or prctl need to succeed for the mapping to be findable by other processes.
-	// If both failed, return an error.
 	if memfdErr != nil && prctlErr != nil {
 		_ = unix.Munmap(mappingBytes)
 		return fmt.Errorf("failed both to create memfd mapping and to set vma anon name: %w, %w", memfdErr, prctlErr)
@@ -122,14 +120,13 @@ func createOtelProcessContextMapping(data []byte) error {
 }
 
 var setAnonymousMappingName = func(mappingBytes []byte, name string) error {
-	// prctl expects a null-terminated string
 	nameNullTerminated, _ := unix.ByteSliceFromString(name)
 	return unix.Prctl(
 		unix.PR_SET_VMA,
 		uintptr(unix.PR_SET_VMA_ANON_NAME),
 		uintptr(unsafe.Pointer(&mappingBytes[0])),
 		uintptr(len(mappingBytes)),
-		uintptr(unsafe.Pointer(&nameNullTerminated[0])), // null-terminated string
+		uintptr(unsafe.Pointer(&nameNullTerminated[0])),
 	)
 }
 
@@ -141,21 +138,17 @@ func updateOtelProcessContextMapping(data []byte) error {
 
 	header := (*processContextHeader)(unsafe.Pointer(&existingMappingBytes[0]))
 	oldPublishedAtNs := header.MonotonicPublishedAtNs
-	// Set MonotonicPublishedAtNs to 0 to signal that the mapping is being updated and is no longer valid.
 	atomic.StoreUint64(&header.MonotonicPublishedAtNs, 0)
-	// Memory barrier to ensure that following writes are not reordered before the MonotonicPublishedAtNs write.
 	memoryBarrier()
 
 	copy(existingMappingBytes[headerSize:], data)
 	header.PayloadSize = uint32(len(data))
-	// Payload address is the same as the previous mapping
 
 	newPublishedAtNs, err := getMonotonicClockTime()
 	if err != nil {
 		return fmt.Errorf("failed to get monotonic clock time: %w", err)
 	}
 
-	// Ensure that the new published at time is different from the old one
 	if newPublishedAtNs == oldPublishedAtNs {
 		newPublishedAtNs = oldPublishedAtNs + 1
 	}
@@ -167,8 +160,6 @@ func updateOtelProcessContextMapping(data []byte) error {
 }
 
 func removeOtelProcessContextMapping() error {
-	//Check publisher PID to check that the process has not forked.
-	//It should not be necessary for Go, but just in case.
 	if existingMappingBytes == nil || publisherPID != os.Getpid() {
 		return nil
 	}

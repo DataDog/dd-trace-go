@@ -58,17 +58,7 @@ func ServerAddressPortFromClientRequest(req *http.Request) (address string, port
 }
 
 func parseHTTPAuthority(authority string) parsedHTTPAuthority {
-	// We need to do two things with the `authority` string:
-	// 1. Split it into host and port.
-	// 2. Clean up possible IPv6 hosts by removing brackets.
-	//
-	// `net.SplitHostPort` does almost that, but errs on authorities without port.
-	//
-	// We chose to check for the presence of a port before calling `SplitHostPort`,
-	// instead of calling it and handling the error, since the complexity is similar:
-	// both approaches require IPv6 bracket detection.
 
-	// Look for `:`, but don't conflate it with IPv6 delimiters.
 	if strings.HasPrefix(authority, "[") {
 		addressEnd := strings.LastIndexByte(authority, ']')
 		if addressEnd < 0 {
@@ -98,7 +88,6 @@ func parseHTTPAuthority(authority string) parsedHTTPAuthority {
 	if err != nil {
 		return parsedHTTPAuthority{}
 	}
-	// Check if the port is an integer and, as a bonus, within the valid range (0-65535).
 	parsedPort, err := strconv.ParseUint(portString, 10, 16)
 	if err != nil {
 		return parsedHTTPAuthority{

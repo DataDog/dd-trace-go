@@ -54,9 +54,6 @@ func errorType(v any) string {
 	}
 
 	if t.Name() == "" {
-		// Unnamed types (anonymous structs, slices, maps, channels, funcs)
-		// have no Name()/PkgPath(); String() still describes the type
-		// (e.g. "[]string", "struct { X int }") without exposing values.
 		return t.String()
 	}
 	if t.PkgPath() != "" {

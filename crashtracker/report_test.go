@@ -73,9 +73,6 @@ func TestBuildDDTags(t *testing.T) {
 }
 
 func TestBuildDDTagsOmitsUnsetConfig(t *testing.T) {
-	// With an empty config, the service/env/version tags must be absent, but
-	// the always-present language/version tags must remain. Check on parsed
-	// keys so that "language_version"/"tracer_version" don't false-match "version".
 	tags := buildDDTags(&config{}, newTestCompleteReport())
 
 	if !strings.Contains(tags, "language_name:go") {
@@ -104,10 +101,6 @@ func TestBuildDDTagsNilConfig(t *testing.T) {
 }
 
 func TestBuildDDTagsOmitsZeroSignalFields(t *testing.T) {
-	// A top-level "SIG…: …" form (e.g. SIGQUIT) has no code=/addr= to parse,
-	// so SiCode/SiSigno stay at their zero value — which must be omitted from
-	// ddtags exactly like the JSON view omits them (omitempty), not rendered
-	// as a literal "0" that the JSON view disagrees with.
 	r := newTestCompleteReport()
 	r.SigInfo = &SigInfo{SiSignoHuman: "SIGQUIT"}
 	tags := buildDDTags(&config{}, r)
@@ -132,11 +125,6 @@ func TestBuildDDTagsIncomplete(t *testing.T) {
 }
 
 func TestBuildDDTagsSignalTags(t *testing.T) {
-	// SiCodeHuman is set here to test buildDDTags' own rendering in isolation;
-	// parseSignal does not currently populate it (see
-	// TestParseSignalDoesNotPopulateSiCodeHuman), so this value cannot yet
-	// arise from a real parsed crash. si_code_human_readable is therefore
-	// declared and rendered but never actually emitted with a value today.
 	r := newTestCompleteReport()
 	r.SigInfo = &SigInfo{
 		SiAddr:       "0x0",

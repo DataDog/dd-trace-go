@@ -148,63 +148,43 @@ func failed(status int, body, span string) Want {
 func CommitRows() []Row {
 	h := func(f http.HandlerFunc) http.Handler { return f }
 	return []Row{
-		// R1 (also P2): nothing is written. The block replaces the response.
 		{Name: "R1-no-write", Handler: h(NoWrite), Want: blocked},
-		// R2: a Write starts the response. No Flush.
 		{Name: "R2-write-only", Handler: h(WriteOnly), Want: failed(200, AppBody, "200")},
-		// R3: fails on main. Flush only. The status line is on the wire.
 		{Name: "R3-flush-only", Handler: h(FlushOnly), Want: failed(200, "", "200")},
-		// R4: fails on main.
 		{Name: "R4-controller-flush", Handler: h(ControllerFlush), Want: failed(200, "", "200")},
-		// R5: fails on main.
 		{Name: "R5-flush-then-write", Handler: h(FlushThenWrite), Want: failed(200, AppBody, "200")},
 		{Name: "R6-writeheader-then-flush", Handler: h(WriteHeaderThenFlush), Want: failed(200, "", "200")},
 		{Name: "R7-write-then-flush", Handler: h(WriteThenFlush), Want: failed(200, AppBody, "200")},
-		// R8: fails on main. The wrapper drops the WriteHeader(404), like net/http.
 		{Name: "R8-flush-then-404", Handler: h(FlushThenNotFound), Want: failed(200, AppBody, "200")},
-		// R9: fails on main. The span must not show the false 403.
 		{Name: "R9-hijack-raw", Handler: h(HijackRaw), Want: failed(200, AppBody, "200")},
-		// R10: fails on main.
 		{Name: "R10-hijack-no-write", Handler: h(HijackNoWrite), Want: failed(0, "", "200")},
-		// R11: fails on main.
 		{Name: "R11-controller-hijack-no-write", Handler: h(ControllerHijackNoWrite), Want: failed(0, "", "200")},
 
-		// G1: gzhttp ignores the Flush when the client accepts gzip. The 403
-		// works on main and must work.
 		{
 			Name: "G1-gzip-flush-only", Handler: h(FlushOnly), Middlewares: []Middleware{Gzip},
 			Request: AcceptGzip, Want: blocked,
 		},
-		// R18: a successful Hijack counts for all writers, also for a writer that
-		// is not a known server writer. This row fails if a known-writer gate is
-		// added to the Hijack.
 		{
 			Name: "R18-hijack-pass-through", Handler: h(HijackRaw), Middlewares: []Middleware{HijackPassThrough},
 			Want: failed(200, AppBody, "200"),
 		},
-		// U3: a failed Hijack is not a commit.
 		{Name: "U3-failed-hijack", Handler: h(FailedControllerHijack), Middlewares: []Middleware{FailedHijacker}, Want: blocked},
 
-		// P1: request-phase block.
 		{
 			Name: "P1-request-header", Handler: h(WriteOnly),
 			Request: Request{Header: http.Header{"X-Attack": {"attack"}}},
 			Want:    blockedNotRun,
 		},
-		// P3: path-parameter block, after the router matched the route.
 		{
 			Name: "P3-path-param", Handler: h(WriteOnly), Param: true,
 			Request: Request{Path: "/users/blocked-id"},
 			Want:    blockedNotRun,
 		},
-		// P4: a blocked user before any write.
 		{Name: "P4-set-user", Handler: h(SetUserBlocked), Want: blocked},
-		// P6: response-phase redirect, no write.
 		{
 			Name: "P6-response-redirect", Handler: h(Redirect),
 			Want: Want{Status: 303, Body: AnyBody, Location: "/blocked", Span: "303", Blocked: true, Outcome: "none"},
 		},
-		// P7: request-phase redirect.
 		{
 			Name: "P7-request-redirect", Handler: h(WriteOnly),
 			Request: Request{Header: http.Header{"X-Redirect-Req": {"attack"}}},

@@ -34,20 +34,15 @@ func TestDeltaTemporalitySelector(t *testing.T) {
 		internalconfig.CreateNew()
 		selector := deltaTemporalitySelector()
 
-		// Test temporality for each instrument kind per OTel spec:
-		// - Monotonic instruments (Counter, ObservableCounter, Histogram) → Delta
-		// - Non-monotonic instruments (UpDownCounter, ObservableUpDownCounter, ObservableGauge) → Cumulative
 		tests := []struct {
 			name                string
 			kind                metric.InstrumentKind
 			expectedTemporality metricdata.Temporality
 		}{
-			// Monotonic instruments - should use Delta
 			{"Counter", metric.InstrumentKindCounter, metricdata.DeltaTemporality},
 			{"Histogram", metric.InstrumentKindHistogram, metricdata.DeltaTemporality},
 			{"ObservableCounter", metric.InstrumentKindObservableCounter, metricdata.DeltaTemporality},
 
-			// Non-monotonic instruments - should use Cumulative
 			{"UpDownCounter", metric.InstrumentKindUpDownCounter, metricdata.CumulativeTemporality},
 			{"ObservableUpDownCounter", metric.InstrumentKindObservableUpDownCounter, metricdata.CumulativeTemporality},
 			{"ObservableGauge", metric.InstrumentKindObservableGauge, metricdata.CumulativeTemporality},

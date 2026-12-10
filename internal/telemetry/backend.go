@@ -123,8 +123,6 @@ func (logger *loggerBackend) add(record Record, opts ...LogOption) {
 		return
 	}
 
-	// Create the record at capture time, not send time. Capture before entering
-	// LoadOrCompute so third-party map frames do not precede the log call site.
 	candidate := &loggerValue{
 		record: record,
 	}
@@ -132,9 +130,6 @@ func (logger *loggerBackend) add(record Record, opts ...LogOption) {
 		opt(nil, candidate)
 	}
 	if candidate.captureStacktrace && len(candidate.rawStack.PCs) == 0 {
-		// A pre-captured stack (see withRawStacktrace, WithCaptureStacktraceNow)
-		// is already the right one — it was captured at the call site,
-		// precisely to avoid capturing this replay goroutine's stack instead.
 		candidate.rawStack = stacktrace.CaptureRaw(telemetryStackSkip)
 	}
 
@@ -147,10 +142,6 @@ func (logger *loggerBackend) add(record Record, opts ...LogOption) {
 
 func (logger *loggerBackend) Payload() transport.Payload {
 	logs := make([]transport.LogMessage, 0, logger.store.Size()+1)
-	// NOTE: this uses Range (at-most-once visitation) rather than DeleteMatching
-	// on purpose. distinctLogs must be decremented exactly once per entry, and
-	// DeleteMatching may re-visit a key if the map resizes mid-iteration, which
-	// would double-decrement the counter and duplicate the log message.
 	logger.store.Range(func(key loggerKey, value *loggerValue) bool {
 		logger.store.Delete(key)
 		logger.distinctLogs.Add(-1)

@@ -44,7 +44,6 @@ func TestSupervisorTeardownHelper(t *testing.T) {
 
 func TestSupervisorTeardownInvariant(t *testing.T) {
 	t.Parallel()
-	// The handler runs off the test goroutine, so it only hands the body over.
 	bodies := make(chan []byte, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// A slow intake makes an upload that outlives the top process observable.
@@ -63,9 +62,6 @@ func TestSupervisorTeardownInvariant(t *testing.T) {
 	cmd.Env = append(filterE2EEnv(os.Environ()),
 		"_CRASHTRACKER_TEARDOWN=1", "_CRASHTRACKER_TEARDOWN_DIR="+dir,
 		"DD_CRASHTRACKING_ENABLED=true", "DD_TRACE_AGENT_URL="+srv.URL)
-	// A real file prevents exec.Cmd.Wait from waiting for output-copy
-	// goroutines that would read until the surviving application child closes
-	// the pipe after the supervisor exits.
 	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -78,8 +74,6 @@ func TestSupervisorTeardownInvariant(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	waitForFile(t, filepath.Join(dir, "ready"))
-	// Record every descendant before the crash so teardown does not depend
-	// on reparenting or on which process group each descendant uses.
 	descendants := processDescendants(t, cmd.Process.Pid)
 	if len(descendants) == 0 {
 		t.Fatal("helper has no descendant")

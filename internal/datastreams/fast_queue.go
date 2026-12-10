@@ -53,8 +53,6 @@ func (q *fastQueue) pop() *processorInput {
 	}
 	loaded := q.elements[readPos%q.size].Load()
 	if loaded == nil || loaded.queuePos < readPos {
-		// the write started, but hasn't finished yet, the element we read
-		// is the one from the previous cycle.
 		return nil
 	}
 	q.readPos.Add(1)

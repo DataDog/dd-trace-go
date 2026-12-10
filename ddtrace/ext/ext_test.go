@@ -10,10 +10,6 @@ import "testing"
 // TestSpec asserts that the constants represented in this package match the
 // ones that are expected by the rest of our pipeline.
 func TestSpec(t *testing.T) {
-	// tests holds pairs of tests where each i == i+1
-	//
-	// changing any of these should be considered a breaking change and
-	// should require a major version release.
 	tests := []string{
 		AppTypeDB, "db",
 		AppTypeCache, "cache",

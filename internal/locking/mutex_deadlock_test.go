@@ -31,21 +31,17 @@ func TestMutexInterface(t *testing.T) {
 func TestRWMutexInterface(t *testing.T) {
 	var m RWMutex
 
-	// This should compile because RWMutex implements sync.Locker
 	var _ sync.Locker = &m
 
-	// Test write lock
 	m.Lock()
 	m.Unlock()
 
-	// Test read lock
 	m.RLock()
 	m.RUnlock()
 
-	// Test RLocker
 	rl := m.RLocker()
-	rl.Lock()   // This is actually RLock
-	rl.Unlock() // This is actually RUnlock
+	rl.Lock()
+	rl.Unlock()
 }
 
 func TestMutexDetectsLockOrderInversion(t *testing.T) {

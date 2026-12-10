@@ -117,9 +117,6 @@ func NewWriter(config WriterConfig) (Writer, error) {
 		config.HTTPClient = internal.DefaultHTTPClient(5*time.Second, true)
 	}
 
-	// Don't allow the client to have a timeout higher than 5 seconds, or no
-	// timeout at all. This avoids blocking the client (and shutdown, which
-	// waits for the startup flush) for too long in case of network issues.
 	if t := config.HTTPClient.Timeout; t <= 0 || t > 5*time.Second {
 		copyClient := *config.HTTPClient
 		config.HTTPClient = &copyClient
@@ -233,15 +230,14 @@ func (w *writer) newRequest(endpoint *http.Request, requestType transport.Reques
 	go func() {
 		var err error
 		defer func() {
-			// This should normally never happen but since we are encoding arbitrary data in client configuration values payload we need to be careful.
 			if panicValue := recover(); panicValue != nil {
 				log.Error("telemetry/writer: panic while encoding payload!")
 				if err == nil {
-					panicErr, ok := panicValue.(error) // check if we can use the panic value as an error
+					panicErr, ok := panicValue.(error)
 					if ok {
 						log.Error("telemetry/writer: panic while encoding payload: %v", panicErr.Error())
 					}
-					pipeWriter.CloseWithError(panicErr) // CloseWithError with nil as parameter is like Close()
+					pipeWriter.CloseWithError(panicErr)
 				}
 			}
 		}()

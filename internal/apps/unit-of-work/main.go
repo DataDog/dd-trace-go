@@ -25,10 +25,8 @@ func init() {
 }
 
 func main() {
-	// Enable unit of work
 	os.Setenv("DD_PROFILING_ENDPOINT_COUNT_ENABLED", "true")
 
-	// Start app
 	app := apps.Config{}
 	app.RunHTTP(func() http.Handler {
 		// Setup http routes

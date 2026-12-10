@@ -42,7 +42,6 @@ func main() {
 	// Start app
 	app := apps.Config{}
 	app.RunHTTP(func() http.Handler {
-		// Setup workers
 		consumeDecode := make(chan []byte)
 		decodeLLM := make(chan any)
 		llmPublish := make(chan any)
@@ -53,7 +52,6 @@ func main() {
 			go PublishMessageWorker(llmPublish)
 		}
 
-		// Setup HTTP handlers
 		mux := httptrace.NewServeMux()
 		mux.HandleFunc("/queue/push", QueuePushHandler(queue))
 		mux.HandleFunc("/llm", LLMHandler())

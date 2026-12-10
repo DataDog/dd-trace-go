@@ -132,10 +132,7 @@ func bridgeSpanFromContext(ctx context.Context, current any) (oteltrace.Span, bo
 	var exclude *tracer.Span
 	switch s := current.(type) {
 	case nil:
-		// No OpenTelemetry span in ctx. Show the Datadog span.
 	case *span:
-		// Skip the Datadog span of this OpenTelemetry span while it records. After End, the span pool
-		// can reuse its Datadog span for a new span, so the exclusion stops.
 		s.mu.RLock()
 		ended := s.finished
 		s.mu.RUnlock()
@@ -145,9 +142,6 @@ func bridgeSpanFromContext(ctx context.Context, current any) (oteltrace.Span, bo
 	case *borrowedSpan:
 		exclude = s.ddSpan
 	default:
-		// A span from another OpenTelemetry implementation, or a remote span context.
-		// Keep it: the order of the two spans is not known. Spans that the global tracer then
-		// starts take the Datadog span in ctx as parent, not this span.
 		return nil, false
 	}
 	ddSpan, sc := borrowSpanFromContext(ctx, exclude)

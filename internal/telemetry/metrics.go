@@ -231,9 +231,6 @@ func (g *gauge) Payload() transport.MetricData {
 	now := time.Now()
 	intervalSeconds := now.Sub(*intervalStart).Seconds()
 	if int64(intervalSeconds) == 0 {
-		// When less than one whole second elapsed, send no series. A zero
-		// interval reports a wrong measurement period. Keep the interval
-		// start so that the elapsed time accumulates until the next flush.
 		return transport.MetricData{}
 	}
 
@@ -262,8 +259,6 @@ func (r *rate) Get() float64 {
 
 	intervalSeconds := time.Since(*intervalStart).Seconds()
 	if int64(intervalSeconds) == 0 {
-		// When less than one whole second elapsed, return NaN. A sub-second
-		// window reports a wrong rate.
 		return math.NaN()
 	}
 
@@ -279,9 +274,6 @@ func (r *rate) Payload() transport.MetricData {
 	now := time.Now()
 	intervalSeconds := now.Sub(*intervalStart).Seconds()
 	if int64(intervalSeconds) == 0 {
-		// When less than one whole second elapsed, send no series. A zero
-		// interval reports a wrong measurement period. Keep the interval
-		// start so that the elapsed time accumulates until the next flush.
 		return transport.MetricData{}
 	}
 

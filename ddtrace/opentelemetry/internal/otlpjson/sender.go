@@ -172,8 +172,6 @@ func (s *Sender) attempt(ctx context.Context, payload []byte) (retryAfter time.D
 			return 0, fmt.Errorf("sending OTLP %s: %w", s.cfg.Signal, err)
 		}
 		err = fmt.Errorf("sending OTLP %s: %w", s.cfg.Signal, err)
-		// Like the upstream exporters, only temporary failures are retried: a refused
-		// connection or an unresolvable host fails fast instead of blocking the exporter.
 		var netErr net.Error
 		if errors.As(err, &netErr) && (netErr.Timeout() || isTemporary(netErr)) {
 			return 0, &retryableError{err}
@@ -181,17 +179,13 @@ func (s *Sender) attempt(ctx context.Context, payload []byte) (retryAfter time.D
 		return 0, err
 	}
 	defer resp.Body.Close()
-	// Read one byte past the limit to tell a body of exactly maxResponseBytes from a larger one.
 	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if len(respBody) > maxResponseBytes {
-		// Fails whatever the status, and is not retried: a retry would get the same response.
 		return 0, fmt.Errorf("OTLP %s response body too large: exceeded %d bytes", s.cfg.Signal, maxResponseBytes)
 	}
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		// A truncated body means the connection broke before the response was complete,
-		// so the export cannot be reported as successful.
 		if readErr != nil {
 			return 0, fmt.Errorf("reading OTLP %s response: %w", s.cfg.Signal, readErr)
 		}
@@ -204,7 +198,6 @@ func (s *Sender) attempt(ctx context.Context, payload []byte) (retryAfter time.D
 		err := fmt.Errorf("OTLP %s endpoint returned %s", s.cfg.Signal, resp.Status)
 		return parseRetryAfter(resp.Header.Get("Retry-After")), &retryableError{err}
 	default:
-		// The body only enriches the message, so a failed read is not reported.
 		return 0, fmt.Errorf("OTLP %s endpoint returned %s: %s", s.cfg.Signal, resp.Status, truncate(string(respBody), 256))
 	}
 }

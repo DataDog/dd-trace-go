@@ -47,7 +47,6 @@ func InitGlobalLoggerProvider(ctx context.Context) error {
 		globalLoggerProviderMu.Lock()
 		defer globalLoggerProviderMu.Unlock()
 
-		// Create resource with Datadog precedence
 		resource, resourceErr := buildResource(ctx)
 		if resourceErr != nil {
 			err = resourceErr
@@ -55,7 +54,6 @@ func InitGlobalLoggerProvider(ctx context.Context) error {
 			return
 		}
 
-		// Create OTLP exporter (HTTP or gRPC based on protocol)
 		exporter, exporterErr := newOTLPExporter(ctx, nil, nil)
 		if exporterErr != nil {
 			err = exporterErr
@@ -73,13 +71,11 @@ func InitGlobalLoggerProvider(ctx context.Context) error {
 			sdklog.WithExportMaxBatchSize(cfg.BLRPMaxExportBatchSize()),
 		)
 
-		// Create LoggerProvider with resource and processor
 		globalLoggerProvider = sdklog.NewLoggerProvider(
 			sdklog.WithResource(resource),
 			sdklog.WithProcessor(processor),
 		)
 
-		// Create the DD-aware wrapper
 		globalLoggerProviderWrapper = &ddAwareLoggerProvider{underlying: globalLoggerProvider}
 
 		log.Debug("OTel LoggerProvider initialized")

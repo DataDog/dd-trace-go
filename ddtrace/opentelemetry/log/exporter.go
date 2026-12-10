@@ -154,9 +154,7 @@ func warnDoubledLogsPath(cfg *config.Config) {
 func buildHTTPExporterOptions(userOpts ...otlploghttp.Option) []otlploghttp.Option {
 	cfg := config.Get()
 	opts := []otlploghttp.Option{
-		// Set timeout
 		otlploghttp.WithTimeout(cfg.OTLPLogsTimeout()),
-		// Set retry configuration
 		otlploghttp.WithRetry(httpRetryConfig()),
 	}
 
@@ -167,7 +165,6 @@ func buildHTTPExporterOptions(userOpts ...otlploghttp.Option) []otlploghttp.Opti
 		opts = append(opts, otlploghttp.WithEndpointURL(endpointURL))
 		log.Debug("Using resolved OTLP logs endpoint: %s", endpointURL)
 	} else {
-		// Use DD agent configuration as default
 		endpoint, path, insecure := resolveOTLPEndpointHTTP()
 		opts = append(opts, otlploghttp.WithEndpoint(endpoint))
 		opts = append(opts, otlploghttp.WithURLPath(path))
@@ -176,10 +173,8 @@ func buildHTTPExporterOptions(userOpts ...otlploghttp.Option) []otlploghttp.Opti
 		}
 	}
 
-	// Always set headers so the SDK does not re-read them from the environment
 	opts = append(opts, otlploghttp.WithHeaders(cfg.OTLPLogsHeaders()))
 
-	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
 
 	return opts
@@ -189,9 +184,7 @@ func buildHTTPExporterOptions(userOpts ...otlploghttp.Option) []otlploghttp.Opti
 func buildGRPCExporterOptions(userOpts ...otlploggrpc.Option) []otlploggrpc.Option {
 	cfg := config.Get()
 	opts := []otlploggrpc.Option{
-		// Set timeout
 		otlploggrpc.WithTimeout(cfg.OTLPLogsTimeout()),
-		// Set retry config
 		otlploggrpc.WithRetry(grpcRetryConfig()),
 	}
 
@@ -204,10 +197,8 @@ func buildGRPCExporterOptions(userOpts ...otlploggrpc.Option) []otlploggrpc.Opti
 	}
 	log.Debug("Using OTLP logs gRPC endpoint: %s (insecure: %t)", endpoint, insecure)
 
-	// Always set headers so the SDK does not re-read them from the environment
 	opts = append(opts, otlploggrpc.WithHeaders(cfg.OTLPLogsHeaders()))
 
-	// Add user-provided options last so they can override defaults
 	opts = append(opts, userOpts...)
 
 	return opts

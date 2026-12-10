@@ -139,7 +139,7 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 	t.Run("OTEL_RESOURCE_ATTRIBUTES host.name has highest priority", func(t *testing.T) {
 		t.Setenv(envOtelResourceAttributes, "host.name=otel-host")
 		t.Setenv(envDDHostname, "dd-host")
-		t.Setenv(envDDTraceReportHostname, "false") // Even with false, OTEL wins
+		t.Setenv(envDDTraceReportHostname, "false")
 
 		res, err := buildDatadogResource(context.Background())
 		require.NoError(t, err)
@@ -150,7 +150,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 				hostname = attr.Value.AsString()
 			}
 		}
-		// OTEL_RESOURCE_ATTRIBUTES[host.name] should always win
 		assert.Equal(t, "otel-host", hostname)
 	})
 
@@ -172,7 +171,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 
 	t.Run("DD_TRACE_REPORT_HOSTNAME=true without DD_HOSTNAME", func(t *testing.T) {
 		t.Setenv(envDDTraceReportHostname, "true")
-		// DD_HOSTNAME not set - should detect OS hostname
 
 		res, err := buildDatadogResource(context.Background())
 		require.NoError(t, err)
@@ -183,7 +181,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 				hostname = attr.Value.AsString()
 			}
 		}
-		// Should be set to OS hostname
 		osHostname, _ := os.Hostname()
 		if osHostname != "" {
 			assert.Equal(t, osHostname, hostname)
@@ -192,7 +189,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 
 	t.Run("No hostname when DD_TRACE_REPORT_HOSTNAME not true", func(t *testing.T) {
 		t.Setenv(envDDHostname, "should-not-appear")
-		// DD_TRACE_REPORT_HOSTNAME not set (defaults to not reporting)
 
 		res, err := buildDatadogResource(context.Background())
 		require.NoError(t, err)
@@ -205,7 +201,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 				hasHostname = true
 			}
 		}
-		// Should NOT have hostname attribute
 		assert.False(t, hasHostname, "hostname should not be present when DD_TRACE_REPORT_HOSTNAME is not 'true'")
 		assert.Empty(t, hostname)
 	})
@@ -325,7 +320,6 @@ func TestGetHostname(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Set environment variables
 			for k, v := range tt.envVars {
 				t.Setenv(k, v)
 			}
@@ -337,7 +331,6 @@ func TestGetHostname(t *testing.T) {
 			if tt.expectedHostname != "" {
 				assert.Equal(t, tt.expectedHostname, hostVal, "hostname mismatch")
 			} else if tt.expectedShouldAdd {
-				// When we expect it to be added but can't predict the value (detected hostname)
 				assert.NotEmpty(t, hostVal, "hostname should be detected but was empty")
 			}
 		})
@@ -348,7 +341,6 @@ func TestGetHostname(t *testing.T) {
 // for custom tags, while OTEL values are used for keys not present in DD_TAGS.
 func TestDDTagsPriority(t *testing.T) {
 	t.Run("DD_TAGS overrides OTEL_RESOURCE_ATTRIBUTES for custom tags", func(t *testing.T) {
-		// DD_TAGS should win over OTEL_RESOURCE_ATTRIBUTES for custom tags
 		t.Setenv(envDDTags, "foo:bar1,baz:qux1,service:my-service")
 		t.Setenv(envOtelResourceAttributes, "foo=ignored_bar1,baz=ignored_qux1,service.name=ignored_service")
 
@@ -360,11 +352,9 @@ func TestDDTagsPriority(t *testing.T) {
 			attrMap[string(attr.Key)] = attr.Value.AsString()
 		}
 
-		// DD_TAGS should win for custom tags
 		assert.Equal(t, "bar1", attrMap["foo"], "DD_TAGS foo should override OTEL foo")
 		assert.Equal(t, "qux1", attrMap["baz"], "DD_TAGS baz should override OTEL baz")
 
-		// DD_SERVICE should win over OTEL service.name
 		assert.Equal(t, "my-service", attrMap["service.name"])
 	})
 
@@ -380,10 +370,8 @@ func TestDDTagsPriority(t *testing.T) {
 			attrMap[string(attr.Key)] = attr.Value.AsString()
 		}
 
-		// DD_TAGS should win for foo
 		assert.Equal(t, "bar1", attrMap["foo"], "DD_TAGS foo should override OTEL foo")
 
-		// OTEL should be used for baz (not in DD_TAGS)
 		assert.Equal(t, "qux_from_otel", attrMap["baz"], "OTEL baz should be used when not in DD_TAGS")
 	})
 }
@@ -401,12 +389,10 @@ func TestResourceAlwaysHasAttributes(t *testing.T) {
 		attrMap[string(attr.Key)] = attr.Value.AsString()
 	}
 
-	// Should have telemetry SDK attributes (always present)
 	assert.Contains(t, attrMap, "telemetry.sdk.name")
 	assert.Contains(t, attrMap, "telemetry.sdk.language")
 	assert.Contains(t, attrMap, "telemetry.sdk.version")
 
-	// Should NOT have host.name when DD_TRACE_REPORT_HOSTNAME is not set
 	_, hasHostname := attrMap["host.name"]
 	assert.False(t, hasHostname, "should not have host.name by default")
 }

@@ -68,7 +68,6 @@ func TestSupervisorHelper(t *testing.T) {
 		signal.Ignore(syscall.SIGCHLD)
 	}
 	if mode == "stray-marker" && !supervisedChild && os.Getenv(strayFDEnv) == "" {
-		// A descriptor that a stray marker names must survive Start in the application.
 		f, err := os.CreateTemp(dir, "stray")
 		if err != nil {
 			t.Fatal(err)
@@ -78,7 +77,6 @@ func TestSupervisorHelper(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Setenv(strayFDEnv, strconv.Itoa(stray))
-		// PID 1 is never the parent of this helper.
 		t.Setenv(supervisedFDEnv, "1:"+strconv.Itoa(stray))
 	}
 	if os.Getenv("GOTRACEBACK") == "crash" {
@@ -102,8 +100,6 @@ func TestSupervisorHelper(t *testing.T) {
 		if err := os.Remove(os.Args[0]); err != nil {
 			t.Fatal(err)
 		}
-		// The supervisor resets SIGCHLD to start the child. When the start
-		// fails, the application must keep its own setting.
 		signal.Ignore(syscall.SIGCHLD)
 		if err := crashtracker.Start(); err == nil || !strings.Contains(err.Error(), "start application process") {
 			t.Fatalf("Start after removing executable = %v", err)
@@ -139,7 +135,6 @@ func TestSupervisorHelper(t *testing.T) {
 			waitForFile(t, filepath.Join(dir, "holder"))
 		}
 	}
-	// The child's options must not disable its inherited crash output.
 	var opts []crashtracker.Option
 	if pipeID != "" {
 		opts = append(opts, crashtracker.WithEnabled(false))
@@ -209,7 +204,6 @@ func TestSupervisorHelper(t *testing.T) {
 		}
 	}
 	if mode == "close-stdio" {
-		// The application signals the end of its output and input, but keeps running.
 		_ = os.Stdout.Close()
 		_ = os.Stdin.Close()
 	}
@@ -219,7 +213,6 @@ func TestSupervisorHelper(t *testing.T) {
 		defer signal.Stop(ch)
 	}
 	if mode == "ignored-reenabled" {
-		// For example, a daemon started with nohup that reloads on SIGHUP.
 		signal.Notify(ch, syscall.SIGHUP)
 		defer signal.Stop(ch)
 	}

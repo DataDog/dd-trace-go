@@ -62,16 +62,9 @@ func StartApp(client Client) {
 	}
 
 	client.AppStart()
-	// Increment the WaitGroups before SwapClient makes the client visible so
-	// neither StopApp nor Close can observe a zero counter and return before the
-	// flush goroutine runs.
 	startAppFlushWg.Add(1)
 	flushDone := trackStartAppFlush(client)
-	// Install only if no client is set yet. Using SwapClient here would let a
-	// concurrent StartApp with the same client close it while this call's
-	// registration is still pending, which deadlocks in Close.
 	if !casGlobalClient(client) {
-		// A concurrent StartApp call already set the client; undo the Adds.
 		flushDone()
 		startAppFlushWg.Done()
 		log.Debug("telemetry: StartApp called multiple times, ignoring")
@@ -209,21 +202,6 @@ func Distribution(namespace Namespace, name string, tags []string) MetricHandle 
 }
 
 func Log(record Record, options ...LogOption) {
-	// If the global client isn't installed yet, this call is about to be
-	// queued and replayed later on a different goroutine (see
-	// globalClientCall). A stacktrace captured at replay time would belong
-	// to that goroutine, not this call site — so capture it now, before
-	// queuing, whenever one was requested. This runs on every pre-StartApp
-	// call requesting a stacktrace, even ones that will end up deduplicated
-	// away; that's an acceptable cost given how rare and low-volume the
-	// pre-StartApp window is.
-	//
-	// Disabled() is checked first: when telemetry is off, StartApp never
-	// installs a client, so GlobalClient() is permanently nil and this
-	// branch would otherwise capture a stack on every single call — on a
-	// hot, repeatedly-invoked path (e.g. AppSec's exception recording) —
-	// only for globalClientCall to discard it a line later via its own
-	// Disabled() check.
 	if !Disabled() && GlobalClient() == nil && wantsStacktrace(options) {
 		raw := stacktrace.CaptureRaw(telemetryQueuedLogStackSkip)
 		options = append(slices.Clone(options), withRawStacktrace(raw))

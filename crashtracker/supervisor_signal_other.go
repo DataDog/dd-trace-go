@@ -59,9 +59,6 @@ func foregroundTerminal() (int, bool) {
 func configureChild(cmd *exec.Cmd, pipe *os.File, terminalMode bool) (_ string, err error) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: !terminalMode}
 	if !terminalMode {
-		// No job-control shell gives the application the terminal, for
-		// example under docker run -t. Without the foreground, the
-		// application stops with SIGTTIN on its first terminal read.
 		if fd, ok := foregroundTerminal(); ok {
 			cmd.SysProcAttr.Foreground = true
 			cmd.SysProcAttr.Ctty = fd
@@ -91,8 +88,6 @@ func configureChild(cmd *exec.Cmd, pipe *os.File, terminalMode bool) (_ string, 
 			continue
 		}
 		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
-		// Darwin's /dev/fd also lists closed slots. A concurrent close can
-		// leave a stale entry on other platforms too.
 		if errors.Is(err, unix.EBADF) {
 			continue
 		}
@@ -102,7 +97,6 @@ func configureChild(cmd *exec.Cmd, pipe *os.File, terminalMode bool) (_ string, 
 		if flags&unix.FD_CLOEXEC != 0 {
 			continue
 		}
-		// Own a duplicate so a failed re-exec cannot close the app's fd.
 		dup, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, firstExtraFD)
 		if err != nil {
 			return "", fmt.Errorf("duplicate inherited fd %d: %w", fd, err)
@@ -119,13 +113,10 @@ func configureChild(cmd *exec.Cmd, pipe *os.File, terminalMode bool) (_ string, 
 
 // startChild starts the application process.
 func startChild(cmd *exec.Cmd) error {
-	// An application can ignore SIGCHLD before Start. The kernel then reaps
-	// the child on its own and Wait fails with ECHILD.
 	childIgnored := signal.Ignored(syscall.SIGCHLD)
 	resetSignal(syscall.SIGCHLD)
 	err := cmd.Start()
 	if err != nil {
-		// This process continues as the application. Keep its setting.
 		if childIgnored {
 			signal.Ignore(syscall.SIGCHLD)
 		}
@@ -150,8 +141,6 @@ func restoreForeground(cmd *exec.Cmd) {
 	if !cmd.SysProcAttr.Foreground {
 		return
 	}
-	// This process is in the background group now. Without the ignore,
-	// tcsetpgrp stops it with SIGTTOU.
 	wasIgnored := signal.Ignored(syscall.SIGTTOU)
 	signal.Ignore(syscall.SIGTTOU)
 	_ = unix.IoctlSetPointerInt(cmd.SysProcAttr.Ctty, unix.TIOCSPGRP, unix.Getpgrp())
@@ -166,17 +155,12 @@ func closeInheritedDescriptors(cmd *exec.Cmd, pipe *os.File) {
 			_ = unix.Close(firstExtraFD + i)
 		}
 	}
-	// The application owns stdin and stdout. The supervisor keeps no copy, so
-	// a peer sees EOF or a broken pipe when the application closes them.
-	// /dev/null takes the slots, so that a later descriptor cannot reuse them.
 	if null, err := unix.Open("/dev/null", unix.O_RDWR|unix.O_CLOEXEC, 0); err == nil {
 		_ = unix.Dup2(null, 0)
 		_ = unix.Dup2(null, 1)
 		_ = unix.Close(null)
 	}
 	if cmd.SysProcAttr.Foreground {
-		// The supervisor is now in the background of its terminal. Its log
-		// output on stderr must not stop it when the terminal sets tostop.
 		signal.Ignore(syscall.SIGTTOU)
 	}
 }
@@ -210,7 +194,6 @@ func supervisorSignals(terminalMode bool) (start func(*os.Process), stop func())
 	var signals, ignored, terminalSignals []os.Signal
 	var terminalSink chan os.Signal
 	// Ignored panics outside the runtime signal table on Darwin.
-	// os/signal accepts at most 64. The BSD runtime tables are smaller.
 	maxSignal := syscall.Signal(64)
 	var sigInfo syscall.Signal
 	switch runtime.GOOS {
@@ -231,7 +214,6 @@ func supervisorSignals(terminalMode bool) (start func(*os.Process), stop func())
 			continue
 		}
 		if terminalMode {
-			// The terminal delivers these signals to the shared job group.
 			if n == sigInfo {
 				continue
 			}
@@ -255,18 +237,11 @@ func supervisorSignals(terminalMode bool) (start func(*os.Process), stop func())
 		signal.Notify(ch, signals...)
 	}
 	if len(terminalSignals) != 0 {
-		// runtime.sigignore installs SIG_IGN, which sigdisable does not
-		// undo. A non-forwarded sink lets Stop restore fatal INT/HUP.
-		// Catching before exec is safe: exec resets caught signals.
 		terminalSink = make(chan os.Signal, len(terminalSignals))
 		signal.Notify(terminalSink, terminalSignals...)
 	}
 	return func(child *os.Process) {
-			// Apply ignores only after exec so the app keeps its own defaults.
 			signal.Ignore(syscall.SIGPIPE)
-			// The application inherited these signals as ignored, but it can
-			// enable them again. Catch them only after exec, so that the
-			// application keeps the inherited disposition.
 			if len(ignored) != 0 {
 				signal.Notify(ch, ignored...)
 			}
@@ -287,15 +262,10 @@ func supervisorSignals(terminalMode bool) (start func(*os.Process), stop func())
 func exitWithChildStatus(state *os.ProcessState) {
 	if status, ok := state.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 		sig := status.Signal()
-		// runtime/sigtab_linux_generic.go and runtime/signal_darwin.go give
-		// only HUP, INT, and TERM _SigKill. Other Unix sigtabs use the same set.
-		// ALRM has only _SigNotify. Re-raising other signals can dump this
-		// supervisor or leave it alive. KILL bypasses the runtime entirely.
 		switch sig {
 		case syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGKILL:
 			signal.Reset(sig)
 			_ = syscall.Kill(os.Getpid(), sig)
-			// Another OS thread can receive the signal after Kill returns.
 			time.Sleep(100 * time.Millisecond)
 		}
 		os.Exit(exitSignalBase + int(sig))

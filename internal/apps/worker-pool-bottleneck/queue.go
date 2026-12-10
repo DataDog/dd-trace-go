@@ -58,13 +58,11 @@ func (q *Queue) Push(data []byte) error {
 	q.pushMutex.Lock()
 	defer q.pushMutex.Unlock()
 
-	// Send the length of the message first
 	err := binary.Write(q.conn, binary.BigEndian, uint64(len(data)))
 	if err != nil {
 		return fmt.Errorf("failed to send message length: %s", err)
 	}
 
-	// Send the actual message
 	_, err = q.conn.Write(data)
 	if err != nil {
 		return fmt.Errorf("failed to send message: %s", err)
@@ -76,14 +74,12 @@ func (q *Queue) Pull() ([]byte, error) {
 	q.pullMutex.Lock()
 	defer q.pullMutex.Unlock()
 
-	// Read the length of the message first
 	var length uint64
 	err := binary.Read(q.conn, binary.BigEndian, &length)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read message length: %s", err)
 	}
 
-	// Read the actual message
 	data := make([]byte, length)
 	_, err = io.ReadFull(q.conn, data)
 	if err != nil {

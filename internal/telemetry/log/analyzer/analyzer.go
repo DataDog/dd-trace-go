@@ -239,11 +239,9 @@ func resolveFunc(pass *analysis.Pass, call *ast.CallExpr) (fnName, pkgPath strin
 
 // isConstantString reports whether expr evaluates to a compile-time constant string.
 func isConstantString(pass *analysis.Pass, expr ast.Expr) bool {
-	// Fast path: basic string literal.
 	if bl, ok := expr.(*ast.BasicLit); ok && bl.Kind == token.STRING {
 		return true
 	}
-	// Slow path: ask the type checker (covers named constants).
 	tv, ok := pass.TypesInfo.Types[expr]
 	if !ok {
 		return false

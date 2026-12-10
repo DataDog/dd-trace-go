@@ -20,13 +20,6 @@ import (
 )
 
 func main() {
-	// Call Start before RunHTTP: RunHTTP starts the tracer, and crashtracker's
-	// own resolveService falls back to globalconfig's service name when the
-	// tracer set one first, so starting crashtracker after the tracer would
-	// pick up the right service anyway -- but the documented lifecycle
-	// (doc.go) is "as early as possible, before any goroutines are created",
-	// and this app should demonstrate that contract, not just a shape that
-	// happens to still work.
 	if err := crashtracker.Start(); err != nil {
 		log.Printf("crashtracker.Start: %v", err)
 	}

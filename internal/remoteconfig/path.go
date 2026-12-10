@@ -37,7 +37,6 @@ type (
 
 // ParsePath parses a remote config target file path into its components.
 func ParsePath(filename string) (Path, bool) {
-	// See: https://docs.google.com/document/d/1u_G7TOr8wJX0dOM_zUDKuRJgxoJU_hVTd5SeaMucQUs/edit?tab=t.0#bookmark=id.ew0e2fwzf8p7
 	parts := strings.Split(filename, "/")
 	if len(parts) < 4 {
 		return Path{}, false
@@ -48,12 +47,10 @@ func ParsePath(filename string) (Path, bool) {
 	case "datadog":
 		orgID := parts[1]
 		if orgID == "" {
-			// Invalid org ID (empty)...
 			return Path{}, false
 		}
 		for _, c := range orgID {
 			if c < '0' || c > '9' {
-				// Invalid org ID (non-numeric)...
 				return Path{}, false
 			}
 		}
@@ -63,18 +60,15 @@ func ParsePath(filename string) (Path, bool) {
 		source = EmployeeSource{}
 		parts = parts[1:]
 	default:
-		// Invalid source...
 		return Path{}, false
 	}
 
 	if len(parts) != 3 {
-		// Invalid number of parts...
 		return Path{}, false
 	}
 
 	product, configID, name := parts[0], parts[1], parts[2]
 	if product == "" || configID == "" || name == "" {
-		// Invalid product, config ID, or name (none of these can be empty)...
 		return Path{}, false
 	}
 

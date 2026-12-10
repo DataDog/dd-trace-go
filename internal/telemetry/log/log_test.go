@@ -59,8 +59,6 @@ func TestGlobalFunctions(t *testing.T) {
 
 // TestStackTraceIntegration verifies the stack trace works with WithStacktrace
 func TestStackTraceIntegration(t *testing.T) {
-	// This test verifies that our stacktrace approach integrates properly with stack trace generation
-	// We can't easily test the actual stack unwinding here, but we can verify the basic flow works
 
 	var capturedRecord telemetry.Record
 	var capturedOpts []telemetry.LogOption
@@ -77,6 +75,6 @@ func TestStackTraceIntegration(t *testing.T) {
 	logger.Error("error with stacktrace")
 
 	assert.Equal(t, "error with stacktrace", capturedRecord.Message)
-	assert.Len(t, capturedOpts, 1) // Should have WithStacktrace option
+	assert.Len(t, capturedOpts, 1)
 	assert.NotZero(t, capturedRecord.PC)
 }
