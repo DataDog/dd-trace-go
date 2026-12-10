@@ -230,6 +230,17 @@ func TestSupervisorHelper(t *testing.T) {
 	if mode == "held-pipe" || mode == "ignored-sigchld" {
 		os.Exit(3)
 	}
+	if mode == "held-stderr" {
+		held := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
+		held.Env = append(os.Environ(), helperModeEnv+"=hold-pipe")
+		held.Stderr = os.Stderr
+		if err := held.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = held.Process.Release()
+		waitForFile(t, filepath.Join(dir, "holder"))
+		os.Exit(1)
+	}
 	switch mode {
 	case "exit", "disabled", "env-probe", "stdin", "enable-override", "stray-marker":
 		code, _ := strconv.Atoi(os.Getenv("_CRASHTRACKER_EXIT_CODE"))
@@ -533,6 +544,18 @@ func TestSupervisorPanicCrashDoesNotDumpSupervisor(t *testing.T) {
 	}
 	if strings.Contains(afterUpload, "SIGABRT: abort") {
 		t.Fatal("supervisor emitted a second SIGABRT dump after upload")
+	}
+}
+
+func TestSupervisorNonZeroExitDoesNotWaitFullCrashTimeoutWhenDescendantHoldsStderr(t *testing.T) {
+	started := time.Now()
+	cmd, _ := startSupervisorHelper(t, "held-stderr")
+	_ = waitForVictim(t, cmd, 5*time.Second)
+	if cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("supervisor exit code = %d, want 1", cmd.ProcessState.ExitCode())
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("supervisor waited %v on plain exit(1) with held stderr, want under 1s", elapsed)
 	}
 }
 
