@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -386,4 +388,244 @@ func TestAppsecHTTP30XRedirectChainKeepsFirstHop(t *testing.T) {
 
 	assert.Equal(t, "/redirect?totalRedirects=2", serviceSpan.Tags()["appsec.api.redirection.redirect_target"], "redirect_target must reflect the FIRST redirect hop, not the last")
 	assert.Equal(t, float64(5), serviceSpan.Tags()["_dd.appsec.downstream_request"], "unexpected or missing _dd.appsec.downstream_request tag")
+}
+
+// TestAppsecNormalizedRouteCatchAll checks that the normalized route has the
+// catch-all of a ServeMux route only when it has a value, also for a route that is
+// registered on a caller-provided *http.ServeMux, which reports no path parameters
+// to the WAF. A redirect that ServeMux generates keeps the registered pattern,
+// but for CONNECT, whose pattern is then the redirect path.
+func TestAppsecNormalizedRouteCatchAll(t *testing.T) {
+	t.Setenv("DD_API_SECURITY_ENABLED", "true")
+	// Registered before AppSec starts (as when Remote Config enables it): Handle
+	// registers the redirect handler itself, of the type of the redirects that
+	// ServeMux generates.
+	late := NewServeMux()
+	late.Handle("/lsub/", http.RedirectHandler("/lsub/", http.StatusTemporaryRedirect))
+	testutils.StartAppSec(t)
+
+	underlying := http.NewServeMux()
+	underlying.HandleFunc("/direct/{path...}", func(http.ResponseWriter, *http.Request) {})
+	underlying.HandleFunc("/panics/{path...}", func(http.ResponseWriter, *http.Request) { panic("handler") })
+	// The handler changes the path values after ServeMux matched the route.
+	clearPath := func(_ http.ResponseWriter, r *http.Request) { r.SetPathValue("path", "") }
+	underlying.HandleFunc("/uset/{path...}", clearPath)
+	// A redirect handler registered on the caller-provided *http.ServeMux.
+	underlying.Handle("CONNECT /redir/{path...}", http.RedirectHandler("/next", http.StatusFound))
+	underlying.Handle("/usub/", http.RedirectHandler("/usub/", http.StatusTemporaryRedirect))
+	// With a pattern that the path with a "/" added matches exactly, ServeMux
+	// generates a redirect for /esub/x/.., but not for its escaped form.
+	underlying.Handle("/esub/", http.RedirectHandler("/esub/", http.StatusTemporaryRedirect))
+	underlying.HandleFunc("/esub/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
+	mux := NewServeMux(WithServeMux(underlying))
+	// A redirect handler registered for a pattern is not a redirect of ServeMux,
+	// wherever it redirects to.
+	mux.Handle("CONNECT /credir/{path...}", http.RedirectHandler("/next", http.StatusFound))
+	mux.Handle("/rsub/", http.RedirectHandler("/rsub/?canonical=1", http.StatusFound))
+	mux.Handle("/csub/", http.RedirectHandler("https://canonical.example/csub/", http.StatusFound))
+	mux.Handle("/same/", http.RedirectHandler("/same/", http.StatusFound))
+	mux.Handle("/s307/", http.RedirectHandler("/s307/", http.StatusTemporaryRedirect))
+	mux.Handle("/h307/", http.RedirectHandler("https://other.example/h307/", http.StatusTemporaryRedirect))
+	mux.Handle("/vsub/", http.RedirectHandler("/vsub%2F?view=index", http.StatusTemporaryRedirect))
+	mux.HandleFunc("/wrapped/{path...}", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/set/{path...}", clearPath)
+
+	mux.HandleFunc("/static/", func(http.ResponseWriter, *http.Request) {})
+	// The normalized route follows the path that the mux matched, not the path
+	// of the request URI.
+	stripped := http.StripPrefix("/api", mux)
+	// A handler behind http.StripPrefix reports the pattern and the path values
+	// that a ServeMux bound before the prefix was stripped.
+	std := http.NewServeMux()
+	std.Handle("/files/{path...}", http.StripPrefix("/files", WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), "svc", "res")))
+	// A handler before the ServeMux rewrites URL.Path only: URL.RawPath no longer
+	// encodes it, and ServeMux matches the escaped path.
+	std.Handle("/v2/", WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), "svc", "res"))
+	rewritten := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/v2/item"
+		std.ServeHTTP(w, r)
+	})
+
+	mux.HandleFunc("/users/{id}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/x/{id}", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/pair/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/sub/", func(http.ResponseWriter, *http.Request) {})
+	// A handler that redirects itself keeps its route.
+	mux.HandleFunc("/moved/{id}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
+	})
+
+	for _, tc := range []struct {
+		method, target string
+		want           string // empty: no tag
+		redirect       bool
+	}{
+		{http.MethodGet, "/direct/a/b", "/direct/{path}", false},
+		{http.MethodGet, "/direct/", "/direct/", false},
+		{http.MethodGet, "/wrapped/a/b", "/wrapped/{path}", false},
+		{http.MethodGet, "/wrapped/", "/wrapped/", false},
+		{http.MethodGet, "/api/static/", "/static/", false},
+		{http.MethodGet, "/api/static/a", "/static/{param1}", false},
+		{http.MethodGet, "/api/wrapped/a", "/wrapped/{path}", false},
+		{http.MethodGet, "/api/wrapped/", "/wrapped/", false},
+		{http.MethodConnect, "/users/123", "", true},
+		{http.MethodConnect, "/users/s3cr3t%2Ftoken", "", true},
+		{http.MethodConnect, "/users/x%20%2Fadmin", "", true},
+		{http.MethodConnect, "/users/s3cr3t%2F..%2Ftoken", "", true},
+		{http.MethodConnect, "/users/.%2Fs3cr3t", "", true},
+		// Before Go 1.27, the redirect path is cleaned: /users/s3cr3t-token/.
+		{http.MethodConnect, "/users/s3cr3t-token/.", "", true},
+		{http.MethodConnect, "/users/s3cr3t-token/x/..", "", true},
+		{http.MethodConnect, "/users/s3cr3t-token/x%2F%2E%2E", "", true},
+		// ServeMux does not clean the path of a CONNECT request.
+		{http.MethodConnect, "/pair/../s3cr3t", "", true},
+		{http.MethodConnect, "/pair/%2e%2e/s3cr3t", "", true},
+		{http.MethodConnect, "/sub/x/..", "/sub/{param1}", false},
+		{http.MethodConnect, "/sub", "", true},
+		{http.MethodConnect, "/redir/a", "/redir/{path}", true},
+		{http.MethodConnect, "/usub/x/..", "/usub/{param1}", true},
+		{http.MethodConnect, "/usub", "", true},
+		{http.MethodConnect, "/esub/x%2F%2E%2E", "/esub/{param1}", true},
+		{http.MethodConnect, "/esub/x/..", "", true},
+		{http.MethodConnect, "/credir/a", "/credir/{path}", true},
+		{http.MethodConnect, "/rsub", "", true},
+		{http.MethodConnect, "/rsub/", "/rsub/", true},
+		{http.MethodConnect, "/rsub/x", "/rsub/{param1}", true},
+		{http.MethodConnect, "/rsub/x/..", "/rsub/{param1}", true},
+		{http.MethodConnect, "/csub/x", "/csub/{param1}", true},
+		{http.MethodConnect, "/same/x", "/same/{param1}", true},
+		{http.MethodConnect, "/s307/x/..", "/s307/{param1}", true},
+		{http.MethodConnect, "/h307/x/..", "/h307/{param1}", true},
+		{http.MethodConnect, "/vsub/x/..?view=index", "/vsub/{param1}", true},
+		{http.MethodConnect, "/lsub/x/..", "/lsub/{param1}", true},
+		{http.MethodConnect, "/lsub", "", true},
+		{http.MethodGet, "/users/123", "/users/{id}/", true},
+		{http.MethodGet, "/static/a/../", "/static/", true},
+		{http.MethodGet, "/a%2Fb/../x/42", "/x/{id}", true},
+		{http.MethodGet, "/direct", "/direct/", true},
+		{http.MethodGet, "/moved/42", "/moved/{id}", true},
+		{http.MethodGet, "/panics/a/b", "/panics/{path}", false},
+		{http.MethodGet, "/set/a/b", "/set/{path}", false},
+		{http.MethodGet, "/uset/a/b", "/uset/{path}", false},
+		{http.MethodGet, "/files/a", "/files/{path}", false},
+		{http.MethodGet, "/files/", "/files/", false},
+		{http.MethodGet, "/files/%2F%2F", "/files/", false},
+		{http.MethodGet, "/old%2Fname", "/v2/{param1}", false},
+	} {
+		var handler http.Handler = mux
+		if strings.HasPrefix(tc.target, "/api/") {
+			handler = stripped
+		}
+		if strings.HasPrefix(tc.target, "/files/") {
+			handler = std
+		}
+		if strings.HasPrefix(tc.target, "/old") {
+			handler = rewritten
+		}
+		if strings.HasPrefix(tc.target, "/lsub") {
+			handler = late
+		}
+		if strings.HasPrefix(tc.target, "/panics/") {
+			handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() { _ = recover() }()
+				mux.ServeHTTP(w, r)
+			})
+		}
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		if tc.redirect {
+			assert.True(t, rec.Code >= 300 && rec.Code < 400, "%s %s: status %d", tc.method, tc.target, rec.Code)
+		} else {
+			assert.Equal(t, http.StatusOK, rec.Code, tc.method+" "+tc.target)
+		}
+		require.Len(t, spans, 1, tc.target)
+		if tc.want == "" {
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
+		} else {
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.target)
+		}
+	}
+}
+
+// TestAppsecNormalizedRouteBlocked checks the normalized route of a ServeMux
+// redirect that the WAF blocks before ServeMux serves it.
+func TestAppsecNormalizedRouteBlocked(t *testing.T) {
+	t.Setenv("DD_APPSEC_RULES", "../../../internal/appsec/testdata/blocking.json")
+	t.Setenv("DD_API_SECURITY_ENABLED", "true")
+	testutils.StartAppSec(t)
+
+	mux := NewServeMux()
+	mux.HandleFunc("/users/{id}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/users/{id}/{a}/{b}/", func(http.ResponseWriter, *http.Request) {})
+	for _, tc := range []struct {
+		method, target, want string // want empty: no tag
+	}{
+		{http.MethodConnect, "/users/s3cr3t-token/.?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t-token/x/..?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t-token/x%2F%2E%2E?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t-token?x=$globals", ""},
+		{http.MethodConnect, "/users/s3cr3t%2F..%2Ftoken?x=$globals", ""},
+		{http.MethodConnect, "/users/.%2Fs3cr3t?x=$globals", ""},
+		{http.MethodGet, "/users/s3cr3t-token?x=$globals", "/users/{id}/"},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, http.StatusForbidden, rec.Code, tc.method)
+		require.Len(t, spans, 1, tc.method)
+		if tc.want == "" {
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		} else {
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		}
+	}
+}
+
+// TestAppsecNormalizedRouteWithoutPattern checks that a request that ServeMux
+// answers without matching a pattern gets no normalized route: "*", and all the
+// requests with the matcher of GODEBUG=httpmuxgo121=1, whose patterns are literal
+// paths. net/http reads that setting when it starts: the test runs itself again
+// with it.
+func TestAppsecNormalizedRouteWithoutPattern(t *testing.T) {
+	t.Setenv("DD_API_SECURITY_ENABLED", "true")
+	testutils.StartAppSec(t)
+
+	mux := NewServeMux()
+	mux.HandleFunc("/", func(http.ResponseWriter, *http.Request) {})
+	mux.HandleFunc("/literal/{item}", func(http.ResponseWriter, *http.Request) {})
+	serve := func(method, target string) (int, any) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, target, nil))
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1, target)
+		return rec.Code, spans[0].Tag("_dd.appsec.normalized_route")
+	}
+
+	code, tag := serve(http.MethodOptions, "*")
+	assert.Equal(t, http.StatusBadRequest, code)
+	assert.Nil(t, tag)
+
+	if strings.Contains(os.Getenv("GODEBUG"), "httpmuxgo121=1") {
+		code, tag = serve(http.MethodGet, "/literal/{item}")
+		assert.Equal(t, http.StatusOK, code)
+		assert.Nil(t, tag)
+		return
+	}
+	code, tag = serve(http.MethodGet, "/literal/x")
+	assert.Equal(t, http.StatusOK, code)
+	assert.Equal(t, "/literal/{item}", tag)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAppsecNormalizedRouteWithoutPattern$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "GODEBUG=httpmuxgo121=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
 }

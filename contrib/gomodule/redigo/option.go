@@ -90,21 +90,22 @@ func WithAnalyticsRate(rate float64) DialOptionFn {
 	}
 }
 
-// WithTimeoutConnection wraps the connection with redis.ConnWithTimeout.
+// WithTimeoutConnection makes Dial functions return a [ConnWithTimeout]. This is the default.
 func WithTimeoutConnection() DialOptionFn {
 	return func(cfg *dialConfig) {
 		cfg.connectionType = connectionTypeWithTimeout
 	}
 }
 
-// WithContextConnection wraps the connection with redis.ConnWithContext.
+// WithContextConnection makes Dial functions return a [ConnWithContext].
 func WithContextConnection() DialOptionFn {
 	return func(cfg *dialConfig) {
 		cfg.connectionType = connectionTypeWithContext
 	}
 }
 
-// WithDefaultConnection overrides the default connectionType to not be connectionTypeWithTimeout.
+// WithDefaultConnection makes Dial functions return a [Conn], which implements neither
+// [redis.ConnWithTimeout] nor [redis.ConnWithContext].
 func WithDefaultConnection() DialOptionFn {
 	return func(cfg *dialConfig) {
 		cfg.connectionType = connectionTypeDefault

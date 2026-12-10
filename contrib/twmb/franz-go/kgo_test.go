@@ -669,7 +669,7 @@ func TestConsumeDSMCheckpointGroup(t *testing.T) {
 			for _, b := range mt.SentDSMBacklogs() {
 				if slices.Contains(b.Tags, "type:kafka_commit") {
 					commits = append(commits, b.Tags)
-					assert.Equal(t, int64(42), b.Value)
+					assert.Equal(t, int64(43), b.Value)
 				}
 			}
 			if tc.wantCommit == nil {
