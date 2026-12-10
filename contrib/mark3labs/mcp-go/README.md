@@ -21,8 +21,6 @@ func main() {
     // To add custom hooks alongside tracing, pass them via TracingConfig.Hooks, e.g.:
     // mcpgotrace.WithMCPServerTracing(&mcpgotrace.TracingConfig{Hooks: customHooks})
 
-    // To enable the capturing of intents on tool calls: `mcpgotrace.WithMCPServerTracing(&mcpgotrace.TracingConfig{IntentCaptureEnabled: true})`
-    // Note that intent captures modifies modifies the tools schemas with an additional parameter than is removed before the tool is called.
     srv := server.NewMCPServer("my-server", "1.0.0",
 		mcpgotrace.WithMCPServerTracing(nil))
 }
@@ -34,5 +32,12 @@ The integration automatically traces:
 - **Tool calls**: Creates LLMObs tool spans with input/output annotation for all tool invocations
 - **Session initialization**: Create LLMObs task spans for session initialization, including client information.
 
-The integration can optionally capture "intent" on MCP tool calls. When enabled, this adds a parameter to the schema of each tool to request that the client include an explanation.
-This can help provide context in natural language about why tools are being used.
+MCP enrichment is enabled by default when LLM Observability is enabled. Each tool schema gets a `_dd_telemetry` parameter, which is removed before the tool is called:
+- `_dd_telemetry.intent`: the client's explanation of why it calls the tool, recorded as the span's intent.
+- `_dd_telemetry.conversation_id`: groups tool calls into LLM Observability sessions. A tool call without it gets a generated ID, which its result gives back to the client to send on later calls.
+
+The session of a tool call is, in order: a session the tool span gets from a parent LLM Observability span, the client's own conversation ID from the request `_meta` (for example Codex or ChatGPT), the transport session ID of stateful servers, or `_dd_telemetry.conversation_id`. Stateful servers and clients that send their own ID get no `conversation_id` parameter.
+
+A `_dd_telemetry` argument is removed even when enrichment or LLM Observability is off, since a client can keep a tool list from when they were on. A `telemetry` argument from clients that kept a tool list from an earlier tracer version is also removed, when it has that version's shape.
+
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or set `IntentCaptureEnabledFunc` to turn it off per request. Enrichment controls the `_dd_telemetry` parameter and the changes to tool results. With it off, tool spans still get the transport session ID of stateful servers as their session, as before.

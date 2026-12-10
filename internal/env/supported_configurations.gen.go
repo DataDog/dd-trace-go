@@ -131,6 +131,7 @@ var SupportedConfigurations = map[string]struct{}{
 	"DD_LLMOBS_PROMPTS_TIMEOUT":                                               {},
 	"DD_LOGGING_RATE":                                                         {},
 	"DD_LOGS_OTEL_ENABLED":                                                    {},
+	"DD_MCP_ENRICHMENT_ENABLED":                                               {},
 	"DD_METRICS_OTEL_ENABLED":                                                 {},
 	"DD_PIPELINE_EXECUTION_ID":                                                {},
 	"DD_PROFILING_AGENTLESS":                                                  {},
