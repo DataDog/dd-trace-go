@@ -698,6 +698,10 @@ type trace struct {
 	// samplingDecision indicates whether to send the trace to the agent.
 	samplingDecision samplingDecision // +checkatomic
 
+	// rescuing is set when a non-recording span of this trace is upgraded back
+	// to recording (free drop); later children must then start recording.
+	rescuing atomic.Uint32 // +checkatomic
+
 	// llmobs is the LLMObs context of this local trace. It is allocated only for
 	// traces that carry one, so other traces and every span pay nothing.
 	llmobs atomic.Pointer[traceLLMObs]

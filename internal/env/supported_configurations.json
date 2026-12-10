@@ -1255,6 +1255,13 @@
         "default": null
       }
     ],
+    "DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "false"
+      }
+    ],
     "DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED": [
       {
         "implementation": "A",

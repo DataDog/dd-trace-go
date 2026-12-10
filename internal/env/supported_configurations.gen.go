@@ -186,6 +186,7 @@ var SupportedConfigurations = map[string]struct{}{
 	"DD_TEST_OPTIMIZATION_PAYLOADS_IN_FILES":                                  {},
 	"DD_TEST_OPTIMIZATION_RUNTIME_TAGS":                                       {},
 	"DD_TEST_SESSION_NAME":                                                    {},
+	"DD_TRACER_EXPERIMENTAL_FREE_DROP_ENABLED":                                {},
 	"DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED":                                {},
 	"DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED":                             {},
 	"DD_TRACE_128_BIT_TRACEID_LOGGING_ENABLED":                                {},
