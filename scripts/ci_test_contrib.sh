@@ -60,7 +60,10 @@ smoke_upgrade() {
   # - github.com/valyala/fasthttp@v1.82.0 releases a hijacked RequestCtx when the
   #   response closes the connection (valyala/fasthttp#2653), which
   #   TestAppSecHijackAdaptorKeepsContext catches.
-  go mod edit -exclude=github.com/valyala/fasthttp@v1.82.0 go.mod || report_error=1
+  if ! go mod edit -exclude=github.com/valyala/fasthttp@v1.82.0 go.mod; then
+    report_error=1
+    return 1
+  fi
   retry_on_corruption go get -u -t ./... || report_error=1
 }
 
