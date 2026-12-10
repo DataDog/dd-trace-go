@@ -16,7 +16,6 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
-	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 )
 
 type handlerScopeKey struct{}
@@ -45,9 +44,6 @@ type handlerScope struct {
 	// TimeoutErrorWithResponse. A hijacked handler can still read the context
 	// user values, so restore must not change them.
 	detached bool
-	// finished tells that finishSpan has run for this scope. A later
-	// TimeoutHandler skips finished scopes that stayed in handlerScopeKey{}.
-	finished bool
 }
 
 // errHandlerPanic is the span error when the handler panics. It does not
@@ -59,15 +55,22 @@ var errHandlerPanic = errors.New("handler panicked")
 // the handler. For the same reason, it does not contain the panic value.
 var errResourceNamerPanic = errors.New("resource namer panicked")
 
+// requestDetached tells that a scope of this request sent an AppSec block
+// through TimeoutErrorWithResponse. The instrumentation is then done with the
+// request: a hijacked handler can still read the context user values, so later
+// wrappers must not write them. It only reads the user values.
+func requestDetached(ctx *fasthttp.RequestCtx) bool {
+	scope, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
+	return scope != nil && scope.detached
+}
+
 func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
-	top, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
-	parent, activeSpan, activeOp := openParent(top, ctx.UserValue(instr.ActiveSpanKey()), ctx.UserValue(dyngo.ContextKey()))
+	parent, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
 	scope := &handlerScope{
 		ctx:          ctx,
 		cfg:          cfg,
 		parent:       parent,
-		previousSpan: activeSpan,
-		detached:     top != nil && top.detached,
+		previousSpan: ctx.UserValue(instr.ActiveSpanKey()),
 	}
 	spanOpts := []tracer.StartSpanOption{
 		instrumentation.ServiceNameWithSource(cfg.serviceName, cfg.serviceSource),
@@ -80,30 +83,12 @@ func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 		}
 		spanOpts = append(spanOpts, tracer.ChildOf(sctx))
 	}
-	scope.span = startSpanWithActive(ctx, activeSpan, "http.request", spanOpts...)
+	scope.span = StartSpanFromContext(ctx, "http.request", spanOpts...)
 	ctx.SetUserValue(handlerScopeKey{}, scope)
 	if instr.AppSecEnabled() {
-		scope.appsec, scope.handled = beforeHandle(ctx, scope.span, activeOp)
+		scope.appsec, scope.handled = beforeHandle(ctx, scope.span)
 	}
 	return scope
-}
-
-// openParent returns the nearest scope of the chain that has not finished, and
-// the span and AppSec operation that are active for it. A finished scope stays
-// in the context when it detached a block, because restore does not change the
-// user values then. For each finished scope, the active values are the ones
-// that restore would have put back. Without this, a sibling wrapper would use
-// the finished span and closed AppSec operation as its parents.
-func openParent(top *handlerScope, activeSpan, activeOp any) (*handlerScope, any, any) {
-	scope := top
-	for scope != nil && scope.finished {
-		activeSpan = scope.previousSpan
-		if scope.appsec != nil {
-			activeOp = scope.appsec.previousOp
-		}
-		scope = scope.parent
-	}
-	return scope, activeSpan, activeOp
 }
 
 // wroteBlock tells that AppSec wrote an early block response into the live
@@ -143,6 +128,8 @@ func (s *handlerScope) raiseNamerPanic(namerPanic any) {
 	}
 }
 
+// finishAppSec finishes the AppSec operation against response. committed tells
+// that response is a copy of a detached block, which AppSec must not change.
 func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool) {
 	s.appsecOnce.Do(func() {
 		if s.appsec != nil {
@@ -166,7 +153,6 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool)
 
 func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 	s.spanOnce.Do(func() {
-		s.finished = true
 		defer s.span.Finish()
 		if s.resourceSet {
 			s.span.SetTag(ext.ResourceName, s.resource)
@@ -181,8 +167,7 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 			s.span.SetTag(ext.ErrorNoStackTrace, errResourceNamerPanic)
 			return
 		}
-		response = s.sentResponse(response)
-		status := response.StatusCode()
+		status := s.sentResponse(response).StatusCode()
 		if s.cfg.isStatusError(status) {
 			s.span.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%d: %s", status, fasthttp.StatusMessage(status)))
 		}

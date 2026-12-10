@@ -20,18 +20,16 @@ import (
 const appsecFramework = "github.com/valyala/fasthttp"
 
 type appsecHandler struct {
-	writer     *responseWriter
-	op         dyngo.Operation
-	previousOp any
-	finish     func()
-	restore    func()
+	writer  *responseWriter
+	op      dyngo.Operation
+	finish  func()
+	restore func()
 }
 
 // beforeHandle keeps operation cleanup separate from response processing. A
 // timeout can finish the operation while its worker still uses the context.
-func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter, activeOp any) (*appsecHandler, bool) {
-	key := dyngo.ContextKey()
-	req := convertRequest(fctx).WithContext(&contextValueOverride{Context: fctx, key: key, value: activeOp})
+func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter) (*appsecHandler, bool) {
+	req := convertRequest(fctx)
 	w := &responseWriter{ctx: fctx, response: &fctx.Response}
 	_, req, finish, handled := httpsec.BeforeHandle(w, req, span, &httpsec.Config{
 		Framework: appsecFramework,
@@ -43,15 +41,16 @@ func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter, activeOp any)
 		OnBlock:              []func(){w.discardHandlerResponse},
 		ResponseHeaderCopier: func(http.ResponseWriter) http.Header { return responseHeaders(w.response) },
 	})
+	key := dyngo.ContextKey()
+	previous := fctx.UserValue(key)
 	op, _ := dyngo.FromContext(req.Context())
 	fctx.SetUserValue(key, op)
 	return &appsecHandler{
-		writer:     w,
-		op:         op,
-		previousOp: activeOp,
-		finish:     finish,
+		writer: w,
+		op:     op,
+		finish: finish,
 		restore: func() {
-			restoreUserValue(fctx, key, activeOp)
+			restoreUserValue(fctx, key, previous)
 		},
 	}, handled
 }
@@ -262,10 +261,10 @@ func (w *responseWriter) stopHijack() {
 
 // detachBlock sends the live response through TimeoutErrorWithResponse when a
 // block stopped a hijack handler. Call it after AppSec finishes, so that the
-// copy holds the final block response. Detached spans read that copy from
-// LastTimeoutErrorResponse, so changes that code outside this scope makes to
-// the live response later do not reach the client or affect the reported
-// status. It reports whether the context is detached.
+// copy holds the final block response. Spans and AppSec of the enclosing scopes
+// read that copy (see handlerScope.sentResponse), so changes that code outside
+// this scope makes to the live response later do not reach the client and are
+// not reported. It reports whether the context is detached.
 func (w *responseWriter) detachBlock() bool {
 	if !w.detach || w.response != &w.ctx.Response {
 		return false
