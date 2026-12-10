@@ -1,0 +1,163 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2016-present Datadog, Inc.
+
+package crashtracker
+
+import (
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestStderrLineScannerKeepsLastCrashLines(t *testing.T) {
+	var scanner stderrLineScanner
+	for _, chunk := range []string{
+		"fatal error: old\n\ngoroutine 1 [running]:\nruntime: goroutine stack exceeds 123-byte limit\nno",
+		"t a fatal error: ignore\nruntime: goroutine sta",
+		"ck exceeds 32768-byte limit\r\nfat",
+		"al error: stack overflow\r\n\r\nruntime stack:\r\n",
+		"normal log line\n",
+		"after the crash lines",
+	} {
+		scanner.scan([]byte(chunk))
+	}
+	if got, want := stderrFatalMessage(scanner.snapshot()), "stack overflow (goroutine stack exceeds 32768-byte limit)"; got != want {
+		t.Errorf("fatal message = %q, want %q", got, want)
+	}
+}
+
+func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "descendant_log_without_traceback",
+			input: "fatal error: database connection refused\nnext log line\n",
+			want:  "",
+		},
+		{
+			name:  "oversized_message",
+			input: "fatal error: " + strings.Repeat("x", maxFatalMessageSize+1) + "\n\ngoroutine 1 [running]:\n",
+			want:  "",
+		},
+		{
+			name:  "control_character",
+			input: "fatal error: bad\x00msg\n\ngoroutine 1 [running]:\n",
+			want:  "",
+		},
+		{
+			name:  "system_traceback_goroutine_header",
+			input: "fatal error: concurrent map writes\n\ngoroutine 1 gp=0xc000002380 m=0 mp=0x1234 [running]:\n",
+			want:  "fatal error: concurrent map writes",
+		},
+		{
+			name:  "signal_header_then_goroutine",
+			input: "fatal error: unexpected signal during runtime execution\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1]\n\ngoroutine 7 [running]:\n",
+			want:  "fatal error: unexpected signal during runtime execution",
+		},
+		{
+			name:  "long_prefix_does_not_leak_across_newline",
+			input: strings.Repeat("x", maxStderrLineSize+10) + "\nfatal error: concurrent map writes\n\ngoroutine 1 [running]:",
+			want:  "fatal error: concurrent map writes",
+		},
+		{
+			name:  "interleaved_new_fatal_clears_previous_fatal",
+			input: "fatal error: stale child crash\n\ngoroutine 1 [running]:\nfatal error: real crash\napp log line\n\ngoroutine 2 [running]:\n",
+			want:  "",
+		},
+		{
+			name:  "tab_indented_fatal_replaces_previous_fatal",
+			input: "fatal error: stale child crash\n\ngoroutine 1 [running]:\n\tfatal error: deferred crash\n\ngoroutine 2 [running]:\n",
+			want:  "fatal error: deferred crash",
+		},
+		{
+			name:  "tab_indented_unconfirmed_fatal_clears_previous_fatal",
+			input: "fatal error: stale child crash\n\ngoroutine 1 [running]:\n\tfatal error: deferred crash\ninterleaved log\n",
+			want:  "",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var scanner stderrLineScanner
+			scanner.scan([]byte(tt.input))
+			if got := scanner.snapshot().fatal; got != tt.want {
+				t.Errorf("fatal = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestStderrTeeFinishTimeout(t *testing.T) {
+	tee := newTestStderrTee(t)
+	want := stderrCrashLines{
+		fatal:      "fatal error: stack overflow",
+		stackLimit: "runtime: goroutine stack exceeds 32768-byte limit",
+	}
+	_, err := io.WriteString(tee.write, want.stackLimit+"\n"+want.fatal+"\n\nruntime stack:\n")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		tee.mu.Lock()
+		defer tee.mu.Unlock()
+		return tee.scanner.snapshot() == want
+	}, 5*time.Second, time.Millisecond)
+
+	result := make(chan stderrCrashLines, 1)
+	go func() { result <- tee.finish(0) }()
+	select {
+	case got := <-result:
+		require.Equal(t, want, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("finish did not return with the write end open")
+	}
+	select {
+	case <-tee.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("copy did not stop after finish timed out")
+	}
+	require.ErrorIs(t, tee.read.Close(), os.ErrClosed)
+}
+
+func TestStderrTeeAbort(t *testing.T) {
+	tee := newTestStderrTee(t)
+	done := make(chan struct{})
+	go func() {
+		tee.abort()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("abort did not return with the write end open")
+	}
+	select {
+	case <-tee.done:
+	default:
+		t.Fatal("copy did not stop before abort returned")
+	}
+	for _, f := range []*os.File{tee.read, tee.write, tee.sink} {
+		require.ErrorIs(t, f.Close(), os.ErrClosed, "%s is still open", f.Name())
+	}
+}
+
+func newTestStderrTee(t *testing.T) *stderrTee {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = w.Close()
+		_ = r.Close()
+	})
+	sink, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sink.Close() })
+	tee := &stderrTee{read: r, write: w, sink: sink, done: make(chan struct{})}
+	go tee.copy()
+	return tee
+}
