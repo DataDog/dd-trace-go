@@ -213,6 +213,7 @@ To keep them in agreement, entries are restricted to the subset on which both be
 | `/path/to/file.go` | Anchored at the repository root, matches exactly one file. |
 | `/path/to/prefix*` | Anchored filename prefix. Matches files and directories whose names start with `prefix` in that directory, including contents of matching directories. Only one trailing `*` after a nonempty filename prefix is supported. |
 | `*suffix` | Matches any path ending in `suffix`, at any depth. Only one leading `*` is supported, and the suffix may not contain `/`. |
+| `prefix*suffix` | Matches any file or directory name that starts with `prefix` and ends with `suffix`, at any depth (for example `appsec_*.go`). Only one `*` is supported, and the pattern may not contain `/`. |
 
 Later entries take precedence over earlier ones. There is no catch-all `*` entry: every path is owned explicitly, so **a new top-level directory or root-level file needs a new entry**. `make lint/misc` fails otherwise.
 
