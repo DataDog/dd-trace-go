@@ -44,7 +44,10 @@ experiments:
           # Runs a "dir.BenchmarkName" item in dir only.
           bench_loop_x10_package () {
             [ -d "$TEST_DIR" ] || { echo "skipping: $TEST_DIR is not a valid directory"; return; }
-            grep -qs "func ${TEST_NAME}(b \*testing.B)" "$TEST_DIR"/*_test.go || { echo "skipping: $TEST_NAME is not in $TEST_DIR"; return; }
+            if ! grep -q -- "$pattern" "$TEST_DIR"/*_test.go 2>/dev/null; then
+              echo "skipping: $TEST_NAME is not in $TEST_DIR"
+              return
+            fi
             cd "$TEST_DIR"
             for run in $(seq 1 $REPETITIONS); do
               echo "Running benchmark $TEST_DIR.$TEST_NAME (run $run / $REPETITIONS)"
@@ -58,7 +61,7 @@ experiments:
               [ -d "$dir" ] || { echo "skipping: $dir is not a valid directory"; continue; } # skip if the directory is invalid
               # skip if the test isn't found in this directory (NOT using recursive search)
               # this saves us a few seconds of runtime from searching irrelevant directories
-              grep -rq "func ${TEST_NAME}(b \*testing.B)" "$dir" || continue
+              grep -q -- "$pattern" "$dir"/*_test.go 2>/dev/null || continue
               cd $dir
               for run in $(seq 1 $REPETITIONS); do
                 echo "Running benchmark $TEST_NAME (run $run / $REPETITIONS)"
@@ -100,16 +103,32 @@ experiments:
           export TEST_DIR=""
           if [ "$TEST_NAME" != "$PARALLEL_ITEM" ]; then TEST_DIR="${PARALLEL_ITEM%.*}"; fi
           RESULT_ID="${PARALLEL_ITEM//\//_}"
-          bench_loop_x10 "${ARTIFACTS_DIR}/$BASELINE_OR_CANDIDATE-$GROUP_ID-$RESULT_ID-go-bench.txt"
+          pattern="func ${TEST_NAME}(b \*testing.B)"
+          bench_out="${ARTIFACTS_DIR}/"
+          bench_out+="$BASELINE_OR_CANDIDATE-$GROUP_ID-$RESULT_ID-go-bench.txt"
+          bench_loop_x10 "$bench_out"
           
           if [ "$BASELINE_OR_CANDIDATE" == "baseline" ]; then
-            if [ ! -f "${ARTIFACTS_DIR}/$BASELINE_OR_CANDIDATE-$GROUP_ID-$RESULT_ID-go-bench.txt" ]; then
-              if grep -rqs "func ${TEST_NAME}(b \*testing.B)" "/app/baseline/$TEST_DIR"; then
-                echo "FAIL! Benchmark $TEST_NAME exists in baseline but produced no output."
-                exit 1
-              else
-                echo "Benchmark $TEST_NAME is new and does not exist in baseline. Skipping baseline comparison."
+            if [ ! -f "$bench_out" ]; then
+              base_dir="${CODE_SRC:-/app/baseline}"
+              search_dir="${base_dir}${TEST_DIR:+/$TEST_DIR}"
+              matches=""
+              if [ -d "$search_dir" ]; then
+                grep_status=0
+                matches=$(grep -rl --exclude-dir=.git --include='*_test.go' \
+                  -- "$pattern" "$search_dir") || grep_status=$?
+                if [ "$grep_status" -gt 1 ]; then
+                  echo "FAIL! grep failed in $search_dir (exit $grep_status)."
+                  exit "$grep_status"
+                fi
               fi
+              if [ -n "$matches" ]; then
+                echo "FAIL! Benchmark $TEST_NAME exists in baseline" \
+                  "($matches) but produced no output."
+                exit 1
+              fi
+              echo "Benchmark $TEST_NAME is new and does not exist" \
+                "in baseline. Skipping baseline comparison."
             fi
           fi
 
