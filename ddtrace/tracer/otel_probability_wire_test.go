@@ -45,14 +45,12 @@ func TestInjectEmitsOtelOnProbabilityDecision(t *testing.T) {
 // decision, rv is nudged to match DD's exact 64-bit keep/drop (RFC "64-bit to
 // 56-bit precision"). th is never changed.
 func TestOtelPrecisionBoundaryClamp(t *testing.T) {
-	// DD keeps but the naive rv falls just below th: rv is bumped up to th.
 	keep := &SpanContext{traceID: traceIDFrom64Bits(0x03A93EE8B1999F00), spanID: 1}
 	keep.trace = newTrace()
 	keep.trace.setSamplingPriority(ext.PriorityAutoKeep, samplernames.RuleRate)
 	keep.trace.setOtelProbability(0x03A93EE8B1999F00, 0.1)
 	assert.Regexp(t, `,ot=rv:e6666666666668;th:e6666666666668$`, injectTracestate(t, keep))
 
-	// DD drops but the naive rv reads as kept: rv is bumped down to th-1.
 	drop := &SpanContext{traceID: traceIDFrom64Bits(5401449561355763072), spanID: 1}
 	drop.trace = newTrace()
 	drop.trace.setOtelProbability(5401449561355763072, 0.05)
@@ -173,11 +171,9 @@ func TestOtelUnknownOnlyStillDerivesLocalDecision(t *testing.T) {
 	const tid = uint64(0xfff972474538efff)
 	ctx := &SpanContext{traceID: traceIDFrom64Bits(tid), spanID: 1}
 	ctx.trace = newTrace()
-	// Simulate parsing an inbound `ot=vd:foo` (unknown-only, no rv/th).
 	ctx.trace.setOtelUpstream(0, false, 0, false, "vd:foo")
 	assert.False(t, ctx.trace.otel.hasUpstreamDecision, "unknown-only ot= must not count as an upstream decision")
 
-	// DD makes its own probability decision; it must derive rv/th, not be suppressed.
 	ctx.trace.setSamplingPriority(ext.PriorityAutoKeep, samplernames.AgentRate)
 	ctx.trace.setOtelProbability(tid, 0.1)
 

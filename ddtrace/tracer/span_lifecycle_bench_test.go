@@ -34,11 +34,6 @@ func BenchmarkSpanLifecycle(b *testing.B) {
 	assert.NoError(b, err)
 	defer stop()
 
-	// Don't use b.Loop() here because it'll cause measurement artifacts
-	// with the tracer's internal buffering (same as BenchmarkTracerAddSpans).
-
-	// Minimal: root span with typical HTTP tags.
-	// Exercises all 6 optimizations on the shortest path.
 	b.Run("Minimal", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -54,8 +49,6 @@ func BenchmarkSpanLifecycle(b *testing.B) {
 		}
 	})
 
-	// TagHeavy: root span with many tags to amplify setTags/setTagLocked (#4425).
-	// 10 Tag() options + 2 global tags = 12 tags through the batch path.
 	b.Run("TagHeavy", func(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -78,8 +71,6 @@ func BenchmarkSpanLifecycle(b *testing.B) {
 		}
 	})
 
-	// MultiService: root spans with varying service/env to exercise serviceEnvKey
-	// map lookups (#4423) with different keys each iteration.
 	b.Run("MultiService", func(b *testing.B) {
 		services := [4]string{"web-server", "api-gateway", "auth-service", "user-service"}
 		b.ReportAllocs()

@@ -22,8 +22,6 @@ import (
 )
 
 func TestNewTraceFilters(t *testing.T) {
-	// Regex keys are literal, so only an invalid regex *value* and an invalid
-	// ignore_resources regex are dropped, leaving nothing valid -> nil.
 	assert.Nil(t, newTraceFilters(nil, nil, nil, []string{"k:["}, []string{"["}))
 
 	filters := newTraceFilters(
@@ -39,14 +37,12 @@ func TestNewTraceFilters(t *testing.T) {
 	assert.Equal(t, []string{"reject-key"}, filters.rejectKeys)
 	assert.Equal(t, []tagKV{{key: "reject-kv", val: "reject-value"}}, filters.rejectKV)
 
-	// Regex filters keep a literal key and a compiled value (nil for key-only);
-	// a filter with an invalid value regex is skipped.
 	require.Len(t, filters.requireRegex, 2)
 	assert.Equal(t, "require-regex", filters.requireRegex[0].key)
 	assert.Equal(t, "value.*", filters.requireRegex[0].val.String())
 	assert.Equal(t, "present-key", filters.requireRegex[1].key)
 	assert.Nil(t, filters.requireRegex[1].val)
-	require.Len(t, filters.rejectRegex, 2) // "bad:[" dropped for an invalid value regex
+	require.Len(t, filters.rejectRegex, 2)
 	assert.Equal(t, "reject-regex", filters.rejectRegex[0].key)
 	assert.Nil(t, filters.rejectRegex[0].val)
 	assert.Equal(t, "keyonly", filters.rejectRegex[1].key)
@@ -367,8 +363,8 @@ func TestTraceFilterPartialFlushSkipsWithoutRoot(t *testing.T) {
 
 	root := tracer.StartSpan("root", Tag(keyMeasured, 1))
 	child := tracer.StartSpan("child", ChildOf(root.Context()), Tag("blocked", "true"), Tag(keyMeasured, 1), Tag(ext.SpanKind, ext.SpanKindClient))
-	child.Finish() // partial flush: chunk=[child], no root -> not filtered (kept)
-	root.Finish()  // full flush: chunk=[root], root present, does not match -> kept
+	child.Finish()
+	root.Finish()
 	stop()
 
 	stats := transport.Stats()
@@ -387,8 +383,8 @@ func TestTraceFilterRootChunkStillFiltered(t *testing.T) {
 
 	root := tracer.StartSpan("root", Tag("blocked", "true"), Tag(keyMeasured, 1))
 	child := tracer.StartSpan("child", ChildOf(root.Context()), Tag(keyMeasured, 1), Tag(ext.SpanKind, ext.SpanKindClient))
-	child.Finish() // partial flush: chunk=[child], no root -> kept
-	root.Finish()  // full flush: chunk=[root], root matches blocked:true -> rejected
+	child.Finish()
+	root.Finish()
 	stop()
 
 	stats := transport.Stats()

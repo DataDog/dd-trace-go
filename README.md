@@ -77,6 +77,7 @@ Targets:
   lint/misc            Run miscellaneous linting checks (copyright, Makefiles)
   lint/action          Lint GitHub Actions workflows
   lint/errlog          Run SDK logging safety analyzers — constant messages, SafeError/LogValuer telemetry scrubbing, unsafe %v format verbs
+  lint/comments        Enforce function body comment budgets across Go files
   format               Format code
   format/go            Format Go code
   format/shell         install shfmt

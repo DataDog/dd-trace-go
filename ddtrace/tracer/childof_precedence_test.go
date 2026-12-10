@@ -52,21 +52,15 @@ import (
 // express "start a root span", so a nil parent has to keep counting as unset or
 // those spans would lose their ambient parent entirely.
 func TestStartSpanFromContextParentPrecedence(t *testing.T) {
-	// The parent extracted from the wire: a producer span, or an upstream RPC
-	// caller. This is the one the new trace should attach to.
 	explicit := &Span{context: &SpanContext{
 		spanID:  1111,
 		traceID: traceIDFrom64Bits(9999),
 	}}
-	// An unrelated span that happens to be active in this scope.
 	ambient := &Span{context: &SpanContext{
 		spanID:  2222,
 		traceID: traceIDFrom64Bits(8888),
 	}}
 
-	// glsShape reproduces what Orchestrion's GLS fallback yields: ctx.Value
-	// resolves an active span, but nothing snapshotted it under
-	// activeSpanContextKey because ContextWithSpan was never called.
 	glsShape := func(s *Span) context.Context {
 		return context.WithValue(context.Background(), internal.ActiveSpanKey, s)
 	}
