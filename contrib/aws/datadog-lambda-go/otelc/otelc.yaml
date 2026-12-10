@@ -1,0 +1,42 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# Code in aws-lambda-go, not a hook or a call-site rule: only the package
+# itself can wrap the function that runs each invocation after the handler
+# options are applied. Wrapping the handler passed in loses options such as
+# WithUseNumber, or buffers a streamed response and drops its content type.
+lambda_handler_file:
+  target: github.com/aws/aws-lambda-go/lambda
+  do:
+    - add_file:
+        file: lambda_handler.go
+        path: github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2
+
+# Every Start* entry point ends in the unexported start, with the handler
+# options already applied. Orchestrion wraps the same function.
+lambda_start:
+  target: github.com/aws/aws-lambda-go/lambda
+  where:
+    func: start
+  do:
+    - inject_code:
+        raw: |-
+          {{- $h := .FuncArgument 0 -}}
+          {{ $h }}.handlerFunc = __dd_lambda_wrap({{ $h }}.handlerFunc)
+
+# The net/http rules would trace every Runtime API and Extensions API call,
+# outside any trace. httptransport is in their list of untraced packages.
+# NewDirect uses no proxy, like the transport aws-lambda-go v1.55.1 sets here.
+lambda_http_client:
+  target: github.com/aws/aws-lambda-go/lambda
+  where:
+    struct_literal: net/http.Client
+  do:
+    - set_fields:
+        field:
+          - name: Transport
+            value: __dd_httptransport.NewDirect()
+  imports:
+    __dd_httptransport: github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2/internal/httptransport
