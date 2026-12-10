@@ -190,6 +190,7 @@ func TestSpanResourceNameDefault(t *testing.T) {
 }
 
 func TestSpanContextRemote(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "tracecontext")
 	tp, _, cleanup := mockTracerProvider(t)
 	defer cleanup()
 	tr := tp.Tracer("")
