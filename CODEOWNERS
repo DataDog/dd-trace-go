@@ -71,6 +71,7 @@
 /internal/appsec/               @DataDog/asm-go
 /instrumentation/appsec/        @DataDog/asm-go
 *appsec.go                      @DataDog/asm-go
+appsec_*.go                     @DataDog/asm-go
 *appsec_test.go                 @DataDog/asm-go
 /.github/workflows/appsec.yml   @DataDog/asm-go
 /contrib/azure/                 @DataDog/asm-go
