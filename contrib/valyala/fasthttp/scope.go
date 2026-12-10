@@ -40,6 +40,10 @@ type handlerScope struct {
 	// namerPanicked tells that the resource namer panicked after the handler.
 	// The response status then does not show the result of the request.
 	namerPanicked bool
+	// detached tells that this scope or a nested scope sent a block through
+	// TimeoutErrorWithResponse. A hijacked handler can still read the context
+	// user values, so restore must not change them.
+	detached bool
 }
 
 // errHandlerPanic is the span error when the handler panics. It does not
@@ -92,9 +96,9 @@ func (s *handlerScope) setResource() {
 
 // setFinalResource sets the resource after the handler. It recovers a panic of
 // the resource namer, so that the span can still finish, and returns its value.
-// The span then reports an error, not the response status. If the handler did
-// not panic, the caller must raise the returned value again. This keeps the
-// handler panic from being replaced.
+// The span then reports an error, not the response status. The caller must
+// raise the returned value again only if the handler did not panic: the panic
+// of the handler must not be replaced.
 func (s *handlerScope) setFinalResource() (namerPanic any) {
 	defer func() {
 		// Since Go 1.21, panic(nil) recovers a *runtime.PanicNilError, so a
@@ -120,7 +124,13 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
 		if s.appsec != nil {
 			s.appsec.writer.response = response
 			s.appsec.finish()
-			s.appsec.writer.detachBlock()
+			if s.appsec.writer.detachBlock() {
+				// The outer scopes finish later on this context. Their restore
+				// must not race with the hijacked handler either.
+				for scope := s; scope != nil; scope = scope.parent {
+					scope.detached = true
+				}
+			}
 		}
 	})
 }
@@ -132,8 +142,8 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 			s.span.SetTag(ext.ResourceName, s.resource)
 		}
 		if s.panicked {
-			// The response still has the status that the handler set before the
-			// panic (fasthttp's default is 200). Do not report it.
+			// The response still has the status that the handler had set
+			// before the panic (fasthttp's default is 200). Do not report it.
 			s.span.SetTag(ext.ErrorNoStackTrace, errHandlerPanic)
 			return
 		}
@@ -151,6 +161,11 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 
 func (s *handlerScope) restore() {
 	s.restoreOnce.Do(func() {
+		if s.detached {
+			// fasthttp never reuses a detached context, so the old values do
+			// not leak into another request.
+			return
+		}
 		if s.appsec != nil {
 			s.appsec.restore()
 		}
@@ -171,8 +186,9 @@ func (s *handlerScope) finish() {
 	defer s.restore()
 	defer s.finishSpan(&s.ctx.Response)
 	defer s.finishAppSec(&s.ctx.Response)
-	// A completed timeout layer can set a resource before the handler runs.
-	// Its worker exited, so set the resource again from the final context.
+	// A completed timeout layer can have set a resource before the handler
+	// ran. Its worker has exited, so set the resource again from the final
+	// context.
 	// The deferred calls run before the namer panic continues.
 	s.raiseNamerPanic(s.setFinalResource())
 }

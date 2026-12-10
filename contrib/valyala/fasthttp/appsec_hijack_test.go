@@ -610,8 +610,8 @@ func TestAppSecHijackConcurrentAfterApplicationTimeout(t *testing.T) {
 		go func() {
 			defer close(finished)
 			<-start
-			// Call both methods many times. If the guard is missing, their calls
-			// overlap with the AppSec write.
+			// Call both methods many times, so that the calls overlap with
+			// the write of AppSec if the guard is missing.
 			for range 100 {
 				ctx.Hijack(hijackRawHandler(&ran))
 				ctx.HijackSetNoResponse(true)
@@ -681,8 +681,8 @@ func TestTimeoutHandlerHijackAtDeadline(t *testing.T) {
 						return
 					}
 					// The worker never waits for the client: a wait makes a
-					// happens-before edge. Then -race cannot detect an AppSec write
-					// to the live context.
+					// happens-before edge, and -race would not see a write of
+					// AppSec to the live context.
 					TimeoutWithCodeHandler(func(ctx *fasthttp.RequestCtx) {
 						for {
 							ctx.Hijack(hijackRawHandler(&ran))
@@ -746,12 +746,16 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		head       bool
+		nested     bool
 		block      bool
 		hijack     bool
 		wantClose  bool
 		wantHijack bool
 	}{
 		{name: "block-after-hijack", block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "head-block-after-hijack", head: true, block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "nested-block-after-hijack", nested: true, block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "block-without-hijack", block: true},
 		{name: "no-block-after-hijack", hijack: true, wantHijack: true},
 	} {
@@ -760,18 +764,25 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 			defer mt.Stop()
 			var req fasthttp.Request
 			req.SetRequestURI("http://example.test/")
+			if tc.head {
+				req.Header.SetMethod(fasthttp.MethodHead)
+			}
 			var fctx fasthttp.RequestCtx
 			fctx.Init(&req, &net.TCPAddr{}, nil)
 
 			var ran atomic.Bool
-			WrapHandler(func(ctx *fasthttp.RequestCtx) {
+			h := WrapHandler(func(ctx *fasthttp.RequestCtx) {
 				if tc.block {
 					ctx.Response.Header.Set("X-Block", "attack")
 				}
 				if tc.hijack {
 					ctx.Hijack(hijackRawHandler(&ran))
 				}
-			})(&fctx)
+			})
+			if tc.nested {
+				h = WrapHandler(h)
+			}
+			h(&fctx)
 
 			require.Equal(t, tc.wantClose, fctx.Response.ConnectionClose())
 			require.Equal(t, tc.wantHijack, fctx.Hijacked())
@@ -783,7 +794,13 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 				require.Equal(t, http.StatusForbidden, detached.StatusCode())
 				require.True(t, detached.ConnectionClose())
 				require.Contains(t, string(detached.Body()), "You've been blocked")
+				// fasthttp sends the copy from a context with no request, so it
+				// cannot skip the body of a HEAD response by itself.
+				require.Equal(t, tc.head, detached.SkipBody)
 			}
+			// The hijacked handler can still read the user values of a detached
+			// context, so the scope must not restore them.
+			require.Equal(t, detached != nil, fctx.UserValue(handlerScopeKey{}) != nil)
 			require.False(t, ran.Load(), "no test code runs a hijack handler")
 			if tc.block {
 				require.Equal(t, http.StatusForbidden, fctx.Response.StatusCode())
