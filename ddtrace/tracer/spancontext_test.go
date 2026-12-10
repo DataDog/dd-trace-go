@@ -21,6 +21,7 @@ import (
 	"weak"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/internal/tracerstats"
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
@@ -289,8 +290,10 @@ func TestSubmitChunkQueueFull(t *testing.T) {
 	assert.Nil(err)
 	defer tracer.Stop()
 
+	// Unsent chunks skip the payload queue entirely, so only kept chunks can
+	// overflow it.
 	for range cap(tracer.out) + 1 {
-		c := chunk{spans: make([]*Span, 1)}
+		c := chunk{spans: make([]*Span, 1), willSend: true}
 		tracer.submitChunk(&c)
 	}
 	assert.Equal(uint32(1), tracer.totalTracesDropped)
@@ -326,6 +329,99 @@ func TestSubmitChunkQueueFullFilterRejected(t *testing.T) {
 	spansDropped := tg.GetCallsByName("datadog.tracer.spans_dropped")
 	assert.Equal(int64(1), tg.CountCallsByTag(spansDropped, "reason:trace_filter"))
 	assert.Equal(int64(0), tg.CountCallsByTag(spansDropped, "reason:queue_full"))
+}
+
+// Tests that an unsent chunk (willSend false, no span rules, span pool off)
+// never crosses t.out: submitChunk signals the worker's counters inline and
+// synchronously, while stats are still computed and sent as before.
+func TestSubmitChunkSkipsWorkerHop(t *testing.T) {
+	t.Run("counters signaled inline", func(t *testing.T) {
+		assert := assert.New(t)
+		tracer, transport, _, stop, err := startTestTracer(t, WithSamplerRate(0))
+		assert.Nil(err)
+		defer stop()
+
+		root := tracer.StartSpan("root")
+		child := tracer.StartSpan("child", ChildOf(root.Context()))
+		child.Finish()
+		root.Finish()
+
+		// No worker drain: these are set by the time Finish returns.
+		assert.Equal(uint32(1), tracerstats.Count(tracerstats.DroppedP0Traces))
+		assert.Equal(uint32(2), tracerstats.Count(tracerstats.DroppedP0Spans))
+		assert.Equal(uint32(2), tracerstats.Count(tracerstats.SpansFinished))
+		assert.Equal(uint32(1), tracerstats.Count(tracerstats.AgentDroppedP0Traces))
+		assert.Equal(uint32(2), tracerstats.Count(tracerstats.AgentDroppedP0Spans))
+		assert.Equal(0, transport.Len())
+	})
+
+	t.Run("stats still computed", func(t *testing.T) {
+		assert := assert.New(t)
+		tracer, _, _, stop, err := startTestTracer(t, WithSamplerRate(0))
+		assert.Nil(err)
+		defer stop()
+
+		root := tracer.StartSpan("root")
+		child := tracer.StartSpan("child", ChildOf(root.Context()))
+		child.SetTag(keyMeasured, 1)
+		child.Finish()
+		root.Finish()
+
+		assert.NotNil(child.statSpan)
+		assert.NotNil(root.statSpan)
+	})
+
+	t.Run("kept trace uses the worker", func(t *testing.T) {
+		assert := assert.New(t)
+		tracer, _, flush, stop, err := startTestTracer(t)
+		assert.Nil(err)
+		defer stop()
+		testPrioritySampler(tracer).defaultRate = 1
+
+		root := tracer.StartSpan("root")
+		child := tracer.StartSpan("child", ChildOf(root.Context()))
+		child.Finish()
+		root.Finish()
+		flush(1)
+
+		assert.Equal(uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
+	})
+
+	t.Run("span rules keep the hop", func(t *testing.T) {
+		assert := assert.New(t)
+		tracer, _, flush, stop, err := startTestTracer(t,
+			WithSamplerRate(0),
+			WithSamplingRules(SpanSamplingRules(Rule{Rate: 1.})))
+		assert.Nil(err)
+		defer stop()
+
+		root := tracer.StartSpan("root")
+		child := tracer.StartSpan("child", ChildOf(root.Context()))
+		child.Finish()
+		root.Finish()
+		flush(1)
+
+		// Single-span rules read full spans in the worker, so the chunk must
+		// cross t.out; the rules keep both spans of the dropped trace.
+		assert.Equal(uint32(0), tracerstats.Count(tracerstats.DroppedP0Traces))
+	})
+
+	t.Run("span pool keeps the hop", func(t *testing.T) {
+		assert := assert.New(t)
+		tracer, transport, _, stop, err := startTestTracer(t, WithSamplerRate(0), WithSpanPool(true))
+		assert.Nil(err)
+
+		root := tracer.StartSpan("root")
+		child := tracer.StartSpan("child", ChildOf(root.Context()))
+		child.Finish()
+		root.Finish()
+		// The worker releases pooled spans; stop drains it before the asserts.
+		stop()
+
+		assert.Equal(0, transport.Len())
+		assert.Equal(uint32(1), tracerstats.Count(tracerstats.DroppedP0Traces))
+		assert.Equal(uint32(2), tracerstats.Count(tracerstats.DroppedP0Spans))
+	})
 }
 
 func TestPartialFlush(t *testing.T) {
