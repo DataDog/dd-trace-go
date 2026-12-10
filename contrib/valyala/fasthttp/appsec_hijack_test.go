@@ -343,6 +343,10 @@ func (c *hijackContextCloser) Close() error {
 	return nil
 }
 
+// TestAppSecHijackAdaptorKeepsContext blocks the response of a net/http handler
+// that fasthttpadaptor runs and that hijacked the connection. That handler still
+// reads the context after the block. fasthttp must not reset the context or
+// reuse it. fasthttp v1.82.0 and later do so when they skip a hijack handler.
 func TestAppSecHijackAdaptorKeepsContext(t *testing.T) {
 	startAppSecRules(t, appSecHijackRules)
 	mt := mocktracer.Start()
@@ -606,8 +610,8 @@ func TestAppSecHijackConcurrentAfterApplicationTimeout(t *testing.T) {
 		go func() {
 			defer close(finished)
 			<-start
-			// Call both methods many times, so that the calls overlap with
-			// the write of AppSec if the guard is missing.
+			// Call both methods many times. If the guard is missing, their calls
+			// overlap with the AppSec write.
 			for range 100 {
 				ctx.Hijack(hijackRawHandler(&ran))
 				ctx.HijackSetNoResponse(true)
@@ -677,8 +681,8 @@ func TestTimeoutHandlerHijackAtDeadline(t *testing.T) {
 						return
 					}
 					// The worker never waits for the client: a wait makes a
-					// happens-before edge, and -race would not see a write of
-					// AppSec to the live context.
+					// happens-before edge. Then -race cannot detect an AppSec write
+					// to the live context.
 					TimeoutWithCodeHandler(func(ctx *fasthttp.RequestCtx) {
 						for {
 							ctx.Hijack(hijackRawHandler(&ran))
@@ -771,6 +775,15 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 
 			require.Equal(t, tc.wantClose, fctx.Response.ConnectionClose())
 			require.Equal(t, tc.wantHijack, fctx.Hijacked())
+			// A block that stops a hijack handler goes out from a new context,
+			// so that fasthttp does not reuse this one.
+			detached := fctx.LastTimeoutErrorResponse()
+			require.Equal(t, tc.block && tc.hijack, detached != nil)
+			if detached != nil {
+				require.Equal(t, http.StatusForbidden, detached.StatusCode())
+				require.True(t, detached.ConnectionClose())
+				require.Contains(t, string(detached.Body()), "You've been blocked")
+			}
 			require.False(t, ran.Load(), "no test code runs a hijack handler")
 			if tc.block {
 				require.Equal(t, http.StatusForbidden, fctx.Response.StatusCode())
