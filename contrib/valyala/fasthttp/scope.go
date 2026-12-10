@@ -16,6 +16,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 )
 
 type handlerScopeKey struct{}
@@ -60,7 +61,7 @@ var errResourceNamerPanic = errors.New("resource namer panicked")
 
 func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 	top, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
-	parent, activeSpan := openParent(top, ctx.UserValue(instr.ActiveSpanKey()))
+	parent, activeSpan, activeOp := openParent(top, ctx.UserValue(instr.ActiveSpanKey()), ctx.UserValue(dyngo.ContextKey()))
 	scope := &handlerScope{
 		ctx:          ctx,
 		cfg:          cfg,
@@ -82,24 +83,27 @@ func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 	scope.span = startSpanWithActive(ctx, activeSpan, "http.request", spanOpts...)
 	ctx.SetUserValue(handlerScopeKey{}, scope)
 	if instr.AppSecEnabled() {
-		scope.appsec, scope.handled = beforeHandle(ctx, scope.span)
+		scope.appsec, scope.handled = beforeHandle(ctx, scope.span, activeOp)
 	}
 	return scope
 }
 
 // openParent returns the nearest scope of the chain that has not finished, and
-// the span that is active for it. A finished scope stays in the context when it
-// detached a block, because restore does not change the user values then. For
-// each finished scope, the active span is the one that restore would have put
-// back. Without this, a sibling wrapper would use the finished span as its
-// parent.
-func openParent(top *handlerScope, activeSpan any) (*handlerScope, any) {
+// the span and AppSec operation that are active for it. A finished scope stays
+// in the context when it detached a block, because restore does not change the
+// user values then. For each finished scope, the active values are the ones
+// that restore would have put back. Without this, a sibling wrapper would use
+// the finished span and closed AppSec operation as its parents.
+func openParent(top *handlerScope, activeSpan, activeOp any) (*handlerScope, any, any) {
 	scope := top
 	for scope != nil && scope.finished {
 		activeSpan = scope.previousSpan
+		if scope.appsec != nil {
+			activeOp = scope.appsec.previousOp
+		}
 		scope = scope.parent
 	}
-	return scope, activeSpan
+	return scope, activeSpan, activeOp
 }
 
 // wroteBlock tells that AppSec wrote an early block response into the live
@@ -139,7 +143,7 @@ func (s *handlerScope) raiseNamerPanic(namerPanic any) {
 	}
 }
 
-func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
+func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool) {
 	s.appsecOnce.Do(func() {
 		if s.appsec != nil {
 			// After a detached block, AppSec must see the response that the
@@ -147,7 +151,7 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
 			// it.
 			sent := s.sentResponse(response)
 			s.appsec.writer.response = sent
-			s.appsec.writer.committed = sent != response
+			s.appsec.writer.committed = committed || sent != response
 			s.appsec.finish()
 			if s.appsec.writer.detachBlock() {
 				// The outer scopes finish later on this context. Their restore
@@ -225,7 +229,7 @@ func (s *handlerScope) finish() {
 	}
 	defer s.restore()
 	defer s.finishSpan(&s.ctx.Response)
-	defer s.finishAppSec(&s.ctx.Response)
+	defer s.finishAppSec(&s.ctx.Response, false)
 	// A completed timeout layer can have set a resource before the handler
 	// ran. Its worker has exited, so set the resource again from the final
 	// context.

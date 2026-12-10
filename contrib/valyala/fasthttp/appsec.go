@@ -20,16 +20,18 @@ import (
 const appsecFramework = "github.com/valyala/fasthttp"
 
 type appsecHandler struct {
-	writer  *responseWriter
-	op      dyngo.Operation
-	finish  func()
-	restore func()
+	writer     *responseWriter
+	op         dyngo.Operation
+	previousOp any
+	finish     func()
+	restore    func()
 }
 
 // beforeHandle keeps operation cleanup separate from response processing. A
 // timeout can finish the operation while its worker still uses the context.
-func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter) (*appsecHandler, bool) {
-	req := convertRequest(fctx)
+func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter, activeOp any) (*appsecHandler, bool) {
+	key := dyngo.ContextKey()
+	req := convertRequest(fctx).WithContext(&contextValueOverride{Context: fctx, key: key, value: activeOp})
 	w := &responseWriter{ctx: fctx, response: &fctx.Response}
 	_, req, finish, handled := httpsec.BeforeHandle(w, req, span, &httpsec.Config{
 		Framework: appsecFramework,
@@ -41,16 +43,15 @@ func beforeHandle(fctx *fasthttp.RequestCtx, span trace.TagSetter) (*appsecHandl
 		OnBlock:              []func(){w.discardHandlerResponse},
 		ResponseHeaderCopier: func(http.ResponseWriter) http.Header { return responseHeaders(w.response) },
 	})
-	key := dyngo.ContextKey()
-	previous := fctx.UserValue(key)
 	op, _ := dyngo.FromContext(req.Context())
 	fctx.SetUserValue(key, op)
 	return &appsecHandler{
-		writer: w,
-		op:     op,
-		finish: finish,
+		writer:     w,
+		op:         op,
+		previousOp: activeOp,
+		finish:     finish,
 		restore: func() {
-			restoreUserValue(fctx, key, previous)
+			restoreUserValue(fctx, key, activeOp)
 		},
 	}, handled
 }

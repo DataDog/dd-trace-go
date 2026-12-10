@@ -204,8 +204,12 @@ type timeoutLayer struct {
 	detached           bool
 	workerPanicHandled bool
 	blockedResponse    *fasthttp.Response
-	response           fasthttp.Response
-	stopOnce           sync.Once
+	// blockedCommitted tells that blockedResponse is a copy of a detached block
+	// that was already sent through TimeoutErrorWithResponse. AppSec must not
+	// replace it at a later deadline.
+	blockedCommitted bool
+	response         fasthttp.Response
+	stopOnce         sync.Once
 
 	// Storage for the usual number of deadlines and scopes. These fields avoid
 	// allocations for each request.
@@ -246,10 +250,7 @@ func newTimeoutLayer(ctx *fasthttp.RequestCtx, deadline timeoutDeadline) *timeou
 		layer.scopes[i], layer.scopes[j] = layer.scopes[j], layer.scopes[i]
 	}
 	if layer.detached {
-		if detached := ctx.LastTimeoutErrorResponse(); detached != nil {
-			layer.blockedResponse = new(fasthttp.Response)
-			detached.CopyTo(layer.blockedResponse)
-		}
+		layer.saveDetachedBlock()
 	}
 	// A timed-out request uses these resources. No worker runs yet, so the
 	// resource namers can read the context safely.
@@ -412,7 +413,10 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 					// The worker waits for this reply, so the resource namer
 					// can read what the handler stored in the context.
 					namerPanic := event.scope.setFinalResource()
-					l.finishScope(event.scope, &l.ctx.Response, true)
+					l.finishScope(event.scope, &l.ctx.Response, true, false)
+					if event.scope.detached {
+						l.saveDetachedBlock()
+					}
 					// Finished nested scopes must not accumulate in a long request.
 					for i, scope := range l.scopes {
 						if scope == event.scope {
@@ -443,7 +447,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 					l.rootWorker.panicked = true
 				}
 				namerPanic = l.rootWorker.setFinalResource()
-				l.rootWorker.finishAppSec(&l.ctx.Response)
+				l.rootWorker.finishAppSec(&l.ctx.Response, false)
 				l.rootWorker.restore()
 			}
 			if l.isDetached() {
@@ -481,9 +485,11 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				l.response.SetBodyString(deadline.message)
 			}
 			for _, scope := range slices.Backward(l.scopes) {
-				l.finishScope(scope, &l.response, false)
+				l.finishScope(scope, &l.response, false, l.blockedCommitted)
 			}
-			l.ctx.TimeoutErrorWithResponse(&l.response)
+			if !l.blockedCommitted {
+				l.ctx.TimeoutErrorWithResponse(&l.response)
+			}
 			completed = true
 			return
 		}
@@ -496,16 +502,22 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 func (l *timeoutLayer) abort() {
 	l.timedOut = true
 	l.aborted = true
-	l.response.Reset()
-	l.response.SetStatusCode(fasthttp.StatusInternalServerError)
-	l.response.SetBodyString(fasthttp.StatusMessage(fasthttp.StatusInternalServerError))
+	if l.blockedCommitted && l.blockedResponse != nil {
+		l.blockedResponse.CopyTo(&l.response)
+	} else {
+		l.response.Reset()
+		l.response.SetStatusCode(fasthttp.StatusInternalServerError)
+		l.response.SetBodyString(fasthttp.StatusMessage(fasthttp.StatusInternalServerError))
+	}
 	for _, scope := range slices.Backward(l.scopes) {
 		func() {
 			defer func() { _ = recover() }()
-			l.finishScope(scope, &l.response, false)
+			l.finishScope(scope, &l.response, false, l.blockedCommitted)
 		}()
 	}
-	l.ctx.TimeoutErrorWithResponse(&l.response)
+	if !l.blockedCommitted {
+		l.ctx.TimeoutErrorWithResponse(&l.response)
+	}
 }
 
 // updateDeadline adds or removes the deadline of event. Then it sets timer to
@@ -558,12 +570,23 @@ func (l *timeoutLayer) removeContextValue() {
 	l.ctx.RemoveUserValue(timeoutContextKey{})
 }
 
-func (l *timeoutLayer) finishScope(scope *handlerScope, response *fasthttp.Response, restore bool) {
+func (l *timeoutLayer) saveDetachedBlock() {
+	if l.blockedCommitted {
+		return
+	}
+	if detached := l.ctx.LastTimeoutErrorResponse(); detached != nil {
+		l.blockedResponse = new(fasthttp.Response)
+		detached.CopyTo(l.blockedResponse)
+		l.blockedCommitted = true
+	}
+}
+
+func (l *timeoutLayer) finishScope(scope *handlerScope, response *fasthttp.Response, restore, committed bool) {
 	if restore {
 		defer scope.restore()
 	}
 	defer scope.finishSpan(response)
-	scope.finishAppSec(response)
+	scope.finishAppSec(response, committed)
 }
 
 func (l *timeoutLayer) finishOuter(scope *handlerScope) {
@@ -573,7 +596,7 @@ func (l *timeoutLayer) finishOuter(scope *handlerScope) {
 	// The worker has exited, so the resource namer can read what the handler
 	// stored in the context.
 	namerPanic := scope.setFinalResource()
-	l.finishScope(scope, &l.ctx.Response, true)
+	l.finishScope(scope, &l.ctx.Response, true, false)
 	scope.raiseNamerPanic(namerPanic)
 }
 

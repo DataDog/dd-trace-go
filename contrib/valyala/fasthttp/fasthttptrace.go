@@ -31,19 +31,19 @@ func StartSpanFromContext(fctx *fasthttp.RequestCtx, operationName string, opts 
 // finished scope that detached a block leaves its span there.
 func startSpanWithActive(fctx *fasthttp.RequestCtx, active any, operationName string, opts ...tracer.StartSpanOption) *tracer.Span {
 	key := instr.ActiveSpanKey()
-	ctx := &activeSpanContext{Context: snapshotSpanContext(fctx), key: key, value: active}
+	ctx := &contextValueOverride{Context: snapshotSpanContext(fctx), key: key, value: active}
 	s, _ := tracer.StartSpanFromContext(ctx, operationName, opts...)
 	fctx.SetUserValue(key, s)
 	return s
 }
 
-// activeSpanContext replaces the value of the active span key of Context.
-type activeSpanContext struct {
+// contextValueOverride replaces the value of one key in Context.
+type contextValueOverride struct {
 	context.Context
 	key, value any
 }
 
-func (ctx *activeSpanContext) Value(key any) any {
+func (ctx *contextValueOverride) Value(key any) any {
 	if key == ctx.key {
 		return ctx.value
 	}

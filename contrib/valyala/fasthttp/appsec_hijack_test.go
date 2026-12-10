@@ -1073,3 +1073,118 @@ func TestAppSecHijackOuterAppSecSeesDetachedResponse(t *testing.T) {
 	}
 	requireWAFOutcome(t, recorder.Metrics, true, false)
 }
+
+// TestTimeoutHandlerKeepsDetachedBlockCommittedAtDeadline checks that a later
+// TimeoutHandler expiring after a detached block keeps the block committed. A
+// response rule matching the copied block must not replace it or clear
+// Connection: close.
+func TestTimeoutHandlerKeepsDetachedBlockCommittedAtDeadline(t *testing.T) {
+	const rules = `{
+		"version": "2.2",
+		"metadata": {"rules_version": "1.0.0"},
+		"actions": [{
+			"id": "redirect",
+			"type": "redirect_request",
+			"parameters": {"status_code": 303, "location": "/blocked"}
+		}],
+		"rules": [{
+			"id": "hijack-response-header",
+			"name": "Block response header",
+			"tags": {"type": "test-hijack-response", "category": "attack_attempt"},
+			"conditions": [{
+				"operator": "exact_match",
+				"parameters": {
+					"inputs": [{"address": "server.response.headers.no_cookies", "key_path": ["x-block"]}],
+					"list": ["attack"]
+				}
+			}],
+			"on_match": ["block"]
+		}, {
+			"id": "redirect-403",
+			"name": "Redirect 403 status",
+			"tags": {"type": "test-redirect-403", "category": "attack_attempt"},
+			"conditions": [{
+				"operator": "exact_match",
+				"parameters": {
+					"inputs": [{"address": "server.response.status"}],
+					"list": ["403"]
+				}
+			}],
+			"on_match": ["redirect"]
+		}]
+	}`
+	startAppSecRules(t, rules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	releaseSecond := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseSecond) }) })
+
+	first := TimeoutHandler(WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	}), time.Hour, "first timeout")
+
+	secondExited := make(chan (<-chan struct{}), 1)
+	second := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		secondExited <- ctx.UserValue(timeoutContextKey{}).(*timeoutLayer).workerExited
+		<-releaseSecond
+	}, 20*time.Millisecond, "second timeout")
+
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		first(ctx)
+		second(ctx)
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	releaseOnce.Do(func() { close(releaseSecond) })
+	waitTimeoutWorker(t, <-secondExited)
+
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+	}
+}
+
+// TestAppSecHijackLaterWrapHandlerGetsActiveAppSecOp checks that a WrapHandler
+// called after a prior WrapHandler detached a block starts an active AppSec
+// operation instead of reusing the closed one left in the context.
+func TestAppSecHijackLaterWrapHandlerGetsActiveAppSecOp(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	var userErr error
+	first := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "first" }))
+	second := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		userErr = appsec.SetUser(ctx, "attack-user")
+	}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "second" }))
+
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		first(ctx)
+		second(ctx)
+	}}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	require.Error(t, userErr)
+
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	spans := make(map[string]*mocktracer.Span, 2)
+	for _, span := range timeoutServerSpans(mt) {
+		spans[span.Tag(ext.ResourceName).(string)] = span
+	}
+	require.Equal(t, "403", spans["second"].Tag(ext.HTTPCode))
+	require.Contains(t, spans["second"].Tag("_dd.appsec.json"), "hijack-user")
+}
