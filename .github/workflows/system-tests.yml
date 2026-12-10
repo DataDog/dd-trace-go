@@ -36,7 +36,7 @@ permissions:
   packages: write
 
 env:
-  SYSTEM_TESTS_REF: 41d95cc272e08b86fb5594cbda0b5d6d92ac7771 # Automated: Updated by .github/workflows/update-system-tests.yml.
+  SYSTEM_TESTS_REF: 1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
 
 jobs:
   # Classifies the PR diff against .github/ci-components.yml. Fails open: every
@@ -60,8 +60,8 @@ jobs:
 
   # The binaries artifact the official DataDog/system-tests workflow tests:
   # binaries/dd-trace-go is the tracer source the weblogs are built from, and
-  # binaries/golang-*-image names the callout images of the envoy, haproxy and
-  # apim weblogs.
+  # binaries/golang-*-image provides the callout images of the envoy, haproxy
+  # and apim weblogs.
   build-system-tests-binaries:
     needs:
       - changes
@@ -94,15 +94,16 @@ jobs:
           REF: ${{ inputs.ref || env.SYSTEM_TESTS_REF }}
         run: echo "ref=$REF" >> "$GITHUB_OUTPUT"
 
+      # The build-* jobs push the callout images (:dev) only on main: name
+      # them there. Elsewhere they export them, and system-tests loads
+      # binaries/golang-*-image.tar instead of pulling an image.
       - name: Pin callout image names
+        if: github.ref == 'refs/heads/main'
         run: |
           echo "ghcr.io/datadog/dd-trace-go/service-extensions-callout:dev" > binaries/golang-service-extensions-callout-image
           echo "ghcr.io/datadog/dd-trace-go/haproxy-spoa:dev" > binaries/golang-haproxy-spoa-image
           echo "ghcr.io/datadog/dd-trace-go/apim-callout:dev" > binaries/golang-apim-callout-image
 
-      # The build-* jobs push the :dev images only on main. Elsewhere they
-      # export them, and system-tests loads binaries/golang-*-image.tar
-      # instead of pulling the image.
       - name: Download callout images
         if: github.ref != 'refs/heads/main'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -135,7 +136,7 @@ jobs:
       - build-system-tests-binaries
     if: github.ref != 'refs/heads/main'
     name: System Tests (pull request set)
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@41d95cc272e08b86fb5594cbda0b5d6d92ac7771 # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write
@@ -226,7 +227,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs:
       - build-system-tests-binaries
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@41d95cc272e08b86fb5594cbda0b5d6d92ac7771 # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write
