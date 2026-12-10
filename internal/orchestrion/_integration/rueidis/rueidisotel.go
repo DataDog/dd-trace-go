@@ -48,6 +48,7 @@ func (tc *TestCaseOtelClient) Run(ctx context.Context, t *testing.T) {
 	require.True(t, rueidis.IsRedisNil(client.Do(ctx, client.B().Get().Key("rueidisotel").Build()).Error()))
 }
 
+// ExpectedSpanCount is test.root only.
 func (*TestCaseOtelClient) ExpectedSpanCount() int {
 	return 1
 }
