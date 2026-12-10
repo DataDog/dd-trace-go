@@ -1625,6 +1625,20 @@ func (t *tracer) submitChunk(c *chunk) {
 			t.stats.trySendSpans(stats)
 		}
 	}
+	noSpanRules := t.rulesSampling == nil || !t.rulesSampling.HasSpanRules()
+	if !c.willSend && !c.filterRejected && noSpanRules && !t.config.internalConfig.SpanPoolEnabled() {
+		// An unsent chunk reaches the worker only to be discarded there: with
+		// no single-span sampling rules there is nothing to keep, and with the
+		// span pool off there is nothing to release. Signal the same counters
+		// the worker path would (sampleChunk with zero kept, then pushChunk)
+		// and skip the channel hop. Spans are left to GC: this runs under s.mu
+		// inside finish, so releaseSpans would deadlock on clear().
+		tracerstats.Signal(tracerstats.SpansFinished, uint32(len(c.spans)))
+		tracerstats.Signal(tracerstats.DroppedP0Spans, uint32(len(c.spans)))
+		tracerstats.Signal(tracerstats.DroppedP0Traces, 1)
+		c.clear()
+		return
+	}
 	t.pushChunk(c)
 }
 
