@@ -129,6 +129,10 @@ type config struct {
 	// internalConfig holds a reference to the global configuration singleton.
 	internalConfig *internalconfig.Config
 
+	// freeDropFilterAll is a test-only hook that starts every span
+	// non-recording, regardless of freeDropEligible.
+	freeDropFilterAll bool
+
 	// appsecStartOptions controls the options used when starting appsec features.
 	appsecStartOptions []appsecconfig.StartOption
 

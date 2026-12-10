@@ -115,6 +115,10 @@ type tracer struct {
 	// once at startup; OTLP carries span events natively (see serializeSpanEvents).
 	otlpExportMode bool
 
+	// freeDropKeyCache holds the latest whitelist for non-recording spans,
+	// rebuilt when the agent's peer tags or the additional stats tags change.
+	freeDropKeyCache atomic.Pointer[freeDropKeySet]
+
 	// stats specifies the concentrator used to compute statistics, when client-side
 	// stats are enabled. In OTLP export mode this is a noopConcentrator.
 	stats statsConcentrator
@@ -1128,6 +1132,7 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.traceID = id
 	span.start = startTime
 	span.integration = "manual"
+	span.freeDropKeys = nil
 	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
 	metaHint := len(opts.Tags)
 	if needsNewTrace && metaHint > 0 {
@@ -1159,11 +1164,17 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	// Free drop dry run: count child spans that would start non-recording.
 	// Evaluated only when the experimental flag is on; the span is built
 	// exactly as before either way.
-	if context != nil && !context.baggageOnly && context.trace != nil && context.trace.root != nil { // +checklocksignore - Read-only after init.
+	if t, ok := getGlobalTracer().(*tracer); ok && t.config.internalConfig.FreeDropEnabled() {
 		// Free drop requires the real tracer; under a mock or CI Visibility
 		// router the assertion fails and nothing is counted.
-		if t, ok := getGlobalTracer().(*tracer); ok && t.config.internalConfig.FreeDropEnabled() {
+		if context != nil && !context.baggageOnly && context.trace != nil && context.trace.root != nil { // +checklocksignore - Read-only after init.
 			t.countFreeDropEligibility(context)
+		}
+		// Test-only hook: filter every span regardless of eligibility, so the
+		// whitelist's stats parity can be checked without the lifecycle.
+		if t.config.freeDropFilterAll {
+			span.nonRecording = true
+			span.freeDropKeys = t.freeDropKeysForSpan()
 		}
 	}
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets

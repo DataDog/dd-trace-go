@@ -53,6 +53,14 @@ func withTickChan(ch <-chan time.Time) StartOption {
 	}
 }
 
+// withFreeDropFilterAll is a test-only hook: every span starts non-recording,
+// regardless of eligibility, so whitelist parity can be checked directly.
+func withFreeDropFilterAll() StartOption {
+	return func(c *config) {
+		c.freeDropFilterAll = true
+	}
+}
+
 type agentInfoJSONRoundTripper struct {
 	body string
 }

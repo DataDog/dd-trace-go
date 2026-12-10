@@ -6,8 +6,11 @@
 package tracer
 
 import (
+	"errors"
 	"testing"
 	"time"
+
+	"github.com/tinylib/msgp/msgp"
 
 	"github.com/stretchr/testify/assert"
 
@@ -143,6 +146,97 @@ func TestFreeDropEligible(t *testing.T) {
 		defer stop()
 		assert.False(t, trc.freeDropEligible(&SpanContext{trace: newTrace()}))
 	})
+}
+
+// TestFreeDropFilterDispatch pins the non-recording contract: storage is
+// filtered, but every side effect of the tag setters still runs.
+func TestFreeDropFilterDispatch(t *testing.T) {
+	filteredSpan := func(t *testing.T, trc *tracer) *Span {
+		t.Helper()
+		s := trc.StartSpan("op")
+		s.nonRecording = true
+		s.freeDropKeys = trc.freeDropKeysForSpan()
+		return s
+	}
+
+	t.Run("manual keep still force keeps", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		s := filteredSpan(t, trc)
+		s.SetTag("manual.keep", true)
+		p, ok := s.context.SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, 2, p)
+	})
+
+	t.Run("component still sets integration", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		s := filteredSpan(t, trc)
+		s.SetTag("component", "net/http")
+		assert.Equal(t, "net/http", s.integration)
+	})
+
+	t.Run("error sets the flag, drops the message", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		s := filteredSpan(t, trc)
+		s.SetTag("error", errors.New("boom"))
+		assert.Equal(t, int32(1), s.error)
+		_, ok := s.meta.Get("error.message")
+		assert.False(t, ok)
+	})
+
+	t.Run("service name override still applies", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		s := filteredSpan(t, trc)
+		s.SetTag("service.name", "override")
+		assert.Equal(t, "override", s.service)
+	})
+
+	t.Run("meta struct is skipped", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+		assert.Nil(t, err)
+		defer stop()
+		s := filteredSpan(t, trc)
+		s.SetMetaStruct("_dd.stack", msgp.Raw("stack"))
+		assert.Nil(t, s.metaStruct)
+	})
+
+	t.Run("flag off keeps all tags", func(t *testing.T) {
+		trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), withFreeDropFilterAll())
+		assert.Nil(t, err)
+		defer stop()
+		s := trc.StartSpan("op", Tag("custom.chaff", "x"))
+		assert.False(t, s.nonRecording)
+		v, ok := s.meta.Get("custom.chaff")
+		assert.True(t, ok)
+		assert.Equal(t, "x", v)
+	})
+}
+
+// TestFreeDropKeySetRebuild pins the dynamic inputs of the whitelist: peer
+// tags and additional stats tags trigger a rebuild only when they change.
+func TestFreeDropKeySetRebuild(t *testing.T) {
+	trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}))
+	assert.Nil(t, err)
+	defer stop()
+
+	first := trc.freeDropKeysForSpan()
+	assert.Same(t, first, trc.freeDropKeysForSpan(), "unchanged inputs must reuse the set")
+
+	af := trc.config.agent.load()
+	af.peerTags = []string{"db.system"}
+	trc.config.agent.store(af)
+	second := trc.freeDropKeysForSpan()
+	assert.NotSame(t, first, second)
+	_, ok := second.meta["db.system"]
+	assert.True(t, ok)
 }
 
 // TestFreeDropDryRunKeepsSpansRecording pins the dry-run contract: with the
