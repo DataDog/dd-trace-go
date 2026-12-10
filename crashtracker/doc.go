@@ -81,6 +81,30 @@
 // continues without supervision. After the child starts, the supervisor closes
 // its copies of those duplicated descriptors.
 //
+// On Unix, detached mode also relays the stderr of the application. The runtime
+// writes the text of a fatal error, such as "concurrent map writes", to stderr
+// only. The supervisor needs that text for the error message of the report. So
+// descriptor 2 of the application is a pipe. The supervisor copies every byte,
+// unchanged and in order, to the original stderr. It scans up to 4 KiB per
+// line and keeps the last fatal error line (with a printable message up to
+// 256 bytes) and the last stack limit line. If the
+// original stderr breaks, the supervisor drops the bytes and the application
+// keeps running. Terminal mode and a terminal on stderr do not use the relay.
+// Then a fatal error report has a generic message.
+//
+// The relay has these effects on the application:
+//   - Descriptor 2 is a pipe and not the original file or socket. A consumer
+//     that compares it with JOURNAL_STREAM, such as a logger that writes to the
+//     journal directly, falls back to plain stderr.
+//   - On Unix systems other than Linux, no parent-death signal applies. If the
+//     supervisor dies, the application receives SIGPIPE on its next stderr write.
+//   - If stdout and stderr share one file, the order of their output is no
+//     longer exact.
+//   - After the application exits, the supervisor waits up to 100 ms when no
+//     crash dump arrives, or up to two seconds when a crash dump arrives, for
+//     the pipe to close. A descendant that outlives the application and inherits stderr
+//     gets a broken pipe when the supervisor exits.
+//
 // For systemd socket activation, the child updates LISTEN_PID to its own PID if
 // the value names the supervisor. It does the same for WATCHDOG_PID. It
 // preserves LISTEN_FDS and LISTEN_FDNAMES.
@@ -98,7 +122,9 @@
 // For other signals, it exits with code 128 plus the signal number. It does not
 // re-raise signals that could produce a second crash dump from the supervisor.
 // On Linux, the kernel kills the child if the supervisor dies. On other
-// platforms the child keeps running without crash reporting. On those platforms,
+// platforms the child keeps running without crash reporting, except when the
+// stderr relay is active: then the child receives SIGPIPE on its next stderr
+// write, as noted above. On those platforms,
 // if the supervisor dies before the child calls Start, the child sees a stray
 // marker and supervises itself, so the application runs one generation deeper.
 //
