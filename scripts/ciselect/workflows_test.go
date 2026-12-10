@@ -879,7 +879,7 @@ func TestJoinJobsRejectDependencyInducedSkips(t *testing.T) {
 			deps: []string{
 				"changes", "build-system-tests-binaries",
 				"build-service-extensions-callout", "build-haproxy",
-				"build-apim-callout", "system-tests", "callouts", "tracer-release",
+				"build-apim-callout", "system-tests", "tracer-release",
 			},
 		},
 		{
