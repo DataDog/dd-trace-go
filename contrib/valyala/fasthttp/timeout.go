@@ -82,7 +82,7 @@ func timeoutWithCodeHandler(h fasthttp.RequestHandler, timeout time.Duration, ms
 	workers := make(chan struct{}, concurrency)
 	return func(ctx *fasthttp.RequestCtx) {
 		deadline := timeoutDeadline{at: time.Now().Add(timeout), message: msg, status: statusCode}
-		if layer, ok := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer); ok {
+		if layer, ok := activeTimeoutLayer(ctx); ok {
 			nested := &deadline
 			if layer.exchange(timeoutEvent{deadline: nested, addDeadline: true}) {
 				defer layer.exchange(timeoutEvent{deadline: nested})
@@ -109,6 +109,14 @@ func timeoutWithCodeHandler(h fasthttp.RequestHandler, timeout time.Duration, ms
 }
 
 type timeoutContextKey struct{}
+
+func activeTimeoutLayer(ctx *fasthttp.RequestCtx) (*timeoutLayer, bool) {
+	layer, ok := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+	if !ok || layer == nil || layer.completed {
+		return nil, false
+	}
+	return layer, true
+}
 
 type timeoutDeadline struct {
 	at      time.Time
@@ -192,6 +200,8 @@ type timeoutLayer struct {
 	deadlines          []*timeoutDeadline
 	timedOut           bool
 	aborted            bool
+	completed          bool
+	detached           bool
 	workerPanicHandled bool
 	blockedResponse    *fasthttp.Response
 	response           fasthttp.Response
@@ -217,14 +227,29 @@ func newTimeoutLayer(ctx *fasthttp.RequestCtx, deadline timeoutDeadline) *timeou
 		workerExited:  make(chan struct{}),
 		firstDeadline: deadline,
 	}
+	if prev, ok := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer); ok && prev != nil && prev.detached {
+		layer.detached = true
+	}
 	layer.deadlineBuf[0] = &layer.firstDeadline
 	layer.deadlines = layer.deadlineBuf[:]
 	layer.scopes = layer.scopeBuf[:0]
 	for scope, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope); scope != nil; scope = scope.parent {
+		if scope.detached {
+			layer.detached = true
+		}
+		if scope.finished {
+			continue
+		}
 		layer.scopes = append(layer.scopes, scope)
 	}
 	for i, j := 0, len(layer.scopes)-1; i < j; i, j = i+1, j-1 {
 		layer.scopes[i], layer.scopes[j] = layer.scopes[j], layer.scopes[i]
+	}
+	if layer.detached {
+		if detached := ctx.LastTimeoutErrorResponse(); detached != nil {
+			layer.blockedResponse = new(fasthttp.Response)
+			detached.CopyTo(layer.blockedResponse)
+		}
 	}
 	// A timed-out request uses these resources. No worker runs yet, so the
 	// resource namers can read the context safely.
@@ -421,6 +446,9 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				l.rootWorker.finishAppSec(&l.ctx.Response)
 				l.rootWorker.restore()
 			}
+			if l.isDetached() {
+				l.detached = true
+			}
 			l.removeContextValue()
 			if l.rootWorker != nil {
 				l.rootWorker.finishSpan(&l.ctx.Response)
@@ -430,6 +458,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 			for _, scope := range l.scopes[:l.outerCount] {
 				scope.layer = nil
 			}
+			l.completed = true
 			completed = true
 			if l.panicked {
 				panic(l.panicValue)
@@ -506,18 +535,25 @@ func (l *timeoutLayer) earliestDeadline() *timeoutDeadline {
 	return earliest
 }
 
-// removeContextValue removes the layer from the context user values. It does
-// nothing when a scope of this layer detached a block: a hijacked handler can
-// still read the user values, and fasthttp never reuses that context. See
-// handlerScope.restore.
-func (l *timeoutLayer) removeContextValue() {
-	if l.rootWorker != nil && l.rootWorker.detached {
-		return
+func (l *timeoutLayer) isDetached() bool {
+	if l.detached || (l.rootWorker != nil && l.rootWorker.detached) {
+		return true
 	}
 	for _, scope := range l.scopes {
 		if scope.detached {
-			return
+			return true
 		}
+	}
+	return false
+}
+
+// removeContextValue removes the layer from the context user values. It does
+// nothing when this layer or a scope of this layer detached a block: a hijacked
+// handler can still read the user values, and fasthttp never reuses that
+// context. See handlerScope.restore.
+func (l *timeoutLayer) removeContextValue() {
+	if l.isDetached() {
+		return
 	}
 	l.ctx.RemoveUserValue(timeoutContextKey{})
 }

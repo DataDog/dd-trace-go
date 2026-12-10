@@ -44,6 +44,9 @@ type handlerScope struct {
 	// TimeoutErrorWithResponse. A hijacked handler can still read the context
 	// user values, so restore must not change them.
 	detached bool
+	// finished tells that finishSpan has run for this scope. A later
+	// TimeoutHandler skips finished scopes that stayed in handlerScopeKey{}.
+	finished bool
 }
 
 // errHandlerPanic is the span error when the handler panics. It does not
@@ -62,6 +65,7 @@ func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 		cfg:          cfg,
 		parent:       parent,
 		previousSpan: ctx.UserValue(instr.ActiveSpanKey()),
+		detached:     parent != nil && parent.detached,
 	}
 	spanOpts := []tracer.StartSpanOption{
 		instrumentation.ServiceNameWithSource(cfg.serviceName, cfg.serviceSource),
@@ -137,6 +141,7 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
 
 func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 	s.spanOnce.Do(func() {
+		s.finished = true
 		defer s.span.Finish()
 		if s.resourceSet {
 			s.span.SetTag(ext.ResourceName, s.resource)
@@ -150,6 +155,11 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 		if s.namerPanicked {
 			s.span.SetTag(ext.ErrorNoStackTrace, errResourceNamerPanic)
 			return
+		}
+		if s.detached && response == &s.ctx.Response {
+			if detached := s.ctx.LastTimeoutErrorResponse(); detached != nil {
+				response = detached
+			}
 		}
 		status := response.StatusCode()
 		if s.cfg.isStatusError(status) {

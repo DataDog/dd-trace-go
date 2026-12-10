@@ -252,10 +252,10 @@ func (w *responseWriter) stopHijack() {
 
 // detachBlock sends the live response through TimeoutErrorWithResponse when a
 // block stopped a hijack handler. Call it after AppSec finishes, so that the
-// copy holds the final block response. The live response keeps the block, so
-// that the span reports its status. Changes that code outside this scope makes
-// to the live response later do not reach the client. It reports whether the
-// context is detached.
+// copy holds the final block response. Detached spans read that copy from
+// LastTimeoutErrorResponse, so changes that code outside this scope makes to
+// the live response later do not reach the client or affect the reported
+// status. It reports whether the context is detached.
 func (w *responseWriter) detachBlock() bool {
 	if !w.detach || w.response != &w.ctx.Response {
 		return false

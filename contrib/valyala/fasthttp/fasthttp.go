@@ -47,7 +47,7 @@ func wrapHandler(h fasthttp.RequestHandler, opts ...Option) fasthttp.RequestHand
 			h(fctx)
 			return
 		}
-		if layer, ok := fctx.UserValue(timeoutContextKey{}).(*timeoutLayer); ok {
+		if layer, ok := activeTimeoutLayer(fctx); ok {
 			layer.wrapHandler(fctx, h, cfg)
 			return
 		}
