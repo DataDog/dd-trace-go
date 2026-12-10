@@ -43,6 +43,8 @@ Execution flow on each PR:
      `BP_EXTERNAL_S3_URL`, and a selector error also select every benchmark.
    - Other documentation, CI workflow, or repository metadata changes select
      no benchmark.
+   - When the change selects at least one benchmark, all registered
+     `ddtrace/tracer` benchmarks (the hot-path set) also run.
    - If the selection job fails, each group runs its full `BENCHMARKS` list.
      The job fails when a `BENCHMARKS` entry does not resolve to one benchmark.
 
