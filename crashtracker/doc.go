@@ -109,13 +109,25 @@
 // the value names the supervisor. It does the same for WATCHDOG_PID. It
 // preserves LISTEN_FDS and LISTEN_FDNAMES.
 //
-// Under systemd, the supervisor is the main process of the service, and the
-// application sends its notifications from another PID. A service with
-// Type=notify or WatchdogSec must set NotifyAccess=all. Otherwise systemd
-// rejects READY=1 and the watchdog keep-alives of the application. With
-// KillMode=control-group, the default, systemd sends the stop signal to both
-// processes. The supervisor also forwards it, so the application can receive
-// SIGTERM twice.
+// Under systemd, the supervisor stays the main process of the service.
+// On Linux, if NOTIFY_SOCKET is set, the supervisor relays application
+// notifications, including readiness, watchdog keep-alives, and file descriptors.
+// The notify relay accepts notifications from the application process and
+// its descendants. It forwards them as the main process, so NotifyAccess=main
+// and NotifyAccess=exec also accept the descendants' notifications.
+// The notify relay drops MAINPID= and MAINPIDFD=1 lines. It closes the pidfd
+// sent with MAINPIDFD=1 when it is the message's only descriptor.
+// A service can use NotifyAccess=main. If the supervisor cannot open the
+// notify relay socket, Start returns an error and the application runs
+// without crash tracking.
+// With KillMode=control-group, the default, systemd sends the stop signal to
+// both processes. The supervisor also forwards it, so the application can
+// receive SIGTERM twice.
+//
+// On Linux, if the supervisor is PID 1, it reaps every exited child except
+// the application. Code that runs before Start must not start subprocesses,
+// because their Wait can fail with "no child processes".
+// It keeps the application's exit status separate from these descendants.
 //
 // The supervisor propagates the child's exit code. On Unix,
 // it re-raises SIGHUP, SIGINT, SIGTERM, or SIGKILL if that signal killed the child.
