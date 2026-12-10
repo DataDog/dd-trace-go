@@ -59,13 +59,14 @@ var errHandlerPanic = errors.New("handler panicked")
 var errResourceNamerPanic = errors.New("resource namer panicked")
 
 func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
-	parent, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
+	top, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
+	parent, activeSpan := openParent(top, ctx.UserValue(instr.ActiveSpanKey()))
 	scope := &handlerScope{
 		ctx:          ctx,
 		cfg:          cfg,
 		parent:       parent,
-		previousSpan: ctx.UserValue(instr.ActiveSpanKey()),
-		detached:     parent != nil && parent.detached,
+		previousSpan: activeSpan,
+		detached:     top != nil && top.detached,
 	}
 	spanOpts := []tracer.StartSpanOption{
 		instrumentation.ServiceNameWithSource(cfg.serviceName, cfg.serviceSource),
@@ -78,12 +79,27 @@ func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 		}
 		spanOpts = append(spanOpts, tracer.ChildOf(sctx))
 	}
-	scope.span = StartSpanFromContext(ctx, "http.request", spanOpts...)
+	scope.span = startSpanWithActive(ctx, activeSpan, "http.request", spanOpts...)
 	ctx.SetUserValue(handlerScopeKey{}, scope)
 	if instr.AppSecEnabled() {
 		scope.appsec, scope.handled = beforeHandle(ctx, scope.span)
 	}
 	return scope
+}
+
+// openParent returns the nearest scope of the chain that has not finished, and
+// the span that is active for it. A finished scope stays in the context when it
+// detached a block, because restore does not change the user values then. For
+// each finished scope, the active span is the one that restore would have put
+// back. Without this, a sibling wrapper would use the finished span as its
+// parent.
+func openParent(top *handlerScope, activeSpan any) (*handlerScope, any) {
+	scope := top
+	for scope != nil && scope.finished {
+		activeSpan = scope.previousSpan
+		scope = scope.parent
+	}
+	return scope, activeSpan
 }
 
 // wroteBlock tells that AppSec wrote an early block response into the live
@@ -126,7 +142,12 @@ func (s *handlerScope) raiseNamerPanic(namerPanic any) {
 func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
 	s.appsecOnce.Do(func() {
 		if s.appsec != nil {
-			s.appsec.writer.response = response
+			// After a detached block, AppSec must see the response that the
+			// client gets. That response is committed: AppSec must not change
+			// it.
+			sent := s.sentResponse(response)
+			s.appsec.writer.response = sent
+			s.appsec.writer.committed = sent != response
 			s.appsec.finish()
 			if s.appsec.writer.detachBlock() {
 				// The outer scopes finish later on this context. Their restore
@@ -156,17 +177,26 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 			s.span.SetTag(ext.ErrorNoStackTrace, errResourceNamerPanic)
 			return
 		}
-		if s.detached && response == &s.ctx.Response {
-			if detached := s.ctx.LastTimeoutErrorResponse(); detached != nil {
-				response = detached
-			}
-		}
+		response = s.sentResponse(response)
 		status := response.StatusCode()
 		if s.cfg.isStatusError(status) {
 			s.span.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%d: %s", status, fasthttp.StatusMessage(status)))
 		}
 		s.span.SetTag(ext.HTTPCode, strconv.Itoa(status))
 	})
+}
+
+// sentResponse returns the response that the client gets. When a block is
+// detached, fasthttp sends the copy that LastTimeoutErrorResponse returns, not
+// the live response. Code outside the blocking scope can change the live
+// response later, but that change does not reach the client.
+func (s *handlerScope) sentResponse(response *fasthttp.Response) *fasthttp.Response {
+	if s.detached && response == &s.ctx.Response {
+		if detached := s.ctx.LastTimeoutErrorResponse(); detached != nil {
+			return detached
+		}
+	}
+	return response
 }
 
 func (s *handlerScope) restore() {

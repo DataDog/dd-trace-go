@@ -126,6 +126,9 @@ type responseWriter struct {
 	// response must then go out through TimeoutErrorWithResponse, so that
 	// fasthttp does not reuse the context. See stopHijack.
 	detach bool
+	// committed tells that response is the copy of a detached block. fasthttp
+	// sends that copy, so AppSec can read it but must not change it.
+	committed bool
 }
 
 func (w *responseWriter) Header() http.Header {
@@ -136,7 +139,7 @@ func (w *responseWriter) Header() http.Header {
 }
 
 func (w *responseWriter) WriteHeader(status int) {
-	if w.wroteHeader {
+	if w.wroteHeader || w.committed {
 		return
 	}
 	w.wroteHeader = true
@@ -150,7 +153,7 @@ func (w *responseWriter) WriteHeader(status int) {
 
 func (w *responseWriter) Write(b []byte) (int, error) {
 	w.WriteHeader(http.StatusOK)
-	if w.wroteBody {
+	if w.wroteBody || w.committed {
 		// A block response was already written. Do not append a second body.
 		return len(b), nil
 	}
@@ -182,7 +185,13 @@ func (w *responseWriter) Status() int {
 // the context for it: the worker can still call TimeoutError* at that time.
 // For the live response, the worker is paused or has returned when AppSec
 // finishes.
+//
+// After a detached block, AppSec reads the copy that fasthttp sends. That copy
+// is always committed.
 func (w *responseWriter) Committed() bool {
+	if w.committed {
+		return true
+	}
 	if w.response != &w.ctx.Response {
 		return false
 	}

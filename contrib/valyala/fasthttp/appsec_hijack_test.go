@@ -1000,3 +1000,76 @@ func TestWrapHandlerAfterCompletedTimeoutDetachedBlock(t *testing.T) {
 		require.Nil(t, span.Tag(ext.Error))
 	}
 }
+
+// TestAppSecHijackSiblingAfterDetachedBlock checks that a wrapper called after
+// a sibling wrapper detached a block uses the open enclosing span as its
+// parent, not the finished span of the sibling.
+func TestAppSecHijackSiblingAfterDetachedBlock(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	first := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "first" }))
+	second := WrapHandler(func(*fasthttp.RequestCtx) {},
+		WithResourceNamer(func(*fasthttp.RequestCtx) string { return "second" }))
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		first(ctx)
+		second(ctx)
+	}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "outer" }))
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 3 }, hijackWait, time.Millisecond)
+	spans := make(map[string]*mocktracer.Span, 3)
+	for _, span := range timeoutServerSpans(mt) {
+		spans[span.Tag(ext.ResourceName).(string)] = span
+	}
+	require.Equal(t, spans["outer"].SpanID(), spans["first"].ParentID())
+	require.Equal(t, spans["outer"].SpanID(), spans["second"].ParentID())
+	for _, span := range spans {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+	}
+}
+
+// TestAppSecHijackOuterAppSecSeesDetachedResponse checks that the response WAF
+// of an enclosing wrapper reads the detached block response. Outer middleware
+// changes the live response after the block, but the client never gets that
+// change, so AppSec must not report it.
+func TestAppSecHijackOuterAppSecSeesDetachedResponse(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	recorder := testutils.StartTelemetryRecorder(t)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		inner(ctx)
+		ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+		ctx.Response.Header.Set("X-Redirect", "attack")
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		event, _ := span.Tag("_dd.appsec.json").(string)
+		require.NotContains(t, event, "hijack-response-redirect")
+		require.Nil(t, span.Tag("http.response.headers.x-redirect"))
+	}
+	requireWAFOutcome(t, recorder.Metrics, true, false)
+}

@@ -26,6 +26,30 @@ func StartSpanFromContext(fctx *fasthttp.RequestCtx, operationName string, opts 
 	return s
 }
 
+// startSpanWithActive is StartSpanFromContext with active as the span found in
+// fctx. The caller gives the active span when the value in fctx is stale: a
+// finished scope that detached a block leaves its span there.
+func startSpanWithActive(fctx *fasthttp.RequestCtx, active any, operationName string, opts ...tracer.StartSpanOption) *tracer.Span {
+	key := instr.ActiveSpanKey()
+	ctx := &activeSpanContext{Context: snapshotSpanContext(fctx), key: key, value: active}
+	s, _ := tracer.StartSpanFromContext(ctx, operationName, opts...)
+	fctx.SetUserValue(key, s)
+	return s
+}
+
+// activeSpanContext replaces the value of the active span key of Context.
+type activeSpanContext struct {
+	context.Context
+	key, value any
+}
+
+func (ctx *activeSpanContext) Value(key any) any {
+	if key == ctx.key {
+		return ctx.value
+	}
+	return ctx.Context.Value(key)
+}
+
 // Span.Finish restores profiling labels through the start context. Keep that
 // lookup independent of request storage that a timeout worker can still change.
 // No code stores a pprof label map in the user values today. The snapshot
