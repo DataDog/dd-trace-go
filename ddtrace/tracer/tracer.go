@@ -961,6 +961,9 @@ type chunk struct {
 	willSend       bool // willSend indicates whether the trace will be sent to the agent.
 	spansToRelease []*Span
 	filterRejected bool
+	// extraStats carries the buffered stats of the trace's non-recording
+	// spans; submitChunk sends them unless the chunk is filter-rejected.
+	extraStats []*tracerStatSpan
 }
 
 func (c *chunk) releasableSpans() []*Span {
@@ -977,6 +980,7 @@ func (c *chunk) clear() {
 	clear(c.spansToRelease)
 	c.spans = nil
 	c.spansToRelease = nil
+	c.extraStats = nil
 }
 
 func (t *tracer) processOutChunk(trace *chunk) {
@@ -1134,12 +1138,40 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.integration = "manual"
 	span.freeDropKeys = nil
 	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
+	// Free drop dry run: count child spans that would start non-recording.
+	// Evaluated only when the experimental flag is on; the span is built
+	// exactly as before either way.
+	child := context != nil && !context.baggageOnly && context.trace != nil && context.trace.root != nil // +checklocksignore - Read-only after init.
+	if t, ok := getGlobalTracer().(*tracer); ok && t.config.internalConfig.FreeDropEnabled() {
+		// Free drop requires the real tracer; under a mock or CI Visibility
+		// router the assertion fails and the span is built normally.
+		if t.config.freeDropFilterAll {
+			// Test-only hook: filter every span regardless of eligibility, so
+			// the whitelist's stats parity can be checked without the lifecycle.
+			span.nonRecording = true
+			span.freeDropKeys = t.freeDropKeysForSpan()
+		} else if child {
+			// Live only for the hard-drop class until upgrades land: a decision
+			// of drop is irreversible, so no span of this trace can be rescued.
+			// The eligibility telemetry counter of the dry run is gone from the
+			// live path: a Submit per child was measurable in the hot path.
+			if context.trace.loadSamplingDecision() == decisionDrop && t.freeDropEligible(context) { // +checklocksignore - Read-only after init.
+				span.nonRecording = true
+				span.freeDropKeys = t.freeDropKeysForSpan()
+			}
+		}
+	}
 	metaHint := len(opts.Tags)
 	if needsNewTrace && metaHint > 0 {
 		// Root spans also receive trace-level tags on finish (_dd.p.dm, _dd.p.tid,
 		// _dd.sdk.otlp_export, git metadata), so include them in the map sizing hint
 		// to avoid allocating a small map and immediately rehashing it.
 		metaHint += 4
+	}
+	if span.nonRecording {
+		// A non-recording span keeps only the keys the stats path reads; size
+		// its map for them instead of the caller's option count.
+		metaHint = min(metaHint, freeDropMetaHint)
 	}
 	span.meta.ReserveIfLargeEnough(metaHint)
 
@@ -1160,22 +1192,6 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 			span.setMetaInit(keyReparentID, context.reparentID)
 		}
 
-	}
-	// Free drop dry run: count child spans that would start non-recording.
-	// Evaluated only when the experimental flag is on; the span is built
-	// exactly as before either way.
-	if t, ok := getGlobalTracer().(*tracer); ok && t.config.internalConfig.FreeDropEnabled() {
-		// Free drop requires the real tracer; under a mock or CI Visibility
-		// router the assertion fails and nothing is counted.
-		if context != nil && !context.baggageOnly && context.trace != nil && context.trace.root != nil { // +checklocksignore - Read-only after init.
-			t.countFreeDropEligibility(context)
-		}
-		// Test-only hook: filter every span regardless of eligibility, so the
-		// whitelist's stats parity can be checked without the lifecycle.
-		if t.config.freeDropFilterAll {
-			span.nonRecording = true
-			span.freeDropKeys = t.freeDropKeysForSpan()
-		}
 	}
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
 	// context.trace.root = span, making the nil check unreliable afterward.
@@ -1627,11 +1643,12 @@ func (t *tracer) submitChunk(c *chunk) {
 		for i, span := range c.spans {
 			if span != nil && span.statSpan != nil {
 				if stats == nil {
-					stats = make([]*tracerStatSpan, 0, len(c.spans)-i)
+					stats = make([]*tracerStatSpan, 0, len(c.spans)-i+len(c.extraStats))
 				}
 				stats = append(stats, span.statSpan)
 			}
 		}
+		stats = append(stats, c.extraStats...)
 		if len(stats) > 0 {
 			t.stats.trySendSpans(stats)
 		}

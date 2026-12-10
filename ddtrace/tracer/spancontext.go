@@ -385,7 +385,16 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 		context.trace.root = span
 	}
 	// put span in context's trace
-	context.trace.push(span)
+	if span.nonRecording {
+		// Free drop: the span never enters the trace buffer. SpanStarted is
+		// signaled exactly as trace.push does for buffered spans; the priority
+		// metric push would re-apply came from this trace to begin with.
+		if getGlobalTracer() != nil {
+			tracerstats.Signal(tracerstats.SpanStarted, 1)
+		}
+	} else {
+		context.trace.push(span)
+	}
 	// The span snapshot is populated by tracer.StartSpan after all
 	// env/version/service-mapping mutations, so we skip the intermediate
 	// write here. Direct callers of newSpanContext (tests) do not read
@@ -701,6 +710,13 @@ type trace struct {
 	// rescuing is set when a non-recording span of this trace is upgraded back
 	// to recording (free drop); later children must then start recording.
 	rescuing atomic.Uint32 // +checkatomic
+
+	// markerStats holds the stats of non-recording spans of this trace until
+	// they can ride with the next submitted chunk (extraStats), or be sent
+	// immediately once the root's filter verdict is known and nothing is
+	// pending. Capped at traceMaxSize; past the cap, stats go out right away.
+	// +checklocks:mu
+	markerStats []*tracerStatSpan
 
 	// llmobs is the LLMObs context of this local trace. It is allocated only for
 	// traces that carry one, so other traces and every span pay nothing.
@@ -1065,6 +1081,41 @@ func (t *trace) push(sp *Span) {
 	}
 }
 
+// bufferMarkerStatsLocked consumes a non-recording span's stats into the
+// trace buffer. Stats go out right away instead when the root has finished
+// and nothing is pending (its filter verdict applies), or when the buffer
+// hits traceMaxSize (same as the oversized path, which also skips filters).
+// +checklocksignore — Caller holds s.mu (cross-struct lock, as in
+// finishedOneLocked); t.root.finished is read under t.mu, per the finished
+// field's own contract (read/modified only with the trace locked, same as
+// the partial-flush partition).
+func (t *trace) bufferMarkerStatsLocked(tr *tracer, s *Span) {
+	assert.RWMutexLocked(&t.mu)
+	if s.statSpan == nil {
+		return
+	}
+	if t.root != nil && t.root.finished && len(t.spans) == 0 {
+		// The root's chunk is gone and nothing is pending: everything
+		// buffered goes out now, under the root's filter verdict.
+		if !t.filterReject {
+			if len(t.markerStats) > 0 {
+				tr.stats.trySendSpans(t.markerStats)
+			}
+			tr.stats.trySendSpan(s.statSpan)
+		}
+		t.markerStats = nil
+		s.statSpan = nil
+		return
+	}
+	if len(t.markerStats) >= traceMaxSize {
+		tr.stats.trySendSpan(s.statSpan)
+		s.statSpan = nil
+		return
+	}
+	t.markerStats = append(t.markerStats, s.statSpan)
+	s.statSpan = nil
+}
+
 // setTraceTagsLocked sets all "trace level" tags on the provided span
 // t must already be read-locked (t.mu.RLock held by caller).
 // +checklocksread:t.mu
@@ -1135,6 +1186,33 @@ func (t *trace) finishedOneLocked(s *Span) {
 		t.mu.Unlock()
 		return
 	}
+	if s.nonRecording {
+		// Free drop: the span is not in the trace buffer, so it plays no part
+		// in flush arithmetic. It still gets the finish-time peer-service and
+		// base-service steps and its stats, buffered on the trace instead of
+		// the span itself. Marked finished first so a non-recording root's own
+		// finish satisfies the drain condition below.
+		s.finished = true
+		if realTracer, ok := concreteTracerForLockedTrace(getGlobalTracer(), t, s.spanType).(*tracer); ok {
+			tc := realTracer.TracerConf()
+			setPeerService(s, tc)
+			if s.service != "" && tc.ServiceTag != "" && !strings.EqualFold(s.service, tc.ServiceTag) {
+				s.setMetaLocked(keyBaseService, tc.ServiceTag)
+			}
+			realTracer.computeSpanStats(t, s)
+			t.bufferMarkerStatsLocked(realTracer, s)
+		}
+		// pushChunk never sees this span, so the spans-finished counter it
+		// would have signaled fires here instead. The dropped-P0 span counter
+		// fires here too, but only when the drop is already final: a rescue
+		// would have upgraded the span before this point.
+		tracerstats.Signal(tracerstats.SpansFinished, 1)
+		if t.loadSamplingDecision() == decisionDrop {
+			tracerstats.Signal(tracerstats.DroppedP0Spans, 1)
+		}
+		t.mu.Unlock()
+		return
+	}
 	s.finished = true
 	t.finished++
 
@@ -1196,11 +1274,12 @@ func (t *trace) finishedOneLocked(s *Span) {
 		var ch *chunk
 		if !t.finalChunkUsed {
 			t.finalChunkUsed = true
-			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, extraStats: t.markerStats}
 			ch = &t.finalChunk
 		} else {
-			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, extraStats: t.markerStats}
 		}
+		t.markerStats = nil
 		t.mu.Unlock()
 		submitChunkWithTracer(tr, ch)
 		return
@@ -1256,6 +1335,8 @@ func (t *trace) finishedOneLocked(s *Span) {
 	// partial-flush chunks through unfiltered and applies the root's decision once
 	// it is known — same as the full-flush path above.
 	filterRejected := t.filterReject
+	extraStats := t.markerStats
+	t.markerStats = nil
 
 	t.forgetLLMObsSpans(finishedSpans)
 
@@ -1301,7 +1382,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 		s.mu.Lock()
 	}
 
-	submitChunkWithTracer(tr, &chunk{spans: finishedSpans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected})
+	submitChunkWithTracer(tr, &chunk{spans: finishedSpans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, extraStats: extraStats})
 }
 
 // submitChunkWithTracer submits a finished chunk when tr is backed by the real tracer.

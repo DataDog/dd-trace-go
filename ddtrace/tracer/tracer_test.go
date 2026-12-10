@@ -3003,28 +3003,54 @@ func BenchmarkStartSpanManyTags(b *testing.B) {
 // The children series amortizes the root and the chunk hop over 1, 10, and 100
 // child spans, giving a per-child cost for the drop path.
 func BenchmarkStartFinishSpanDropped(b *testing.B) {
+	// Shaped like a real integration child span (the go-prof-app pgx span):
+	// a mix of whitelisted keys the stats path reads and integration keys a
+	// non-recording span drops.
 	tags := []StartSpanOption{
-		Tag("component", "net/http"),
-		Tag("span.kind", "server"),
-		Tag("http.method", "GET"),
-		Tag("http.url", "/io-bound?key=abc&data=foo"),
+		Tag("component", "jackc/pgx"),
+		Tag("span.kind", "client"),
+		Tag("db.system", "postgresql"),
+		Tag("db.name", "users"),
+		Tag("db.instance", "postgres"),
+		Tag("out.host", "db"),
+		Tag("out.port", 5432),
+		Tag("db.user", "postgres"),
+		Tag("sql.query_type", "Query"),
+		Tag("db.statement", "SELECT id, name, email FROM users WHERE id = $1"),
+		Tag("opt.sql_driver", "pgx"),
+		Tag("network.destination.name", "db"),
+		Tag("network.destination.port", 5432),
+		Tag("custom.request_id", "d3f2a1"),
+		Tag("deployment.environment", "benchmark"),
 	}
-	for _, children := range []int{1, 10, 100} {
-		b.Run(strconv.Itoa(children)+"-children", func(b *testing.B) {
-			tracer, _, _, stop, err := startTestTracer(b, WithLogger(log.DiscardLogger{}), WithSamplerRate(0))
-			assert.Nil(b, err)
-			defer stop()
+	for _, freeDrop := range []bool{false, true} {
+		name := "recording"
+		if freeDrop {
+			name = "free-drop"
+		}
+		b.Run(name, func(b *testing.B) {
+			for _, children := range []int{1, 10, 100} {
+				b.Run(strconv.Itoa(children)+"-children", func(b *testing.B) {
+					opts := []StartOption{WithLogger(log.DiscardLogger{}), WithSamplerRate(0)}
+					if freeDrop {
+						opts = append(opts, WithFreeDrop(true))
+					}
+					tracer, _, _, stop, err := startTestTracer(b, opts...)
+					assert.Nil(b, err)
+					defer stop()
 
-			b.ResetTimer()
-			for b.Loop() {
-				root := tracer.StartSpan("pylons.request", ServiceName("pylons"), ResourceName("/"))
-				ctx := ContextWithSpan(context.Background(), root)
-				for range children {
-					s, _ := StartSpanFromContext(ctx, "pylons.controller", tags...)
-					s.SetTag("http.status_code", 200)
-					s.Finish()
-				}
-				root.Finish()
+					b.ResetTimer()
+					for b.Loop() {
+						root := tracer.StartSpan("pylons.request", ServiceName("pylons"), ResourceName("/"))
+						ctx := ContextWithSpan(context.Background(), root)
+						for range children {
+							s, _ := StartSpanFromContext(ctx, "pylons.controller", tags...)
+							s.SetTag("http.status_code", 200)
+							s.Finish()
+						}
+						root.Finish()
+					}
+				})
 			}
 		})
 	}
