@@ -1239,9 +1239,13 @@ func (s *Span) finish(finishTime int64) {
 		return
 	}
 
-	s.serializeSpanLinksInMeta()
-	s.serializeSpanEvents()
-	s.serializeFFEEvaluations()
+	if !s.nonRecording {
+		// Links, events, and feature-flag evaluations are only serialized into
+		// tags when the span is sent; a non-recording span never is.
+		s.serializeSpanLinksInMeta()
+		s.serializeSpanEvents()
+		s.serializeFFEEvaluations()
+	}
 	s.enrichServiceSource()
 
 	if s.duration == 0 {

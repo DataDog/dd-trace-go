@@ -239,19 +239,22 @@ func TestFreeDropKeySetRebuild(t *testing.T) {
 	assert.True(t, ok)
 }
 
-// TestFreeDropDryRunKeepsSpansRecording pins the dry-run contract: with the
-// flag on, child spans are built exactly as before.
+// TestFreeDropDryRunKeepsSpansRecording pins the remaining dry-run contract:
+// with the flag on, children of the P0 class are still built exactly as
+// before. Only the hard-drop class (decision drop, irreversible) is live
+// until the upgrade triggers land.
 func TestFreeDropDryRunKeepsSpansRecording(t *testing.T) {
-	trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), WithSamplerRate(0), WithFreeDrop(true))
+	trc, _, _, stop, err := startTestTracer(t, WithLogger(log.DiscardLogger{}), WithFreeDrop(true))
 	assert.Nil(t, err)
 	defer stop()
 	assert.True(t, trc.config.internalConfig.FreeDropEnabled())
 
-	root := trc.StartSpan("root")
+	root := p0Root(t, trc)
 	child := trc.StartSpan("child", ChildOf(root.Context()))
 	child.SetTag("k", "v")
 	child.Finish()
 
+	assert.False(t, child.nonRecording, "the P0 class stays recording until upgrades land")
 	tr := root.context.trace
 	tr.mu.RLock()
 	n := len(tr.spans)
