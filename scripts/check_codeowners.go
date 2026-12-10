@@ -258,6 +258,9 @@ func classify(pattern string) (k kind, namePrefix, match string, err error) {
 	if strings.Contains(pattern, "@") {
 		return 0, "", "", errors.New(`"@" in a path is outside the pattern subset this check supports; rename the path or use a directory-level rule instead`)
 	}
+	if strings.HasPrefix(pattern, "!") {
+		return 0, "", "", errors.New(`CODEOWNERS does not support patterns starting with "!"`)
+	}
 
 	switch {
 	case !strings.HasPrefix(pattern, "/") && strings.Contains(pattern, "*"):
