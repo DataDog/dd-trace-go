@@ -6,12 +6,95 @@
 package tracer
 
 import (
+	"slices"
 	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
+
+// freeDropKeySet is the whitelist of tag keys a non-recording span keeps:
+// exactly what the stats path reads, no more. meta covers the keys the
+// agent's NewStatSpanWithConfig reads out of the span meta map, metrics the
+// ones it reads out of the metrics map. Peer tags and StatsAdditionalTags
+// are dynamic inputs, rebuilt when they change.
+type freeDropKeySet struct {
+	meta       map[string]struct{}
+	metrics    map[string]struct{}
+	peerTags   []string
+	additional []string
+}
+
+// freeDropMetaStatic are the meta keys the stats path reads. The list is
+// pinned to newTracerStatSpan, the agent's semantics registry (v0.82.x
+// mappings.json), and setPeerService's inputs. It must not grow into
+// "all tags": the parity test fails first.
+var freeDropMetaStatic = []string{
+	// Agent semantics registry: span kind, service source, base service.
+	"span.kind", "_dd.svc_src", "_dd.base_service",
+	// Status codes, read as meta or metric.
+	"http.status_code", "http.response.status_code",
+	"rpc.grpc.status_code", "grpc.code", "rpc.grpc.status.code", "grpc.status.code", "rpc.response.status_code",
+	// Direct reads in newTracerStatSpan.
+	"http.request.method", "http.method", "http.endpoint", "http.route",
+	"_dd.origin", "version",
+	// peer.service and its derivation inputs in setPeerService.
+	"peer.service", "aws_service", "region", "bucketname", "queuename", "topicname", "streamname", "tablename",
+	"db.system", "db.name", "db.instance", "db.cassandra.contact.points",
+	"messaging.system", "messaging.kafka.bootstrap.servers",
+	"rpc.system", "rpc.service",
+	"network.destination.name", "peer.hostname", "out.host",
+}
+
+// freeDropMetricStatic are the metric keys the stats path reads, plus the
+// analytics sample rate that the keep rules read at finish.
+var freeDropMetricStatic = []string{
+	// Stats eligibility gates.
+	"_dd.top_level", "_dd.measured", "_dd.partial_version",
+	// Status codes, read as meta or metric.
+	"http.status_code", "http.response.status_code",
+	"rpc.grpc.status_code", "grpc.code", "rpc.grpc.status.code", "grpc.status.code", "rpc.response.status_code",
+	// The analytics sample rate that shouldKeep reads at finish.
+	"_dd1.sr.eausr",
+}
+
+func buildFreeDropKeySet(peerTags, additional []string) *freeDropKeySet {
+	ks := &freeDropKeySet{
+		meta:       make(map[string]struct{}, len(freeDropMetaStatic)+len(peerTags)+len(additional)),
+		metrics:    make(map[string]struct{}, len(freeDropMetricStatic)),
+		peerTags:   peerTags,
+		additional: additional,
+	}
+	for _, k := range freeDropMetaStatic {
+		ks.meta[k] = struct{}{}
+	}
+	// Agent-advertised peer tags and DD_TRACE_STATS_TAGS additional keys are
+	// read out of the span meta map.
+	for _, k := range peerTags {
+		ks.meta[k] = struct{}{}
+	}
+	for _, k := range additional {
+		ks.meta[k] = struct{}{}
+	}
+	for _, k := range freeDropMetricStatic {
+		ks.metrics[k] = struct{}{}
+	}
+	return ks
+}
+
+// freeDropKeysForSpan returns the current key set, rebuilding it when the
+// agent-advertised peer tags or the configured additional stats tags changed.
+func (t *tracer) freeDropKeysForSpan() *freeDropKeySet {
+	peerTags := t.config.agent.load().peerTags
+	additional := t.config.internalConfig.StatsAdditionalTags()
+	if cur := t.freeDropKeyCache.Load(); cur != nil && slices.Equal(cur.peerTags, peerTags) && slices.Equal(cur.additional, additional) {
+		return cur
+	}
+	next := buildFreeDropKeySet(peerTags, additional)
+	t.freeDropKeyCache.Store(next)
+	return next
+}
 
 // freeDropEligible reports whether a child span starting under parent could be
 // non-recording: its trace's drop is already final, and nothing downstream

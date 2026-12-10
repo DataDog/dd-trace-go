@@ -165,6 +165,14 @@ type Span struct {
 	spanEvents []spanEvent `msg:"span_events,omitempty"` // events produced related to this span
 	// +checklocks:mu
 	statSpan *tracerStatSpan `msg:"-"`
+	// nonRecording marks a free-drop span: it stores only the keys the
+	// stats path reads. The zero value (recording) is the normal case.
+	// +checklocks:mu
+	nonRecording bool `msg:"-"`
+	// freeDropKeys is the whitelist snapshot for a non-recording span,
+	// captured at span start; nil while recording.
+	// +checklocks:mu
+	freeDropKeys *freeDropKeySet `msg:"-"`
 
 	goExecTraced bool         `msg:"-"`
 	noDebugStack bool         `msg:"-"` // disables debug stack traces
@@ -219,6 +227,8 @@ func (s *Span) clear() {
 	s.noDebugStack = false
 	s.finished = false
 	s.integration = ""
+	s.nonRecording = false
+	s.freeDropKeys = nil
 	s.supportsEvents = false
 	s.pprofCtxActive = nil
 	s.pprofCtxRestore = nil
@@ -901,6 +911,11 @@ func (s *Span) setMetaInit(key, v string) {
 	case ext.SpanType:
 		s.spanType = v
 	default:
+		if s.nonRecording && s.freeDropKeys != nil {
+			if _, ok := s.freeDropKeys.meta[key]; !ok {
+				return
+			}
+		}
 		s.meta.Set(key, v)
 	}
 }
@@ -909,6 +924,9 @@ func (s *Span) setMetaInit(key, v string) {
 // +checklocks:s.mu
 func (s *Span) setMetaStructLocked(key string, v any) {
 	assert.RWMutexLocked(&s.mu)
+	if s.nonRecording {
+		return
+	}
 	if s.metaStruct == nil {
 		s.metaStruct = make(metaStructMap, 1)
 	}
@@ -1001,6 +1019,11 @@ func (s *Span) setMetricLocked(key string, v float64) {
 		// We have this for backward compatibility with the v1 shim.
 		s.setSamplingPriorityLocked(int(v), samplernames.Manual)
 	default:
+		if s.nonRecording && s.freeDropKeys != nil {
+			if _, ok := s.freeDropKeys.metrics[key]; !ok {
+				return
+			}
+		}
 		s.metrics[key] = v
 	}
 }
