@@ -23,7 +23,7 @@ variables:
 
   BENCHMARK_TARGET_BRANCH: "main"
 
-# A development-branch pipeline that does not change one of 
+# A development-branch pipeline that does not change one of
 # `benchmark-changes` creates no benchmark job.
 .benchmark-changes: &benchmark-changes
   paths:
