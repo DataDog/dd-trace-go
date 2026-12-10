@@ -1145,10 +1145,15 @@ func TestTimeoutHandlerKeepsDetachedBlockAtDeadline(t *testing.T) {
 	})
 	exited := make(chan (<-chan struct{}), 1)
 	worker := TimeoutHandler(WrapHandler(func(ctx *fasthttp.RequestCtx) {
-		exited <- ctx.UserValue(timeoutContextKey{}).(*timeoutLayer).workerExited
+		layer := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+		exited <- layer.workerExited
 		inner(ctx)
+		// Add the deadline after the block is detached, so that the test does
+		// not depend on the scheduler.
+		deadline := timeoutDeadline{at: time.Now(), message: "timeout", status: fasthttp.StatusRequestTimeout}
+		layer.exchange(timeoutEvent{deadline: &deadline, addDeadline: true})
 		<-release
-	}), 20*time.Millisecond, "timeout")
+	}), time.Hour, "timeout")
 
 	srv := &fasthttp.Server{Handler: WrapHandler(worker)}
 	conn, done := servePipe(t, srv)

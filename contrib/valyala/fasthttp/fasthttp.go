@@ -35,9 +35,12 @@ func init() {
 //     span, run no AppSec checks, and enforce no deadline.
 //   - The context user values keep the span and AppSec operation of the
 //     blocking handler, because the hijacked handler can still read them. So
-//     tracer.SpanFromContext returns the span of the blocking handler.
+//     tracer.SpanFromContext returns the span of the blocking handler. That
+//     span is finished. Do not enable span pooling with [tracer.WithSpanPool]:
+//     the tracer can recycle the span while the hijacked handler still uses it.
 //   - If application code calls ctx.TimeoutError* after the block, fasthttp
-//     sends that response instead of the block.
+//     sends that response instead of the block. Spans and AppSec still report
+//     the block.
 //
 // Enclosing spans report the status of the block response that fasthttp sends,
 // also if enclosing code changes ctx.Response later.
