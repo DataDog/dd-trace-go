@@ -1,0 +1,268 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "SIGSEGV",
+    "message": "SIGSEGV: segmentation violation",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "cLeaf",
+          "file": "/tmp/cgox/real/crash.c"
+        },
+        {
+          "function": "runtime.cgocall",
+          "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/cgocall.go",
+          "line": 167
+        },
+        {
+          "function": "main._Cfunc_cRoot",
+          "file": "_cgo_gotypes.go",
+          "line": 48
+        },
+        {
+          "function": "main.goCaller",
+          "file": "/tmp/cgox/real/main.go",
+          "line": 11
+        },
+        {
+          "function": "main.main",
+          "file": "/tmp/cgox/real/main.go",
+          "line": 13
+        },
+        {
+          "function": "runtime.main",
+          "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+          "line": 290
+        },
+        {
+          "function": "runtime.goexit",
+          "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+          "line": 1447
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "cLeaf",
+              "file": "/tmp/cgox/real/crash.c"
+            },
+            {
+              "function": "runtime.cgocall",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/cgocall.go",
+              "line": 167
+            },
+            {
+              "function": "main._Cfunc_cRoot",
+              "file": "_cgo_gotypes.go",
+              "line": 48
+            },
+            {
+              "function": "main.goCaller",
+              "file": "/tmp/cgox/real/main.go",
+              "line": 11
+            },
+            {
+              "function": "main.main",
+              "file": "/tmp/cgox/real/main.go",
+              "line": 13
+            },
+            {
+              "function": "runtime.main",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 290
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "syscall"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 2",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.forcegchelper",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 375
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "force gc (idle)"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 3",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.bgsweep",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcsweep.go",
+              "line": 279
+            },
+            {
+              "function": "runtime.gcenable.gowrap1",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+              "line": 214
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GC sweep wait"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 4",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.(*scavengerState).park",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go",
+              "line": 425
+            },
+            {
+              "function": "runtime.bgscavenge",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go",
+              "line": 653
+            },
+            {
+              "function": "runtime.gcenable.gowrap2",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go",
+              "line": 215
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GC scavenge wait"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 18",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.updateMaxProcsGoroutine",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 7095
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GOMAXPROCS updater (idle)"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 19",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.runFinalizers",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mfinal.go",
+              "line": 210
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "finalizer wait"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  },
+  "sig_info": {
+    "si_signo": 11,
+    "si_signo_human_readable": "SIGSEGV"
+  }
+}

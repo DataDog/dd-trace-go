@@ -1,0 +1,86 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "runtime.plainError",
+    "message": "sync: RUnlock of unlocked RWMutex",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "sync.fatal",
+          "file": "/usr/local/go/src/runtime/panic.go",
+          "line": 1161
+        },
+        {
+          "function": "sync.(*RWMutex).rUnlockSlow",
+          "file": "/usr/local/go/src/sync/rwmutex.go",
+          "line": 132
+        },
+        {
+          "function": "sync.(*RWMutex).RUnlock",
+          "file": "/usr/local/go/src/sync/rwmutex.go",
+          "line": 122
+        },
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 132
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "sync.fatal",
+              "file": "/usr/local/go/src/runtime/panic.go",
+              "line": 1161
+            },
+            {
+              "function": "sync.(*RWMutex).rUnlockSlow",
+              "file": "/usr/local/go/src/sync/rwmutex.go",
+              "line": 132
+            },
+            {
+              "function": "sync.(*RWMutex).RUnlock",
+              "file": "/usr/local/go/src/sync/rwmutex.go",
+              "line": 122
+            },
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 132
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "running"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}
