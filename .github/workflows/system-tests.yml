@@ -35,7 +35,7 @@ permissions:
   packages: write
 
 env:
-  SYSTEM_TESTS_REF: e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
+  SYSTEM_TESTS_REF: d05b1665bb775089be7f08f87f82eabf53de5968 # Automated: Updated by .github/workflows/update-system-tests.yml.
 
 jobs:
   # Classifies the PR diff against .github/ci-components.yml. Fails open: every
@@ -394,7 +394,7 @@ jobs:
 
       - name: Upload test results to Test Optimization
         if: ${{ always() }}
-        uses: DataDog/system-tests/.github/actions/datadog_ci@24a28b649fb74c109ee0401f5051ef89c8009ff9
+        uses: DataDog/system-tests/.github/actions/datadog_ci@f0d1d9cfd48fc0ddfd4b9e9735fbda1e62c04b97
         with:
           push_to_test_optimization: true
 
@@ -512,7 +512,7 @@ jobs:
       - build-service-extensions-callout
       - build-haproxy
       - build-apim-callout
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@f0d1d9cfd48fc0ddfd4b9e9735fbda1e62c04b97 # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write
@@ -522,7 +522,7 @@ jobs:
       binaries_artifact: system_tests_binaries
       push_to_test_optimization: true
       desired_execution_time: 300
-      ref: e6a3a0349b281b5838ce61164fc7f6a8d621c581 # Automated: Updated by .github/workflows/update-system-tests.yml.
+      ref: d05b1665bb775089be7f08f87f82eabf53de5968 # Automated: Updated by .github/workflows/update-system-tests.yml.
 
   system-tests-done:
     name: System Tests
