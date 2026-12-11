@@ -2252,5 +2252,192 @@ func TestStartRequestSpanOnlyBaggageCreatesNewTrace(t *testing.T) {
 	// Verify that baggage is still propagated despite the new trace
 	baggageMap := baggage.All(ctx)
 	assert.Equal(t, "bar", baggageMap["foo"], "should propagate baggage even when it's the only header")
+}
 
+func TestFormatHTTPStatus(t *testing.T) {
+	for code := -1; code <= 600; code++ {
+		assert.Equal(t, strconv.Itoa(code), formatHTTPStatus(code))
+	}
+
+	commonStatuses := []int{
+		http.StatusOK,
+		http.StatusCreated,
+		http.StatusAccepted,
+		http.StatusNoContent,
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusNotModified,
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout,
+	}
+	for _, code := range commonStatuses {
+		allocs := testing.AllocsPerRun(100, func() {
+			if got := formatHTTPStatus(code); got == "" {
+				t.Fatal("unexpected empty status string")
+			}
+		})
+		assert.Zero(t, allocs, "expected 0 allocs for status %d", code)
+	}
+}
+
+func TestFinishRequestSpanOptions(t *testing.T) {
+	t.Run("default_no_opts_datadog", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/ok", nil)
+		_, _, finish := StartRequestSpan(r)
+		finish(http.StatusOK, nil)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("default_no_opts_otel_error", func(t *testing.T) {
+		oldCfg := cfg
+		t.Cleanup(func() { cfg = oldCfg })
+		cfg.otelSemanticsEnabled = true
+
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/err", nil)
+		_, _, finish := StartRequestSpan(r)
+		finish(http.StatusInternalServerError, nil)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPResponseStatusCode))
+		assert.Equal(t, "500", spans[0].Tag(ext.ErrorType))
+		assert.Equal(t, "500: Internal Server Error", spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("with_finish_opts", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/err", nil)
+		_, _, finish := StartRequestSpan(r)
+		finishTime := time.Now().Add(2 * time.Second)
+		finish(http.StatusInternalServerError, nil, tracer.NoDebugStack(), tracer.FinishTime(finishTime))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "500: Internal Server Error", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "", spans[0].Tag("error.stack"))
+		assert.Equal(t, finishTime.UnixNano(), spans[0].FinishTime().UnixNano())
+	})
+}
+
+func TestBeforeHandleTraceHeadersAndBaggage(t *testing.T) {
+	t.Run("trace_headers_without_baggage", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/items", nil)
+		r.Header.Set("x-datadog-trace-id", "12345")
+		r.Header.Set("x-datadog-parent-id", "67890")
+		r.Header.Set("x-datadog-sampling-priority", "1")
+
+		rw, rt, after, handled := BeforeHandle(&ServeConfig{
+			Service:  "svc",
+			Resource: "GET /items",
+			Route:    "/items",
+		}, httptest.NewRecorder(), r)
+		require.False(t, handled)
+		assert.Empty(t, baggage.All(rt.Context()))
+
+		rw.WriteHeader(http.StatusCreated)
+		after()
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, uint64(12345), spans[0].TraceID())
+		assert.Equal(t, uint64(67890), spans[0].ParentID())
+		assert.Equal(t, ext.SpanKindServer, spans[0].Tag(ext.SpanKind))
+		assert.Equal(t, "net/http", spans[0].Tag(ext.Component))
+		assert.Equal(t, "201", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("trace_headers_with_baggage", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		r := httptest.NewRequest(http.MethodGet, "http://example.com/items", nil)
+		r.Header.Set("x-datadog-trace-id", "12345")
+		r.Header.Set("x-datadog-parent-id", "67890")
+		r.Header.Set("x-datadog-sampling-priority", "1")
+		r.Header.Set("baggage", "tenant=acme")
+
+		rw, rt, after, handled := BeforeHandle(&ServeConfig{
+			Service: "svc",
+		}, httptest.NewRecorder(), r)
+		require.False(t, handled)
+		assert.Equal(t, map[string]string{"tenant": "acme"}, baggage.All(rt.Context()))
+
+		rw.WriteHeader(http.StatusOK)
+		after()
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, uint64(12345), spans[0].TraceID())
+		assert.Equal(t, uint64(67890), spans[0].ParentID())
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+	})
+}
+
+func BenchmarkBeforeHandleWithTraceHeaders(b *testing.B) {
+	err := tracer.Start(tracer.WithLogger(log.DiscardLogger{}))
+	require.NoError(b, err)
+	defer tracer.Stop()
+
+	ddReq := httptest.NewRequest(http.MethodGet, "http://example.com/api/v1/items", nil)
+	ddReq.Header.Set("x-datadog-trace-id", "1234567890123456789")
+	ddReq.Header.Set("x-datadog-parent-id", "9876543210987654321")
+	ddReq.Header.Set("x-datadog-sampling-priority", "1")
+
+	w3cReq := httptest.NewRequest(http.MethodGet, "http://example.com/api/v1/items", nil)
+	w3cReq.Header.Set("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+
+	noHeaderReq := httptest.NewRequest(http.MethodGet, "http://example.com/api/v1/items", nil)
+
+	serveCfg := &ServeConfig{
+		Service:  "test-service",
+		Resource: "GET /api/v1/items",
+		Route:    "/api/v1/items",
+	}
+
+	cases := []struct {
+		name string
+		req  *http.Request
+	}{
+		{name: "datadog_headers", req: ddReq},
+		{name: "w3c_headers", req: w3cReq},
+		{name: "no_headers", req: noHeaderReq},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			rec := httptest.NewRecorder()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				rw, _, after, _ := BeforeHandle(serveCfg, rec, tc.req)
+				rw.WriteHeader(http.StatusOK)
+				after()
+			}
+		})
+	}
 }
