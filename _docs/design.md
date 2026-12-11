@@ -27,11 +27,10 @@ Exclusions:
 
 ## Proposed solution
 
-2 files change:
+1 file changes:
 
 - **Change:** `.github/workflows/apps/govulncheck-contribs-v2.sh`, about 30 lines with comments (a prototype passes `shellcheck -x --severity=info` and runs with `/bin/bash` 3.2).
-- **Add:** `scripts/actiontest/govulncheck_contribs_test.go`. It follows the pattern of `scripts/actiontest/select_orchestrion_suites_test.go`, which runs a script from `.github/workflows/apps/` with `bash`.
-- **Reuse, no change:** `retry_on_corruption` from `go-retry.sh`, and the CI step `go test ./scripts/citiming/ ./scripts/actiontest/` (`.github/workflows/static-checks.yml:188-189`). That step runs for each change under `.github/workflows/apps/**` (`.github/ci-components.yml:323`).
+- **Reuse, no change:** `retry_on_corruption` from `go-retry.sh`, and the `govulncheck-tests` job that runs the script (`.github/workflows/govulncheck.yml:166-189`). A PR that edits the script runs that job (`.github/workflows/govulncheck.yml:17`).
 
 ```mermaid
 flowchart TD
@@ -57,14 +56,9 @@ Script behavior, with the reason for each choice:
 - **Scan all modules, then fail once.** Each failed module goes into an array. At the end, the script prints the failed modules and exits `1`, or prints the count of scanned and skipped modules and exits `0`. Reason: one CI run shows all failures, not only the first.
 - **Scan with `retry_on_corruption govulncheck -C "$dir" ./...`**, and remove the root `.go` check and the `ls`/`realpath` fallback. Reasons: govulncheck itself recommends `./...` in its error message, and the pattern scans all packages of the module. With `go.work` active, `./...` stops at a nested module (observed: in `contrib/aws/aws-sdk-go`, `go list ./...` does not include `otelc`), so no module is scanned twice.
 - **Skip `./contrib/go-chi/chi` and `./contrib/go-chi/chi/otelc`** with a `case` on the exact paths, an inline comment, and one `::warning::` line for each module. The comment says that `GO-2026-4316` has no fixed version for `github.com/go-chi/chi` v1 and that the non-blocking Code Scanning SARIF job still reports it (open alert 2432). Reason: no dependency bump can fix this finding, and without the skip the merge queue stays blocked. Romain chose this trade-off on 2026-12-11.
-- **Quote every expansion, and use only bash 3.2 features.** There is no `mapfile`, no associative array, and no expansion of an empty array under `set -u`. Reason: the test runs the `bash` on `PATH`, which is bash 3.2 on a default macOS. The script must pass `shellcheck -x --severity=info` with no finding.
+- **Quote every expansion, and use only bash 3.2 features.** There is no `mapfile`, no associative array, and no expansion of an empty array under `set -u`. Reason: the local checks below, and a developer who runs the gate again on a Mac, use `/bin/bash`, which is bash 3.2 on a default macOS. The script must pass `shellcheck -x --severity=info` with no finding.
 
-Tests: 4 subtests run the real script in a temporary repository. That repository has its own `go.work` and module directories. A stub `govulncheck` and a stub `go` come first on `PATH`, record each call, and answer from a table. So the tests use no network and do not touch the real caches.
-
-- **Early failure, last module passes:** module 1 fails and modules 2 and 3 pass. Expect exit `1`, 3 calls, and module 1 in the summary.
-- **Module without a root `.go` file and with 2 sub-directories:** expect exactly 1 call with `-C ./contrib/multi ./...`, no `realpath` error, and exit `0`.
-- **chi v1 skip:** `go.work` has `./contrib/go-chi/chi`, `./contrib/go-chi/chi/otelc` and `./contrib/go-chi/chi.v5`. The stub fails for the 2 chi v1 modules. Expect no call for those 2, 1 call for `chi.v5`, 2 skip warnings, and exit `0`.
-- **Edge cases:** a `go.work` with no `./contrib/` entry gives exit `1` and no call. A first call that prints `signal SIGSEGV`, followed by a second call that passes, gives exit `0` and 2 calls.
+Verification uses the real modules, with no new test code. Reason: the real tree already holds each case. On `977f164`, the first failing module in `go.work` order is the 3rd one (`./contrib/aerospike/aerospike-client-go.v7`), and the last module (`./contrib/valyala/fasthttp/otelc`) passes. The 5 modules that the old fallback broke are in the list, and so is `./contrib/go-chi/chi.v5`, which the skip must not match.
 
 ### Rollout
 
@@ -86,18 +80,21 @@ The work goes on top of DataDog/dd-trace-go#6134. Until #6134 is on `main`, the 
 - **Use `head -1` in the fallback, or scan each sub-directory.** Rejected: both miss packages, for example `contrib/aws/aws-sdk-go-v2/internal`.
 - **Use `./...` only for modules without a root `.go` file.** Rejected: it misses `GO-2026-7051` in `contrib/k8s.io/gateway-api`, which only `./...` finds.
 - **Change `go-retry.sh` to return the real exit code.** Rejected: 20 files use the helper, and the script needs only pass or fail.
+- **A Go test suite with a stub `govulncheck`.** Rejected: it needs about 150 lines of fixture and stub code for a 30-line script. The checks on the real tree prove the same cases, and the other `govulncheck` scripts in `.github/workflows/apps/` have no tests either. Romain chose this on 2026-12-11.
 
 ## Assumptions and risks
 
 - **Risk: the skip hides new findings in the 2 chi v1 modules from the blocking gate.** Mitigation: the Code Scanning SARIF job still scans them. The PR asks `@DataDog/apm-go` (owner of `/contrib/`, `CODEOWNERS:64`) for review, because the skip removes 2 of their modules from the gate.
 - **Risk: more merge-queue blocks.** After this change, a new called vulnerability in any of the 120 scanned modules blocks each merge until it is fixed. This is the documented intent of the job (`govulncheck.yml:163-164`).
+- **Risk: no regression test.** A later edit can break the script, and no test fails. Mitigation: the nightly run and each merge-queue run execute the script, so an edit that makes it fail is seen at once. An edit that makes it always pass is the remaining risk. Code-owner review of `/.github/` (`@DataDog/dd-trace-go-guild`, `CODEOWNERS:43`) covers it.
 - **Assumption: CI gives the same results as my local scans.** Check: the `govulncheck-tests` run on the PR. If CI shows another finding, fix the dependency in a separate PR. Do not add a skip.
 
 ## Success criteria
 
-- **[test]** The 4 subtests pass in the `check-github-actions` job. If `bash` is missing in CI, the test fails, so it cannot be skipped there.
-- **[test]** With the old script in place, the subtests for early failure and for the module without a root `.go` file fail.
 - **[lint]** `shellcheck -x --severity=info .github/workflows/apps/govulncheck-contribs-v2.sh` prints nothing.
-- **[local run]** On the tree at `977f164`, the script exits `1`. It prints 120 `Checking` lines, 2 skip warnings, and 16 failed modules, all with `GO-2026-7051`. There is no `no package patterns provided`.
+- **[local run] Early failure with a passing last module.** On the tree at `977f164`, with `/bin/bash`, the script exits `1`. It prints 120 `Checking` lines, 2 skip warnings, and a summary of 16 failed modules, all with `GO-2026-7051`. The old script on the same tree exits `0`.
+- **[local run] All packages, and the 5 broken modules.** In the same run, the 5 modules without a root `.go` file each have a `Checking` line and pass. The log has no `no package patterns provided` and no `realpath`.
+- **[local run] Exact skip.** In the same run, `./contrib/go-chi/chi.v5` and `./contrib/go-chi/chi.v5/otelc` have `Checking` lines. Only the 2 chi v1 modules have skip warnings.
+- **[local run] Empty list.** In a temporary directory with a `go.work` that has no `./contrib/` entry, the script exits `1` with the `::error::` line.
 - **[local run]** On the tree of DataDog/dd-trace-go#6134, the script exits `0`, with 120 `Checking` lines and 2 skip warnings.
 - **[CI run]** On the PR, with base #6134 and later with base `main`, `govulncheck-tests` passes. Its log has 120 `Checking ./contrib/` lines and 2 skip warnings.
