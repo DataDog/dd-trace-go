@@ -134,49 +134,58 @@ func TestBPRunnerBaselineCheck(t *testing.T) {
 		t.Fatalf("bash -n failed: %v\n%s", err, out)
 	}
 
-	baselineDir := t.TempDir()
-	// Mirror the v2/ sentinel directory so bench_loop_x10 selects bench_loop_x10_v2.
-	fixtures := map[string]string{
-		"v2/.canary":                   "",
-		".git/fake-blob":               "func BenchmarkNew(b *testing.B) {}\n",
-		".git/scripts/ignored_test.go": "func BenchmarkNew(b *testing.B) {}\n",
-		"empty_test.go":                "package fixture\n",
-		"notes.txt":                    "func BenchmarkNew(b *testing.B) {}\n",
-		"scripts/excluded_test.go":     "package scripts\nfunc BenchmarkExcluded(b *testing.B) {}\n",
-	}
-	for rel, content := range fixtures {
-		p := filepath.Join(baselineDir, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
+	writeFixtures := func(dir string, files map[string]string) {
+		for rel, content := range files {
+			p := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
+	// Run from a directory with v2/ (selecting the v2 loop) and no matching
+	// benchmark so bench_loop_x10 produces no output and triggers the fallback
+	// check against CODE_SRC without depending on `seq 1 0` (which counts down
+	// on BSD/macOS).
+	runDir := t.TempDir()
+	writeFixtures(runDir, map[string]string{
+		"v2/.canary":    "",
+		"empty_test.go": "package fixture\n",
+	})
+
+	baselineDir := t.TempDir()
+	writeFixtures(baselineDir, map[string]string{
+		".git/fake-blob":               "func BenchmarkNew(b *testing.B) {}\n",
+		".git/scripts/ignored_test.go": "func BenchmarkNew(b *testing.B) {}\n",
+		"notes.txt":                    "func BenchmarkNew(b *testing.B) {}\n",
+		"scripts/excluded_test.go":     "package scripts\nfunc BenchmarkExcluded(b *testing.B) {}\n",
+	})
+
 	cases := []struct {
-		name        string
-		bench       string
-		repetitions string
-		wantFail    bool
-		wantText    string
+		name     string
+		bench    string
+		wantFail bool
+		wantText string
 	}{
-		{"ignores non-test files and .git", "BenchmarkNew", "1", false, "Skipping baseline comparison."},
-		{"skips absent benchmark", "BenchmarkAbsent", "1", false, "Skipping baseline comparison."},
-		{"skips new package", "newpkg.BenchmarkNewPkg", "1", false, "Skipping baseline comparison."},
-		{"fails and prints path when test file exists without output", "BenchmarkExcluded", "1", true, "scripts/excluded_test.go"},
-		{"fails and prints path for package-qualified benchmark", "scripts.BenchmarkExcluded", "0", true, "scripts/excluded_test.go"},
+		{"ignores non-test files and .git", "BenchmarkNew", false, "Skipping baseline comparison."},
+		{"skips absent benchmark", "BenchmarkAbsent", false, "Skipping baseline comparison."},
+		{"skips new package", "newpkg.BenchmarkNewPkg", false, "Skipping baseline comparison."},
+		{"fails and prints path when test file exists without output", "BenchmarkExcluded", true, "scripts/excluded_test.go"},
+		{"fails and prints path for package-qualified benchmark", "scripts.BenchmarkExcluded", true, "scripts/excluded_test.go"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), "bash", "-e")
 			cmd.Stdin = strings.NewReader(howToRun)
-			cmd.Dir = baselineDir
+			cmd.Dir = runDir
 			cmd.Env = append(os.Environ(),
 				"PARALLEL_ITEM="+tc.bench,
 				"BASELINE_OR_CANDIDATE=baseline",
 				"GROUP_ID=group-test",
-				"REPETITIONS="+tc.repetitions,
+				"REPETITIONS=1",
 				"ARTIFACTS_DIR="+t.TempDir(),
 				"CODE_SRC="+baselineDir,
 			)
