@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
 	"sync"
 
@@ -91,17 +92,24 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 }
 
 // resourceName returns the span resource of a proxied request. Proxies have no matched route, so the
-// cleaned request path is simplified with the rules of the http.endpoint tag (see [httptrace.HTTPEndpoint]):
+// request path is simplified with the rules of the http.endpoint tag (see [httptrace.HTTPEndpoint]):
 // numbers, UUIDs, hexadecimal values and similar identifiers become placeholders instead of creating one
-// resource per request. When resource renaming is disabled, the cleaned request path is used as is.
+// resource per request. Dot segments are cleaned from the escaped path, so encoded characters such as
+// %2F stay inside their segment, as they do in the http.endpoint tag. When resource renaming is disabled,
+// the cleaned request path is used as is.
 func resourceName(request *http.Request) string {
-	cleanURL := *request.URL
-	cleanURL.Path = path.Clean(request.URL.Path)
-	cleanURL.RawPath = ""
-	if endpoint, ok := httptrace.HTTPEndpoint("", &http.Request{URL: &cleanURL}); ok {
+	endpointRequest := request
+	if escapedPath := request.URL.EscapedPath(); escapedPath != "" {
+		if cleanPath := path.Clean(escapedPath); cleanPath != escapedPath {
+			if cleanURL, err := url.Parse(cleanPath); err == nil {
+				endpointRequest = &http.Request{URL: cleanURL}
+			}
+		}
+	}
+	if endpoint, ok := httptrace.HTTPEndpoint("", endpointRequest); ok {
 		return request.Method + " " + endpoint
 	}
-	return request.Method + " " + cleanURL.Path
+	return request.Method + " " + path.Clean(request.URL.Path)
 }
 
 // PropagationHeaders creates header mutations for trace propagation

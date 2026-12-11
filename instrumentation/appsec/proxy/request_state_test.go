@@ -114,8 +114,11 @@ func TestResourceName(t *testing.T) {
 		{name: "uuid", renaming: "true", method: "DELETE", target: "/orders/550e8400-e29b-41d4-a716-446655440000", want: "DELETE /orders/{param:hex_id}"},
 		{name: "query string", renaming: "true", method: "GET", target: "/search/12345?q=test", want: "GET /search/{param:int}"},
 		{name: "dot segments", renaming: "true", method: "GET", target: "/../../../resource-span/.", want: "GET /resource-span"},
+		{name: "encoded slash", renaming: "true", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/{param:str}"},
+		{name: "encoded slash and dot segments", renaming: "true", method: "GET", target: "/x/../objects/a%2Fb/.", want: "GET /objects/{param:str}"},
 		{name: "root", renaming: "true", method: "POST", target: "/", want: "POST /"},
 		{name: "renaming disabled", renaming: "false", method: "GET", target: "/api/users/12345", want: "GET /api/users/12345"},
+		{name: "renaming disabled with encoded slash", renaming: "false", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/a/b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Registered before t.Setenv so it runs after the environment is restored.
