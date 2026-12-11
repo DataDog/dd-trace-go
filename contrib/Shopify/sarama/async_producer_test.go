@@ -7,6 +7,9 @@ package sarama
 
 import (
 	"context"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,6 +65,7 @@ func TestWrapAsyncProducerDrainsSuccessesWhileInputIsBlocked(t *testing.T) {
 		t.Fatal("wrapped producer did not return the pending input success")
 	}
 
+	close(raw.errors)
 	close(raw.successes)
 	select {
 	case _, ok := <-producer.Successes():
@@ -103,6 +107,7 @@ func TestWrapAsyncProducerFinishesSpanOnDeliveryNotIntake(t *testing.T) {
 	assert.Nil(t, span.Tag("offset"))
 	assert.Nil(t, span.Tag(ext.ErrorMsg))
 
+	close(raw.errors)
 	close(raw.successes)
 	assertWrappedSuccessesClosed(t, producer)
 }
@@ -164,8 +169,8 @@ func TestWrapAsyncProducerFinishesPendingSpanOnClose(t *testing.T) {
 		name  string
 		close func(*blockedAsyncProducer)
 	}{
-		{"successes closed", func(raw *blockedAsyncProducer) { close(raw.successes) }},
-		{"errors closed", func(raw *blockedAsyncProducer) { close(raw.errors) }},
+		{"errors closed first", func(raw *blockedAsyncProducer) { close(raw.errors); close(raw.successes) }},
+		{"successes closed first", func(raw *blockedAsyncProducer) { close(raw.successes); close(raw.errors) }},
 	} {
 		t.Run(exit.name, func(t *testing.T) {
 			cfg := sarama.NewConfig()
@@ -248,6 +253,428 @@ func TestWrapAsyncProducerIgnoresNilMessage(t *testing.T) {
 		return len(mt.FinishedSpans()) == 1
 	}, time.Second, 10*time.Millisecond)
 
+	close(raw.errors)
 	close(raw.successes)
 	assertWrappedSuccessesClosed(t, producer)
+}
+
+// controlRecordingProducer records whether a call that Sarama orders through
+// its input channel (Close, AsyncClose, CommitTxn, AbortTxn) has reached it.
+//
+// Like Sarama, its AsyncClose sends the errors in onClose and then closes the
+// result channels.
+type controlRecordingProducer struct {
+	*blockedAsyncProducer
+	controlled    atomic.Bool
+	onClose       []*sarama.ProducerError
+	outputsClosed sync.Once
+}
+
+func (p *controlRecordingProducer) closeOutputs() {
+	p.outputsClosed.Do(func() {
+		close(p.errors)
+		close(p.successes)
+	})
+}
+
+func (p *controlRecordingProducer) Close() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func (p *controlRecordingProducer) AsyncClose() {
+	p.controlled.Store(true)
+	go func() {
+		for _, err := range p.onClose {
+			p.errors <- err
+		}
+		p.closeOutputs()
+	}()
+}
+
+func (p *controlRecordingProducer) CommitTxn() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func (p *controlRecordingProducer) AbortTxn() error {
+	p.controlled.Store(true)
+	return nil
+}
+
+func TestWrapAsyncProducerOrdersControlCallsAfterInput(t *testing.T) {
+	for _, call := range []struct {
+		name string
+		fn   func(sarama.AsyncProducer)
+	}{
+		{"Close", func(p sarama.AsyncProducer) { _ = p.Close() }},
+		{"AsyncClose", func(p sarama.AsyncProducer) { p.AsyncClose() }},
+		{"CommitTxn", func(p sarama.AsyncProducer) { _ = p.CommitTxn() }},
+		{"AbortTxn", func(p sarama.AsyncProducer) { _ = p.AbortTxn() }},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			cfg := sarama.NewConfig()
+			cfg.Version = sarama.V0_11_0_0
+			raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			producer := WrapAsyncProducer(cfg, raw)
+			msg := &sarama.ProducerMessage{Topic: "topic"}
+			producer.Input() <- msg
+
+			returned := make(chan struct{})
+			go func() {
+				call.fn(producer)
+				close(returned)
+			}()
+
+			// Sarama has not accepted msg yet, so the call must not reach it:
+			// with plain Sarama, the send on Input would still be blocked.
+			require.Never(t, raw.controlled.Load, 200*time.Millisecond, 10*time.Millisecond)
+
+			select {
+			case got := <-raw.input:
+				require.Same(t, msg, got)
+			case <-time.After(time.Second):
+				t.Fatal("wrapped producer did not forward the pending input")
+			}
+			select {
+			case <-returned:
+			case <-time.After(time.Second):
+				t.Fatalf("%s did not return after the pending input was forwarded", call.name)
+			}
+			// AsyncClose reaches Sarama in the background.
+			require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
+
+			raw.closeOutputs()
+			assertWrappedSuccessesClosed(t, producer)
+		})
+	}
+}
+
+func TestWrapAsyncProducerCloseWithUnreadSuccess(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	cfg.Producer.Return.Successes = true
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	producer.Input() <- first
+	select {
+	case got := <-raw.input:
+		require.Same(t, first, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the first message")
+	}
+	select {
+	case raw.successes <- first:
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not read the underlying success")
+	}
+
+	// The caller has not read the success yet. Close must still go through:
+	// Sarama's own Close does not wait for the caller to read results.
+	closed := make(chan struct{})
+	go func() {
+		_ = producer.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked on a success the caller has not read")
+	}
+	require.True(t, raw.controlled.Load())
+
+	// Like Sarama's Close, Close discards the successes that the caller has
+	// not read, and the wrapper's channels are closed once it returns.
+	assertWrappedSuccessesClosed(t, producer)
+}
+
+func TestWrapAsyncProducerReturnsSuccessesBufferedAfterErrorsClose(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	cfg.Producer.Return.Successes = true
+	// Sarama's successes channel is buffered, and Sarama closes its errors
+	// channel before its successes channel.
+	raw := newBlockedAsyncProducer()
+	raw.successes = make(chan *sarama.ProducerMessage, 1)
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	second := &sarama.ProducerMessage{Topic: "second"}
+	for _, msg := range []*sarama.ProducerMessage{first, second} {
+		producer.Input() <- msg
+		select {
+		case got := <-raw.input:
+			require.Same(t, msg, got)
+		case <-time.After(time.Second):
+			t.Fatal("wrapped producer did not forward the message")
+		}
+	}
+
+	// The caller has not read the first success, so the wrapper holds it and
+	// leaves the second one in Sarama's buffer.
+	raw.successes <- first
+	require.Eventually(t, func() bool { return len(raw.successes) == 0 }, time.Second, 10*time.Millisecond)
+	raw.successes <- second
+	close(raw.errors)
+	close(raw.successes)
+
+	for _, want := range []*sarama.ProducerMessage{first, second} {
+		select {
+		case got := <-producer.Successes():
+			require.Same(t, want, got)
+		case <-time.After(time.Second):
+			t.Fatalf("wrapped producer did not return the success for %s", want.Topic)
+		}
+	}
+	assertWrappedSuccessesClosed(t, producer)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+	for _, span := range spans {
+		assert.Nil(t, span.Tag(ext.ErrorMsg))
+	}
+}
+
+func TestWrapAsyncProducerControlCallsAfterExit(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+	producer := WrapAsyncProducer(cfg, raw)
+
+	raw.closeOutputs()
+	assertWrappedSuccessesClosed(t, producer)
+
+	done := make(chan struct{})
+	go func() {
+		_ = producer.CommitTxn()
+		_ = producer.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("calls after the wrapper stopped blocked")
+	}
+	require.True(t, raw.controlled.Load())
+}
+
+// In the two tests below, the underlying producer behaves like Sarama under
+// output backpressure: it returns one more result before it reads the next
+// message from its input, and the caller does not read results until the
+// shutdown call has returned.
+
+func TestWrapAsyncProducerAsyncCloseWithBackpressuredResults(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	cfg.Producer.Return.Successes = true
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	producer.Input() <- first
+	select {
+	case got := <-raw.input:
+		require.Same(t, first, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the first message")
+	}
+	select {
+	case raw.successes <- first:
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not read the first success")
+	}
+	// Sarama holds another result, and reads no input until it is taken.
+	earlier := &sarama.ProducerMessage{Topic: "earlier"}
+	resultTaken := make(chan struct{})
+	go func() {
+		raw.successes <- earlier
+		close(resultTaken)
+	}()
+	second := &sarama.ProducerMessage{Topic: "second"}
+	producer.Input() <- second
+
+	// AsyncClose must not block, so the caller can go on to drain results.
+	returned := make(chan struct{})
+	go func() {
+		producer.AsyncClose()
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("AsyncClose blocked until the caller read results")
+	}
+
+	select {
+	case <-resultTaken:
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer stopped reading results while a shutdown waited for input")
+	}
+	require.False(t, raw.controlled.Load(), "AsyncClose reached Sarama before the second message")
+	select {
+	case got := <-raw.input:
+		require.Same(t, second, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the second message")
+	}
+	require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
+
+	raw.closeOutputs()
+	var got []*sarama.ProducerMessage
+	for msg := range producer.Successes() {
+		got = append(got, msg)
+	}
+	require.Equal(t, []*sarama.ProducerMessage{first, earlier}, got)
+}
+
+func TestWrapAsyncProducerCloseWithBackpressuredErrors(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	// Sarama returns one more error while it shuts down.
+	thirdErr := &sarama.ProducerError{Msg: &sarama.ProducerMessage{Topic: "third"}, Err: sarama.ErrOutOfBrokers}
+	raw := &controlRecordingProducer{
+		blockedAsyncProducer: newBlockedAsyncProducer(),
+		onClose:              []*sarama.ProducerError{thirdErr},
+	}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	first := &sarama.ProducerMessage{Topic: "first"}
+	producer.Input() <- first
+	select {
+	case got := <-raw.input:
+		require.Same(t, first, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the first message")
+	}
+	firstErr := &sarama.ProducerError{Msg: first, Err: sarama.ErrMessageSizeTooLarge}
+	select {
+	case raw.errors <- firstErr:
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not read the first error")
+	}
+	// Sarama's dispatcher is blocked returning another error, so it reads no
+	// input until that error is taken.
+	secondErr := &sarama.ProducerError{Msg: &sarama.ProducerMessage{Topic: "large"}, Err: sarama.ErrMessageSizeTooLarge}
+	errorTaken := make(chan struct{})
+	go func() {
+		raw.errors <- secondErr
+		close(errorTaken)
+	}()
+	second := &sarama.ProducerMessage{Topic: "second"}
+	producer.Input() <- second
+
+	closed := make(chan struct{})
+	var closeErr error
+	go func() {
+		closeErr = producer.Close()
+		close(closed)
+	}()
+	select {
+	case <-errorTaken:
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked the wrapper from reading Sarama's errors")
+	}
+	require.False(t, raw.controlled.Load(), "Close reached Sarama before the second message")
+	select {
+	case got := <-raw.input:
+		require.Same(t, second, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the second message")
+	}
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return after the second message was forwarded")
+	}
+	require.True(t, raw.controlled.Load())
+
+	// Like Sarama's Close, Close returns every error the caller has not read:
+	// the ones the wrapper took from Sarama while Close waited, then the one
+	// Sarama returned while it shut down, in order.
+	require.Equal(t, sarama.ProducerErrors{firstErr, secondErr, thirdErr}, closeErr)
+	for err := range producer.Errors() {
+		t.Errorf("Close returned %v and Errors delivered it too", err)
+	}
+}
+
+// TestWrapAsyncProducerCloseWhileDrainingErrors checks that with a caller
+// reading Errors during Close, each error reaches it on Errors or in Close's
+// returned error, exactly once and in order, as with Sarama.
+func TestWrapAsyncProducerCloseWhileDrainingErrors(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	errs := make([]*sarama.ProducerError, 6)
+	for i := range errs {
+		errs[i] = &sarama.ProducerError{Msg: &sarama.ProducerMessage{Topic: "topic"}, Err: sarama.ErrMessageSizeTooLarge}
+	}
+	raw := &controlRecordingProducer{
+		blockedAsyncProducer: newBlockedAsyncProducer(),
+		onClose:              errs[3:],
+	}
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	producer := WrapAsyncProducer(cfg, raw)
+	msg := &sarama.ProducerMessage{Topic: "topic"}
+	producer.Input() <- msg
+	go func() {
+		for _, err := range errs[:3] {
+			raw.errors <- err
+		}
+		<-raw.input
+	}()
+
+	drained := make(chan []*sarama.ProducerError)
+	go func() {
+		var got []*sarama.ProducerError
+		for err := range producer.Errors() {
+			got = append(got, err)
+		}
+		drained <- got
+	}()
+	closeErr := producer.Close()
+
+	var fromChannel []*sarama.ProducerError
+	select {
+	case fromChannel = <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("Errors was not closed after Close returned")
+	}
+	var returned sarama.ProducerErrors
+	if closeErr != nil {
+		require.IsType(t, sarama.ProducerErrors{}, closeErr)
+		returned = closeErr.(sarama.ProducerErrors)
+	}
+	require.Len(t, append(append([]*sarama.ProducerError{}, fromChannel...), returned...), len(errs))
+	// Each error appears once, and each list keeps Sarama's order.
+	for _, list := range [][]*sarama.ProducerError{fromChannel, returned} {
+		last := -1
+		for _, err := range list {
+			i := slices.Index(errs, err)
+			require.Greater(t, i, last)
+			last = i
+		}
+	}
+	for _, err := range errs {
+		require.True(t, slices.Contains(fromChannel, err) != slices.Contains(returned, err))
+	}
 }
