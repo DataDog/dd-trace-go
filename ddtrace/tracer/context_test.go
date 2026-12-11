@@ -183,23 +183,21 @@ func Test128(t *testing.T) {
 		assert.NotZero(t, span.Context().TraceID())
 		w3cCtx := span.Context()
 		id128 := w3cCtx.TraceID()
-		assert.Len(t, id128, 32) // ensure there are enough leading zeros
+		assert.Len(t, id128, 32)
 		idBytes, err := hex.DecodeString(id128)
 		assert.NoError(t, err)
-		assert.Equal(t, uint64(0), binary.BigEndian.Uint64(idBytes[:8])) // high 64 bits should be 0
+		assert.Equal(t, uint64(0), binary.BigEndian.Uint64(idBytes[:8]))
 		tid := span.Context().TraceIDBytes()
 		assert.Equal(t, tid[:], idBytes)
 	})
 
 	t.Run("enable 128 bit trace ids", func(t *testing.T) {
-		// DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED is true by default
 		span128, _ := StartSpanFromContext(context.Background(), "http.request")
 		assert.NotZero(t, span128.Context().TraceID())
 		w3cCtx := span128.Context()
 		id128bit := w3cCtx.TraceID()
 		assert.NotEmpty(t, id128bit)
 		assert.Len(t, id128bit, 32)
-		// Ensure that the lower order bits match the span's 64-bit trace id
 		b, err := hex.DecodeString(id128bit)
 		assert.NoError(t, err)
 		assert.Equal(t, span128.Context().TraceIDLower(), binary.BigEndian.Uint64(b[8:]))
@@ -218,29 +216,19 @@ func TestStartSpanFromContextDetachRegression(t *testing.T) {
 	assert.NoError(t, err)
 	defer stop()
 
-	// Start a "parent" span the way a long-lived handler would, and get back a
-	// context carrying it.
 	parent, parentCtx := StartSpanFromContext(context.Background(), "parent")
 	defer parent.Finish()
 
-	// Sanity check: without detaching, a child does inherit the parent's trace.
 	child, _ := StartSpanFromContext(parentCtx, "child")
 	defer child.Finish()
 	assert.Equal(t, parent.traceID, child.traceID)
 	assert.Equal(t, parent.spanID, child.parentID)
 
-	// Detach: pass a nil span to keep ctx's cancellation/deadline but drop the
-	// ambient span.
 	detachedCtx := ContextWithSpan(parentCtx, nil)
 
-	// SpanFromContext correctly reports no active span on the detached context.
 	_, ok := SpanFromContext(detachedCtx)
 	assert.False(t, ok, "detached context must not report an active span")
 
-	// StartSpanFromContext must treat detachedCtx as having no parent and start a
-	// fresh root span (new trace, no parentID), not inherit the stale
-	// activeSpanContextKey{} snapshot left behind by the parent's own
-	// StartSpanFromContext call.
 	grandchild, _ := StartSpanFromContext(detachedCtx, "grandchild-should-be-root")
 	defer grandchild.Finish()
 
@@ -370,16 +358,12 @@ func TestSpanCtxValue(t *testing.T) {
 
 		detachedCtx := ContextWithSpan(parentCtx, nil)
 
-		// internal.ActiveSpanKey must resolve to a non-nil interface holding a
-		// typed nil *Span, not an absent key — otherwise Value would fall
-		// through to parentCtx and resurrect the span it was meant to hide.
 		v := detachedCtx.Value(internal.ActiveSpanKey)
 		assert.True(t, v != nil, "interface value must be non-nil (a typed nil *Span)")
 		gotSpan, ok := v.(*Span)
 		assert.True(t, ok)
 		assert.Nil(t, gotSpan)
 
-		// Same two-part check for the snapshotted SpanContext.
 		sv := detachedCtx.Value(activeSpanContextKey{})
 		assert.True(t, sv != nil, "interface value must be non-nil (a typed nil *SpanContext)")
 		gotSnapshot, ok := sv.(*SpanContext)
@@ -406,13 +390,11 @@ func TestStartSpanFromNilContext(t *testing.T) {
 
 	child, ctx := StartSpanFromContext(context.TODO(), "http.request")
 	assert := assert.New(t)
-	// ensure the returned context works
 	assert.Nil(ctx.Value("not_found_key"))
 
 	internalSpan := child
 	assert.Equal("http.request", internalSpan.name)
 
-	// the returned context includes the span
 	ctxSpan, ok := SpanFromContext(ctx)
 	assert.True(ok)
 	assert.Equal(child, ctxSpan)

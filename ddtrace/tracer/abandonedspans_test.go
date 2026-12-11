@@ -38,8 +38,6 @@ func assertProcessedSpans(assert *assert.Assertions, t *tracer, startedSpans, fi
 			atomic.LoadUint32(&d.removedSpans) >= uint32(finishedSpans)
 	}
 	assert.Eventually(cond, 1*time.Second, ticker)
-	// We expect logs to be generated when startedSpans and finishedSpans are different.
-	// At least there should be 3 lines: 1. debugger activation, 2. detected spans warn, and 3. the details.
 	if startedSpans == finishedSpans {
 		return
 	}
@@ -229,9 +227,7 @@ func TestReportAbandonedSpans(t *testing.T) {
 			tracer, _, _, stop, err := startTestTracer(t, WithLogger(tp), WithDebugSpansMode(10*time.Minute), withNoopInfoHTTPClient(), withNoopStats())
 			assert.Nil(err)
 			defer stop()
-			// s1 is 9 min old (newer than 10 min timeout) → should not be logged
 			s1 := tracer.StartSpan("op", StartTime(bubbleNow.Add(-9*time.Minute)))
-			// s2 is 10 min old (at the boundary) → will be logged individually but s1+s2 combined won't appear
 			s2 := tracer.StartSpan("op2", StartTime(bubbleNow.Add(-10*time.Minute)))
 			notExpected := fmt.Sprintf("%s%s,%s,", warnPrefix, formatSpanString(s1), formatSpanString(s2))
 			notExpected2 := fmt.Sprintf("%s%s,%s,", warnPrefix, formatSpanString(s1), formatSpanString(s2))
@@ -280,16 +276,15 @@ func TestReportAbandonedSpans(t *testing.T) {
 			for i := range 5 {
 				s := tracer.StartSpan(fmt.Sprintf("operation%d", i), StartTime(bubbleNow.Add(-10*time.Minute)))
 				s.Finish()
-				time.Sleep(15 * time.Millisecond) // instant: fake clock advances 15ms
+				time.Sleep(15 * time.Millisecond)
 			}
 			for i := range 5 {
 				s := tracer.StartSpan(fmt.Sprintf("operation2-%d", i), StartTime(bubbleNow.Add(-10*time.Minute)))
 				sb.WriteString(formatSpanString(s))
-				time.Sleep(15 * time.Millisecond) // instant: fake clock advances 15ms
+				time.Sleep(15 * time.Millisecond)
 			}
 			assertProcessedSpans(assert, tracer, 10, 5, tickerInterval/2)
-			// Wait for the ticker to fire and log the abandoned spans
-			time.Sleep(tickerInterval + 10*time.Millisecond) // instant: advances past ticker
+			time.Sleep(tickerInterval + 10*time.Millisecond)
 			assert.Eventually(func() bool {
 				logs := tp.Logs()
 				return slices.Contains(logs, fmt.Sprintf("%s%d abandoned spans:", warnPrefix, 5)) && assert.Contains(logs, sb.String())

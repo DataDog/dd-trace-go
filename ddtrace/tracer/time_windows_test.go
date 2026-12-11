@@ -33,8 +33,6 @@ func BenchmarkHighPrecisionTime(b *testing.B) {
 }
 
 func TestHighPrecisionTimerIsMoreAccurate(t *testing.T) {
-	// A busy Windows CI goroutine can be preempted between the two timer samples,
-	// making both advance together. Retry until we get an uninterrupted measurement.
 	const maxAttempts = 20
 	for range maxAttempts {
 		startLow := lowPrecisionNow()
@@ -44,7 +42,7 @@ func TestHighPrecisionTimerIsMoreAccurate(t *testing.T) {
 			stopHigh = highPrecisionNow()
 		}
 		if stopLow := lowPrecisionNow(); stopLow == startLow {
-			return // highPrecisionNow advanced within a single lowPrecisionNow tick
+			return
 		}
 	}
 	t.Errorf("highPrecisionNow never advanced within a single lowPrecisionNow tick after %d attempts", maxAttempts)

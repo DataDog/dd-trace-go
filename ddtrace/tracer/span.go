@@ -189,16 +189,9 @@ type Span struct {
 }
 
 func (s *Span) clear() {
-	// Serialize after finish()'s deferred s.mu.Unlock(). The span may still
-	// be inside finish() when the worker receives the chunk, because the
-	// channel send happens before the deferred unlock. Acquiring the lock
-	// here guarantees finish() has fully completed before we zero the struct.
 	s.mu.Lock()
 	// s.context is intentionally not nilled: Context() may still be called
 	// after Finish(), and spanStart will reassign it on reuse.
-	// clear() is called after traceWriter.add() encodes the span, so in-place
-	// map clearing is safe — no concurrent encoder holds a reference.
-	// TODO: we should cap large maps here.
 	s.meta.Reset()
 	clear(s.metrics)
 	clear(s.metaStruct)
@@ -223,9 +216,6 @@ func (s *Span) clear() {
 	s.pprofCtxActive = nil
 	s.pprofCtxRestore = nil
 	s.taskEnd = nil
-	// Always keep this unlock as the last line. If we ever introduce
-	// code above that could panic, we should move it as deferred call
-	// under s.mu.Lock().
 	s.mu.Unlock()
 }
 
@@ -400,7 +390,6 @@ func (s *Span) matchTagsForSampling(tagPatterns map[string]func(string) bool) bo
 				}
 			}
 		}
-		// Tag pattern didn't match in either meta or metrics
 		return false
 	}
 	return true
@@ -544,8 +533,6 @@ func (s *Span) setTagLocked(key string, value any) {
 	if s.finished {
 		return
 	}
-	// To avoid dumping the memory address in case value is a pointer, we dereference it.
-	// Any pointer value that is a pointer to a pointer will be dumped as a string.
 	value = dereference(value)
 	switch key {
 	case ext.Error:
@@ -579,16 +566,6 @@ func (s *Span) setTagLocked(key string, value any) {
 	}
 	if v, ok := value.(string); ok {
 		if key == ext.ResourceName && s.pprofCtxActive != nil && spanResourcePIISafe(s) && hasEndpointLabel(s.pprofCtxActive) {
-			// If the user overrides the resource name for the span,
-			// update the endpoint label for the runtime profilers.
-			//
-			// Only spans that already carry an endpoint label are updated:
-			// AppSec also populates pprofCtxActive, and endpoint labels must
-			// stay tied to endpoint profiling.
-			//
-			// We don't change s.pprofCtxRestore since that should
-			// stay as the original parent span context regardless
-			// of what we change at a lower level.
 			s.pprofCtxActive = pprof.WithLabels(s.pprofCtxActive, pprof.Labels(traceprof.TraceEndpoint, v))
 			pprof.SetGoroutineLabels(s.pprofCtxActive)
 			if s.context != nil {
@@ -613,9 +590,6 @@ func (s *Span) setTagLocked(key string, value any) {
 	}
 
 	if value != nil {
-		// Arrays will be translated to dot notation. e.g.
-		// {"myarr.0": "foo", "myarr.1": "bar"}
-		// which will be displayed as an array in the UI.
 		switch reflect.TypeOf(value).Kind() {
 		case reflect.Slice:
 			slice := reflect.ValueOf(value)
@@ -631,27 +605,21 @@ func (s *Span) setTagLocked(key string, value any) {
 			return
 		}
 
-		// Can be sent as messagepack in `meta_struct` instead of `meta`
-		// reserved for internal use only
 		if v, ok := value.(sharedinternal.MetaStructValue); ok {
 			s.setMetaStructLocked(key, v.Value)
 			return
 		}
 
-		// Support for v1 shim meta struct values (only _dd.stack uses this)
 		if key == "_dd.stack" {
 			s.setMetaStructLocked(key, value)
 			return
 		}
 
-		// Add this trace source tag to propagating tags and to span tags
-		// reserved for internal use only
 		if v, ok := value.(sharedinternal.TraceSourceTagValue); ok {
 			s.context.trace.setTraceSourcePropagatingTag(key, v.Value)
 		}
 	}
 
-	// not numeric, not a string, not a fmt.Stringer, not a bool, and not an error
 	s.setMetaLocked(key, fmt.Sprint(value))
 }
 
@@ -672,8 +640,6 @@ func (s *Span) Root() *Span {
 	if s == nil {
 		return nil
 	}
-	// Lock-free read for the same reason as Context(): avoids self-deadlock
-	// when called transitively from Span.finish() via mocktracer.FinishSpan.
 	ctx := s.context
 	if ctx == nil {
 		return nil
@@ -739,7 +705,6 @@ func (s *Span) SetUser(id string, opts ...UserMonitoringOption) {
 	}
 	for k, v := range usrData {
 		if v != "" {
-			// setMeta is used since the span is already locked
 			root.setMetaLocked(k, v)
 		}
 	}
@@ -795,13 +760,11 @@ func (s *Span) setErrorFlagLocked(yes bool) {
 	assert.RWMutexLocked(&s.mu)
 	if yes {
 		if s.error == 0 {
-			// new error
 			s.context.errors.Add(1)
 		}
 		s.error = 1
 	} else {
 		if s.error > 0 {
-			// flip from active to inactive
 			s.context.errors.Add(-1)
 		}
 		s.error = 0
@@ -813,9 +776,6 @@ func (s *Span) setErrorFlagLocked(yes bool) {
 // +checklocks:s.mu
 func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 	assert.RWMutexLocked(&s.mu)
-	// We don't lock spans when flushing, so we could have a data race when
-	// modifying a span as it's being flushed. This protects us against that
-	// race, since spans are marked `finished` before we flush them.
 	if s.finished {
 		return
 	}
@@ -824,8 +784,6 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// bool value as per Opentracing spec.
 		s.setErrorFlagLocked(v)
 	case error:
-		// if anyone sets an error value as the tag, be nice here
-		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
 		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
 		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
@@ -839,11 +797,8 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)
 		s.setMetaLocked(ext.ErrorHandlingStack, handlingStack)
 	case nil:
-		// no error
 		s.setErrorFlagLocked(false)
 	default:
-		// in all other cases, let's assume that setting this tag
-		// is the result of an error.
 		s.setErrorFlagLocked(true)
 	}
 }
@@ -859,8 +814,6 @@ func takeStacktrace(depth uint, skip uint) string {
 		telemetry.Distribution(telemetry.NamespaceTracers, "errorstack.duration", []string{"source:takeStacktrace"}).Submit(dur)
 	}()
 
-	// Keep Datadog frames in span error stack traces, but omit this wrapper on top
-	// of the stacktrace package's own machinery.
 	stack := stacktrace.SkipAndCaptureWithInternalFrames(int(depth), int(skip)+1)
 	return stacktrace.Format(stack)
 }
@@ -992,13 +945,9 @@ func (s *Span) setMetricLocked(key string, v float64) {
 	switch key {
 	case ext.ManualKeep:
 		if v == float64(samplernames.AppSec) {
-			// Force the keep: an AppSec attack-detection keep must retain the
-			// trace even when the sampling decision was inherited and locked
-			// from an upstream drop, mirroring the manual-keep path above.
 			s.forceSetSamplingPriorityLocked(ext.PriorityUserKeep, samplernames.AppSec)
 		}
 	case "_sampling_priority_v1shim":
-		// We have this for backward compatibility with the v1 shim.
 		s.setSamplingPriorityLocked(int(v), samplernames.Manual)
 	default:
 		s.metrics[key] = v
@@ -1013,11 +962,7 @@ func (s *Span) AddLink(link SpanLink) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// We don't lock spans when flushing, so we could have a data race when
-	// modifying a span as it's being flushed. This protects us against that
-	// race, since spans are marked `finished` before we flush them.
 	if s.finished {
-		// already finished
 		return
 	}
 	s.spanLinks = append(s.spanLinks, link)
@@ -1046,13 +991,9 @@ func (s *Span) serializeSpanEvents() {
 	if len(s.spanEvents) == 0 {
 		return
 	}
-	// if span events are natively supported by the agent, there's nothing to do
-	// as the events will be already included when the span is serialized.
 	if s.supportsEvents {
 		return
 	}
-	// otherwise, we need to serialize them as a string tag and remove them from the struct
-	// so they are not sent twice.
 	b, err := json.Marshal(s.spanEvents)
 	s.spanEvents = nil
 	if err != nil {
@@ -1148,19 +1089,8 @@ func (s *Span) Finish(opts ...FinishOption) {
 	}
 
 	if s.goExecTraced && rt.IsEnabled() {
-		// Only tag spans as traced if they both started & ended with
-		// execution tracing enabled. This is technically not sufficient
-		// for spans which could straddle the boundary between two
-		// execution traces, but there's really nothing we can do in
-		// those cases since execution tracing tasks aren't recorded in
-		// traces if they started before the trace.
 		s.SetTag("go_execution_traced", "yes")
 	} else if s.goExecTraced {
-		// If the span started with tracing enabled, but tracing wasn't
-		// enabled when the span finished, we still have some data to
-		// show. If tracing wasn't enabled when the span started, we
-		// won't have data in the execution trace to identify it so
-		// there's nothign we can show.
 		s.SetTag("go_execution_traced", "partial")
 	}
 
@@ -1183,11 +1113,7 @@ func (s *Span) SetOperationName(operationName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// We don't lock spans when flushing, so we could have a data race when
-	// modifying a span as it's being flushed. This protects us against that
-	// race, since spans are marked `finished` before we flush them.
 	if s.finished {
-		// already finished
 		return
 	}
 	s.name = operationName
@@ -1208,11 +1134,7 @@ func (s *Span) finish(finishTime int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// We don't lock spans when flushing, so we could have a data race when
-	// modifying a span as it's being flushed. This protects us against that
-	// race, since spans are marked `finished` before we flush them.
 	if s.finished {
-		// already finished
 		return
 	}
 
@@ -1235,16 +1157,13 @@ func (s *Span) finish(finishTime int64) {
 	tracer, hasTracer := concreteTracerForTrace(getGlobalTracer(), s.context.trace, s.spanType).(*tracer)
 	if hasTracer {
 		if !tracer.config.internalConfig.TracingEnabled() {
-			// The tracer drops the span, but the span is finished.
 			s.finished = true
 			return
 		}
 		if tracer.config.canDropP0s() {
-			// the agent supports dropping p0's in the client
 			keep = shouldKeep(s)
 		}
 		if tracer.config.internalConfig.DebugAbandonedSpans() {
-			// the tracer supports debugging abandoned spans
 			tracer.submitAbandonedSpan(s, true)
 		}
 		tracer.spansFinished.Inc(s.integration)
@@ -1254,18 +1173,13 @@ func (s *Span) finish(finishTime int64) {
 		s.context.trace.keep()
 	}
 	if log.DebugEnabled() {
-		// avoid allocating the ...interface{} argument if debug logging is disabled
 		log.Debug("Finished Span: %v, Operation: %s, Resource: %s, Tags: %v, %v", //nolint:gocritic // Debug logging needs full span representation
 			s, s.name, s.resource, &s.meta, s.metrics)
 	}
-	// Call context.finish() which handles trace-level bookkeeping and may modify
-	// this span (to set trace-level tags).
 	// Lock ordering is span.mu -> trace.mu.
 	s.context.finish(s)
 
 	if s.pprofCtxRestore != nil {
-		// Restore the labels of the parent span so any CPU samples after this
-		// point are attributed correctly.
 		pprof.SetGoroutineLabels(s.pprofCtxRestore)
 	}
 }
@@ -1302,11 +1216,9 @@ func obfuscatedResource(o *obfuscate.Obfuscator, typ, resource string) string {
 func shouldKeep(s *Span) bool {
 	assert.RWMutexRLocked(&s.mu)
 	if p, ok := s.context.SamplingPriority(); ok && p > 0 {
-		// positive sampling priorities stay
 		return true
 	}
 	if s.context.errors.Load() > 0 {
-		// traces with any span containing an error get kept
 		return true
 	}
 	if v, ok := s.metrics[ext.EventSampleRate]; ok {

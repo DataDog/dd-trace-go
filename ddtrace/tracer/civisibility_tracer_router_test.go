@@ -360,14 +360,11 @@ func TestCIVisibilityTracerRouter_Inject(t *testing.T) {
 
 	wrapped := wrapWithCIVisibilityTracerRouter(tr)
 
-	// Create a span context to inject
 	span := tr.StartSpan("test.operation", SpanType(constants.SpanTypeTest))
 	require.NotNil(t, span)
 
 	carrier := TextMapCarrier(map[string]string{})
 
-	// The trace predates routing markers, so its CI span type selects the CI
-	// tracer and preserves the existing propagation behavior.
 	injectErr := wrapped.Inject(span.Context(), carrier)
 	assert.Nil(t, injectErr)
 	assert.Equal(t, strconv.FormatUint(span.traceID, 10), carrier["x-datadog-trace-id"])
@@ -1043,61 +1040,49 @@ func TestUseConfigNil(t *testing.T) {
 }
 
 func TestCIVisibilityTracerRouter_MixedSpans(t *testing.T) {
-	// Test that CI Visibility spans work while non-CI spans are dropped
 	tr, transport, flush, stop, err := startTestTracer(t)
 	require.NoError(t, err)
 	defer stop()
 
 	wrapped := wrapWithCIVisibilityTracerRouter(tr)
 
-	// Create CI Visibility spans (should work)
 	ciSpan1 := wrapped.StartSpan("ci.span1", SpanType(constants.SpanTypeTest))
 	ciSpan2 := wrapped.StartSpan("ci.span2", SpanType(constants.SpanTypeTestSuite))
 
-	// Create non-CI spans (should be nil)
 	nonCISpan1 := wrapped.StartSpan("non.ci.span1", SpanType("web"))
 	nonCISpan2 := wrapped.StartSpan("non.ci.span2", SpanType("db"))
-	nonCISpan3 := wrapped.StartSpan("non.ci.span3") // no span type
+	nonCISpan3 := wrapped.StartSpan("non.ci.span3")
 
-	// Verify CI spans are created
 	require.NotNil(t, ciSpan1)
 	require.NotNil(t, ciSpan2)
 
-	// Verify non-CI spans are nil
 	assert.Nil(t, nonCISpan1)
 	assert.Nil(t, nonCISpan2)
 	assert.Nil(t, nonCISpan3)
 
-	// Finish CI spans
 	ciSpan1.Finish()
 	ciSpan2.Finish()
 
-	// Only CI spans should be flushed
 	flush(2)
 	assert.Equal(t, 2, transport.Len())
 }
 
 func TestCIVisibilityTracerRouter_ChildSpanFiltering(t *testing.T) {
-	// Test that child spans of CI Visibility spans are also filtered (non-CI children return nil)
 	tr, _, _, stop, err := startTestTracer(t)
 	require.NoError(t, err)
 	defer stop()
 
 	wrapped := wrapWithCIVisibilityTracerRouter(tr)
 
-	// Create a CI Visibility parent span
 	parentSpan := wrapped.StartSpan("parent.operation", SpanType(constants.SpanTypeTest))
 	require.NotNil(t, parentSpan)
 
-	// Try to create a non-CI Visibility child span - should return nil
-	// because the CIVisibilityTracerRouter filters based on span type, not parent relationship
 	childSpan := wrapped.StartSpan("child.operation",
 		ChildOf(parentSpan.Context()),
 		SpanType("web"),
 	)
 	assert.Nil(t, childSpan, "non-CI child spans should return nil")
 
-	// Create a CI Visibility child span - should work
 	ciChildSpan := wrapped.StartSpan("ci.child.operation",
 		ChildOf(parentSpan.Context()),
 		SpanType(constants.SpanTypeTest),
