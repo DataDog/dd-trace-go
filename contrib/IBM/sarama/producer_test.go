@@ -7,6 +7,9 @@ package sarama
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -105,6 +108,69 @@ func TestSyncProducerSendMessages(t *testing.T) {
 
 	for _, msg := range []*sarama.ProducerMessage{msg1, msg2} {
 		assertDSMProducerPathway(t, topic, msg)
+	}
+}
+
+// partialFailureProducer is a sarama.SyncProducer whose SendMessages fails
+// only for the messages in failed, as sarama does: it returns
+// sarama.ProducerErrors that lists just those messages.
+type partialFailureProducer struct {
+	sarama.SyncProducer
+	failed map[*sarama.ProducerMessage]error
+}
+
+func (p *partialFailureProducer) SendMessages(msgs []*sarama.ProducerMessage) error {
+	var perrs sarama.ProducerErrors
+	for i, msg := range msgs {
+		if err, ok := p.failed[msg]; ok {
+			perrs = append(perrs, &sarama.ProducerError{Msg: msg, Err: err})
+			continue
+		}
+		msg.Offset = int64(i)
+	}
+	if len(perrs) > 0 {
+		return perrs
+	}
+	return nil
+}
+
+func TestSyncProducerSendMessagesPartialFailure(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	ok1 := &sarama.ProducerMessage{Topic: "ok-topic", Value: sarama.StringEncoder("ok 1")}
+	bad := &sarama.ProducerMessage{Topic: "bad-topic", Value: sarama.StringEncoder("bad")}
+	ok2 := &sarama.ProducerMessage{Topic: "ok-topic", Value: sarama.StringEncoder("ok 2")}
+	inner := &partialFailureProducer{failed: map[*sarama.ProducerMessage]error{bad: sarama.ErrMessageSizeTooLarge}}
+
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	producer := WrapSyncProducer(cfg, inner, WithDataStreams())
+	err := producer.SendMessages([]*sarama.ProducerMessage{ok1, bad, ok2})
+	require.Error(t, err)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	for _, s := range spans {
+		switch s.Tag(ext.ResourceName) {
+		case "Produce Topic ok-topic":
+			assert.Nil(t, s.Tag(ext.ErrorMsg), "a message that was sent must not be marked as failed")
+		case "Produce Topic bad-topic":
+			assert.Equal(t, sarama.ErrMessageSizeTooLarge.Error(), s.Tag(ext.ErrorMsg))
+		default:
+			t.Fatalf("unexpected span %v", s.Tag(ext.ResourceName))
+		}
+	}
+
+	// Only the messages that were sent get a produce offset backlog. The
+	// failed message must not produce one.
+	var tags []string
+	for _, b := range mt.SentDSMBacklogs() {
+		tags = append(tags, strings.Join(b.Tags, ","))
+	}
+	assert.Contains(t, tags, "partition:0,topic:ok-topic,type:kafka_produce")
+	for _, tg := range tags {
+		assert.NotContains(t, tg, "bad-topic")
 	}
 }
 
@@ -639,6 +705,43 @@ func TestCloseDoesNotWaitForClusterIDFetch(t *testing.T) {
 			start := time.Now()
 			assert.NoError(t, c.Close())
 			assert.Less(t, time.Since(start), 5*time.Second, "Close must not wait for the broker's network timeout")
+		})
+	}
+}
+
+func TestMessageErrors(t *testing.T) {
+	m1, m2, m3 := &sarama.ProducerMessage{}, &sarama.ProducerMessage{}, &sarama.ProducerMessage{}
+	msgs := []*sarama.ProducerMessage{m1, m2, m3}
+	plain := errors.New("broker down")
+	perr := errors.New("message too large")
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want []error
+	}{
+		{name: "nil", err: nil, want: []error{nil, nil, nil}},
+		{name: "plain error applies to every message", err: plain, want: []error{plain, plain, plain}},
+		{name: "empty producer errors apply to every message", err: sarama.ProducerErrors{}, want: nil},
+		{
+			name: "partial failure",
+			err:  sarama.ProducerErrors{{Msg: m2, Err: perr}},
+			want: []error{nil, perr, nil},
+		},
+		{
+			name: "wrapped partial failure",
+			err:  fmt.Errorf("send: %w", sarama.ProducerErrors{{Msg: m3, Err: perr}, nil}),
+			want: []error{nil, nil, perr},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := messageErrors(msgs, tc.err)
+			if tc.want == nil {
+				// An empty ProducerErrors carries no per message detail, so the
+				// batch error is applied to every message.
+				tc.want = []error{tc.err, tc.err, tc.err}
+			}
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
