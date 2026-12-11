@@ -44,6 +44,10 @@ type handlerScope struct {
 	// TimeoutErrorWithResponse. A hijacked handler can still read the context
 	// user values, so restore must not change them.
 	detached bool
+	// block is the detached block response, saved when the block is queued.
+	// A later ctx.TimeoutError* call does not change it, so every path reports
+	// the same block.
+	block *fasthttp.Response
 }
 
 // errHandlerPanic is the span error when the handler panics. It does not
@@ -142,9 +146,15 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool)
 			s.appsec.finish()
 			if s.appsec.writer.detachBlock() {
 				// The outer scopes finish later on this context. Their restore
-				// must not race with the hijacked handler either.
+				// must not race with the hijacked handler either. Each call of
+				// TimeoutErrorWithResponse stores a new copy, so this pointer
+				// keeps the block if application code replaces it later.
+				block := s.ctx.LastTimeoutErrorResponse()
 				for scope := s; scope != nil; scope = scope.parent {
 					scope.detached = true
+					if scope.block == nil {
+						scope.block = block
+					}
 				}
 			}
 		}
@@ -175,15 +185,15 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 	})
 }
 
-// sentResponse returns the response that the client gets. When a block is
-// detached, fasthttp sends the copy that LastTimeoutErrorResponse returns, not
-// the live response. Code outside the blocking scope can change the live
-// response later, but that change does not reach the client.
+// sentResponse returns the response to report for the live response. When a
+// block is detached, fasthttp sends a copy of the block, not the live
+// response. Code outside the blocking scope can change the live response later,
+// but that change does not reach the client. If application code replaces the
+// block with ctx.TimeoutError*, spans and AppSec still report the block, as
+// WrapHandler documents.
 func (s *handlerScope) sentResponse(response *fasthttp.Response) *fasthttp.Response {
-	if s.detached && response == &s.ctx.Response {
-		if detached := s.ctx.LastTimeoutErrorResponse(); detached != nil {
-			return detached
-		}
+	if s.block != nil && response == &s.ctx.Response {
+		return s.block
 	}
 	return response
 }

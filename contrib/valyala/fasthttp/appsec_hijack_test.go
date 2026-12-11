@@ -1169,3 +1169,46 @@ func TestTimeoutHandlerKeepsDetachedBlockAtDeadline(t *testing.T) {
 		require.Equal(t, "403", span.Tag(ext.HTTPCode))
 	}
 }
+
+// TestAppSecHijackOuterReportsBlockAfterTimeoutOverride checks that enclosing
+// spans and AppSec report the detached block when enclosing middleware replaces
+// it with ctx.TimeoutErrorWithResponse. fasthttp sends the replacement, as
+// WrapHandler documents, but the reporting must match the deadline path.
+func TestAppSecHijackOuterReportsBlockAfterTimeoutOverride(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		inner(ctx)
+		var replacement fasthttp.Response
+		replacement.SetStatusCode(fasthttp.StatusInternalServerError)
+		replacement.Header.Set("X-Redirect", "attack")
+		replacement.SetBodyString("replaced")
+		ctx.TimeoutErrorWithResponse(&replacement)
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, _ := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(hijackWait)))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusInternalServerError, res.StatusCode)
+	require.False(t, ran.Load())
+
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		event, _ := span.Tag("_dd.appsec.json").(string)
+		require.NotContains(t, event, "hijack-response-redirect")
+		require.Nil(t, span.Tag("http.response.headers.x-redirect"))
+	}
+}

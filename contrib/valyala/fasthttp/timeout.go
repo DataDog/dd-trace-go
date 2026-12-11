@@ -168,9 +168,10 @@ type timeoutEvent struct {
 //  5. blockedResponse. If AppSec blocks before the handler runs, the owner
 //     keeps a copy of the blocking response. If the request then times out,
 //     the client gets the block, not the timeout message. If a nested scope
-//     detaches a block, fasthttp has already queued it. The owner keeps a copy
-//     in blockedResponse and sets blockedCommitted. At the deadline, the scopes
-//     finish against that copy, and the owner does not send a new response.
+//     detaches a block, fasthttp has already queued it. The owner keeps the
+//     block that the scope saved in blockedResponse and sets blockedCommitted.
+//     At the deadline, the scopes finish against that block, and the owner does
+//     not send a new response.
 //  6. Context values are restored only after the worker returns. The worker
 //     can read them until then. After a timeout, the worker restores them.
 //  7. Nested timeout wrappers use the outer layer. They only add a deadline;
@@ -399,13 +400,11 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 					// can read what the handler stored in the context.
 					namerPanic := event.scope.setFinalResource()
 					l.finishScope(event.scope, &l.ctx.Response, true, false)
-					if event.scope.detached && !l.blockedCommitted {
-						// The worker is paused, so this read does not race.
-						if sent := l.ctx.LastTimeoutErrorResponse(); sent != nil {
-							l.blockedResponse = new(fasthttp.Response)
-							sent.CopyTo(l.blockedResponse)
-							l.blockedCommitted = true
-						}
+					if event.scope.block != nil && !l.blockedCommitted {
+						// fasthttp does not change the saved block, so the owner
+						// can read it at the deadline while the worker runs.
+						l.blockedResponse = event.scope.block
+						l.blockedCommitted = true
 					}
 					// Finished nested scopes must not accumulate in a long request.
 					for i, scope := range l.scopes {
