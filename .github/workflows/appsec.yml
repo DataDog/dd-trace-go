@@ -535,7 +535,7 @@ jobs:
 
   test-app-smoke-tests:
     name: Smoke Tests
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner == 'DataDog'
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.owner.login == 'DataDog'
     # Exempt from SHA pinning (actions_pinned): appsec-go-test-app is a
     # team-owned repository. The smoke tests must track the test app's main
     # branch. A SHA pin would lag behind between dependabot's weekly
