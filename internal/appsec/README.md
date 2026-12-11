@@ -313,6 +313,17 @@ reports a removed `block_request` as `block:failure` on `rasp.rule.match`. It
 does not count as a requested block on `waf.requests`, so it cannot hide a
 later block of the same request.
 
+### Block response headers
+
+A block response that replaces the response of the request carries only the
+headers of the block itself. `httpsec.applyBlockAction` clears the headers
+already set on the response writer, after the `OnBlock` callbacks and before it
+serves the block handler, so headers a middleware or the handler set before the
+block, such as `Set-Cookie`, are not sent on a blocked request. This applies to
+every `BlockHTTP` handler, including the redirect handler. The block handler of
+`actions` clears them too, so it also does when it is served directly. A block
+that cannot replace the response because it is already sent changes no header.
+
 ### WAF error telemetry
 
 `ContextMetrics.IncWafError` (`emitter/waf/metrics.go`) reports the errors that
