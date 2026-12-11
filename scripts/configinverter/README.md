@@ -2,7 +2,7 @@
 
 This tool transforms the content of a `supported_configurations.json` file into Go code.
 
-The `supported_configurations.json` file contains the list of known environment variables used in `dd-trace-go`, alongside their versions, aliases and telemetry keys.
+The `supported_configurations.json` file contains settings used in `dd-trace-go`, alongside their versions, aliases and telemetry keys.
 If a variable is not present in the file and the generated code it won't never be read and will always return `""`.
 
 ## 🛠️ Usage
@@ -17,6 +17,37 @@ From the root of `dd-trace-go` run the following command to generate the file:
 ```sh
 go run ./scripts/configinverter/main.go generate
 ```
+
+Use `generate-core` to validate the manifest and resolve defaults with libdatadog.
+This requires Cargo on the development machine. An entry with an
+`internalPropertyName` generates a typed initialization method for that field
+on the configuration singleton. Use `configurationNames` to declare the
+programmatic names for the same setting. For a string or boolean field
+with direct assignment, `internalSetterName` generates the typed singleton
+setter with the standard product-conflict and telemetry handling. Tracer
+startup options call these setters and apply any Go-specific side effects.
+For a `dd-map` input, `internalSetterName` generates a setter for one map
+entry. Use the singleton map field as `internalInputName`.
+
+Put settings that only accept code options in `programmaticConfigurations`.
+Declare their code names with `configurationNames`. Use `key` or
+`key-and-default` to generate constants for the singleton.
+
+Use `internalInputName` when the singleton needs the origin, a validator, or
+an input to a calculation. Array and map readers return the selected source
+string and origin for the Go parser. `internalInputType` selects the Go reader
+when the manifest type and Go input differ. A `raw` reader supplies an empty
+value when there is no source, so the transport can discover its default. A
+`duration` reader uses Go duration syntax and compiles the default before
+runtime. Integer and decimal readers accept validators. Unset decimal defaults
+resolve to `math.NaN()`.
+
+```sh
+go run ./scripts/configinverter/main.go generate-core
+```
+
+With a custom `-output`, pass `-config-output` to select the output directory
+for the singleton initialization methods.
 
 ### Check for missing generated keys
 
@@ -58,8 +89,10 @@ If your test passes it's probably not testing what it should.
 [embedmd]:# (tmp/help.txt)
 ```txt
 Usage of ./configinverter:
+  -config-output string
+        Path to the singleton output directory for generate-core (./internal/config with the default registry output)
   -input string
-    	Path to the input file (default "./internal/env/supported_configurations.json")
+        Path to the input file (default "./internal/env/supported_configurations.json")
   -output string
-    	Path to the output directory (default "./internal/env")
+        Path to the registry output directory (default "./internal/env")
 ```

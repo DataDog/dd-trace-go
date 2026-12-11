@@ -8,6 +8,8 @@
 package provider
 
 import (
+	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	configtelemetry "github.com/DataDog/dd-trace-go/v2/internal/config/configtelemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
@@ -77,6 +80,9 @@ func getWithOrigin[T any](p *Provider, key string, def T, parse func(string) (T,
 			}
 			configtelemetry.ReportWithID(key, v, source.origin(), id)
 			if parsed, ok := parse(v); ok {
+				if allowed := env.AllowedConfigurationValues[key]; allowed != nil && !allowed.MatchString(fmt.Sprint(parsed)) {
+					continue
+				}
 				final = &parsed
 				winningOrigin = source.origin()
 			}
@@ -174,12 +180,16 @@ func (p *Provider) GetIntWithValidator(key string, def int, validate func(int) b
 }
 
 // GetMap parses each source with parse. A source whose value parses to an empty
-// map is skipped.
+// map is skipped. A returned default is independent of the map reported in telemetry.
 func (p *Provider) GetMap(key string, def map[string]string, parse func(string) map[string]string) map[string]string {
-	return get(p, key, def, func(v string) (map[string]string, bool) {
+	value, origin := getWithOrigin(p, key, def, func(v string) (map[string]string, bool) {
 		m := parse(v)
 		return m, len(m) > 0
 	})
+	if origin == telemetry.OriginDefault {
+		return maps.Clone(value)
+	}
+	return value
 }
 
 func (p *Provider) GetDuration(key string, def time.Duration) time.Duration {

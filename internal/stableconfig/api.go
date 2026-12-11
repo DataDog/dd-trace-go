@@ -24,12 +24,11 @@ type ConfigData struct {
 	ConfigID string
 }
 
-func reportTelemetryAndReturnWithErr(env string, value bool, origin telemetry.Origin, id string, err error) (bool, telemetry.Origin, error) {
+func reportBool(env string, value bool, origin telemetry.Origin, id string) {
 	if env == "DD_APPSEC_SCA_ENABLED" && origin == telemetry.OriginDefault {
-		return value, origin, err
+		return
 	}
 	telemetry.RegisterAppConfigs(telemetry.Configuration{Name: telemetry.EnvToTelemetryName(env), Value: value, Origin: origin, ID: id})
-	return value, origin, err
 }
 
 func reportTelemetryAndReturn(env string, value string, origin telemetry.Origin, id string) (string, telemetry.Origin) {
@@ -41,13 +40,26 @@ func reportTelemetryAndReturn(env string, value string, origin telemetry.Origin,
 // or local file-based config, in that order. If none provide a valid boolean, it returns the default.
 // Also returns the value's origin and any parse error encountered.
 func Bool(env string, def bool) (value bool, origin telemetry.Origin, err error) {
+	value, source, _, err := BoolWithSource(env, def)
+	return value, source.Origin, err
+}
+
+// BoolWithSource returns the boolean, its source, and whether an invalid,
+// nonempty environment value was encountered.
+func BoolWithSource(env string, def bool) (value bool, source ConfigData, invalidEnv bool, err error) {
 	for configData := range stableConfigByPriority(env) {
 		if val, err := strconv.ParseBool(configData.Value); err == nil {
-			return reportTelemetryAndReturnWithErr(env, val, configData.Origin, configData.ConfigID, nil)
+			reportBool(env, val, configData.Origin, configData.ConfigID)
+			return val, configData, invalidEnv, nil
+		}
+		if configData.Origin == telemetry.OriginEnvVar && configData.Value != "" {
+			invalidEnv = true
 		}
 		err = errors.Join(err, fmt.Errorf("non-boolean value for %s: '%s' in %s configuration, dropping", env, configData.Value, configData.Origin))
 	}
-	return reportTelemetryAndReturnWithErr(env, def, telemetry.OriginDefault, telemetry.EmptyID, err)
+	source = ConfigData{Origin: telemetry.OriginDefault, ConfigID: telemetry.EmptyID}
+	reportBool(env, def, source.Origin, source.ConfigID)
+	return def, source, invalidEnv, err
 }
 
 // String returns a string config value from managed file-based config, environment variable,

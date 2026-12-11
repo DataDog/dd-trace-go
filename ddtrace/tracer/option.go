@@ -32,7 +32,6 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal"
-	appsecconfig "github.com/DataDog/dd-trace-go/v2/internal/appsec/config"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
@@ -129,9 +128,6 @@ type config struct {
 	// internalConfig holds a reference to the global configuration singleton.
 	internalConfig *internalconfig.Config
 
-	// appsecStartOptions controls the options used when starting appsec features.
-	appsecStartOptions []appsecconfig.StartOption
-
 	// agent holds the capabilities of the agent and determines some
 	// of the behaviour of the tracer. It is updated atomically so that
 	// periodic polling can refresh it without locking the hot path.
@@ -225,24 +221,31 @@ func newConfig(opts ...StartOption) (*config, error) {
 	internalconfig.RecordProductStart(internalconfig.ProductTracer)
 	c.internalConfig = internalconfig.CreateNew()
 
-	c.sampler = NewAllSampler()
-
 	if c.internalConfig.TraceAnalyticsEnabled() {
 		globalconfig.SetAnalyticsRate(1.0)
 	}
 	if c.internalConfig.ReportHostname() {
 		if err := c.internalConfig.HostnameLookupError(); err != nil {
+			c.sampler = NewAllSampler()
 			return c, fmt.Errorf("unable to look up hostname: %s", err.Error())
 		}
 	}
-	namingschema.LoadFromConfig(c.internalConfig)
-
 	for _, fn := range opts {
 		if fn == nil {
 			continue
 		}
 		fn(c)
 	}
+	switch sampler := c.sampler.(type) {
+	case nil:
+		rate, _ := c.internalConfig.CodeSamplerRate()
+		c.sampler = &rateSampler{rate: rate}
+	case *rateSampler:
+		c.internalConfig.SetCodeSamplerRate(sampler.Rate(), telemetry.OriginCode, internalconfig.ProductTracer)
+		rate, _ := c.internalConfig.CodeSamplerRate()
+		sampler.SetRate(rate)
+	}
+	namingschema.LoadFromConfig(c.internalConfig)
 	rawAgentURL := c.internalConfig.RawAgentURL()
 	instrumented := orchestrion.Enabled() || otelc.Enabled()
 	if c.httpClient == nil || instrumented {
@@ -315,13 +318,12 @@ func newConfig(opts ...StartOption) (*config, error) {
 	}
 	if c.propagator == nil {
 		extractFirst := c.internalConfig.PropagationExtractFirst()
-		c.propagator = NewPropagator(&PropagatorConfig{
+		styles := c.internalConfig.PropagationStyles()
+		c.propagator = newPropagator(&PropagatorConfig{
 			MaxTagsHeaderLen: c.internalConfig.MaxTagsHeaderLen(),
-			InjectStyle:      c.internalConfig.PropagationStyleInject(),
-			ExtractStyle:     c.internalConfig.PropagationStyleExtract(),
 			BehaviorExtract:  c.internalConfig.PropagationBehaviorExtract(),
 			ExtractFirst:     &extractFirst,
-		})
+		}, &styles)
 	}
 	if c.logger != nil {
 		log.UseLogger(c.logger)
@@ -950,12 +952,8 @@ func withNoopStats() StartOption {
 // Using this option to explicitly disable appsec also prevents it from being
 // remote activated.
 func WithAppSecEnabled(enabled bool) StartOption {
-	mode := appsecconfig.ForcedOff
-	if enabled {
-		mode = appsecconfig.ForcedOn
-	}
 	return func(c *config) {
-		c.appsecStartOptions = append(c.appsecStartOptions, appsecconfig.WithEnablementMode(mode))
+		c.internalConfig.SetAppSecEnabled(enabled, telemetry.OriginCode, internalconfig.ProductTracer)
 	}
 }
 
@@ -1035,11 +1033,11 @@ func WithService(name string) StartOption {
 	}
 }
 
-// WithGlobalServiceName causes contrib libraries to use the global service name and not any locally defined service name.
-// This is synonymous with `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED`.
+// WithGlobalServiceName makes contrib libraries use the global service name.
+// It overrides `DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED` from the environment or Stable Config.
 func WithGlobalServiceName(enabled bool) StartOption {
-	return func(_ *config) {
-		namingschema.SetRemoveIntegrationServiceNames(enabled)
+	return func(c *config) {
+		c.internalConfig.SetRemoveIntegrationServiceNames(enabled, telemetry.OriginCode, internalconfig.ProductTracer)
 	}
 }
 
@@ -1144,11 +1142,12 @@ func WithSampler(s Sampler) StartOption {
 	}
 }
 
-// WithSamplerRate sets the given sampler rate to be used with the tracer.
+// WithSamplerRate sets the tracer sampler rate before applying trace sampling rules.
 // The rate must be between 0 and 1. By default an all-permissive sampler rate (1) is used.
 func WithSamplerRate(rate float64) StartOption {
 	return func(c *config) {
-		c.sampler = NewRateSampler(rate)
+		// The singleton resolves the last rate selected by the start options.
+		c.sampler = &rateSampler{rate: rate}
 	}
 }
 

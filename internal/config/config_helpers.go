@@ -30,58 +30,29 @@ import (
 // auto-discovery. Exported as a var only for test overrides.
 var DefaultSocketDSDPath = "/var/run/datadog/dsd.socket"
 
-// The OTLP protocols each exporter supports, default first.
+// The OTLP protocols each exporter supports.
 var (
-	otlpMetricsProtocols        = []string{defaultOTLPProtocol, "http/json"}
-	otlpRuntimeMetricsProtocols = []string{defaultOTLPProtocol, "http", "http/json", "grpc"}
-	otlpLogsProtocols           = []string{defaultOTLPProtocol, "http", "http/json", "grpc"}
+	otlpMetricsProtocols        = []string{defaultGenericOTLPProtocol, "http/json"}
+	otlpRuntimeMetricsProtocols = []string{defaultGenericOTLPProtocol, "http", "http/json", "grpc"}
+	otlpLogsProtocols           = []string{defaultGenericOTLPProtocol, "http", "http/json", "grpc"}
 	// otlpCompressions are the OTEL_EXPORTER_OTLP_*COMPRESSION values dd-trace-go honors for http/json, default first.
 	otlpCompressions = []string{"none", "gzip"}
 )
 
 const (
-	// DefaultRateLimit specifies the default rate limit per second for traces.
-	// TODO: Maybe delete this. We will have defaults in supported_configuration.json anyway.
-	DefaultRateLimit = 100.0
-
 	// DefaultMaxTagsHeaderLen is the default value for DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH.
 	DefaultMaxTagsHeaderLen = 512
 	// DefaultPayloadQueueSize is the default buffer size of the trace payload queue
 	// (DD_TRACE_PAYLOAD_QUEUE_SIZE).
-	DefaultPayloadQueueSize = 1000
+	DefaultPayloadQueueSize = defaultPayloadQueueSize
 	// MaxPayloadQueueSize is the largest accepted buffer size for the trace payload
 	// queue. Every slot retains a whole chunk (its spans, contexts, and tags) until
 	// the worker drains it, so even at this size the queue can retain tens of
 	// megabytes of trace data while the worker is stalled. A larger value is
 	// rejected.
 	MaxPayloadQueueSize = 10000
-	// defaultStatsAdditionalTagsCardinalityLimit is the default per-bucket cap for additional metric tag cardinality.
-	defaultStatsAdditionalTagsCardinalityLimit = 100
 	// maxAdditionalTagKeys is the maximum number of configured additional metric tag keys.
 	maxAdditionalTagKeys = 6
-	// defaultStatsWholeKeyCardinalityLimit is the default whole-key cardinality cap per bucket.
-	defaultStatsWholeKeyCardinalityLimit = 2048
-	// defaultStatsResourceCardinalityLimit is the default per-field cap for resource cardinality.
-	defaultStatsResourceCardinalityLimit = 1024
-	// defaultStatsHTTPEndpointCardinalityLimit is the default per-field cap for http_endpoint cardinality.
-	defaultStatsHTTPEndpointCardinalityLimit = 512
-	// defaultStatsPeerTagsCardinalityLimit is the default per-field cap for peer_tags cardinality.
-	defaultStatsPeerTagsCardinalityLimit = 512
-	// defaultStatsOriginCardinalityLimit is the default per-field cap for origin cardinality.
-	defaultStatsOriginCardinalityLimit = 20
-	defaultDataStreamsIntakeBufferSize = 10000
-	// defaultBLRPMaxQueueSize is the default value for OTEL_BLRP_MAX_QUEUE_SIZE.
-	defaultBLRPMaxQueueSize = 2048
-	// defaultBLRPScheduleDelay is the default value for OTEL_BLRP_SCHEDULE_DELAY.
-	defaultBLRPScheduleDelay = time.Second
-	// defaultBLRPExportTimeout is the default value for OTEL_BLRP_EXPORT_TIMEOUT.
-	defaultBLRPExportTimeout = 30 * time.Second
-	// defaultBLRPMaxExportBatchSize is the default value for OTEL_BLRP_MAX_EXPORT_BATCH_SIZE.
-	defaultBLRPMaxExportBatchSize = 512
-	// defaultOTLPProtocol is the default value for OTEL_EXPORTER_OTLP_PROTOCOL.
-	defaultOTLPProtocol = "http/protobuf"
-	// defaultOTLPTimeout is the default value for OTEL_EXPORTER_OTLP_TIMEOUT.
-	defaultOTLPTimeout = 10 * time.Second
 	// MaxPropagatedTagsLength is the upper bound on DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH.
 	MaxPropagatedTagsLength = 512
 	// TraceMaxSize is the maximum number of spans we keep in memory for a
@@ -116,17 +87,23 @@ const (
 	// otlpDefaultGRPCPort is the default OTLP gRPC collector port.
 	otlpDefaultGRPCPort = "4317"
 
-	// defaultRuntimeMetricsExportInterval is the default value for OTEL_METRIC_EXPORT_INTERVAL.
-	defaultRuntimeMetricsExportInterval = 10 * time.Second
-	// defaultRuntimeMetricsExportTimeout is the default value for OTEL_METRIC_EXPORT_TIMEOUT.
-	defaultRuntimeMetricsExportTimeout = 7500 * time.Millisecond
-
 	// OTLPContentTypeHeader is the Content-Type header value required for HTTP protobuf payloads.
 	OTLPContentTypeHeader = "application/x-protobuf"
 
 	// OTLPMetricsFlushInterval is the default cadence for flushing and exporting span metrics.
 	OTLPMetricsFlushInterval = 10 * time.Second
 )
+
+// ClampSamplerRate bounds a rate supplied to the tracer's code sampler.
+func ClampSamplerRate(rate float64) float64 {
+	if rate > 1.0 {
+		return 1.0
+	}
+	if rate < 0.0 {
+		return 0.0
+	}
+	return rate
+}
 
 func validateSampleRate(rate float64) bool {
 	if rate < 0.0 || rate > 1.0 {
@@ -460,21 +437,61 @@ func buildOTLPTraceHeaders(headers map[string]string) map[string]string {
 	return headers
 }
 
-// samplingRulesFromSource resolves rules for key, falling back to the key+"_FILE" path
-// when the inline value is empty; file-derived rules are still reported as OriginEnvVar.
-func samplingRulesFromSource(p *provider.Provider, key string, spanType samplingrules.SamplingRuleType) ([]samplingrules.SamplingRule, telemetry.Origin) {
-	raw, origin := p.GetStringWithOrigin(key, "")
-	rulesFile := p.GetString(key+"_FILE", "")
-	if raw != "" && rulesFile != "" {
-		log.Warn("DIAGNOSTICS Error(s): %s is available and will take precedence over %s_FILE", key, key) //errtrack:ignore conflicting user configuration
-	} else if raw == "" && rulesFile != "" {
+// PropagationStyle contains the configured and default propagation styles for
+// one direction. Both slices are read-only.
+type PropagationStyle struct {
+	Configured []string
+	Default    []string
+}
+
+// PropagationStyles contains the parsed injection and extraction settings.
+type PropagationStyles struct {
+	Inject  PropagationStyle
+	Extract PropagationStyle
+}
+
+// ResolvePropagationStyles lets each direction override the shared setting.
+// Protocol validation happens when the tracer constructs the propagators.
+func ResolvePropagationStyles(inject, extract, shared string) PropagationStyles {
+	inject = cmp.Or(inject, shared)
+	extract = cmp.Or(extract, shared)
+	injectStyles := splitPropagationStyles(inject)
+	extractStyles := injectStyles
+	if extract != inject {
+		extractStyles = splitPropagationStyles(extract)
+	}
+	return PropagationStyles{
+		Inject:  PropagationStyle{Configured: injectStyles, Default: defaultPropagationStyleInject},
+		Extract: PropagationStyle{Configured: extractStyles, Default: defaultPropagationStyleExtract},
+	}
+}
+
+func splitPropagationStyles(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return strings.Split(strings.ToLower(value), ",")
+}
+
+// samplingRulesFromSource resolves configured inline rules, then a configured
+// rule file, then the manifest default.
+func samplingRulesFromSource(p *provider.Provider, key, fileKey, fallback string, spanType samplingrules.SamplingRuleType) ([]samplingrules.SamplingRule, telemetry.Origin) {
+	raw, origin := p.GetStringWithOrigin(key, fallback)
+	rulesFile, fileOrigin := p.GetStringWithOrigin(fileKey, "")
+	if origin != telemetry.OriginDefault && rulesFile != "" {
+		log.Warn("DIAGNOSTICS Error(s): %s is available and will take precedence over %s", key, fileKey) //errtrack:ignore conflicting user configuration
+	} else if rulesFile != "" {
 		b, err := os.ReadFile(rulesFile)
 		if err != nil {
-			log.Warn("DIAGNOSTICS Error(s): couldn't read file from %s_FILE: %s", key, err) //errtrack:ignore user configuration file failure
+			log.Warn("DIAGNOSTICS Error(s): couldn't read file from %s: %s", fileKey, err) //errtrack:ignore user configuration file failure
 		} else {
 			raw = string(b)
-			origin = telemetry.OriginEnvVar
+			origin = fileOrigin
 		}
+	}
+	// The empty manifest default represents an unset rule set.
+	if origin == telemetry.OriginDefault && raw == "[]" {
+		return nil, origin
 	}
 	rules, err := samplingrules.UnmarshalSamplingRules([]byte(raw), spanType)
 	if err != nil {
@@ -585,7 +602,7 @@ func resolveOTLPHeaders(genericHeaders, signalHeaders map[string]string) map[str
 
 // resolveOTLPProtocol returns the lowercased signal-specific protocol, else the generic one, else the default.
 func resolveOTLPProtocol(specific, generic string) string {
-	return normalizeOTLPValue(cmp.Or(specific, generic, defaultOTLPProtocol))
+	return normalizeOTLPValue(cmp.Or(specific, generic, defaultGenericOTLPProtocol))
 }
 
 // supportsOTLPProtocol returns a validator accepting the given protocols, case-insensitively.
@@ -719,7 +736,7 @@ func validateRuntimeMetricsTemporality(v string, warn bool) bool {
 		return true
 	}
 	if warn {
-		log.Warn("Unsupported OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE %q; must be delta or cumulative. Falling back to delta.", v) //errtrack:ignore invalid user configuration
+		log.Warn("Unsupported OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE %q; must be delta or cumulative. Falling back to %s.", v, defaultRuntimeMetricsTemporality) //errtrack:ignore invalid user configuration
 	}
 	return false
 }

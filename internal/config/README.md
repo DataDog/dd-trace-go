@@ -15,6 +15,12 @@ When migrating a configuration value from another package (e.g. `ddtrace/tracer`
 - **Delete old state**: remove the migrated field from any legacy config structs once no longer referenced.
 - **Update tests**: tests should call the singleton setter/getter (or set env vars) rather than mutating legacy fields.
 
+For settings read by several pipelines, use `internalInputName` with `internalInputType` set to `key` in the manifest. The generated Go constant supplies the environment key while each pipeline calls the provider with its existing parser and source rules. Use `key-and-default` when a pipeline consumes the compiled default as well.
+
+Use `dd-map` for service maps. The generated reader uses the provider's Datadog tag parser and the compiled default. The first `configurationNames` entry names the key shared by the reader and programmatic setters.
+
+AppSec resolves enablement through the existing Stable Config reader when it starts. The singleton records the selected value, source ID, and any parse error. `WithAppSecEnabled` supplies the code value before this step, and the AppSec startup code uses the setting to select its activation mode.
+
 Sample migration PR: https://github.com/DataDog/dd-trace-go/pull/4214
 
 ## Runtime metrics
