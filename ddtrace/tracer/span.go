@@ -1232,22 +1232,28 @@ func (s *Span) finish(finishTime int64) {
 	}
 
 	keep := true
-	tracer, hasTracer := concreteTracerForTrace(getGlobalTracer(), s.context.trace, s.spanType).(*tracer)
+	var (
+		snap      internalconfig.SpanFinishSnapshot
+		agentInfo agentFeatures
+	)
+	tr, hasTracer := concreteTracerForTrace(getGlobalTracer(), s.context.trace, s.spanType).(*tracer)
 	if hasTracer {
-		if !tracer.config.internalConfig.TracingEnabled() {
+		snap = tr.config.internalConfig.SpanFinishSnapshot()
+		if !snap.TracingEnabled {
 			// The tracer drops the span, but the span is finished.
 			s.finished = true
 			return
 		}
-		if tracer.config.canDropP0s() {
+		agentInfo = tr.config.agent.load()
+		if tr.config.canDropP0sWithSnapshot(agentInfo, &snap) {
 			// the agent supports dropping p0's in the client
 			keep = shouldKeep(s)
 		}
-		if tracer.config.internalConfig.DebugAbandonedSpans() {
+		if snap.DebugAbandonedSpans {
 			// the tracer supports debugging abandoned spans
-			tracer.submitAbandonedSpan(s, true)
+			tr.submitAbandonedSpan(s, true)
 		}
-		tracer.spansFinished.Inc(s.integration)
+		tr.spansFinished.Inc(s.integration)
 	}
 	if keep {
 		// a single kept span keeps the whole trace.
@@ -1261,7 +1267,7 @@ func (s *Span) finish(finishTime int64) {
 	// Call context.finish() which handles trace-level bookkeeping and may modify
 	// this span (to set trace-level tags).
 	// Lock ordering is span.mu -> trace.mu.
-	s.context.finish(s)
+	s.context.finish(s, tr, &snap, &agentInfo)
 
 	if s.pprofCtxRestore != nil {
 		// Restore the labels of the parent span so any CPU samples after this
