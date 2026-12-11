@@ -1,0 +1,66 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "panic",
+    "message": "goroutine boom",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "main.crash.func2",
+          "file": "/app/generate.go",
+          "line": 180
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 7",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.crash.func2",
+              "file": "/app/generate.go",
+              "line": 180
+            }
+          ]
+        },
+        "state": "running"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 181
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "select (no cases)"
+      }
+    ],
+    "thread_name": "goroutine 7",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}

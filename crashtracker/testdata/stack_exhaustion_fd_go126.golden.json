@@ -1,0 +1,1198 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "runtime.plainError",
+    "message": "stack overflow",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 196
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.recurse",
+          "file": "/app/generate.go",
+          "line": 197
+        },
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 135
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        },
+        {
+          "function": "runtime.main",
+          "file": "/usr/local/go/src/runtime/proc.go",
+          "line": 290
+        },
+        {
+          "function": "runtime.goexit",
+          "file": "/usr/local/go/src/runtime/asm_arm64.s",
+          "line": 1447
+        }
+      ],
+      "incomplete": true
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 196
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.recurse",
+              "file": "/app/generate.go",
+              "line": 197
+            },
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 135
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            },
+            {
+              "function": "runtime.main",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 290
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ],
+          "incomplete": true
+        },
+        "state": "running"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 2",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.forcegchelper",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 375
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "force gc (idle)"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 3",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.bgsweep",
+              "file": "/usr/local/go/src/runtime/mgcsweep.go",
+              "line": 279
+            },
+            {
+              "function": "runtime.gcenable.gowrap1",
+              "file": "/usr/local/go/src/runtime/mgc.go",
+              "line": 214
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GC sweep wait"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 4",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.(*scavengerState).park",
+              "file": "/usr/local/go/src/runtime/mgcscavenge.go",
+              "line": 425
+            },
+            {
+              "function": "runtime.bgscavenge",
+              "file": "/usr/local/go/src/runtime/mgcscavenge.go",
+              "line": 653
+            },
+            {
+              "function": "runtime.gcenable.gowrap2",
+              "file": "/usr/local/go/src/runtime/mgc.go",
+              "line": 215
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GC scavenge wait"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 5",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.goparkunlock",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 468
+            },
+            {
+              "function": "runtime.updateMaxProcsGoroutine",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 7095
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "GOMAXPROCS updater (idle)"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 6",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "runtime.gopark",
+              "file": "/usr/local/go/src/runtime/proc.go",
+              "line": 462
+            },
+            {
+              "function": "runtime.runFinalizers",
+              "file": "/usr/local/go/src/runtime/mfinal.go",
+              "line": 210
+            },
+            {
+              "function": "runtime.goexit",
+              "file": "/usr/local/go/src/runtime/asm_arm64.s",
+              "line": 1447
+            }
+          ]
+        },
+        "state": "finalizer wait"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}
