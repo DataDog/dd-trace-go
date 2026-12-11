@@ -213,6 +213,7 @@ To keep them in agreement, entries are restricted to the subset on which both be
 | `/path/to/file.go` | Anchored at the repository root, matches exactly one file. |
 | `/path/to/prefix*` | Anchored filename prefix. Matches files and directories whose names start with `prefix` in that directory, including contents of matching directories. Only one trailing `*` after a nonempty filename prefix is supported. |
 | `*suffix` | Matches any path ending in `suffix`, at any depth. Only one leading `*` is supported, and the suffix may not contain `/`. |
+| `prefix*suffix` | Matches any file or directory name that starts with `prefix` and ends with `suffix`, at any depth (for example `appsec_*.go`). Only one `*` is supported, and the pattern may not contain `/`. |
 
 Later entries take precedence over earlier ones. There is no catch-all `*` entry: every path is owned explicitly, so **a new top-level directory or root-level file needs a new entry**. `make lint/misc` fails otherwise.
 
@@ -500,11 +501,12 @@ This is necessary because dd-trace-go is a multi-module repository.
 
 ### Benchmarks
 
-Some benchmarks will run on any new PR commits, the results will be commented into the PR on completion.
+On a PR, CI runs the registered benchmarks that the change can affect, and comments the results into the PR. See
+[`.gitlab/benchmarks/micro/README.md`](./.gitlab/benchmarks/micro/README.md) for how CI selects them.
 
 #### Adding a new benchmark
 
-To add a benchmark that runs on every PR, edit [`.gitlab/benchmarks/micro/gitlab-ci.yml`](./.gitlab/benchmarks/micro/gitlab-ci.yml)
+To register a benchmark, edit [`.gitlab/benchmarks/micro/gitlab-ci.yml`](./.gitlab/benchmarks/micro/gitlab-ci.yml)
 and append your top-level benchmark function name (e.g. `BenchmarkMyThing`) to the `BENCHMARKS` variable of one of the
 `microbenchmarks-N` groups, using the pipe character (`|`) as the separator.
 
@@ -512,6 +514,7 @@ A few things to keep in mind:
 
 - The value is a top-level benchmark function name (`func BenchmarkMyThing(b *testing.B)`), not a sub-benchmark. It is
   matched with `go test -bench ^BenchmarkMyThing$`, so all of its `b.Run` sub-benchmarks run and are reported individually.
+  If more than one package declares the name, see the micro README for the `dir.BenchmarkMyThing` form.
 - The benchmark must live in a package that isn't excluded by the runner (it skips `orchestrion`, `civisibility`,
   `scripts`, and `tools`).
 - Keep at most `44 / CPUS_PER_BENCHMARK` entries per group (the groups run in parallel across the job's CPUs). Add your

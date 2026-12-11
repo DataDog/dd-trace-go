@@ -52,6 +52,37 @@ func TestGitHubAnchoredFilenamePrefix(t *testing.T) {
 	})
 }
 
+func TestGitHubUnanchoredWildcardName(t *testing.T) {
+	// Unanchored wildcard name rules also own files below a matching directory,
+	// as gitignore does.
+	checkRules(t, GitHub, []ruleTest{
+		{
+			name:  "prefix and suffix",
+			rules: "/internal/ @fallback\nfixture_*.data @owner\n",
+			files: []fileTest{
+				{"/fixture_http.data", []string{"@owner"}},
+				{"/internal/fixture_http.data", []string{"@owner"}},
+				{"/internal/fixture_.data", []string{"@owner"}},
+				{"/internal/fixture_http.data/input.json", []string{"@owner"}},
+				{"/internal/fixture_http.data/nested/input.json", []string{"@owner"}},
+				{"/internal/myfixture_http.data", []string{"@fallback"}},
+				{"/internal/fixture_http.json", []string{"@fallback"}},
+			},
+		},
+		{
+			name:  "suffix only",
+			rules: "/foo/ @fallback\n*special @owner\n",
+			files: []fileTest{
+				{"/foo/special", []string{"@owner"}},
+				{"/foo/very_special", []string{"@owner"}},
+				{"/foo/special/child.go", []string{"@owner"}},
+				{"/foo/very_special/deep/child.go", []string{"@owner"}},
+				{"/foo/other/child.go", []string{"@fallback"}},
+			},
+		},
+	})
+}
+
 func TestGitHubRules(t *testing.T) {
 	cases := []ruleTest{
 		{

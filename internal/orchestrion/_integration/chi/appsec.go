@@ -8,12 +8,10 @@ package chi
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	chitrace "github.com/DataDog/dd-trace-go/contrib/go-chi/chi/v2"
 	libddwaf "github.com/DataDog/go-libddwaf/v5"
 	"github.com/go-chi/chi"
 	"github.com/stretchr/testify/assert"
@@ -25,7 +23,6 @@ import (
 
 type TestCaseAppSec struct {
 	server  *http.Server
-	root    *chi.Mux
 	handled atomic.Int32
 }
 
@@ -34,11 +31,11 @@ func (*TestCaseAppSec) PreBootstrap(_ context.Context, t *testing.T) {
 		t.Skip("WAF is not available:", err)
 	}
 	t.Setenv("DD_APPSEC_RULES", "../testdata/chi-path-params.json")
+	t.Setenv("DD_API_SECURITY_ENABLED", "true")
 }
 
 func (tc *TestCaseAppSec) Setup(_ context.Context, t *testing.T) {
 	root := chi.NewRouter()
-	tc.root = root
 	h := func(w http.ResponseWriter, _ *http.Request) { tc.handled.Add(1); w.WriteHeader(http.StatusOK) }
 	root.Get("/users/{id}", h)
 	root.Get("/catch/*", h)
@@ -55,8 +52,6 @@ func (tc *TestCaseAppSec) Setup(_ context.Context, t *testing.T) {
 	api := chi.NewRouter()
 	api.Get("/items/{id}", h)
 	root.Mount("/w/{tenant}", http.HandlerFunc(api.ServeHTTP))
-	root.With(chitrace.Middleware(chitrace.WithIgnoreRequest(func(*http.Request) bool { return true }))).Get("/ignore/{id}", h)
-	root.With(chitrace.Middleware()).Get("/manual/{id}", h)
 	ln := net.FreeListener(t)
 	tc.server = &http.Server{Addr: ln.Addr().String(), Handler: root}
 	go func() { assert.ErrorIs(t, tc.server.Serve(ln), http.ErrServerClosed) }()
@@ -79,10 +74,8 @@ func (tc *TestCaseAppSec) Run(_ context.Context, t *testing.T) {
 		{"/terminal/attack", 403, false}, {"/terminal/attack/", 403, false},
 		{"/terminal/42", 200, true}, {"/terminal/42/", 200, true},
 		{"/terminal/attack/child", 403, false}, {"/terminal/42/child", 200, true},
-		{"/mounted/acme/items/attack", 403, false}, {"/files/attack", 200, true},
+		{"/mounted/acme/items/attack", 403, false}, {"/mounted/acme/nope", 404, false}, {"/files/attack", 200, true},
 		{"/w/attack/items/42", 403, false}, {"/w/acme/items/attack", 403, false},
-		{"/ignore/attack", 200, true},
-		{"/manual/attack", 403, false},
 	} {
 		t.Run(c.path, func(t *testing.T) {
 			before := tc.handled.Load()
@@ -99,58 +92,49 @@ func (tc *TestCaseAppSec) Run(_ context.Context, t *testing.T) {
 			}
 		})
 	}
-	for _, path := range []string{"/ignore/42"} {
-		before := tc.handled.Load()
-		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("X-Block", "yes")
-		w := httptest.NewRecorder()
-		tc.root.ServeHTTP(w, req)
-		require.Equal(t, http.StatusForbidden, w.Code)
-		require.Equal(t, before, tc.handled.Load())
-	}
+
 }
 
-func (*TestCaseAppSec) ExpectedSpanCount() int { return 61 }
+func (*TestCaseAppSec) ExpectedSpanCount() int { return 57 }
 
 func (*TestCaseAppSec) ExpectedTraces() trace.Traces {
 	cases := []struct {
-		client, route, status string
-		chiSpans              int
+		client, route, status, event string
+		chiSpans                     int
 	}{
-		{"GET /users/attack", "GET /users/{id}", "403", 1},
-		{"GET /users/42", "GET /users/{id}", "200", 1},
-		{"GET /catch/attack", "GET /catch/*", "403", 1},
-		{"GET /hx/acme/attack", "GET /hx/{tenant}/hx/{tenant}/{name}", "200", 1},
-		{"GET /routed/acme/items/attack", "GET /routed/{tenant}/items/{id}", "403", 1},
-		{"GET /routed/attack", "GET /routed/{tenant}", "404", 1},
-		{"GET /routed/attack/", "GET /routed/{tenant}/", "404", 1},
-		{"GET /terminal/attack", "GET /terminal/{id}", "403", 1},
-		{"GET /terminal/attack/", "GET /terminal/{id}/", "403", 1},
-		{"GET /terminal/42", "GET /terminal/{id}", "200", 1},
-		{"GET /terminal/42/", "GET /terminal/{id}/", "200", 1},
-		{"GET /terminal/attack/child", "GET /terminal/{id}/*", "403", 1},
-		{"GET /terminal/42/child", "GET /terminal/{id}/*", "200", 1},
-		{"GET /mounted/acme/items/attack", "GET /mounted/{tenant}/items/{id}", "403", 2},
-		{"GET /files/attack", "GET /files/*", "200", 1},
-		{"GET /w/attack/items/42", "GET /w/{tenant}/*", "403", 1},
-		{"GET /w/acme/items/attack", "GET /w/{tenant}/items/{id}", "403", 2},
-		{"GET /ignore/attack", "GET /ignore/{id}", "200", 1},
-
-		{"GET /manual/attack", "GET /manual/{id}", "403", 2},
+		{"GET /users/attack", "GET /users/{id}", "403", "id-block", 1},
+		{"GET /users/42", "GET /users/{id}", "200", "", 1},
+		{"GET /catch/attack", "GET /catch/*", "403", "wildcard-block", 1},
+		{"GET /hx/acme/attack", "GET /hx/{tenant}/hx/{tenant}/{name}", "200", "", 1},
+		{"GET /routed/acme/items/attack", "GET /routed/{tenant}/items/{id}", "403", "id-block", 1},
+		{"GET /routed/attack", "GET /routed/{tenant}", "404", "", 1},
+		{"GET /routed/attack/", "GET /routed/{tenant}/", "404", "", 1},
+		{"GET /terminal/attack", "GET /terminal/{id}", "403", "id-block", 1},
+		{"GET /terminal/attack/", "GET /terminal/{id}/", "403", "id-block", 1},
+		{"GET /terminal/42", "GET /terminal/{id}", "200", "", 1},
+		{"GET /terminal/42/", "GET /terminal/{id}/", "200", "", 1},
+		{"GET /terminal/attack/child", "GET /terminal/{id}/*", "403", "id-block", 1},
+		{"GET /terminal/42/child", "GET /terminal/{id}/*", "200", "", 1},
+		{"GET /mounted/acme/items/attack", "GET /mounted/{tenant}/items/{id}", "403", "id-block", 2},
+		{"GET /mounted/acme/nope", "GET /mounted/{tenant}/*", "404", "", 2},
+		{"GET /files/attack", "GET /files/*", "200", "", 1},
+		{"GET /w/attack/items/42", "GET /w/{tenant}/*", "403", "tenant-block", 1},
+		{"GET /w/acme/items/attack", "GET /w/{tenant}/items/{id}", "403", "id-block", 2},
 	}
 	traces := make(trace.Traces, 0, len(cases))
 	for _, c := range cases {
 		root := &trace.Trace{Tags: map[string]any{"name": "http.request", "resource": c.client}, Meta: map[string]string{"component": "net/http", "span.kind": "client", "http.status_code": c.status}}
 		server := &trace.Trace{Meta: map[string]string{"component": "net/http", "span.kind": "server", "http.status_code": c.status}}
-		switch c.client {
-		case "GET /users/attack", "GET /routed/acme/items/attack", "GET /mounted/acme/items/attack", "GET /w/acme/items/attack", "GET /manual/attack", "GET /terminal/attack", "GET /terminal/attack/", "GET /terminal/attack/child":
-			server.MetaContains = map[string]string{"_dd.appsec.json": `"id":"id-block"`}
-		case "GET /catch/attack":
-			server.MetaContains = map[string]string{"_dd.appsec.json": `"id":"wildcard-block"`}
-		case "GET /w/attack/items/42":
-			server.MetaContains = map[string]string{"_dd.appsec.json": `"id":"tenant-block"`}
-		default:
+		if c.event != "" {
+			server.MetaContains = map[string]string{"_dd.appsec.json": `"id":"` + c.event + `"`}
+		} else {
 			server.MetaAbsent = []string{"_dd.appsec.json"}
+		}
+		switch c.client {
+		case "GET /files/attack":
+			server.Meta["_dd.appsec.normalized_route"] = "/files/{param1}"
+		case "GET /mounted/acme/nope":
+			server.Meta["_dd.appsec.normalized_route"] = "/mounted/{tenant}/{param1}"
 		}
 		root.Children = trace.Traces{server}
 		parent := server
@@ -160,12 +144,6 @@ func (*TestCaseAppSec) ExpectedTraces() trace.Traces {
 			parent = chiSpan
 		}
 		traces = append(traces, root)
-	}
-	for _, path := range []string{"/ignore/42"} {
-		traces = append(traces, &trace.Trace{
-			Meta:         map[string]string{"component": "go-chi/chi", "http.status_code": "403"},
-			MetaContains: map[string]string{"_dd.appsec.json": `"id":"header-block"`, "http.url": path},
-		})
 	}
 	return traces
 }

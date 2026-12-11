@@ -32,6 +32,7 @@ aspects:
               return mux
             }()
 
+  # mSTUB marks mount dispatch; only method-specific catch-alls report "*".
   - id: Mux.handle
     join-point:
       function-body:
@@ -55,10 +56,10 @@ aspects:
             {{- $method := .Function.Argument 0 -}}
             {{- $pattern := .Function.Argument 1 -}}
             {{- $handler := .Function.Argument 2 -}}
-            // These unexported chi masks are required; mSTUB excludes mount dispatch.
             if {{ $method }}&mSTUB == 0 {
               {{ $handler }} = __dd_chitrace_wrapEndpoint({{ $handler }}, {{ $method }} != mALL && len({{ $pattern }}) > 0 && {{ $pattern }}[len({{ $pattern }})-1] == '*')
             }
+  # Terminal mount aliases use mSTUB and need their own wrapper.
   - id: Mux.Mount
     join-point:
       function-body:

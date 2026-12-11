@@ -6,7 +6,13 @@
 package chi
 
 import (
+	"context"
 	"net/http"
+	"reflect"
+	"strings"
+	"sync"
+
+	"github.com/DataDog/dd-trace-go/contrib/go-chi/chi/v2/internal/endpointhook"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/httpsec"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/trace"
@@ -18,38 +24,8 @@ import (
 // withAppsec returns the handler that runs the AppSec operation of a request.
 // The handler expects the chi response writer that [Middleware] creates.
 //
-// With Orchestrion or otelc, chi's (*Mux).handle wraps each endpoint handler with
-// internal/endpointhook.Wrap. Middleware then puts an endpointhook.Marker in the
-// request context. A disabled marker means WithIgnoreRequest.
-// Otherwise the marker has the routing depth at which Middleware started, and the
-// route function. The wrapper reads the nearest marker. When the marker is enabled and
-// chi selected an endpoint deeper than that depth, the wrapper gives the WAF the path
-// parameters of the endpoint with httpsec.RouteMatched, before the handler: the last
-// value of a name. AppSec gets "*" only for a catch-all route registered with a method,
-// such as Get("/files/*", h), and it gets the value of that route. It applies a block
-// with httpsec.EarlyBlock: the middlewares between Middleware and the
-// endpoint see no status and no bytes on their own response writers. The wrapper does
-// nothing when there is no marker (AppSec off, no chitrace Middleware), when the marker
-// is disabled, or when Middleware started at the endpoint (r.With, or Use in the
-// Group that registers the endpoint).
-//
-// A. Without Orchestrion or otelc
-//
-//	Placement                         Path parameters before the handler          Spans: match / 404, 405
-//	Use at the root                   none                                        1 / 1
-//	r.With, or Use in the leaf Group  all, "*" included; repeated name: last     1 / 0
-//	Use at the root + r.With          as r.With (inner middleware)                2 / 1
-//	Group.Use around Route or Mount   mount parameters and "*" (rest of path)      1 / 1 under the mount, else 0
-//
-// B. With Orchestrion or otelc (they add the Use at the root)
-//
-//	Placement in user code            Path parameters before the handler          Spans: match / 404, 405
-//	none                              wrapper: last value; "*" for method-specific catch-all only  1 / 1
-//	r.With, or Use in the leaf Group  as A (inner middleware); wrapper skips      2 / 1
-//	Group.Use around Route or Mount   wrapper fires at endpoint                   2 / 2 under the mount, else 1
-//	WithIgnoreRequest that ignores    none (disabled marker)                      1 / 1
-//	user sub-router (NewRouter+Mount) wrapper, on the inner operation             2 / 2 under the mount, else 1
-//	Mount of a wrapped non-chi.Routes wrapper, 2 times (mount, endpoint)          as its routers
+// Woven builds inspect endpoint path parameters before the handler. For manual
+// placement and opt-out behavior, see [Middleware].
 //
 // With Use before routing, chi has not selected the route when this middleware
 // starts. The WAF gets the route and the path parameters that chi knows at that
@@ -62,13 +38,17 @@ import (
 // After the handler, it reports the route that chi selected when it is not the start
 // route (RouteMatched without parameters): API Security uses the route as the
 // sampling key, and api_security.missing_route counts the requests without it. The
-// report sends only the route and causes no additional native WAF evaluation. A late
-// block replaces the response only if it is not sent yet (see "Late blocks and route
+// report sends only the route and causes no additional native WAF evaluation. The
+// route as chi's patterns declare it and the path parameters of the selected route
+// go to API Security only (ReportMatchedRoute), for the normalized route; the WAF
+// does not get them. The route that chi knows at the start is reported too, as an
+// early block finishes the operation without running the handler. A late block
+// replaces the response only if it is not sent yet (see "Late blocks and route
 // reports in HTTP contribs" in internal/appsec/README.md).
 //
 // The response writer is wrapped in a commitTracker (see writer_appsec.go) to know
 // if the response is sent.
-func withAppsec(next http.Handler, span trace.TagSetter) http.Handler {
+func withAppsec(next http.Handler, span trace.TagSetter, mounts *sync.Map) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := &httpsec.Config{Framework: "github.com/go-chi/chi"}
 
@@ -82,28 +62,192 @@ func withAppsec(next http.Handler, span trace.TagSetter) http.Handler {
 			httpsec.WrapHandler(next, span, cfg).ServeHTTP(tw, r)
 			return
 		}
+		tracked := tw
+		if tc, ok := tracked.(trackerCarrier); ok {
+			tc.tracker().rctx = rctx
+		}
 
 		// What chi knows now (for example with r.With(Middleware())): the input of
 		// AppSec before the route was reported.
 		route, params := rctx.RoutePattern(), knownParams(rctx)
 		cfg.Route, cfg.RouteParams = route, params
 
-		late := http.HandlerFunc(func(w http.ResponseWriter, tr *http.Request) {
-			next.ServeHTTP(w, tr)
+		tw, tr, afterHandle, handled := httpsec.BeforeHandle(tw, r, span, cfg)
+		defer afterHandle()
+		reportDeclaredRoute(tr.Context(), rctx, mounts, rctx.RoutePath)
+		if handled {
+			return
+		}
+		// Deferred, so that the normalized route of a request whose handler panics
+		// is the route that chi selected.
+		defer func() { reportDeclaredRoute(tr.Context(), rctx, mounts, routedPath(tracked, rctx)) }()
+		next.ServeHTTP(tw, tr)
 
-			rc := chi.RouteContext(tr.Context())
-			if rc == nil {
-				return
-			}
-			if finalRoute := rc.RoutePattern(); finalRoute != route {
-				// The error is ignored: afterHandle applies the stored action, and the
-				// commitTracker tells if the response can still be replaced.
-				_ = httpsec.RouteMatched(tr.Context(), finalRoute, nil)
-			}
-		})
-
-		httpsec.WrapHandler(late, span, cfg).ServeHTTP(tw, r)
+		if finalRoute := rctx.RoutePattern(); finalRoute != route {
+			// The error is ignored: afterHandle applies the stored action, and the
+			// commitTracker tells if the response can still be replaced.
+			_ = httpsec.RouteMatched(tr.Context(), finalRoute, nil)
+		}
 	})
+}
+
+// reportDeclaredRoute reports the route that chi selected so far, as its patterns
+// declare it, with its parameters, to API Security only.
+func reportDeclaredRoute(ctx context.Context, rctx *chi.Context, mounts *sync.Map, missPath string) {
+	route := declaredRoute(rctx)
+	httpsec.ReportMatchedRoute(ctx, httpsec.MatchedRoute{Route: route, Params: selectedParams(rctx, route, mounts, missPath)})
+}
+
+// declaredRoute returns the route that chi selected, as its patterns declare it.
+// Unlike RoutePattern, it keeps a declared trailing "/": /users/{id}/. The root
+// route "/" of a router mounted without a trailing "/" adds none, as chi serves
+// it for the mount path with and without "/". A mounted chi router that has no
+// route for the request leaves the route of its mount.
+func declaredRoute(rctx *chi.Context) string {
+	n := len(rctx.RoutePatterns)
+	if n == 0 {
+		return ""
+	}
+	// A mount matches the patterns of the mounted router with its "*", from the
+	// "/" that starts them: /api/* and /users/{id} are /api/users/{id}, and
+	// /api/ and /* are /api/*.
+	var route string
+	for _, pattern := range rctx.RoutePatterns {
+		route = strings.TrimSuffix(strings.TrimSuffix(route, "*"), "/") + pattern
+	}
+	if n > 1 && rctx.RoutePatterns[n-1] == "/" && !strings.HasSuffix(rctx.RoutePatterns[n-2], "*") {
+		route = strings.TrimRight(route, "/")
+	}
+	if route == "" {
+		return "/"
+	}
+	return route
+}
+
+// selectedParams returns the parameters of route, the route that chi selected,
+// when it ends with "*": the normalized route needs no other value. As
+// knownParams does, the catch-all of a route in a mounted router is the last
+// "*". chi clears the "*" of a mount for the mounted handler: an empty "*" gets
+// the value of the "*" of chi's last match, the match of the last pattern, which
+// a route that ends with "*" keeps, also when it is empty. A chi router that
+// routes the request after it and has no route for it replaces that match: when
+// the route table shows that a mount served the last pattern, the "*" gets
+// missPath, the RoutePath that Mount set, as it was when the response started.
+func selectedParams(rctx *chi.Context, route string, mounts *sync.Map, missPath string) map[string]string {
+	if !strings.HasSuffix(route, "*") {
+		return nil
+	}
+	params := knownParams(rctx)
+	if params == nil {
+		return nil
+	}
+	if params["*"] == "" {
+		if rest, ok := matchedRest(rctx); ok {
+			params["*"] = rest
+		} else if servesMount(rctx, mounts) {
+			params["*"] = strings.TrimPrefix(missPath, "/")
+		}
+	}
+	return params
+}
+
+// matchedRest returns the value of the "*" that ends the last match of chi, when
+// that match ends with one.
+func matchedRest(rctx *chi.Context) (string, bool) {
+	params := reflect.ValueOf(rctx).Elem().FieldByName("routeParams")
+	if params.Kind() != reflect.Struct {
+		return "", false
+	}
+	keys, values := params.FieldByName("Keys"), params.FieldByName("Values")
+	if keys.Kind() != reflect.Slice || values.Kind() != reflect.Slice || values.Type().Elem().Kind() != reflect.String {
+		return "", false
+	}
+	n := keys.Len() - 1
+	if n < 0 || values.Len() <= n || keys.Index(n).String() != "*" {
+		return "", false
+	}
+	return values.Index(n).String(), true
+}
+
+// servesMount reports that chi served the last pattern that it matched, which
+// ends with "*", with the handler that Mount registers, as the route tables of
+// rctx.Routes and of the routers mounted in it tell. The answer is cached per
+// method and patterns: Routes builds the route table of a router on each call.
+func servesMount(rctx *chi.Context, mounts *sync.Map) bool {
+	// NUL is never in a method or a pattern.
+	key := rctx.RouteMethod + "\x00" + strings.Join(rctx.RoutePatterns, "\x00")
+	if mount, ok := mounts.Load(key); ok {
+		return mount.(bool)
+	}
+	mount := false
+	routes := rctx.Routes
+	for i, pattern := range rctx.RoutePatterns {
+		route, ok := findRoute(routes, pattern)
+		if !ok {
+			break
+		}
+		if i == len(rctx.RoutePatterns)-1 {
+			mount = isMountHandler(route.Handlers[rctx.RouteMethod])
+		}
+		routes = route.SubRoutes
+	}
+	mounts.Store(key, mount)
+	return mount
+}
+
+// findRoute returns the route of pattern in the route table of routes. The table
+// leaves out the aliases /api and /api/ that Mount adds for /api/*: after them,
+// the mounted router routes "/", and its "*" is empty either way.
+func findRoute(routes chi.Routes, pattern string) (chi.Route, bool) {
+	if routes == nil {
+		return chi.Route{}, false
+	}
+	for _, route := range routes.Routes() {
+		if route.Pattern == pattern {
+			return route, true
+		}
+	}
+	return chi.Route{}, false
+}
+
+// mountHandlerCode is the code of the handler that Mount registers, which all
+// mounts share.
+var mountHandlerCode = sync.OnceValue(func() uintptr {
+	router := chi.NewRouter()
+	router.Mount("/", http.NotFoundHandler())
+	if routes := router.Routes(); len(routes) == 1 {
+		return handlerCode(routes[0].Handlers["*"])
+	}
+	return 0
+})
+
+// isMountHandler reports that h is the handler that Mount registers. A router
+// with inline middlewares (With, Group) wraps it in a ChainHandler.
+func isMountHandler(h http.Handler) bool {
+	for {
+		chain, ok := h.(*chi.ChainHandler)
+		if !ok {
+			break
+		}
+		h = chain.Endpoint
+	}
+	code := handlerCode(h)
+	return code != 0 && code == mountHandlerCode()
+}
+
+// handlerCode returns the code of h when it is a function, or 0.
+func handlerCode(h http.Handler) uintptr {
+	for {
+		unwrapped, ok := endpointhook.Unwrap(h)
+		if !ok {
+			break
+		}
+		h = unwrapped
+	}
+	if v := reflect.ValueOf(h); v.Kind() == reflect.Func {
+		return v.Pointer()
+	}
+	return 0
 }
 
 // knownParams returns the parameters that chi matched so far, as AppSec read them

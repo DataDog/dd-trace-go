@@ -53,6 +53,7 @@ func newTestReport() *Report {
 	r := &Report{
 		Timestamp: 1700000000000,
 		DDSource:  "crashtracker",
+		Status:    "emergency",
 		Error: Error{
 			Type:       "SIGSEGV",
 			Message:    "segmentation fault",

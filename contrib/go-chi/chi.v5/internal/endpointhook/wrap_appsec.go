@@ -23,6 +23,8 @@ type endpoint struct {
 }
 
 // Wrap is called at route registration, which can occur before package init.
+// Routes and Walk expose the wrapper; tools that require a function handler,
+// such as docgen, cannot inspect the original handler through it.
 func Wrap(h http.Handler, includeWildcard bool) http.Handler {
 	woven.Store(true)
 	if h == nil {
@@ -61,6 +63,18 @@ func (m *mountAliases) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (e *endpoint) Unwrap() http.Handler { return e.handler }
 
+// Unwrap returns the handler inside an endpoint hook wrapper, if present.
+func Unwrap(h http.Handler) (http.Handler, bool) {
+	switch h := h.(type) {
+	case *endpoint:
+		return h.Unwrap(), true
+	case *mountAliases:
+		return h.Unwrap(), true
+	default:
+		return h, false
+	}
+}
+
 func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	marker, ok := r.Context().Value(markerKey{}).(*Marker)
 	if !ok || marker.Disabled {
@@ -92,8 +106,6 @@ func (e *endpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !op.ContextOperation.BlockingUnavailable() {
 				return
 			}
-		} else {
-			return
 		}
 	}
 	e.handler.ServeHTTP(w, r)

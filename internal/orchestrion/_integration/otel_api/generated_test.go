@@ -17,6 +17,14 @@ func Test(t *testing.T) {
 	harness.Run(t, new(TestCase))
 }
 
+func TestExactSpans(t *testing.T) {
+	harness.Run(t, new(TestCaseExactSpans))
+}
+
+func TestInitTracer(t *testing.T) {
+	harness.Run(t, new(TestCaseInitTracer))
+}
+
 func TestNested(t *testing.T) {
 	harness.Run(t, new(TestCaseNested))
 }

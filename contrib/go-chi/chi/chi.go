@@ -9,6 +9,7 @@ package chi
 import (
 	"math"
 	"net/http"
+	"sync"
 
 	"github.com/DataDog/dd-trace-go/contrib/go-chi/chi/v2/internal/endpointhook"
 
@@ -24,10 +25,6 @@ import (
 
 const componentName = "go-chi/chi"
 
-type endpointRouteReporter struct{}
-
-func (endpointRouteReporter) ReportedRoute(rctx *chi.Context) string { return rctx.RoutePattern() }
-
 var instr *instrumentation.Instrumentation
 
 func init() {
@@ -42,15 +39,14 @@ func init() {
 // make the response writers of the middlewares after it implement Unwrap(): AppSec
 // must see the response to decide if a block can still replace it.
 //
-// With Orchestrion or otelc, no code change is necessary. They add Middleware to
-// the routers that chi.NewRouter and chi.NewMux return, and they wrap the endpoint
-// handlers of chi. After chi selected the endpoint, the wrapper gives AppSec the
-// route and the path parameters, before the handler: a rule on a path parameter can
-// then block the request before the handler. For a name used at 2 levels, AppSec
-// gets the value of the endpoint. AppSec gets "*" only for a catch-all route
-// registered with a method, such as Get("/files/*", h), and it gets the value of
-// that route. The nearest Middleware decides whether the wrapper runs: one that ignores the request with
-// WithIgnoreRequest turns the wrapper off.
+// Orchestrion and otelc add Middleware to routers built by direct calls to
+// chi.NewRouter or chi.NewMux. They wrap registered endpoints so AppSec can
+// inspect matched path parameters before the handler and block the request.
+// The hook runs only when it has parameters to report. If a name occurs more
+// than once, the hook reports its last value. It reports "*" only for a
+// method-specific catch-all, such as Get("/files/*", h). The nearest Middleware
+// controls the hook: a Middleware that ignores the request with WithIgnoreRequest
+// turns it off below that Middleware.
 //
 // Without Orchestrion or otelc, chi runs a Middleware added with Use before routing:
 // AppSec gets no path parameters, and it gets the route after the handler. To give
@@ -73,6 +69,10 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		tracer.Tag(ext.Component, componentName),
 		tracer.Tag(ext.SpanKind, ext.SpanKindServer))
 	return func(next http.Handler) http.Handler {
+		// The cache of method and pattern chain -> served by a mount handler (see
+		// servesMount), scoped to this handler: a chain is only meaningful relative
+		// to the router that recorded it.
+		var mountCache sync.Map
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			appsecEnabled := instr.AppSecEnabled()
 			mark := appsecEnabled && endpointhook.Woven()
@@ -95,7 +95,6 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 				finishSpans(status, cfg.isStatusError)
 			}()
 
-			// pass the span through the request context
 			if mark {
 				if rctx := chi.RouteContext(ctx); rctx != nil {
 					ctx = endpointhook.With(ctx, endpointhook.Marker{Depth: len(rctx.RoutePatterns), Route: endpointRouteReporter{}})
@@ -105,7 +104,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 
 			next := next // avoid modifying the value of next in the outer closure scope
 			if appsecEnabled {
-				next = withAppsec(next, span)
+				next = withAppsec(next, span, &mountCache)
 				// Note that the following response writer passed to the handler
 				// implements the `interface { Status() int }` expected by httpsec.
 			}
@@ -117,3 +116,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		})
 	}
 }
+
+type endpointRouteReporter struct{}
+
+func (endpointRouteReporter) ReportedRoute(rctx *chi.Context) string { return rctx.RoutePattern() }

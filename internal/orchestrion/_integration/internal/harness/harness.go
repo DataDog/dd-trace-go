@@ -206,7 +206,7 @@ func traceToMatcher(tr *trace.Trace) *agenttest.SpanMatch {
 		m = m.Tag(k, v)
 	}
 	for k, substr := range tr.MetaContains {
-		m = m.Condition(fmt.Sprintf("Tags[%q] contains %q", k, substr), func(s *agenttest.Span) bool {
+		m = m.Condition(fmt.Sprintf("Meta[%q] contains %q", k, substr), func(s *agenttest.Span) bool {
 			return strings.Contains(s.Meta[k], substr)
 		})
 	}

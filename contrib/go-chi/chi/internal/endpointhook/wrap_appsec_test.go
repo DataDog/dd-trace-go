@@ -7,12 +7,15 @@ package endpointhook
 
 import (
 	"context"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/go-chi/chi"
@@ -74,6 +77,25 @@ func TestWrapGateAndParams(t *testing.T) {
 				t.Fatalf("calls=%d handled=%d params=%v", calls, handled, got)
 			}
 		})
+	}
+}
+
+func TestWrapErrorWithoutOperationRunsHandler(t *testing.T) {
+	t.Cleanup(SetWovenForTest(false))
+	t.Cleanup(SetRouteMatchedForTest(func(context.Context, string, map[string]string) error {
+		return errors.New("block")
+	}))
+	handled := 0
+	h := Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { handled++ }), false)
+	rctx := chi.NewRouteContext()
+	rctx.RoutePatterns = []string{"/users/{id}"}
+	rctx.URLParams.Keys = []string{"id"}
+	rctx.URLParams.Values = []string{"42"}
+	ctx := context.WithValue(context.Background(), chi.RouteCtxKey, rctx)
+	ctx = With(ctx, Marker{Route: reporter{}})
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/", nil).WithContext(ctx))
+	if handled != 1 {
+		t.Fatalf("handler calls = %d, want 1", handled)
 	}
 }
 
@@ -151,55 +173,95 @@ func TestWrapNilAndWoven(t *testing.T) {
 }
 
 func TestWrapZeroValueState(t *testing.T) {
-	f, err := parser.ParseFile(token.NewFileSet(), "wrap_appsec.go", nil, 0)
+	pkgs, err := parser.ParseDir(token.NewFileSet(), ".", func(info os.FileInfo) bool {
+		return !strings.HasSuffix(info.Name(), "_test.go")
+	}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wovenDecl := f.Scope.Lookup("woven")
+	pkg := pkgs["endpointhook"]
+	if pkg == nil {
+		t.Fatal("endpointhook package not found")
+	}
+	var wovenDecl *ast.Object
+	functions := map[string]*ast.FuncDecl{}
+	globals := map[string]bool{}
+	for _, f := range pkg.Files {
+		if decl := f.Scope.Lookup("woven"); decl != nil {
+			wovenDecl = decl
+		}
+		for _, decl := range f.Decls {
+			if vars, ok := decl.(*ast.GenDecl); ok && vars.Tok == token.VAR {
+				for _, spec := range vars.Specs {
+					for _, id := range spec.(*ast.ValueSpec).Names {
+						globals[id.Name] = true
+					}
+				}
+			}
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+				functions[fn.Name.Name] = fn
+			}
+		}
+	}
 	if wovenDecl == nil || wovenDecl.Kind != ast.Var {
-		t.Fatal("woven must be declared in wrap_appsec.go")
+		t.Fatal("woven must be a variable")
 	}
 	spec, ok := wovenDecl.Decl.(*ast.ValueSpec)
 	if !ok || len(spec.Values) != 0 {
 		t.Fatal("woven must have a zero-value declaration")
 	}
-	if typ, ok := spec.Type.(*ast.SelectorExpr); !ok || typ.Sel.Name != "Bool" {
-		t.Fatal("woven must have type atomic.Bool")
-	} else if pkg, ok := typ.X.(*ast.Ident); !ok || pkg.Name != "atomic" {
+	typ, ok := spec.Type.(*ast.SelectorExpr)
+	if !ok || typ.Sel.Name != "Bool" {
 		t.Fatal("woven must have type atomic.Bool")
 	}
-	for _, decl := range f.Decls {
-		switch d := decl.(type) {
-		case *ast.FuncDecl:
-			if d.Name.Name == "init" {
-				t.Error("init found")
+	if pkg, ok := typ.X.(*ast.Ident); !ok || pkg.Name != "atomic" {
+		t.Fatal("woven must have type atomic.Bool")
+	}
+	for _, name := range []string{"Wrap", "WrapMountAliases"} {
+		fn := functions[name]
+		if fn == nil {
+			t.Fatalf("%s missing", name)
+		}
+		stores := 0
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && globals[id.Name] && (name != "Wrap" || id.Name != "woven") {
+				t.Errorf("%s: unexpected package state %s", name, id.Name)
 			}
-			if d.Name.Name == "Wrap" {
-				ast.Inspect(d.Body, func(n ast.Node) bool {
-					call, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok {
-						t.Errorf("unexpected call in Wrap: %T", call.Fun)
-						return true
-					}
-					id, ok := sel.X.(*ast.Ident)
-					if !ok || id.Obj != wovenDecl || sel.Sel.Name != "Store" {
-						t.Errorf("unexpected selector in Wrap")
-					}
-					return true
-				})
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
 			}
-		case *ast.GenDecl:
-			if d.Tok == token.VAR {
-				for _, spec := range d.Specs {
-					if len(spec.(*ast.ValueSpec).Values) != 0 {
-						t.Error("initialized package variable")
-					}
+			switch fun := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				id, ok := fun.X.(*ast.Ident)
+				value, valid := callArgIdent(call)
+				if name != "Wrap" || !ok || id.Name != "woven" || fun.Sel.Name != "Store" || !valid || value != "true" {
+					t.Errorf("%s: unexpected selector call", name)
+				} else {
+					stores++
 				}
+			case *ast.Ident:
+				if name != "WrapMountAliases" || (fun.Name != "len" && fun.Name != "Wrap") {
+					t.Errorf("%s: unexpected call to %s", name, fun.Name)
+				}
+			default:
+				t.Errorf("%s: unexpected call %T", name, call.Fun)
 			}
+			return true
+		})
+		if name == "Wrap" && stores != 1 {
+			t.Errorf("Wrap must store true once, got %d stores", stores)
 		}
 	}
+}
+
+func callArgIdent(call *ast.CallExpr) (string, bool) {
+	if len(call.Args) != 1 {
+		return "", false
+	}
+	id, ok := call.Args[0].(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	return id.Name, true
 }

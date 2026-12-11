@@ -33,6 +33,10 @@ func TestNewMux(t *testing.T) {
 	harness.Run(t, new(TestCaseNewMux))
 }
 
+func TestSchema(t *testing.T) {
+	harness.Run(t, new(TestCaseSchema))
+}
+
 func TestShadowedAlias(t *testing.T) {
 	harness.Run(t, new(TestCaseShadowedAlias))
 }

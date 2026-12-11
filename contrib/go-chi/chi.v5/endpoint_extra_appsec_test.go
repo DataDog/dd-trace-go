@@ -83,11 +83,10 @@ func TestEndpointManualComparisons(t *testing.T) {
 }
 
 func TestEndpointHookMountedOptOut(t *testing.T) {
-	const headerRule = `{"id":"header-block","name":"header-block","tags":{"type":"header-test","category":"attack_attempt"},"conditions":[{"operator":"match_regex","parameters":{"inputs":[{"address":"server.request.headers.no_cookies","key_path":["x-block"]}],"regex":"^yes$"}}],"on_match":["block"]}`
 	for _, mode := range []string{"ignore", "noappsec"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Cleanup(endpointhook.SetWovenForTest(true))
-			startEndpointAppSecRules(t, "1s", rulePathBlock, headerRule)
+			startEndpointAppSecRules(t, "1s", rulePathBlock, ruleRequestHeaderBlock)
 			mt := mocktracer.Start()
 			t.Cleanup(mt.Stop)
 			calls := 0

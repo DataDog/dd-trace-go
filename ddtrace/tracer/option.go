@@ -1461,6 +1461,8 @@ func WithDynamicInstrumentationEnabled(enabled bool) StartOption {
 }
 
 // Tag sets the given key/value pair as a tag on the started Span.
+// As with [Span.SetTag], the bytes of string keys and values must not change
+// after the call, because they are retained and encoded later.
 func Tag(k string, v any) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {

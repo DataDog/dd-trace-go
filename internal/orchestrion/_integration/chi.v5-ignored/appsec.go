@@ -42,6 +42,8 @@ func (*TestCase) PreBootstrap(_ context.Context, t *testing.T) {
 
 func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
 	// Both tools skip their constructor hooks for indirect calls.
+	// Keep this router in a separate suite: its indirect constructor must not
+	// inherit middleware from a directly constructed router.
 	newRouter := chi.NewRouter
 	r := newRouter()
 	r.Get("/users/{id}", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })

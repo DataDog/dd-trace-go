@@ -83,44 +83,39 @@ func TestEndpointManualComparisons(t *testing.T) {
 }
 
 func TestEndpointHookMountedOptOut(t *testing.T) {
-	const headerRule = `{"id":"header-block","name":"header-block","tags":{"type":"header-test","category":"attack_attempt"},"conditions":[{"operator":"match_regex","parameters":{"inputs":[{"address":"server.request.headers.no_cookies","key_path":["x-block"]}],"regex":"^yes$"}}],"on_match":["block"]}`
-	for _, mode := range []string{"ignore"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Cleanup(endpointhook.SetWovenForTest(true))
-			startEndpointAppSecRules(t, "1s", rulePathBlock, headerRule)
-			mt := mocktracer.Start()
-			t.Cleanup(mt.Stop)
-			calls := 0
-			t.Cleanup(endpointhook.SetRouteMatchedForTest(func(ctx context.Context, route string, params map[string]string) error {
-				calls++
-				return httpsec.RouteMatched(ctx, route, params)
-			}))
-			r := chi.NewRouter()
-			r.Use(Middleware())
-			sub := chi.NewRouter()
-			sub.Use(Middleware(WithIgnoreRequest(func(*http.Request) bool { return true })))
-			sub.Method("GET", "/users/{id}", endpointhook.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }), false))
-			r.Mount("/sub", sub)
-			for _, c := range []struct {
-				path   string
-				header bool
-				status int
-			}{{"/sub/users/attack", false, 200}, {"/sub/users/42", true, 403}} {
-				mt.Reset()
-				req := httptest.NewRequest("GET", c.path, nil)
-				if c.header {
-					req.Header.Set("X-Block", "yes")
-				}
-				w := httptest.NewRecorder()
-				r.ServeHTTP(w, req)
-				require.Equal(t, c.status, w.Code)
-				for _, span := range mt.FinishedSpans() {
-					require.NotContains(t, eventRules(span.Tag("_dd.appsec.json")), "path-block")
-				}
-			}
-			require.Zero(t, calls)
-		})
+	t.Cleanup(endpointhook.SetWovenForTest(true))
+	startEndpointAppSecRules(t, "1s", rulePathBlock, ruleRequestHeaderBlock)
+	mt := mocktracer.Start()
+	t.Cleanup(mt.Stop)
+	calls := 0
+	t.Cleanup(endpointhook.SetRouteMatchedForTest(func(ctx context.Context, route string, params map[string]string) error {
+		calls++
+		return httpsec.RouteMatched(ctx, route, params)
+	}))
+	r := chi.NewRouter()
+	r.Use(Middleware())
+	sub := chi.NewRouter()
+	sub.Use(Middleware(WithIgnoreRequest(func(*http.Request) bool { return true })))
+	sub.Method("GET", "/users/{id}", endpointhook.Wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(200) }), false))
+	r.Mount("/sub", sub)
+	for _, c := range []struct {
+		path   string
+		header bool
+		status int
+	}{{"/sub/users/attack", false, 200}, {"/sub/users/42", true, 403}} {
+		mt.Reset()
+		req := httptest.NewRequest("GET", c.path, nil)
+		if c.header {
+			req.Header.Set("X-Block", "yes")
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		require.Equal(t, c.status, w.Code)
+		for _, span := range mt.FinishedSpans() {
+			require.NotContains(t, eventRules(span.Tag("_dd.appsec.json")), "path-block")
+		}
 	}
+	require.Zero(t, calls)
 }
 
 func TestEndpointHookNoOperation(t *testing.T) {
