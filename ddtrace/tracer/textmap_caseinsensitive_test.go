@@ -143,6 +143,97 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		require.NotNil(t, ctx)
 		assert.Equal(t, "baz", ctx.baggageItem("foo"))
 	})
+
+	t.Run("datadog headers, HTTPHeadersCarrier canonical case", func(t *testing.T) {
+		t.Setenv(envPropagationStyleExtract, "datadog")
+		p := NewPropagator(nil)
+		h := http.Header{}
+		h.Set(DefaultTraceIDHeader, "1234")
+		h.Set(DefaultParentIDHeader, "5678")
+		h.Set(DefaultPriorityHeader, "2")
+		h.Set(originHeader, "synthetics")
+		h.Set(DefaultBaggageHeaderPrefix+"UserID", "abc")
+		ctx, err := p.Extract(HTTPHeadersCarrier(h))
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		assert.Equal(t, uint64(1234), ctx.TraceIDLower())
+		assert.Equal(t, uint64(5678), ctx.SpanID())
+		prio, ok := ctx.SamplingPriority()
+		assert.True(t, ok)
+		assert.Equal(t, 2, prio)
+		assert.Equal(t, "synthetics", ctx.origin)
+		assert.Equal(t, "abc", ctx.baggageItem("userid"))
+	})
+
+	t.Run("datadog headers, ForeachKey fallback", func(t *testing.T) {
+		t.Setenv(envPropagationStyleExtract, "datadog")
+		p := NewPropagator(nil)
+		carrier := orderedHeaderCarrier{
+			{key: "X-Datadog-Trace-Id", val: "1234"},
+			{key: "X-DATADOG-PARENT-ID", val: "5678"},
+			{key: "X-Datadog-Sampling-Priority", val: "1"},
+			{key: "OT-BAGGAGE-UserID", val: "abc"},
+		}
+		ctx, err := p.Extract(carrier)
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		assert.Equal(t, uint64(1234), ctx.TraceIDLower())
+		assert.Equal(t, uint64(5678), ctx.SpanID())
+		assert.Equal(t, "abc", ctx.baggageItem("userid"))
+	})
+
+	t.Run("w3c headers, HTTPHeadersCarrier canonical case and well-known tracestate tags", func(t *testing.T) {
+		t.Setenv(envPropagationStyleExtract, "tracecontext")
+		p := NewPropagator(nil)
+		h := http.Header{}
+		h.Set(traceparentHeader, "00-00000000000000000000000000000064-00000000000000c8-01")
+		h.Set(tracestateHeader, "dd=s:2;o:rum;t.dm:-4;t.tid:640cfd8d00000000;t.usr.id:baz64~~;t.ts:02;t.ksr:0.5;t.custom:val~1")
+		ctx, err := p.Extract(HTTPHeadersCarrier(h))
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		assert.Equal(t, uint64(0x64), ctx.TraceIDLower())
+		assert.Equal(t, uint64(0xc8), ctx.SpanID())
+		assert.Equal(t, "-4", ctx.trace.propagatingTag(keyDecisionMaker))
+		assert.Equal(t, "640cfd8d00000000", ctx.trace.propagatingTag(keyTraceID128))
+		assert.Equal(t, "baz64==", ctx.trace.propagatingTag(keyPropagatedUserID))
+		assert.Equal(t, "02", ctx.trace.propagatingTag(keyPropagatedTraceSource))
+		assert.Equal(t, "0.5", ctx.trace.propagatingTag(keyKnuthSamplingRate))
+		assert.Equal(t, "val=1", ctx.trace.propagatingTag("_dd.p.custom"))
+	})
+
+	t.Run("w3c headers, HTTPHeadersCarrier duplicate traceparent returns corrupted", func(t *testing.T) {
+		t.Setenv(envPropagationStyleExtract, "tracecontext")
+		p := NewPropagator(nil)
+		h := http.Header{}
+		h.Add(traceparentHeader, "00-00000000000000000000000000000064-00000000000000c8-01")
+		h.Add(traceparentHeader, "00-00000000000000000000000000000065-00000000000000c9-01")
+		_, err := p.Extract(HTTPHeadersCarrier(h))
+		assert.ErrorIs(t, err, ErrSpanContextCorrupted)
+	})
+
+	t.Run("w3c headers, ForeachKey fallback", func(t *testing.T) {
+		t.Setenv(envPropagationStyleExtract, "tracecontext")
+		p := NewPropagator(nil)
+		carrier := orderedHeaderCarrier{
+			{key: "TraceParent", val: "00-00000000000000000000000000000064-00000000000000c8-01"},
+			{key: "TraceState", val: "dd=s:1;t.dm:-1"},
+			{key: "OT-BAGGAGE-Key", val: "val"},
+		}
+		ctx, err := p.Extract(carrier)
+		require.NoError(t, err)
+		require.NotNil(t, ctx)
+		assert.Equal(t, uint64(0x64), ctx.TraceIDLower())
+		assert.Equal(t, uint64(0xc8), ctx.SpanID())
+		assert.Equal(t, "-1", ctx.trace.propagatingTag(keyDecisionMaker))
+		assert.Equal(t, "val", ctx.baggageItem("key"))
+
+		dup := orderedHeaderCarrier{
+			{key: "traceparent", val: "00-00000000000000000000000000000064-00000000000000c8-01"},
+			{key: "TRACEPARENT", val: "00-00000000000000000000000000000065-00000000000000c9-01"},
+		}
+		_, err = p.Extract(dup)
+		assert.ErrorIs(t, err, ErrSpanContextCorrupted)
+	})
 }
 
 // orderedHeaderCarrier is a minimal TextMapReader that emits key/value pairs
