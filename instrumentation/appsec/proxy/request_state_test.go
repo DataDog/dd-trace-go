@@ -116,6 +116,7 @@ func TestResourceName(t *testing.T) {
 		{name: "dot segments", renaming: "true", method: "GET", target: "/../../../resource-span/.", want: "GET /resource-span"},
 		{name: "encoded slash", renaming: "true", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/{param:str}"},
 		{name: "encoded slash and dot segments", renaming: "true", method: "GET", target: "/x/../objects/a%2Fb/.", want: "GET /objects/{param:str}"},
+		{name: "encoded dot segments", renaming: "true", method: "GET", target: "/api/%2E%2E/orders/12345/%2e", want: "GET /orders/{param:int}"},
 		{name: "root", renaming: "true", method: "POST", target: "/", want: "POST /"},
 		{name: "renaming disabled", renaming: "false", method: "GET", target: "/api/users/12345", want: "GET /api/users/12345"},
 		{name: "renaming disabled with encoded slash", renaming: "false", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/a/b"},
