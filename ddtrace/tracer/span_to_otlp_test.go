@@ -627,6 +627,119 @@ func TestConvertSpanAttributesMaxLimit(t *testing.T) {
 	assert.LessOrEqual(t, len(attrs), maxAttributesCount)
 }
 
+// TestConvertSpanAttributesKeepsDatadogKeysOverLimit verifies that the attribute
+// limit drops user tags before the keys Datadog ingestion depends on.
+func TestConvertSpanAttributesKeepsDatadogKeysOverLimit(t *testing.T) {
+	assertUniqueKeys := func(t *testing.T, attrs []*otlpcommon.KeyValue) {
+		t.Helper()
+		seen := make(map[string]int, len(attrs))
+		for _, kv := range attrs {
+			seen[kv.Key]++
+		}
+		for key, count := range seen {
+			assert.Equal(t, 1, count, "duplicate OTLP attribute key %q", key)
+		}
+	}
+
+	t.Run("meta metrics and metaStruct", func(t *testing.T) {
+		s := newBasicSpan("op")
+		// The user meta keys alone exceed the limit, so meta must keep the Datadog keys too.
+		for i := range 200 {
+			s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+		}
+		for i := range 100 {
+			s.metrics[fmt.Sprintf("user-metric-%d", i)] = float64(i)
+		}
+		s.meta.Set("_dd.appsec.json", `{"triggers":[]}`)
+		s.meta.Set("_dd.p.dm", "-4")
+		s.meta.Set("_dd.both", "shadowed")
+		s.meta.Set("_dd.fallback", "plain-fallback")
+		s.meta.Set("_dd.resource_dup", "same")
+		s.metrics["_dd.appsec.enabled"] = 1
+		s.metrics["_sampling_priority_v1"] = 2
+		s.metaStruct = metaStructMap{
+			"_dd.stack":         map[string]any{"exploit": []any{}},
+			"_dd.custom_struct": map[string]any{"k": "v"},
+			"_dd.both":          map[string]any{"structured": true},
+			"_dd.fallback":      failingMarshaler{},
+			"custom-structured": map[string]any{"drop": true},
+		}
+		resourceAttrs := map[string]string{"_dd.resource_dup": "same"}
+
+		for _, otelSemantics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("otelSemantics=%t", otelSemantics), func(t *testing.T) {
+				attrs := convertSpanAttributes(s, "", otelSemantics, resourceAttrs)
+				assert.Len(t, attrs, maxAttributesCount)
+				assertUniqueKeys(t, attrs)
+				m := keyValuesToMap(attrs)
+				assert.Equal(t, `{"triggers":[]}`, m["_dd.appsec.json"])
+				assert.Equal(t, "-4", m["_dd.p.dm"])
+				assert.Equal(t, 1.0, m["_dd.appsec.enabled"])
+				assert.Equal(t, 2.0, m["_sampling_priority_v1"])
+				assert.Equal(t, "plain-fallback", m["_dd.fallback"])
+				assert.NotContains(t, m, "_dd.resource_dup")
+				assert.NotContains(t, m, "custom-structured")
+				assert.IsType(t, []byte(nil), m["_dd.stack"])
+				assert.IsType(t, []byte(nil), m["_dd.custom_struct"])
+				require.IsType(t, []byte(nil), m["_dd.both"])
+				val, rest, err := msgp.ReadIntfBytes(m["_dd.both"].([]byte))
+				require.NoError(t, err)
+				assert.Empty(t, rest)
+				assert.Equal(t, map[string]any{"structured": true}, val)
+			})
+		}
+	})
+
+	t.Run("more than limit Datadog keys still caps and keeps security priority", func(t *testing.T) {
+		s := newBasicSpan("op")
+		for i := range 150 {
+			s.meta.Set(fmt.Sprintf("_dd.extra.%d", i), "val")
+		}
+		for i := range 50 {
+			s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+		}
+		s.meta.Set("_dd.appsec.json", `{"triggers":[]}`)
+		s.meta.Set("_dd.iast.json", `{"vulnerabilities":[]}`)
+		s.metaStruct = metaStructMap{
+			"_dd.stack": map[string]any{"exploit": []any{}},
+		}
+
+		for _, otelSemantics := range []bool{false, true} {
+			attrs := convertSpanAttributes(s, "", otelSemantics, nil)
+			assert.Len(t, attrs, maxAttributesCount)
+			assertUniqueKeys(t, attrs)
+			m := keyValuesToMap(attrs)
+			assert.Equal(t, `{"triggers":[]}`, m["_dd.appsec.json"])
+			assert.Equal(t, `{"vulnerabilities":[]}`, m["_dd.iast.json"])
+			assert.IsType(t, []byte(nil), m["_dd.stack"])
+		}
+	})
+}
+
+func BenchmarkConvertSpanAttributes(b *testing.B) {
+	for _, bc := range []struct {
+		name  string
+		count int
+	}{
+		{"typical", 20},
+		{"large", 200},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			s := newBasicSpan("op")
+			for i := range bc.count / 2 {
+				s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+				s.metrics[fmt.Sprintf("user-metric-%d", i)] = float64(i)
+			}
+			s.meta.Set("_dd.p.dm", "-4")
+			s.metrics["_sampling_priority_v1"] = 1
+			b.ReportAllocs()
+			for b.Loop() {
+				convertSpanAttributes(s, "", false, nil)
+			}
+		})
+	}
+}
+
 func TestConvertSpanAttributesPriorityOrder(t *testing.T) {
 	s := newBasicSpan("op")
 	for i := range maxAttributesCount {
