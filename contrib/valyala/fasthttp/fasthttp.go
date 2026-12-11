@@ -7,6 +7,9 @@
 package fasthttp // import "github.com/DataDog/dd-trace-go/contrib/valyala/fasthttp/v2"
 
 import (
+	"net/textproto"
+	"strings"
+
 	"github.com/valyala/fasthttp"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -80,6 +83,43 @@ func defaultSpanOptions(fctx *fasthttp.RequestCtx) []tracer.StartSpanOption {
 	}
 	opts = appsechttpsec.AppendSecurityTestingHeaderTagsFromBytes(opts, fctx.Request.Header.VisitAll)
 	return opts
+}
+
+// headerTagOptions returns the span tags for the request headers selected by
+// headerTags. Header names are matched in their canonical form, so the match
+// does not depend on the server's header name normalization.
+func headerTagOptions(fctx *fasthttp.RequestCtx, headerTags instrumentation.HeaderTags) []tracer.StartSpanOption {
+	if headerTags == nil {
+		return nil
+	}
+	tagFor := make(map[string]string)
+	headerTags.Iter(func(header, tag string) {
+		tagFor[textproto.CanonicalMIMEHeaderKey(header)] = tag
+	})
+	if len(tagFor) == 0 {
+		return nil
+	}
+	// Group the values by canonical header name, so that headers whose tag
+	// names collide are never merged into one value.
+	values := make(map[string][]string)
+	// The key is normalized into a stack buffer, so that a header that matches
+	// no tag does not allocate.
+	var buf [64]byte
+	for key, value := range fctx.Request.Header.All() {
+		norm := fasthttp.AppendNormalizedHeaderKeyBytes(buf[:0], key)
+		if _, ok := tagFor[string(norm)]; ok {
+			name := string(norm)
+			values[name] = append(values[name], string(value))
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	tags := make(map[string]any, len(values))
+	for name, vs := range values {
+		tags[tagFor[name]] = strings.TrimSpace(strings.Join(vs, ","))
+	}
+	return []tracer.StartSpanOption{tracer.WithTags(tags)}
 }
 
 // httpURLTag builds the http.url span tag. It obfuscates the query string because
