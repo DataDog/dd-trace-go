@@ -1118,6 +1118,27 @@ func TestSpanAnnotate(t *testing.T) {
 			wantSessionID: "config-session-456",
 		},
 		{
+			name: "tool-span-with-tool-definitions",
+			kind: llmobs.SpanKindTool,
+			annotations: llmobs.SpanAnnotations{
+				ToolDefinitions: []llmobs.ToolDefinition{{Name: "search", Description: "Search the docs"}},
+			},
+			wantMeta: map[string]any{
+				"span.kind":        "tool",
+				"tool_definitions": []any{map[string]any{"name": "search", "description": "Search the docs"}},
+			},
+		},
+		{
+			name: "tool-definitions-ignored-on-agent-span",
+			kind: llmobs.SpanKindAgent,
+			annotations: llmobs.SpanAnnotations{
+				ToolDefinitions: []llmobs.ToolDefinition{{Name: "search"}},
+			},
+			wantMeta: map[string]any{
+				"span.kind": "agent",
+			},
+		},
+		{
 			name: "tool-span-with-intent",
 			kind: llmobs.SpanKindTool,
 			annotations: llmobs.SpanAnnotations{
