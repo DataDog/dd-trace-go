@@ -25,7 +25,9 @@ import (
 	"github.com/valyala/fasthttp/fasthttpadaptor"
 
 	"github.com/DataDog/dd-trace-go/v2/appsec"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
@@ -343,6 +345,10 @@ func (c *hijackContextCloser) Close() error {
 	return nil
 }
 
+// TestAppSecHijackAdaptorKeepsContext blocks the response of a net/http handler
+// that fasthttpadaptor runs and that hijacked the connection. That handler still
+// reads the context after the block. fasthttp must not reset the context or
+// reuse it. fasthttp v1.82.0 and later do so when they skip a hijack handler.
 func TestAppSecHijackAdaptorKeepsContext(t *testing.T) {
 	startAppSecRules(t, appSecHijackRules)
 	mt := mocktracer.Start()
@@ -742,13 +748,20 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		head       bool
+		nested     bool
+		timeout    bool
 		block      bool
 		hijack     bool
 		wantClose  bool
 		wantHijack bool
 	}{
 		{name: "block-after-hijack", block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "head-block-after-hijack", head: true, block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "nested-block-after-hijack", nested: true, block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "timeout-block-after-hijack", timeout: true, block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "block-without-hijack", block: true},
+		{name: "timeout-block-without-hijack", timeout: true, block: true},
 		{name: "no-block-after-hijack", hijack: true, wantHijack: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -756,25 +769,446 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 			defer mt.Stop()
 			var req fasthttp.Request
 			req.SetRequestURI("http://example.test/")
+			if tc.head {
+				req.Header.SetMethod(fasthttp.MethodHead)
+			}
 			var fctx fasthttp.RequestCtx
 			fctx.Init(&req, &net.TCPAddr{}, nil)
 
 			var ran atomic.Bool
-			WrapHandler(func(ctx *fasthttp.RequestCtx) {
+			h := WrapHandler(func(ctx *fasthttp.RequestCtx) {
 				if tc.block {
 					ctx.Response.Header.Set("X-Block", "attack")
 				}
 				if tc.hijack {
 					ctx.Hijack(hijackRawHandler(&ran))
 				}
-			})(&fctx)
+			})
+			if tc.nested {
+				h = WrapHandler(h)
+			}
+			if tc.timeout {
+				h = TimeoutHandler(h, time.Hour, "timeout")
+			}
+			h(&fctx)
 
 			require.Equal(t, tc.wantClose, fctx.Response.ConnectionClose())
 			require.Equal(t, tc.wantHijack, fctx.Hijacked())
+			// A block that stops a hijack handler goes out from a new context,
+			// so that fasthttp does not reuse this one.
+			detached := fctx.LastTimeoutErrorResponse()
+			require.Equal(t, tc.block && tc.hijack, detached != nil)
+			if detached != nil {
+				require.Equal(t, http.StatusForbidden, detached.StatusCode())
+				require.True(t, detached.ConnectionClose())
+				require.Contains(t, string(detached.Body()), "You've been blocked")
+				// fasthttp sends the copy from a context with no request, so it
+				// cannot skip the body of a HEAD response by itself.
+				require.Equal(t, tc.head, detached.SkipBody)
+			}
+			// The hijacked handler can still read the user values of a detached
+			// context, so the scope must not restore them.
+			require.Equal(t, detached != nil, fctx.UserValue(handlerScopeKey{}) != nil)
+			require.Equal(t, tc.timeout && detached != nil, fctx.UserValue(timeoutContextKey{}) != nil)
 			require.False(t, ran.Load(), "no test code runs a hijack handler")
 			if tc.block {
 				require.Equal(t, http.StatusForbidden, fctx.Response.StatusCode())
 			}
 		})
+	}
+}
+
+// TestAppSecHijackOuterSpanKeepsDetachedStatus checks that enclosing spans
+// report the detached block status when outer middleware overwrites the live
+// response after an inner WrapHandler detaches a block.
+func TestAppSecHijackOuterSpanKeepsDetachedStatus(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		inner(ctx)
+		ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+		ctx.Response.SetBodyString("outer error")
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		require.Nil(t, span.Tag(ext.ErrorMsg))
+		require.Nil(t, span.Tag(ext.Error))
+	}
+}
+
+// TestTimeoutHandlerSequentialAfterDetachedBlock checks that a second
+// TimeoutHandler called after a completed TimeoutHandler detached a block calls
+// its handler directly, keeps the 403 block response, and leaves context user
+// values intact for a hijacked handler.
+func TestTimeoutHandlerSequentialAfterDetachedBlock(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	const key = "sequential-timeout-context-value"
+	value := &hijackContextCloser{}
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	check := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		select {
+		case <-started:
+			select {
+			case <-finished:
+			case <-time.After(hijackWait):
+				t.Error("adapted handler did not finish")
+			}
+		default:
+		}
+	})
+
+	hijacked := make(chan error, 1)
+	observed := make(chan any, 1)
+	var mismatch atomic.Bool
+	adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		defer close(finished)
+		conn, _, err := w.(http.Hijacker).Hijack()
+		hijacked <- err
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if r.Context().Value(key) != value {
+				mismatch.Store(true)
+			}
+			select {
+			case <-check:
+				observed <- r.Context().Value(key)
+				<-release
+				return
+			case <-release:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}))
+
+	first := TimeoutHandler(WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		adapted(ctx)
+	}), time.Hour, "first timeout")
+
+	var secondRan bool
+	second := TimeoutHandler(func(*fasthttp.RequestCtx) {
+		secondRan = true
+	}, 20*time.Millisecond, "second timeout")
+
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		first(ctx)
+		second(ctx)
+	})
+	srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+		ctx.SetUserValue(key, value)
+		outer(ctx)
+	}}
+
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	res, body, rest := parseFirstResponse(t, readUntilClose(t, conn))
+	requireBlockResponse(t, "response", res, body)
+	require.True(t, res.Close)
+	require.Empty(t, rest)
+	require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+
+	select {
+	case err := <-hijacked:
+		require.NoError(t, err)
+	case <-time.After(hijackWait):
+		t.Fatal("adapted handler did not hijack")
+	}
+
+	require.True(t, secondRan)
+
+	close(check)
+	select {
+	case got := <-observed:
+		require.Same(t, value, got)
+	case <-time.After(hijackWait):
+		t.Fatal("adapted handler did not read its context")
+	}
+	require.False(t, mismatch.Load())
+	require.False(t, value.closed.Load())
+
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		require.Nil(t, span.Tag(ext.ErrorMsg))
+		require.Nil(t, span.Tag(ext.Error))
+	}
+}
+
+// TestAppSecHijackOuterAppSecSeesDetachedResponse checks that the response WAF
+// of an enclosing wrapper reads the detached block response. Outer middleware
+// changes the live response after the block, but the client never gets that
+// change, so AppSec must not report it.
+func TestAppSecHijackOuterAppSecSeesDetachedResponse(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	recorder := testutils.StartTelemetryRecorder(t)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		inner(ctx)
+		ctx.Response.SetStatusCode(fasthttp.StatusInternalServerError)
+		ctx.Response.Header.Set("X-Redirect", "attack")
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		event, _ := span.Tag("_dd.appsec.json").(string)
+		require.NotContains(t, event, "hijack-response-redirect")
+		require.Nil(t, span.Tag("http.response.headers.x-redirect"))
+	}
+	requireWAFOutcome(t, recorder.Metrics, true, false)
+}
+
+// TestDetachedRequestLaterWrappersPassThrough checks that wrappers that start
+// after a detached block call their handler directly. They start no span, run
+// no AppSec checks, and add no timeout layer. tracer.SpanFromContext then
+// returns the span of the blocking handler, as WrapHandler documents.
+func TestDetachedRequestLaterWrappersPassThrough(t *testing.T) {
+	blocking := func(ran *atomic.Bool) fasthttp.RequestHandler {
+		return WrapHandler(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set("X-Block", "attack")
+			ctx.Hijack(hijackRawHandler(ran))
+		}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "first" }))
+	}
+	for _, tc := range []struct {
+		name  string
+		first func(fasthttp.RequestHandler) fasthttp.RequestHandler
+		later func(fasthttp.RequestHandler) fasthttp.RequestHandler
+	}{
+		{
+			name:  "wrap after wrap",
+			first: func(h fasthttp.RequestHandler) fasthttp.RequestHandler { return h },
+			later: func(h fasthttp.RequestHandler) fasthttp.RequestHandler {
+				return WrapHandler(h, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "second" }))
+			},
+		},
+		{
+			name: "wrap after timeout",
+			first: func(h fasthttp.RequestHandler) fasthttp.RequestHandler {
+				return TimeoutHandler(h, time.Hour, "timeout")
+			},
+			later: func(h fasthttp.RequestHandler) fasthttp.RequestHandler {
+				return WrapHandler(h, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "second" }))
+			},
+		},
+		{
+			name:  "timeout after wrap",
+			first: func(h fasthttp.RequestHandler) fasthttp.RequestHandler { return h },
+			later: func(h fasthttp.RequestHandler) fasthttp.RequestHandler {
+				return TimeoutHandler(h, time.Hour, "timeout")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startAppSecRules(t, appSecHijackRules)
+			recorder := testutils.StartTelemetryRecorder(t)
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			var ran atomic.Bool
+			var laterRan, newLayer bool
+			var firstLayer *timeoutLayer
+			var activeSpanID uint64
+			first := tc.first(func(ctx *fasthttp.RequestCtx) {
+				// A completed layer that detached a block stays in the context.
+				firstLayer, _ = ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+				blocking(&ran)(ctx)
+			})
+			later := tc.later(func(ctx *fasthttp.RequestCtx) {
+				laterRan = true
+				if span, ok := tracer.SpanFromContext(ctx); ok {
+					activeSpanID = span.Context().SpanID()
+				}
+				// A new layer would run the handler on a worker that reads it here.
+				layer, _ := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+				newLayer = layer != nil && layer != firstLayer
+			})
+			outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+				first(ctx)
+				later(ctx)
+			}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "outer" }))
+
+			srv := &fasthttp.Server{Handler: outer}
+			conn, done := servePipe(t, srv)
+			writeRequest(t, conn, "/case")
+
+			requireBlockThenClose(t, "response", conn, done, &ran)
+			require.True(t, laterRan)
+			require.False(t, newLayer, "the later wrapper must not add a timeout layer")
+
+			require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+			spans := make(map[string]*mocktracer.Span, 2)
+			for _, span := range timeoutServerSpans(mt) {
+				spans[span.Tag(ext.ResourceName).(string)] = span
+				require.Equal(t, "403", span.Tag(ext.HTTPCode))
+			}
+			require.Contains(t, spans, "outer")
+			require.Contains(t, spans, "first")
+			require.Equal(t, spans["outer"].SpanID(), spans["first"].ParentID())
+			require.Equal(t, spans["first"].SpanID(), activeSpanID)
+			requireWAFOutcome(t, recorder.Metrics, true, false)
+		})
+	}
+}
+
+// TestTimeoutHandlerKeepsDetachedBlockAtDeadline checks that a deadline that
+// expires after a nested scope of the worker detached a block keeps that block.
+// The owner must not send the timeout message, and a redirect rule that
+// matches the block must not change it or clear Connection: close.
+func TestTimeoutHandlerKeepsDetachedBlockAtDeadline(t *testing.T) {
+	const rules = `{
+		"version": "2.2",
+		"metadata": {"rules_version": "1.0.0"},
+		"actions": [{
+			"id": "redirect",
+			"type": "redirect_request",
+			"parameters": {"status_code": 303, "location": "/blocked"}
+		}],
+		"rules": [{
+			"id": "hijack-response-header",
+			"name": "Block response header",
+			"tags": {"type": "test-hijack-response", "category": "attack_attempt"},
+			"conditions": [{
+				"operator": "exact_match",
+				"parameters": {
+					"inputs": [{"address": "server.response.headers.no_cookies", "key_path": ["x-block"]}],
+					"list": ["attack"]
+				}
+			}],
+			"on_match": ["block"]
+		}, {
+			"id": "redirect-403",
+			"name": "Redirect 403 status",
+			"tags": {"type": "test-redirect-403", "category": "attack_attempt"},
+			"conditions": [{
+				"operator": "exact_match",
+				"parameters": {
+					"inputs": [{"address": "server.response.status"}],
+					"list": ["403"]
+				}
+			}],
+			"on_match": ["redirect"]
+		}]
+	}`
+	startAppSecRules(t, rules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	exited := make(chan (<-chan struct{}), 1)
+	worker := TimeoutHandler(WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		layer := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+		exited <- layer.workerExited
+		inner(ctx)
+		// Add the deadline after the block is detached, so that the test does
+		// not depend on the scheduler.
+		deadline := timeoutDeadline{at: time.Now(), message: "timeout", status: fasthttp.StatusRequestTimeout}
+		layer.exchange(timeoutEvent{deadline: &deadline, addDeadline: true})
+		<-release
+	}), time.Hour, "timeout")
+
+	srv := &fasthttp.Server{Handler: WrapHandler(worker)}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	requireBlockThenClose(t, "response", conn, done, &ran)
+	releaseOnce.Do(func() { close(release) })
+	waitTimeoutWorker(t, <-exited)
+
+	// The redirect rule can match the committed block, but it cannot apply.
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 3 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+	}
+}
+
+// TestAppSecHijackOuterReportsBlockAfterTimeoutOverride checks that enclosing
+// spans and AppSec report the detached block when enclosing middleware replaces
+// it with ctx.TimeoutErrorWithResponse. fasthttp sends the replacement, as
+// WrapHandler documents, but the reporting must match the deadline path.
+func TestAppSecHijackOuterReportsBlockAfterTimeoutOverride(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	inner := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		ctx.Response.Header.Set("X-Block", "attack")
+		ctx.Hijack(hijackRawHandler(&ran))
+	})
+	outer := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+		inner(ctx)
+		var replacement fasthttp.Response
+		replacement.SetStatusCode(fasthttp.StatusInternalServerError)
+		replacement.Header.Set("X-Redirect", "attack")
+		replacement.SetBodyString("replaced")
+		ctx.TimeoutErrorWithResponse(&replacement)
+	})
+
+	srv := &fasthttp.Server{Handler: outer}
+	conn, _ := servePipe(t, srv)
+	writeRequest(t, conn, "/case")
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(hijackWait)))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	require.NoError(t, res.Body.Close())
+	require.Equal(t, http.StatusInternalServerError, res.StatusCode)
+	require.False(t, ran.Load())
+
+	require.Eventually(t, func() bool { return len(timeoutServerSpans(mt)) == 2 }, hijackWait, time.Millisecond)
+	for _, span := range timeoutServerSpans(mt) {
+		require.Equal(t, "403", span.Tag(ext.HTTPCode))
+		event, _ := span.Tag("_dd.appsec.json").(string)
+		require.NotContains(t, event, "hijack-response-redirect")
+		require.Nil(t, span.Tag("http.response.headers.x-redirect"))
 	}
 }

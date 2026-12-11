@@ -40,6 +40,14 @@ type handlerScope struct {
 	// namerPanicked tells that the resource namer panicked after the handler.
 	// The response status then does not show the result of the request.
 	namerPanicked bool
+	// detached tells that this scope or a nested scope sent a block through
+	// TimeoutErrorWithResponse. A hijacked handler can still read the context
+	// user values, so restore must not change them.
+	detached bool
+	// block is the detached block response, saved when the block is queued.
+	// A later ctx.TimeoutError* call does not change it, so every path reports
+	// the same block.
+	block *fasthttp.Response
 }
 
 // errHandlerPanic is the span error when the handler panics. It does not
@@ -50,6 +58,15 @@ var errHandlerPanic = errors.New("handler panicked")
 // errResourceNamerPanic is the span error when the resource namer panics after
 // the handler. For the same reason, it does not contain the panic value.
 var errResourceNamerPanic = errors.New("resource namer panicked")
+
+// requestDetached tells that a scope of this request sent an AppSec block
+// through TimeoutErrorWithResponse. The instrumentation is then done with the
+// request: a hijacked handler can still read the context user values, so later
+// wrappers must not write them. It only reads the user values.
+func requestDetached(ctx *fasthttp.RequestCtx) bool {
+	scope, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
+	return scope != nil && scope.detached
+}
 
 func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
 	parent, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
@@ -115,11 +132,31 @@ func (s *handlerScope) raiseNamerPanic(namerPanic any) {
 	}
 }
 
-func (s *handlerScope) finishAppSec(response *fasthttp.Response) {
+// finishAppSec finishes the AppSec operation against response. committed tells
+// that response is a copy of a detached block, which AppSec must not change.
+func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool) {
 	s.appsecOnce.Do(func() {
 		if s.appsec != nil {
-			s.appsec.writer.response = response
+			// After a detached block, AppSec must see the response that the
+			// client gets. That response is committed: AppSec must not change
+			// it.
+			sent := s.sentResponse(response)
+			s.appsec.writer.response = sent
+			s.appsec.writer.committed = committed || sent != response
 			s.appsec.finish()
+			if s.appsec.writer.detachBlock() {
+				// The outer scopes finish later on this context. Their restore
+				// must not race with the hijacked handler either. Each call of
+				// TimeoutErrorWithResponse stores a new copy, so this pointer
+				// keeps the block if application code replaces it later.
+				block := s.ctx.LastTimeoutErrorResponse()
+				for scope := s; scope != nil; scope = scope.parent {
+					scope.detached = true
+					if scope.block == nil {
+						scope.block = block
+					}
+				}
+			}
 		}
 	})
 }
@@ -140,7 +177,7 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 			s.span.SetTag(ext.ErrorNoStackTrace, errResourceNamerPanic)
 			return
 		}
-		status := response.StatusCode()
+		status := s.sentResponse(response).StatusCode()
 		if s.cfg.isStatusError(status) {
 			s.span.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%d: %s", status, fasthttp.StatusMessage(status)))
 		}
@@ -148,8 +185,26 @@ func (s *handlerScope) finishSpan(response *fasthttp.Response) {
 	})
 }
 
+// sentResponse returns the response to report for the live response. When a
+// block is detached, fasthttp sends a copy of the block, not the live
+// response. Code outside the blocking scope can change the live response later,
+// but that change does not reach the client. If application code replaces the
+// block with ctx.TimeoutError*, spans and AppSec still report the block, as
+// WrapHandler documents.
+func (s *handlerScope) sentResponse(response *fasthttp.Response) *fasthttp.Response {
+	if s.block != nil && response == &s.ctx.Response {
+		return s.block
+	}
+	return response
+}
+
 func (s *handlerScope) restore() {
 	s.restoreOnce.Do(func() {
+		if s.detached {
+			// fasthttp never reuses a detached context, so the old values do
+			// not leak into another request.
+			return
+		}
 		if s.appsec != nil {
 			s.appsec.restore()
 		}
@@ -169,7 +224,7 @@ func (s *handlerScope) finish() {
 	}
 	defer s.restore()
 	defer s.finishSpan(&s.ctx.Response)
-	defer s.finishAppSec(&s.ctx.Response)
+	defer s.finishAppSec(&s.ctx.Response, false)
 	// A completed timeout layer can have set a resource before the handler
 	// ran. Its worker has exited, so set the resource again from the final
 	// context.

@@ -25,6 +25,25 @@ func init() {
 // WrapHandler wraps a fasthttp.RequestHandler with tracing and AppSec middleware.
 // For timeouts, use this package's TimeoutHandler or TimeoutWithCodeHandler.
 // They support both wrapper orders and coordinate cleanup with the worker.
+//
+// If AppSec blocks a request after the application hijacked the connection,
+// the block response goes out through RequestCtx.TimeoutErrorWithResponse.
+// Then fasthttp does not reuse the RequestCtx, and the instrumentation is done
+// with the request:
+//   - WrapHandler, TimeoutHandler, and TimeoutWithCodeHandler calls that start
+//     later on the same request call their handler directly. They start no
+//     span, run no AppSec checks, and enforce no deadline.
+//   - The context user values keep the span and AppSec operation of the
+//     blocking handler, because the hijacked handler can still read them. So
+//     tracer.SpanFromContext returns the span of the blocking handler. That
+//     span is finished. Do not enable span pooling with [tracer.WithSpanPool]:
+//     the tracer can recycle the span while the hijacked handler still uses it.
+//   - If application code calls ctx.TimeoutError* after the block, fasthttp
+//     sends that response instead of the block. Spans and AppSec still report
+//     the block.
+//
+// Enclosing spans report the status of the block response that fasthttp sends,
+// also if enclosing code changes ctx.Response later.
 func WrapHandler(h fasthttp.RequestHandler, opts ...Option) fasthttp.RequestHandler {
 	return wrapHandler(h, opts...)
 }
@@ -43,7 +62,7 @@ func wrapHandler(h fasthttp.RequestHandler, opts ...Option) fasthttp.RequestHand
 	}
 	instr.Logger().Debug("contrib/valyala/fasthttp.v1: Configuring Middleware: cfg: %#v", cfg)
 	return func(fctx *fasthttp.RequestCtx) {
-		if cfg.ignoreRequest(fctx) {
+		if cfg.ignoreRequest(fctx) || requestDetached(fctx) {
 			h(fctx)
 			return
 		}
