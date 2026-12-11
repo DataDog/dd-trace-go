@@ -44,6 +44,7 @@ const (
 	rulePathRedirect = `{"id":"path-redirect","name":"path-redirect","tags":{"type":"path-redirect-test","category":"attack_attempt"},
 		"conditions":[{"operator":"match_regex","parameters":{"inputs":[{"address":"server.request.path_params","key_path":["id"]}],"regex":"attack"}}],
 		"on_match":["redirect"]}`
+	ruleRequestHeaderBlock = `{"id":"request-header-block","name":"request-header-block","tags":{"type":"header-test","category":"attack_attempt"},"conditions":[{"operator":"match_regex","parameters":{"inputs":[{"address":"server.request.headers.no_cookies","key_path":["x-block"]}],"regex":"^yes$"}}],"on_match":["block"]}`
 	// header-block blocks on the response header that every handler sets.
 	ruleHeaderBlock = `{"id":"header-block","name":"header-block","tags":{"type":"header-test","category":"attack_attempt"},
 		"conditions":[{"operator":"match_regex","parameters":{"inputs":[{"address":"server.response.headers.no_cookies","key_path":["x-response-stage"]}],"regex":"^ready$"}}],
