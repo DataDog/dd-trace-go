@@ -6,13 +6,19 @@
 package main
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
 )
+
+const bpRunnerPath = ".gitlab/benchmarks/micro/bp-runner.yml"
 
 var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
@@ -84,6 +90,111 @@ func TestGitlabNeeds(t *testing.T) {
 			}
 			if got := gitlabNeeds(value); !slices.Equal(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func loadBPRunnerScript(t *testing.T, root string) string {
+	t.Helper()
+	var cfg struct {
+		Experiments []struct {
+			Steps []struct {
+				HowToRun string `yaml:"how_to_run_benchmarks"`
+			} `yaml:"steps"`
+		} `yaml:"experiments"`
+	}
+	if err := yaml.Unmarshal([]byte(readText(t, root, bpRunnerPath)), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, exp := range cfg.Experiments {
+		for _, step := range exp.Steps {
+			if step.HowToRun != "" {
+				return step.HowToRun
+			}
+		}
+	}
+	t.Fatalf("%s: missing how_to_run_benchmarks", bpRunnerPath)
+	return ""
+}
+
+func TestBPRunnerBaselineCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bp-runner microbenchmarks script runs on Linux bash runners")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+	_, _, root := testTable(t)
+	howToRun := loadBPRunnerScript(t, root)
+
+	syntaxCmd := exec.CommandContext(t.Context(), "bash", "-n")
+	syntaxCmd.Stdin = strings.NewReader(howToRun)
+	if out, err := syntaxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n failed: %v\n%s", err, out)
+	}
+
+	writeFixtures := func(dir string, files map[string]string) {
+		for rel, content := range files {
+			p := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Run from a directory with v2/ (selecting the v2 loop) and no matching
+	// benchmark so bench_loop_x10 produces no output and triggers the fallback
+	// check against CODE_SRC without depending on `seq 1 0` (which counts down
+	// on BSD/macOS).
+	runDir := t.TempDir()
+	writeFixtures(runDir, map[string]string{
+		"v2/.canary":    "",
+		"empty_test.go": "package fixture\n",
+	})
+
+	baselineDir := t.TempDir()
+	writeFixtures(baselineDir, map[string]string{
+		".git/fake-blob":               "func BenchmarkNew(b *testing.B) {}\n",
+		".git/scripts/ignored_test.go": "func BenchmarkNew(b *testing.B) {}\n",
+		"notes.txt":                    "func BenchmarkNew(b *testing.B) {}\n",
+		"scripts/excluded_test.go":     "package scripts\nfunc BenchmarkExcluded(b *testing.B) {}\n",
+	})
+
+	cases := []struct {
+		name     string
+		bench    string
+		wantFail bool
+		wantText string
+	}{
+		{"ignores non-test files and .git", "BenchmarkNew", false, "Skipping baseline comparison."},
+		{"skips absent benchmark", "BenchmarkAbsent", false, "Skipping baseline comparison."},
+		{"skips new package", "newpkg.BenchmarkNewPkg", false, "Skipping baseline comparison."},
+		{"fails and prints path when test file exists without output", "BenchmarkExcluded", true, "scripts/excluded_test.go"},
+		{"fails and prints path for package-qualified benchmark", "scripts.BenchmarkExcluded", true, "scripts/excluded_test.go"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "bash", "-e")
+			cmd.Stdin = strings.NewReader(howToRun)
+			cmd.Dir = runDir
+			cmd.Env = append(os.Environ(),
+				"PARALLEL_ITEM="+tc.bench,
+				"BASELINE_OR_CANDIDATE=baseline",
+				"GROUP_ID=group-test",
+				"REPETITIONS=1",
+				"ARTIFACTS_DIR="+t.TempDir(),
+				"CODE_SRC="+baselineDir,
+			)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantFail {
+				t.Fatalf("wantFail=%t, got err=%v\n%s", tc.wantFail, err, out)
+			}
+			if !strings.Contains(string(out), tc.wantText) {
+				t.Fatalf("expected %q in output:\n%s", tc.wantText, out)
 			}
 		})
 	}
