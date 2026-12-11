@@ -34,6 +34,7 @@ The ASM Service Extension expose some configuration. The configuration can be tw
 | `DD_SERVICE_EXTENSION_TLS_CERT_FILE`      | `localhost.crt` | Change the default gRPC TLS layer cert. Do not modify if you are using GCP.                                   |
 | `DD_SERVICE_EXTENSION_UDS_PATH`           | _(unset)_       | Path to a Unix domain socket for the gRPC server. When set, overrides `DD_SERVICE_EXTENSION_HOST`/`PORT` and TLS is disabled. Only for self-managed Envoy deployments. |
 | `DD_SERVICE_EXTENSION_INTEGRATION`        | _(unset)_       | Gateway in front of the extension: `gcp-service-extension`, `envoy`, `envoy-gateway` or `istio`. Leave unset for GCP. Set it to `envoy-gateway`, which cannot inject the identification header from its `EnvoyExtensionPolicy` CRD. |
+| `DD_TRACE_RESOURCE_RENAMING_ENABLED`      | _(unset)_       | Span resource naming. Unless set to `false`, the span resource is the method and the simplified request path, such as `GET /users/{param:int}`, and the span gets an `http.endpoint` tag. `false` keeps the method and the raw path as resource, without `http.endpoint`. When unset, it follows AppSec enablement, which is on unless `DD_APPSEC_ENABLED=false`; an explicit `true` or `false` takes precedence over `DD_APPSEC_ENABLED`. |
 
 > `GOMEMLIMIT` is derived at startup from the container memory limit (85% of it, leaving room for the non-Go memory the runtime cannot see) unless you set it explicitly, so the garbage collector reclaims memory instead of the container being OOM-killed.
 
