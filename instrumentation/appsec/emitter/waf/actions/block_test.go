@@ -115,6 +115,58 @@ func TestBlockRequestHandler_ContentLength(t *testing.T) {
 	}
 }
 
+func TestBlockHandler_ClearsExistingHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		template        string
+		wantContentType string
+	}{
+		{
+			name:            "json template",
+			template:        "json",
+			wantContentType: "application/json",
+		},
+		{
+			name:            "html template",
+			template:        "html",
+			wantContentType: "text/html",
+		},
+		{
+			name:            "auto template",
+			template:        "auto",
+			wantContentType: "application/json",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := newBlockHandler(403, tc.template, "test-response-id")
+
+			req, err := http.NewRequest(http.MethodGet, "/", nil)
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+
+			recorder := httptest.NewRecorder()
+			recorder.Header().Set("Set-Cookie", "session=secret")
+			recorder.Header().Add("X-Custom", "one")
+			recorder.Header().Add("X-Custom", "two")
+			handler.ServeHTTP(recorder, req)
+
+			if got := recorder.Code; got != 403 {
+				t.Errorf("expected status 403, got %d", got)
+			}
+			for _, name := range []string{"Set-Cookie", "X-Custom"} {
+				if got := recorder.Header().Values(name); len(got) != 0 {
+					t.Errorf("header %s leaked on the block response: %q", name, got)
+				}
+			}
+			if ct := recorder.Header().Get("Content-Type"); ct != tc.wantContentType {
+				t.Errorf("expected Content-Type %q, got %q", tc.wantContentType, ct)
+			}
+			assertContentLength(t, recorder)
+		})
+	}
+}
+
 func TestBlockHandler_AutoDetect_ContentLength(t *testing.T) {
 	tests := []struct {
 		name            string

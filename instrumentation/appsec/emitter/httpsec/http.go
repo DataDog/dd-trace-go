@@ -420,6 +420,11 @@ func applyBlockAction(op *HandlerOperation, action *actions.BlockHTTP, w http.Re
 		f()
 	}
 
+	// The block response replaces the one the handler was preparing: headers it
+	// already set, such as Set-Cookie, must not reach the client. The handlers
+	// of the actions package clear them too; this covers the other ones, such
+	// as the redirect handler.
+	clear(w.Header())
 	handler.ServeHTTP(w, r)
 	if actions.CommitBlockResponse(w) != nil {
 		return true
