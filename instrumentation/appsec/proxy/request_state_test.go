@@ -15,6 +15,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/waf/actions"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 )
 
 func TestFakeResponseWriterReportsBlockMessageFailure(t *testing.T) {
@@ -98,5 +99,33 @@ func TestCloseAfterCloseBeforeResponseDoesNotFinalizeResponse(t *testing.T) {
 	}
 	if finalized != 0 {
 		t.Fatalf("afterHandle called %d times, want 0", finalized)
+	}
+}
+
+func TestResourceName(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		renaming string
+		method   string
+		target   string
+		want     string
+	}{
+		{name: "numeric id", renaming: "true", method: "GET", target: "/api/users/12345", want: "GET /api/users/{param:int}"},
+		{name: "uuid", renaming: "true", method: "DELETE", target: "/orders/550e8400-e29b-41d4-a716-446655440000", want: "DELETE /orders/{param:hex_id}"},
+		{name: "query string", renaming: "true", method: "GET", target: "/search/12345?q=test", want: "GET /search/{param:int}"},
+		{name: "dot segments", renaming: "true", method: "GET", target: "/../../../resource-span/.", want: "GET /resource-span"},
+		{name: "root", renaming: "true", method: "POST", target: "/", want: "POST /"},
+		{name: "renaming disabled", renaming: "false", method: "GET", target: "/api/users/12345", want: "GET /api/users/12345"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Registered before t.Setenv so it runs after the environment is restored.
+			t.Cleanup(httptrace.ResetCfg)
+			t.Setenv("DD_TRACE_RESOURCE_RENAMING_ENABLED", tc.renaming)
+			httptrace.ResetCfg()
+
+			if got := resourceName(httptest.NewRequest(tc.method, tc.target, nil)); got != tc.want {
+				t.Fatalf("resourceName() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

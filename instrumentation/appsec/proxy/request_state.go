@@ -61,7 +61,7 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 	disarm := fakeResponseWriter.armBlockDelivery(request.Context(), blockMessageFunc)
 	wrappedResponseWriter, spanRequest, afterHandle, blocked := httptrace.BeforeHandle(&httptrace.ServeConfig{
 		Framework: framework,
-		Resource:  request.Method + " " + path.Clean(request.URL.Path),
+		Resource:  resourceName(request),
 		SpanOpts:  append(options, tracer.Tag(ext.SpanKind, ext.SpanKindServer)),
 		ClientIP:  clientIP,
 	}, fakeResponseWriter, request)
@@ -88,6 +88,20 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 		State:                           MessageTypeRequestHeaders,
 		ackBodyMessagesUntilEndOfStream: ackBodyMessagesUntilEndOfStream,
 	}, blocked
+}
+
+// resourceName returns the span resource of a proxied request. Proxies have no matched route, so the
+// cleaned request path is simplified with the rules of the http.endpoint tag (see [httptrace.HTTPEndpoint]):
+// numbers, UUIDs, hexadecimal values and similar identifiers become placeholders instead of creating one
+// resource per request. When resource renaming is disabled, the cleaned request path is used as is.
+func resourceName(request *http.Request) string {
+	cleanURL := *request.URL
+	cleanURL.Path = path.Clean(request.URL.Path)
+	cleanURL.RawPath = ""
+	if endpoint, ok := httptrace.HTTPEndpoint("", &http.Request{URL: &cleanURL}); ok {
+		return request.Method + " " + endpoint
+	}
+	return request.Method + " " + cleanURL.Path
 }
 
 // PropagationHeaders creates header mutations for trace propagation

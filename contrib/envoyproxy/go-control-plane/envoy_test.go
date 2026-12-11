@@ -21,6 +21,7 @@ import (
 	envoytypes "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 
 	v3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -1347,6 +1348,32 @@ func TestGeneratedSpan(t *testing.T) {
 		require.Equal(t, "server", span.Tag("span.kind"))
 		require.Equal(t, "Mistake Not...", span.Tag("http.useragent"))
 		require.Equal(t, "envoy", span.Tag("component"))
+	})
+
+	t.Run("request-span-simplified-resource", func(t *testing.T) {
+		// Registered before t.Setenv so it runs after the environment is restored.
+		t.Cleanup(httptrace.ResetCfg)
+		t.Setenv("DD_TRACE_RESOURCE_RENAMING_ENABLED", "true")
+		httptrace.ResetCfg()
+
+		client, mt, cleanup := setup()
+		defer cleanup()
+
+		stream, err := client.Process(context.Background())
+		require.NoError(t, err)
+
+		end2EndStreamRequest(t, stream, "/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000?id=test", "GET", map[string]string{"user-agent": "Mistake Not..."}, map[string]string{"response-test-key": "response-test-value"}, false, false, "", "body")
+
+		err = stream.CloseSend()
+		require.NoError(t, err)
+		_, _ = stream.Recv() // to flush the spans
+
+		finished := mt.FinishedSpans()
+		require.Len(t, finished, 1)
+
+		span := finished[0]
+		require.Equal(t, "GET /api/users/{param:int}/orders/{param:hex_id}", span.Tag("resource.name"))
+		require.Equal(t, "/api/users/{param:int}/orders/{param:hex_id}", span.Tag("http.endpoint"))
 	})
 
 	t.Run("span-with-injected-context", func(t *testing.T) {
