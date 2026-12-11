@@ -108,18 +108,20 @@ func TestResourceName(t *testing.T) {
 		renaming string
 		method   string
 		target   string
-		want     string
+		resource string
+		endpoint string
 	}{
-		{name: "numeric id", renaming: "true", method: "GET", target: "/api/users/12345", want: "GET /api/users/{param:int}"},
-		{name: "uuid", renaming: "true", method: "DELETE", target: "/orders/550e8400-e29b-41d4-a716-446655440000", want: "DELETE /orders/{param:hex_id}"},
-		{name: "query string", renaming: "true", method: "GET", target: "/search/12345?q=test", want: "GET /search/{param:int}"},
-		{name: "dot segments", renaming: "true", method: "GET", target: "/../../../resource-span/.", want: "GET /resource-span"},
-		{name: "encoded slash", renaming: "true", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/{param:str}"},
-		{name: "encoded slash and dot segments", renaming: "true", method: "GET", target: "/x/../objects/a%2Fb/.", want: "GET /objects/{param:str}"},
-		{name: "encoded dot segments", renaming: "true", method: "GET", target: "/api/%2E%2E/orders/12345/%2e", want: "GET /orders/{param:int}"},
-		{name: "root", renaming: "true", method: "POST", target: "/", want: "POST /"},
-		{name: "renaming disabled", renaming: "false", method: "GET", target: "/api/users/12345", want: "GET /api/users/12345"},
-		{name: "renaming disabled with encoded slash", renaming: "false", method: "GET", target: "/objects/a%2Fb", want: "GET /objects/a/b"},
+		{name: "numeric id", renaming: "true", method: "GET", target: "/api/users/12345", resource: "GET /api/users/{param:int}", endpoint: "/api/users/{param:int}"},
+		{name: "uuid", renaming: "true", method: "DELETE", target: "/orders/550e8400-e29b-41d4-a716-446655440000", resource: "DELETE /orders/{param:hex_id}", endpoint: "/orders/{param:hex_id}"},
+		{name: "query string", renaming: "true", method: "GET", target: "/search/12345?q=test", resource: "GET /search/{param:int}", endpoint: "/search/{param:int}"},
+		{name: "dot segments", renaming: "true", method: "GET", target: "/../../../resource-span/.", resource: "GET /resource-span", endpoint: "/resource-span"},
+		{name: "encoded slash", renaming: "true", method: "GET", target: "/objects/a%2Fb", resource: "GET /objects/{param:str}", endpoint: "/objects/{param:str}"},
+		{name: "encoded slash and dot segments", renaming: "true", method: "GET", target: "/x/../objects/a%2Fb/.", resource: "GET /objects/{param:str}", endpoint: "/objects/{param:str}"},
+		{name: "encoded dot segments", renaming: "true", method: "GET", target: "/api/%2E%2E/orders/12345/%2e", resource: "GET /orders/{param:int}", endpoint: "/orders/{param:int}"},
+		{name: "first 8 segments only", renaming: "true", method: "GET", target: "/api/v1/shops/eu/retail/teams/core/reports/daily", resource: "GET /api/v1/shops/eu/retail/teams/core/reports", endpoint: "/api/v1/shops/eu/retail/teams/core/reports"},
+		{name: "root", renaming: "true", method: "POST", target: "/", resource: "POST /", endpoint: "/"},
+		{name: "renaming disabled", renaming: "false", method: "GET", target: "/api/users/12345", resource: "GET /api/users/12345"},
+		{name: "renaming disabled with encoded slash", renaming: "false", method: "GET", target: "/objects/a%2Fb", resource: "GET /objects/a/b"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Registered before t.Setenv so it runs after the environment is restored.
@@ -127,8 +129,9 @@ func TestResourceName(t *testing.T) {
 			t.Setenv("DD_TRACE_RESOURCE_RENAMING_ENABLED", tc.renaming)
 			httptrace.ResetCfg()
 
-			if got := resourceName(httptest.NewRequest(tc.method, tc.target, nil)); got != tc.want {
-				t.Fatalf("resourceName() = %q, want %q", got, tc.want)
+			resource, endpoint := resourceName(httptest.NewRequest(tc.method, tc.target, nil))
+			if resource != tc.resource || endpoint != tc.endpoint {
+				t.Fatalf("resourceName() = (%q, %q), want (%q, %q)", resource, endpoint, tc.resource, tc.endpoint)
 			}
 		})
 	}

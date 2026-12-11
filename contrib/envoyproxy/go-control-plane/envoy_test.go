@@ -1350,30 +1350,74 @@ func TestGeneratedSpan(t *testing.T) {
 		require.Equal(t, "envoy", span.Tag("component"))
 	})
 
-	t.Run("request-span-simplified-resource", func(t *testing.T) {
-		// Registered before t.Setenv so it runs after the environment is restored.
-		t.Cleanup(httptrace.ResetCfg)
-		t.Setenv("DD_TRACE_RESOURCE_RENAMING_ENABLED", "true")
-		httptrace.ResetCfg()
+	t.Run("request-span-resource", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			appsec   bool
+			renaming string // DD_TRACE_RESOURCE_RENAMING_ENABLED, unset when empty
+			path     string
+			resource string
+			endpoint string
+		}{
+			{
+				name:     "appsec started, renaming unset",
+				appsec:   true,
+				path:     "/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000?id=test",
+				resource: "GET /api/users/{param:int}/orders/{param:hex_id}",
+				endpoint: "/api/users/{param:int}/orders/{param:hex_id}",
+			},
+			{
+				name:     "appsec started, renaming disabled",
+				appsec:   true,
+				renaming: "false",
+				path:     "/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000?id=test",
+				resource: "GET /api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000",
+			},
+			{
+				name:     "renaming enabled, dot segments",
+				renaming: "true",
+				path:     "/catalog/./items/12345",
+				resource: "GET /catalog/items/{param:int}",
+				endpoint: "/catalog/items/{param:int}",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				// Registered before t.Setenv so it runs after the environment is restored.
+				t.Cleanup(httptrace.ResetCfg)
+				t.Setenv("DD_APPSEC_ENABLED", "")
+				t.Setenv("DD_TRACE_RESOURCE_RENAMING_ENABLED", tc.renaming)
+				if tc.renaming == "" {
+					require.NoError(t, os.Unsetenv("DD_TRACE_RESOURCE_RENAMING_ENABLED"))
+				}
+				httptrace.ResetCfg()
+				if tc.appsec {
+					testutils.StartAppSec(t)
+				}
 
-		client, mt, cleanup := setup()
-		defer cleanup()
+				client, mt, cleanup := setup()
+				defer cleanup()
 
-		stream, err := client.Process(context.Background())
-		require.NoError(t, err)
+				stream, err := client.Process(context.Background())
+				require.NoError(t, err)
 
-		end2EndStreamRequest(t, stream, "/api/users/12345/orders/550e8400-e29b-41d4-a716-446655440000?id=test", "GET", map[string]string{"user-agent": "Mistake Not..."}, map[string]string{"response-test-key": "response-test-value"}, false, false, "", "body")
+				end2EndStreamRequest(t, stream, tc.path, "GET", map[string]string{"user-agent": "test-agent"}, map[string]string{"response-test-key": "response-test-value"}, false, false, "", "body")
 
-		err = stream.CloseSend()
-		require.NoError(t, err)
-		_, _ = stream.Recv() // to flush the spans
+				err = stream.CloseSend()
+				require.NoError(t, err)
+				_, _ = stream.Recv() // to flush the spans
 
-		finished := mt.FinishedSpans()
-		require.Len(t, finished, 1)
+				finished := mt.FinishedSpans()
+				require.Len(t, finished, 1)
 
-		span := finished[0]
-		require.Equal(t, "GET /api/users/{param:int}/orders/{param:hex_id}", span.Tag("resource.name"))
-		require.Equal(t, "/api/users/{param:int}/orders/{param:hex_id}", span.Tag("http.endpoint"))
+				span := finished[0]
+				require.Equal(t, tc.resource, span.Tag("resource.name"))
+				if tc.endpoint == "" {
+					require.Nil(t, span.Tag("http.endpoint"))
+				} else {
+					require.Equal(t, tc.endpoint, span.Tag("http.endpoint"))
+				}
+			})
+		}
 	})
 
 	t.Run("span-with-injected-context", func(t *testing.T) {

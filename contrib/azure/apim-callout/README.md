@@ -159,6 +159,7 @@ Health check on `GET http://localhost:8081/`:
 | `DD_APIM_CALLOUT_TLS_CERT_FILE` | `` | Path to TLS certificate file (required if `DD_APIM_CALLOUT_TLS=true`) |
 | `DD_APIM_CALLOUT_TLS_KEY_FILE` | `` | Path to TLS private key file (required if `DD_APIM_CALLOUT_TLS=true`) |
 | `DD_APPSEC_ENABLED` | `true` | Enable WAF |
+| `DD_TRACE_RESOURCE_RENAMING_ENABLED` | _(unset)_ | Span resource naming. Unless set to `false`, the span resource is the method and the simplified request path, such as `GET /users/{param:int}`, and the span gets an `http.endpoint` tag. `false` keeps the method and the raw path as resource, without `http.endpoint`. When unset, it follows AppSec enablement, which is on unless `DD_APPSEC_ENABLED=false`; an explicit `true` or `false` takes precedence over `DD_APPSEC_ENABLED`. |
 | `DD_AGENT_HOST` | `localhost` | Datadog agent hostname for trace collection |
 | `DD_AGENT_APM_ENABLED` | `false` | Send traces to agent (optional; usually `false` for callout service) |
 

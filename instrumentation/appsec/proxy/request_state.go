@@ -61,9 +61,11 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 	// BeforeHandle can already block on the request headers, which is delivered
 	// on the request-headers message being processed right now.
 	disarm := fakeResponseWriter.armBlockDelivery(request.Context(), blockMessageFunc)
+	resource, endpoint := resourceName(request)
 	wrappedResponseWriter, spanRequest, afterHandle, blocked := httptrace.BeforeHandle(&httptrace.ServeConfig{
 		Framework: framework,
-		Resource:  resourceName(request),
+		Resource:  resource,
+		Endpoint:  endpoint,
 		SpanOpts:  append(options, tracer.Tag(ext.SpanKind, ext.SpanKindServer)),
 		ClientIP:  clientIP,
 	}, fakeResponseWriter, request)
@@ -92,13 +94,10 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 	}, blocked
 }
 
-// resourceName returns the span resource of a proxied request. Proxies have no matched route, so the
-// request path is simplified with the rules of the http.endpoint tag (see [httptrace.HTTPEndpoint]):
-// numbers, UUIDs, hexadecimal values and similar identifiers become placeholders instead of creating one
-// resource per request. Dot segments are cleaned from the escaped path, so encoded characters such as
-// %2F stay inside their segment, as they do in the http.endpoint tag. When resource renaming is disabled,
-// the cleaned request path is used as is.
-func resourceName(request *http.Request) string {
+// resourceName returns the span resource and the http.endpoint value of a proxied request. Proxies have no
+// matched route, so both come from the simplified request path. Cleaning the escaped path keeps segment
+// boundaries intact, so an encoded slash stays inside its segment.
+func resourceName(request *http.Request) (resource string, endpoint string) {
 	endpointRequest := request
 	if escapedPath := request.URL.EscapedPath(); escapedPath != "" {
 		if cleanPath := cleanEscapedPath(escapedPath); cleanPath != escapedPath {
@@ -108,9 +107,9 @@ func resourceName(request *http.Request) string {
 		}
 	}
 	if endpoint, ok := httptrace.HTTPEndpoint("", endpointRequest); ok {
-		return request.Method + " " + endpoint
+		return request.Method + " " + endpoint, endpoint
 	}
-	return request.Method + " " + path.Clean(request.URL.Path)
+	return request.Method + " " + path.Clean(request.URL.Path), ""
 }
 
 // cleanEscapedPath removes dot segments from an escaped path, including percent-encoded ones such as
