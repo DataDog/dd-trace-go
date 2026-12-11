@@ -10,6 +10,7 @@ package crashtracker_test
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -72,11 +73,9 @@ func TestSupervisorTeardownInvariant(t *testing.T) {
 	}
 	defer null.Close()
 	cmd.Stdout, cmd.Stderr = null, null
-	detachSupervisor(cmd)
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	waitForFile(t, filepath.Join(dir, "ready"))
 	// Record every descendant before the crash so teardown does not depend
 	// on reparenting or on which process group each descendant uses.
@@ -95,7 +94,11 @@ func TestSupervisorTeardownInvariant(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "crash"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 15*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 	var compressed []byte
 	var arrived bool
 	select {
