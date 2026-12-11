@@ -117,7 +117,7 @@ func (r *rulesSampler) TraceRateLimit() (float64, bool) { return r.traces.limit(
 // traceRulesSampler applies user-defined rules to traces and enforces a global rate limit.
 type traceRulesSampler struct {
 	mu         locking.RWMutex
-	rules      []SamplingRule
+	rules      []SamplingRule // +checklocks:mu
 	globalRate float64
 	limiter    *samplingrules.RateLimiter
 }
@@ -154,6 +154,8 @@ func (rs *traceRulesSampler) setGlobalSampleRate(rate float64) bool {
 }
 
 func (rs *traceRulesSampler) setTraceSampleRules(rules []SamplingRule) bool {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
 	if EqualsFalseNegative(rs.rules, rules) {
 		return false
 	}
@@ -171,45 +173,40 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	if math.IsNaN(rate) {
 		return false
 	}
-	rs.applyRate(span, rate, time.Now(), samplernames.RuleRate)
+	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
 	return true
 }
 
 func (rs *traceRulesSampler) sampleRules(span *Span) bool {
-	if !rs.enabled() {
+	rs.mu.RLock()
+	rules := rs.rules
+	rs.mu.RUnlock()
+	if len(rules) == 0 {
 		return false
 	}
-	var matched bool
-	rs.mu.RLock()
-	rate := rs.globalRate
-	rs.mu.RUnlock()
-	sampler := samplernames.RuleRate
-	for _, rule := range rs.rules {
-		if matchSamplingRule(&rule, span) {
-			matched = true
-			rate = rule.Rate
-			switch rule.Provenance {
-			case Customer:
-				sampler = samplernames.RemoteUserRule
-			case Dynamic:
-				sampler = samplernames.RemoteDynamicRule
-			}
+	var matched *SamplingRule
+	for i := range rules {
+		if matchSamplingRule(&rules[i], span) {
+			matched = &rules[i]
 			break
 		}
 	}
-	if !matched {
+	if matched == nil {
 		return false
 	}
-	rs.applyRate(span, rate, time.Now(), sampler)
-	return true
-}
-
-func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, sampler samplernames.SamplerName) {
-	var limiter *samplingrules.RateLimiter
-	if rs != nil {
-		limiter = rs.limiter
+	// Cached decisions are not short-circuited here: the re-check against the
+	// matched rule and the trace lock must happen in applyTraceRuleSampling
+	// under the span and trace mutexes, so a concurrent application of another
+	// rule cannot interleave with this one.
+	sampler := samplernames.RuleRate
+	switch matched.Provenance {
+	case Customer:
+		sampler = samplernames.RemoteUserRule
+	case Dynamic:
+		sampler = samplernames.RemoteDynamicRule
 	}
-	span.applyTraceRuleSampling(rate, sampler, limiter, now)
+	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now())
+	return true
 }
 
 // fixedRate returns the global sample rate when it alone drives rule-based
