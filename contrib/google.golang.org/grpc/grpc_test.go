@@ -14,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 	"github.com/DataDog/dd-trace-go/instrumentation/testutils/grpc/v2/fixturepb"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -1636,11 +1639,58 @@ func TestOTBaggageEnforcesLimitsOverGRPC(t *testing.T) {
 	assert.LessOrEqual(t, totalBytes, 8192)
 }
 
+// TestW3COpaqueBaggageKeyDoesNotFailGRPC verifies that extracting a valid W3C
+// baggage key containing '%' (for example, "tenant%41") and making an outbound
+// instrumented gRPC call does not fail with codes.Internal. The legacy
+// ot-baggage-tenant%2541 metadata entry cannot be represented as a gRPC
+// metadata name, so MDCarrier omits it while preserving the opaque W3C key in
+// the "baggage" metadata header and still emitting valid legacy baggage keys.
+func TestW3COpaqueBaggageKeyDoesNotFailGRPC(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	rig, err := newRig(true)
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rig.Close()) }()
+
+	extracted, err := tracer.Extract(tracer.TextMapCarrier{
+		tracer.DefaultTraceIDHeader:  "1234",
+		tracer.DefaultParentIDHeader: "5678",
+		tracer.DefaultBaggageHeader:  "tenant%41=v,normal_key=ok",
+	})
+	require.NoError(t, err)
+
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "x", tracer.ChildOf(extracted))
+	_, err = rig.client.Ping(ctx, &fixturepb.FixtureRequest{Name: "pass"})
+	span.Finish()
+	require.NoError(t, err, "outbound gRPC call must not fail when baggage contains an opaque W3C key with '%'")
+
+	md := rig.fixtureServer.LastRequestMetadata.Load().(metadata.MD)
+	otBaggage := otBaggageEntries(md)
+	assert.NotContains(t, otBaggage, tracer.DefaultBaggageHeaderPrefix+"tenant%2541")
+	assert.Equal(t, []string{"ok"}, otBaggage[tracer.DefaultBaggageHeaderPrefix+"normal_key"])
+
+	baggageVals := md.Get(tracer.DefaultBaggageHeader)
+	require.NotEmpty(t, baggageVals)
+	assert.Contains(t, baggageVals[0], "tenant%41=v")
+
+	downstream, err := tracer.Extract(grpcutil.MDCarrier(md))
+	require.NoError(t, err)
+	got := map[string]string{}
+	downstream.ForeachBaggageItem(func(k, v string) bool {
+		got[k] = v
+		return true
+	})
+	assert.Equal(t, "v", got["tenant%41"], "W3C baggage key must remain opaque across the gRPC hop")
+	assert.Equal(t, "ok", got["normal_key"])
+}
+
 // TestUnknownServiceHandlerResourceName checks that calls served by
 // grpc.UnknownServiceHandler do not use the client-chosen method as the
 // span resource name, which would make resource cardinality unbounded.
 func TestUnknownServiceHandlerResourceName(t *testing.T) {
-	t.Skip("reproduces #5813; remove when fixed")
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
@@ -1673,5 +1723,251 @@ func TestUnknownServiceHandlerResourceName(t *testing.T) {
 	require.NotEmpty(t, resources)
 	for _, m := range methods {
 		assert.NotContains(t, resources, m, "client-chosen method must not become the resource name")
+	}
+}
+
+// TestUnknownServiceDetectionWithServiceInfo checks WithServiceInfo behavior.
+// A registered bidi method with a nil implementation keeps its own resource
+// on call and message spans, while unregistered methods use "_OTHER". The
+// WithServiceInfo callback runs once across multiple calls.
+func TestUnknownServiceDetectionWithServiceInfo(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	const registered = "/test.Echo/Chat"
+	var calls atomic.Int32
+	var server *grpc.Server
+	server = grpc.NewServer(
+		grpc.StreamInterceptor(StreamServerInterceptor(
+			WithStreamMessages(true),
+			WithServiceInfo(func() map[string]grpc.ServiceInfo {
+				calls.Add(1)
+				return server.GetServiceInfo()
+			}),
+		)),
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			return status.Error(codes.Unimplemented, "catch-all")
+		}),
+	)
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "test.Echo",
+		HandlerType: (*any)(nil),
+		Streams: []grpc.StreamDesc{{
+			StreamName:    "Chat",
+			ServerStreams: true,
+			ClientStreams: true,
+			Handler: func(_ any, stream grpc.ServerStream) error {
+				var req fixturepb.FixtureRequest
+				if err := stream.RecvMsg(&req); err != nil {
+					return err
+				}
+				return stream.SendMsg(&fixturepb.FixtureReply{})
+			},
+		}},
+	}, nil)
+	li, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go server.Serve(li)
+	defer server.Stop()
+
+	conn, err := grpc.NewClient(li.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	desc := &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}
+	for range 2 {
+		cs, err := conn.NewStream(context.Background(), desc, registered)
+		require.NoError(t, err)
+		require.NoError(t, cs.SendMsg(&fixturepb.FixtureRequest{}))
+		require.NoError(t, cs.RecvMsg(&fixturepb.FixtureReply{}))
+	}
+	unknownMethods := []string{"/junk.A/One", "/junk.B/Two"}
+	for _, m := range unknownMethods {
+		_ = conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	}
+
+	require.Eventually(t, func() bool {
+		n := 0
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.server" {
+				n++
+			}
+		}
+		return n == 4
+	}, 5*time.Second, 10*time.Millisecond)
+
+	var known, knownMsgs int
+	var unknown []any
+	for _, s := range mt.FinishedSpans() {
+		switch {
+		case s.OperationName() == "grpc.server" && s.Tag(ext.ResourceName) == registered:
+			known++
+		case s.OperationName() == "grpc.server" && s.Tag(ext.ResourceName) == resourceUnknownMethod:
+			unknown = append(unknown, s.Tag(tagMethodOriginal))
+		case s.OperationName() == "grpc.message" && s.Tag(ext.ResourceName) == registered:
+			knownMsgs++
+		}
+	}
+	assert.Equal(t, 2, known)
+	assert.ElementsMatch(t, unknownMethods, unknown)
+	assert.Positive(t, knownMsgs)
+	assert.Equal(t, int32(1), calls.Load())
+}
+
+// TestUnknownServiceHandlerMessageSpans checks that call and message spans of
+// unknown-service calls use "_OTHER" and keep the requested method in
+// rpc.method_original, also when only messages are traced.
+func TestUnknownServiceHandlerMessageSpans(t *testing.T) {
+	const method = "/junk.A/Echo"
+	for _, tc := range []struct {
+		name  string
+		calls bool
+	}{{"calls+messages", true}, {"messages-only", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			server := grpc.NewServer(
+				grpc.StreamInterceptor(StreamServerInterceptor(WithStreamCalls(tc.calls), WithStreamMessages(true))),
+				grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+					var req fixturepb.FixtureRequest
+					if err := stream.RecvMsg(&req); err != nil {
+						return err
+					}
+					return stream.SendMsg(&fixturepb.FixtureReply{})
+				}),
+			)
+			li, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			go server.Serve(li)
+			defer server.Stop()
+
+			conn, err := grpc.NewClient(li.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.Invoke(context.Background(), method, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{}))
+
+			want := 2
+			if tc.calls {
+				want = 3
+			}
+			require.Eventually(t, func() bool { return len(mt.FinishedSpans()) >= want }, 5*time.Second, 10*time.Millisecond)
+			var calls, msgs int
+			for _, s := range mt.FinishedSpans() {
+				switch s.OperationName() {
+				case "grpc.server":
+					calls++
+				case "grpc.message":
+					msgs++
+				default:
+					continue
+				}
+				assert.Equal(t, resourceUnknownMethod, s.Tag(ext.ResourceName))
+				assert.Equal(t, method, s.Tag(tagMethodOriginal))
+			}
+			assert.Equal(t, 2, msgs)
+			if tc.calls {
+				assert.Equal(t, 1, calls)
+			} else {
+				assert.Zero(t, calls)
+			}
+		})
+	}
+}
+
+// startResourceSampler records the resource of each root span when the
+// tracer samples it, at span start.
+type startResourceSampler struct {
+	mu        sync.Mutex
+	resources map[string][]string // operation name -> resources
+}
+
+func (s *startResourceSampler) Sample(span *tracer.Span) bool {
+	m := span.AsMap()
+	op, _ := m[ext.SpanName].(string)
+	res, _ := m[ext.ResourceName].(string)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resources[op] = append(s.resources[op], res)
+	return true
+}
+
+func (s *startResourceSampler) get(op string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.resources[op]...)
+}
+
+// TestUnknownServiceResourceAtSpanStart checks that the resource is set when
+// the span starts, not changed after. The tracer reads it at start for
+// profiler endpoint counts.
+func TestUnknownServiceResourceAtSpanStart(t *testing.T) {
+	const registered = "/test.Echo/Chat"
+	echo := func(_ any, stream grpc.ServerStream) error {
+		var req fixturepb.FixtureRequest
+		if err := stream.RecvMsg(&req); err != nil {
+			return err
+		}
+		return stream.SendMsg(&fixturepb.FixtureReply{})
+	}
+	for _, tc := range []struct {
+		name   string
+		calls  bool
+		method string
+		op     string
+		want   string
+	}{
+		{"unknown call root", true, "/junk.A/One", "grpc.server", resourceUnknownMethod},
+		{"unknown message-only roots", false, "/junk.A/One", "grpc.message", resourceUnknownMethod},
+		{"registered call root", true, registered, "grpc.server", registered},
+		{"registered message-only roots", false, registered, "grpc.message", registered},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &startResourceSampler{resources: map[string][]string{}}
+			require.NoError(t, tracer.Start(
+				tracer.WithSampler(s),
+				tracer.WithAgentAddr("127.0.0.1:1"),
+				tracer.WithLogStartup(false),
+			))
+			defer tracer.Stop()
+
+			var server *grpc.Server
+			server = grpc.NewServer(
+				grpc.StreamInterceptor(StreamServerInterceptor(
+					WithStreamCalls(tc.calls),
+					WithStreamMessages(true),
+					WithServiceInfo(func() map[string]grpc.ServiceInfo { return server.GetServiceInfo() }),
+				)),
+				grpc.UnknownServiceHandler(echo),
+			)
+			server.RegisterService(&grpc.ServiceDesc{
+				ServiceName: "test.Echo",
+				HandlerType: (*any)(nil),
+				Streams: []grpc.StreamDesc{{
+					StreamName:    "Chat",
+					ServerStreams: true,
+					ClientStreams: true,
+					Handler:       echo,
+				}},
+			}, nil)
+			li, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			go server.Serve(li)
+			defer server.Stop()
+
+			conn, err := grpc.NewClient(li.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			defer conn.Close()
+			require.NoError(t, conn.Invoke(context.Background(), tc.method, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{}))
+
+			want := 1
+			if !tc.calls {
+				want = 2
+			}
+			require.Eventually(t, func() bool { return len(s.get(tc.op)) >= want }, 5*time.Second, 10*time.Millisecond)
+			for _, r := range s.get(tc.op) {
+				assert.Equal(t, tc.want, r)
+			}
+		})
 	}
 }

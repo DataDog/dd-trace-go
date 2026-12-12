@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -175,6 +176,26 @@ func TestSupervisorHelper(t *testing.T) {
 		}
 		return
 	}
+	if mode == "replace-crash-output" || mode == "replace-crash-output-fatal" || mode == "replace-crash-output-sigabrt" {
+		f, err := os.Create(filepath.Join(dir, "other-crash-output"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "replace-crash-output":
+			panic("replaced crash output")
+		case "replace-crash-output-fatal":
+			_, _ = io.WriteString(os.Stderr, "fatal error: concurrent map writes\n\ngoroutine 1 [running]:\n")
+			os.Exit(2)
+		case "replace-crash-output-sigabrt":
+			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
+			select {}
+		}
+	}
 	if mode == "panic" || mode == "held-pipe-panic" || mode == "ignored-sigchld-panic" {
 		panic("child options ignored")
 	}
@@ -229,6 +250,17 @@ func TestSupervisorHelper(t *testing.T) {
 	writeReady(t, dir)
 	if mode == "held-pipe" || mode == "ignored-sigchld" {
 		os.Exit(3)
+	}
+	if mode == "held-stderr" {
+		held := exec.Command(os.Args[0], "-test.run=^TestSupervisorHelper$")
+		held.Env = append(os.Environ(), helperModeEnv+"=hold-pipe")
+		held.Stderr = os.Stderr
+		if err := held.Start(); err != nil {
+			t.Fatal(err)
+		}
+		_ = held.Process.Release()
+		waitForFile(t, filepath.Join(dir, "holder"))
+		os.Exit(1)
 	}
 	switch mode {
 	case "exit", "disabled", "env-probe", "stdin", "enable-override", "stray-marker":
@@ -533,6 +565,75 @@ func TestSupervisorPanicCrashDoesNotDumpSupervisor(t *testing.T) {
 	}
 	if strings.Contains(afterUpload, "SIGABRT: abort") {
 		t.Fatal("supervisor emitted a second SIGABRT dump after upload")
+	}
+}
+
+func TestSupervisorNonZeroExitDoesNotWaitFullCrashTimeoutWhenDescendantHoldsStderr(t *testing.T) {
+	started := time.Now()
+	cmd, _ := startSupervisorHelper(t, "held-stderr")
+	_ = waitForVictim(t, cmd, 5*time.Second)
+	if cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("supervisor exit code = %d, want 1", cmd.ProcessState.ExitCode())
+	}
+	if elapsed := time.Since(started); elapsed >= time.Second {
+		t.Fatalf("supervisor waited %v on plain exit(1) with held stderr, want under 1s", elapsed)
+	}
+}
+
+func TestSupervisorWarnsWhenCrashOutputIsMissing(t *testing.T) {
+	const warning = "crashtracker: the application crashed with empty crash output: another component may have called debug.SetCrashOutput, or the crash occurred outside the Go runtime"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer srv.Close()
+	for _, tt := range []struct {
+		name      string
+		mode      string
+		code      string
+		traceback string
+		signal    syscall.Signal
+		wantExit  int
+		wantCount int
+	}{
+		{name: "replaced pipe", mode: "replace-crash-output", wantExit: 2, wantCount: 1},
+		{name: "replaced pipe with fatal error", mode: "replace-crash-output-fatal", wantExit: 2, wantCount: 1},
+		{name: "replaced pipe with runtime SIGABRT", mode: "replace-crash-output-sigabrt", wantExit: 2, wantCount: 1},
+		{name: "replaced pipe with SIGABRT", mode: "replace-crash-output", traceback: "crash", wantExit: 128 + int(syscall.SIGABRT), wantCount: 1},
+		{name: "SIGTERM", mode: "wait", signal: syscall.SIGTERM, wantExit: -1},
+		{name: "exit 2", mode: "exit", code: "2", wantExit: 2},
+		{name: "normal exit", mode: "exit", code: "0", wantExit: 0},
+		{name: "working crash pipe", mode: "panic", wantExit: 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			traceback := tt.traceback
+			if traceback == "" {
+				traceback = "single"
+			}
+			cmd, dir := startSupervisorHelper(t, tt.mode, "_CRASHTRACKER_EXIT_CODE="+tt.code, "DD_TRACE_AGENT_URL="+srv.URL, "GOTRACEBACK="+traceback)
+			if tt.signal != 0 {
+				waitForFile(t, filepath.Join(dir, "ready"))
+				if err := cmd.Process.Signal(tt.signal); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = waitForVictim(t, cmd, 15*time.Second)
+			if got := cmd.ProcessState.ExitCode(); got != tt.wantExit {
+				t.Fatalf("exit code = %d, want %d", got, tt.wantExit)
+			}
+			if tt.signal != 0 {
+				status := cmd.ProcessState.Sys().(syscall.WaitStatus)
+				if !status.Signaled() || status.Signal() != tt.signal {
+					t.Fatalf("supervisor status = %v, want signal %v", status, tt.signal)
+				}
+			}
+			output, err := os.ReadFile(filepath.Join(dir, "stderr"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Count(string(output), warning); got != tt.wantCount {
+				t.Fatalf("warning count = %d, want %d: %s", got, tt.wantCount, output)
+			}
+		})
 	}
 }
 

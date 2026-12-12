@@ -45,12 +45,18 @@ const (
 	// After a crash the supervisor exits up to pipeEOFTimeout plus
 	// uploadDeadline after the child exits.
 	uploadDeadline = 10 * time.Second
-	// attemptTimeout bounds one upload request of the default client.
-	attemptTimeout = 10 * time.Second
+	// attemptTimeout follows libdatadog RFC 0003 for Agent uploads.
+	// Three seconds leaves time to retry within uploadDeadline.
+	attemptTimeout = 3 * time.Second
+	// agentlessAttemptTimeout gives HTTPS uploads more time over a wide area network.
+	// After a 5-second attempt and a 500 ms backoff, uploadDeadline allows up to 4.5 seconds to retry.
+	agentlessAttemptTimeout = 5 * time.Second
 
 	// pipeEOFTimeout bounds the wait for the crash pipe to reach EOF. A
 	// descendant of the application can hold the write end open.
-	pipeEOFTimeout = 2 * time.Second
+	pipeEOFTimeout          = 2 * time.Second
+	normalExitStderrTimeout = 100 * time.Millisecond
+	goRuntimePanicExitCode  = 2
 )
 
 // crashDump is the result of reading the crash pipe.
@@ -58,6 +64,7 @@ type crashDump struct {
 	data      []byte
 	truncated bool
 	err       error
+	stderr    stderrCrashLines
 }
 
 func registerCrashOutput(value string) error {
@@ -111,12 +118,20 @@ func supervise(cfg *config) error {
 	cmd := exec.Command(exe, os.Args[1:]...) //nolint:gosec // The application re-executes its own binary.
 	cmd.Args[0] = os.Args[0]
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = os.Environ()
+	startNotifyRelay, stopNotifyRelay, err := supervisorNotifyRelay(cmd)
+	if err != nil {
+		return fmt.Errorf("crashtracker: configure systemd notification relay: %w", err)
+	}
 	terminalMode := supervisorTerminalMode()
 	pipeFD, err := configureChild(cmd, w, terminalMode)
 	if err != nil {
+		stopNotifyRelay()
 		return fmt.Errorf("crashtracker: configure application process: %w", err)
 	}
-	cmd.Env = append(os.Environ(), supervisedFDEnv+"="+strconv.Itoa(os.Getpid())+":"+pipeFD)
+	cmd.Env = append(cmd.Env, supervisedFDEnv+"="+strconv.Itoa(os.Getpid())+":"+pipeFD)
+	// Starts after configureChild, so that its descriptor scan never sees the tee pipe.
+	tee := startStderrTee(cmd, terminalMode)
 	startForwarding, stopForwarding := supervisorSignals(terminalMode)
 	releaseThread := retainSupervisorThread(cmd)
 	err = startChild(cmd)
@@ -128,11 +143,16 @@ func supervise(cfg *config) error {
 	if err != nil {
 		releaseThread()
 		stopForwarding()
+		tee.abort()
+		stopNotifyRelay()
 		return fmt.Errorf("crashtracker: start application process: %w", err)
 	}
 	closeInheritedDescriptors(cmd, w)
 	startForwarding(cmd.Process)
+	startNotifyRelay(cmd.Process.Pid)
+	stopReaping := supervisorReapOrphans(cmd.Process.Pid)
 	_ = w.Close()
+	tee.childStarted()
 	applySupervisorRuntimeLimits()
 
 	dumps := make(chan crashDump, 1)
@@ -140,9 +160,10 @@ func supervise(cfg *config) error {
 		data, truncated, err := readCrashDump(r)
 		// Keep reading past the cap so a large runtime dump cannot block exit.
 		_, _ = io.Copy(io.Discard, r)
-		dumps <- crashDump{data, truncated, err}
+		dumps <- crashDump{data: data, truncated: truncated, err: err}
 	}()
 	waitErr := cmd.Wait()
+	stopNotifyRelay()
 	_, exited := errors.AsType[*exec.ExitError](waitErr)
 	if cmd.ProcessState == nil || (waitErr != nil && !exited) {
 		reason := "missing process state"
@@ -151,21 +172,22 @@ func supervise(cfg *config) error {
 		}
 		log.Warn("crashtracker: wait for application process failed: %s", reason)
 		// The child status is unknown, but a crash dump can already be in the pipe.
-		finishCrashReport(cfg, r, dumps)
+		finishCrashReport(cfg, r, dumps, tee, nil)
+		stopReaping()
 		stopForwarding()
 		os.Exit(1)
 	}
-	finishCrashReport(cfg, r, dumps)
+	finishCrashReport(cfg, r, dumps, tee, cmd.ProcessState)
+	stopReaping()
 	stopForwarding()
 	exitWithChildStatus(cmd.ProcessState)
 	// exitWithChildStatus never returns; this return satisfies the compiler.
 	return nil
 }
 
-// finishCrashReport waits for the crash pipe to reach EOF, then uploads the dump it read.
-// It takes up to pipeEOFTimeout plus uploadDeadline.
+// finishCrashReport waits for the crash pipe and the stderr tee to reach EOF, then uploads the dump it read.
 // The upload ignores stop signals: the child is gone and the report is what the supervisor is for.
-func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump) {
+func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump, tee *stderrTee, state *os.ProcessState) {
 	var dump crashDump
 	select {
 	case dump = <-dumps:
@@ -182,14 +204,30 @@ func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump) {
 			}
 		case <-time.After(100 * time.Millisecond):
 			log.Warn("crashtracker: discarded crash report: the reader did not return after closing the pipe")
+			// Flush the tee so its captured stderr lines are not lost on exit.
+			_ = tee.finish(normalExitStderrTimeout)
+			return
 		}
 	}
 	_ = r.Close()
+	// Wait for the tee even when there is nothing to upload: it flushes the
+	// application's last stderr bytes before the supervisor exits. Use the full
+	// pipeEOFTimeout only when a crash dump arrived; a plain non-zero exit with
+	// a descendant holding stderr uses the shorter normalExitStderrTimeout.
+	teeTimeout := normalExitStderrTimeout
+	if len(dump.data) > 0 {
+		teeTimeout = pipeEOFTimeout
+	}
+	dump.stderr = tee.finish(teeTimeout)
 	if dump.err != nil {
 		log.Warn("crashtracker: crash pipe read failed: %v", dump.err.Error()) //errtrack:ignore pipe read failure
 		return
 	}
 	if len(dump.data) == 0 {
+		if state != nil && (crashedBySignal(state) ||
+			(state.ExitCode() == goRuntimePanicExitCode && (dump.stderr.panicked || dump.stderr.fatal != "" || dump.stderr.signalHeader != ""))) {
+			log.Warn("crashtracker: the application crashed with empty crash output: another component may have called debug.SetCrashOutput, or the crash occurred outside the Go runtime") //errtrack:ignore customer-environment diagnostic, not an SDK defect
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), uploadDeadline)
@@ -203,7 +241,7 @@ func finishCrashReport(cfg *config, r *os.File, dumps <-chan crashDump) {
 
 // buildCrashReport parses the dump and marks the report incomplete when the dump was capped.
 func buildCrashReport(cfg *config, dump crashDump) *Report {
-	report := parseCrashDump(dump.data)
+	report := parseCrashDumpWithStderr(dump.data, dump.stderr)
 	if dump.truncated && report.Error.Stack != nil {
 		report.Error.Stack.Incomplete = true
 	}

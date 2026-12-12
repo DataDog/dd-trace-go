@@ -445,13 +445,17 @@ func safeStringerValue(v fmt.Stringer, original any) (result string) {
 // naming the error type, so the span lock is not left held and the trace is
 // not lost. Unlike safeStringerValue, every panic is recovered on purpose: a
 // re-raised panic would skip finishing the span, and the trace would be lost.
+//
+// The message is cloned because Error may return a view of a buffer the caller
+// reuses (for example, a fiber.Error built from a zero-copy request value), and
+// the span retains the message until it is encoded.
 func safeErrorMessage(err error) (msg string) {
 	defer func() {
 		if recover() != nil {
 			msg = fmt.Sprintf("<error message unavailable: %T.Error panicked>", err)
 		}
 	}()
-	return err.Error()
+	return strings.Clone(err.Error())
 }
 
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
@@ -467,6 +471,10 @@ func safeErrorDetails(err error) (details string) {
 }
 
 // SetTag adds a set of key/value metadata to the span.
+//
+// String keys and values are retained and encoded after SetTag returns, so
+// their bytes must not change afterwards. Copy strings that view reused
+// buffers (for example, unsafe.String over a request buffer) before passing them.
 func (s *Span) SetTag(key string, value any) {
 	if s == nil {
 		return
@@ -478,16 +486,16 @@ func (s *Span) SetTag(key string, value any) {
 }
 
 // SetMetaStruct adds a tag with the given key and value to the `meta_struct`
-// field of the span if the agent supports it and returns true. If the
-// `meta_struct` feature is not supported by the agent or the receiver is nil,
-// nothing is stored in the span and false is returned.
+// field of the span if meta_struct export is available and returns true. If
+// meta_struct is unavailable (unsupported by the agent or in OTLP export mode)
+// or the receiver is nil, nothing is stored in the span and false is returned.
 func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	if s == nil {
 		return false
 	}
 
 	tracer, hasTracer := concreteTracerForSpan(getGlobalTracer(), s).(*tracer)
-	if !hasTracer || !tracer.config.agent.load().metaStructAvailable {
+	if !hasTracer || !tracer.metaStructAvailable() {
 		return false
 	}
 
@@ -504,14 +512,21 @@ func (s *Span) setTags(tags map[string]any) {
 	if len(tags) == 0 {
 		return
 	}
+	// An explicit ext.ServiceName wins over a ServiceOverride under
+	// ext.KeyServiceSource, so the result does not depend on map order (#5807).
+	_, hasService := tags[ext.ServiceName]
 	s.mu.Lock()
 	for k, v := range tags {
 		if k == ext.ServiceName {
 			continue
 		}
+		if hasService && k == ext.KeyServiceSource {
+			if _, ok := v.(sharedinternal.ServiceOverride); ok {
+				continue
+			}
+		}
 		s.setTagLocked(k, v)
 	}
-	// An explicit service name takes precedence over an integration's service override.
 	if service, ok := tags[ext.ServiceName]; ok {
 		s.setTagLocked(ext.ServiceName, service)
 	}

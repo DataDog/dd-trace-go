@@ -7,90 +7,20 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
 )
 
-const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
+const bpRunnerPath = ".gitlab/benchmarks/micro/bp-runner.yml"
 
-// knownMissingBenchmarks are names listed in a BENCHMARKS variable for which no
-// function exists, so the runner's `go test -bench ^Name$` matches nothing and
-// the benchmark silently does not run.
-//
-// This is a pre-existing gap, not something this change introduced. Removing an
-// entry here is the fix; see the tracked follow-up.
-var knownMissingBenchmarks = map[string]bool{
-	"BenchmarkAgentTraceWriter": true,
-}
-
-var (
-	benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
-	changesPaths  = regexp.MustCompile(`(?s)\.benchmark-changes: &benchmark-changes\n  paths:\n(.*?)\n  compare_to:`)
-	pathEntry     = regexp.MustCompile(`(?m)^\s+- (.+)$`)
-)
-
-// TestBenchmarkChangesCoverEveryBenchmark is the reason the GitLab path list
-// can be trusted.
-//
-// The microbenchmarks measure hot paths that live in specific packages, and
-// three of them live in contrib modules. Hand-maintaining the path list would
-// mean a benchmark could move to a new package and quietly stop being gated,
-// with the only symptom a performance regression nobody caught. So the list is
-// checked against where the functions actually are.
-func TestBenchmarkChangesCoverEveryBenchmark(t *testing.T) {
-	_, _, root := testTable(t)
-
-	src := readText(t, root, microBenchPath)
-
-	names := benchmarkNames(src)
-	if len(names) == 0 {
-		t.Fatalf("%s: found no BENCHMARKS variables", microBenchPath)
-	}
-	patterns := changesPatterns(t, src)
-
-	tracked := trackedFiles(t, root)
-	owners := benchmarkOwners(t, root, tracked)
-
-	var missing []string
-	for _, name := range names {
-		pkgs := owners[name]
-		if len(pkgs) == 0 {
-			if !knownMissingBenchmarks[name] {
-				missing = append(missing, name)
-			}
-			continue
-		}
-		if knownMissingBenchmarks[name] {
-			t.Errorf("%q is in knownMissingBenchmarks but now exists in %v; remove the exception",
-				name, pkgs)
-		}
-		for _, pkg := range pkgs {
-			probe := pkg + "/probe_test.go"
-			covered := false
-			for _, p := range patterns {
-				if p.match(probe) {
-					covered = true
-					break
-				}
-			}
-			if !covered {
-				t.Errorf("benchmark %s lives in %s, which no .benchmark-changes path covers. "+
-					"A change there would skip the benchmark that measures it.", name, pkg)
-			}
-		}
-	}
-	sort.Strings(missing)
-	for _, name := range missing {
-		t.Errorf("%s lists benchmark %q, but no `func %s(` exists. The runner matches with "+
-			"`-bench ^%s$`, so it measures nothing.", microBenchPath, name, name, name)
-	}
-}
+var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
 // The gate reads uploaded results. It must wait for every microbenchmarks-N
 // job in the local pipeline file, including jobs added after this test.
@@ -165,73 +95,107 @@ func TestGitlabNeeds(t *testing.T) {
 	}
 }
 
-func benchmarkNames(src string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, m := range benchmarksVar.FindAllStringSubmatch(src, -1) {
-		for name := range strings.SplitSeq(m[1], "|") {
-			name = strings.TrimSpace(name)
-			if name == "" || seen[name] {
-				continue
-			}
-			seen[name] = true
-			out = append(out, name)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
-// changesPatterns parses the `.benchmark-changes` path list. GitLab writes
-// subtrees as "dir/**/*", which the rule table's matcher spells "dir/**".
-func changesPatterns(t *testing.T, src string) []pattern {
+func loadBPRunnerScript(t *testing.T, root string) string {
 	t.Helper()
-	m := changesPaths.FindStringSubmatch(src)
-	if m == nil {
-		t.Fatalf("%s: could not find the .benchmark-changes paths block", microBenchPath)
+	var cfg struct {
+		Experiments []struct {
+			Steps []struct {
+				HowToRun string `yaml:"how_to_run_benchmarks"`
+			} `yaml:"steps"`
+		} `yaml:"experiments"`
 	}
-	entries := pathEntry.FindAllStringSubmatch(m[1], -1)
-	out := make([]pattern, 0, len(entries))
-	for _, e := range entries {
-		raw := strings.TrimSpace(e[1])
-		raw = strings.TrimSuffix(raw, "/**/*")
-		if raw != strings.TrimSpace(e[1]) {
-			raw += "/**"
-		}
-		p, err := parsePattern(raw)
-		if err != nil {
-			t.Fatalf("%s: path entry %q: %v", microBenchPath, e[1], err)
-		}
-		out = append(out, p)
+	if err := yaml.Unmarshal([]byte(readText(t, root, bpRunnerPath)), &cfg); err != nil {
+		t.Fatal(err)
 	}
-	if len(out) == 0 {
-		t.Fatalf("%s: .benchmark-changes has no paths", microBenchPath)
-	}
-	return out
-}
-
-// benchmarkOwners maps a benchmark function name to the package directories
-// declaring it. A name can legitimately appear in more than one package -- the
-// runner's regex matches all of them.
-func benchmarkOwners(t *testing.T, root string, tracked []string) map[string][]string {
-	t.Helper()
-	decl := regexp.MustCompile(`(?m)^func (Benchmark[A-Za-z0-9_]*)\(`)
-	owners := map[string][]string{}
-	for _, f := range tracked {
-		if !strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		body, err := os.ReadFile(filepath.Join(root, f))
-		if err != nil {
-			continue // a gitlink or a file removed since ls-files ran
-		}
-		dir := filepath.ToSlash(filepath.Dir(f))
-		for _, m := range decl.FindAllStringSubmatch(string(body), -1) {
-			name := m[1]
-			if !contains(owners[name], dir) {
-				owners[name] = append(owners[name], dir)
+	for _, exp := range cfg.Experiments {
+		for _, step := range exp.Steps {
+			if step.HowToRun != "" {
+				return step.HowToRun
 			}
 		}
 	}
-	return owners
+	t.Fatalf("%s: missing how_to_run_benchmarks", bpRunnerPath)
+	return ""
+}
+
+func TestBPRunnerBaselineCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bp-runner microbenchmarks script runs on Linux bash runners")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+	_, _, root := testTable(t)
+	howToRun := loadBPRunnerScript(t, root)
+
+	syntaxCmd := exec.CommandContext(t.Context(), "bash", "-n")
+	syntaxCmd.Stdin = strings.NewReader(howToRun)
+	if out, err := syntaxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n failed: %v\n%s", err, out)
+	}
+
+	writeFixtures := func(dir string, files map[string]string) {
+		for rel, content := range files {
+			p := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Run from a directory with v2/ (selecting the v2 loop) and no matching
+	// benchmark so bench_loop_x10 produces no output and triggers the fallback
+	// check against CODE_SRC without depending on `seq 1 0` (which counts down
+	// on BSD/macOS).
+	runDir := t.TempDir()
+	writeFixtures(runDir, map[string]string{
+		"v2/.canary":    "",
+		"empty_test.go": "package fixture\n",
+	})
+
+	baselineDir := t.TempDir()
+	writeFixtures(baselineDir, map[string]string{
+		".git/fake-blob":               "func BenchmarkNew(b *testing.B) {}\n",
+		".git/scripts/ignored_test.go": "func BenchmarkNew(b *testing.B) {}\n",
+		"notes.txt":                    "func BenchmarkNew(b *testing.B) {}\n",
+		"scripts/excluded_test.go":     "package scripts\nfunc BenchmarkExcluded(b *testing.B) {}\n",
+	})
+
+	cases := []struct {
+		name     string
+		bench    string
+		wantFail bool
+		wantText string
+	}{
+		{"ignores non-test files and .git", "BenchmarkNew", false, "Skipping baseline comparison."},
+		{"skips absent benchmark", "BenchmarkAbsent", false, "Skipping baseline comparison."},
+		{"skips new package", "newpkg.BenchmarkNewPkg", false, "Skipping baseline comparison."},
+		{"fails and prints path when test file exists without output", "BenchmarkExcluded", true, "scripts/excluded_test.go"},
+		{"fails and prints path for package-qualified benchmark", "scripts.BenchmarkExcluded", true, "scripts/excluded_test.go"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "bash", "-e")
+			cmd.Stdin = strings.NewReader(howToRun)
+			cmd.Dir = runDir
+			cmd.Env = append(os.Environ(),
+				"PARALLEL_ITEM="+tc.bench,
+				"BASELINE_OR_CANDIDATE=baseline",
+				"GROUP_ID=group-test",
+				"REPETITIONS=1",
+				"ARTIFACTS_DIR="+t.TempDir(),
+				"CODE_SRC="+baselineDir,
+			)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantFail {
+				t.Fatalf("wantFail=%t, got err=%v\n%s", tc.wantFail, err, out)
+			}
+			if !strings.Contains(string(out), tc.wantText) {
+				t.Fatalf("expected %q in output:\n%s", tc.wantText, out)
+			}
+		})
+	}
 }

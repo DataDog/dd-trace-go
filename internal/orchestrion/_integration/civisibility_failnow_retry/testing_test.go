@@ -14,6 +14,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils/net"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/civisibilitytest"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 var ciVisibilityPayloads *civisibilitytest.Payloads
@@ -26,8 +27,8 @@ var (
 )
 
 func TestMain(m *testing.M) {
-	if !built.WithOrchestrion {
-		panic("Orchestrion is not enabled, please run this test with orchestrion")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		panic("this test suite must be run with either orchestrion or otelc enabled")
 	}
 
 	settings := net.SettingsResponseData{FlakyTestRetriesEnabled: true}

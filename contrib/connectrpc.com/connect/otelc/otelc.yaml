@@ -1,0 +1,140 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# The rewritten package imports the contrib, so the contrib is initialized
+# before a client or handler built in a package-level var. connect and the
+# contrib are excluded: the contrib's own calls must not be traced twice, and
+# this module imports it.
+#
+# Each rule appends the interceptor as the last option of the original call.
+# That keeps explicit type arguments, multi-result arguments and spread
+# `opts...` slices working.
+with_client_options:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.WithClientOptions
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewClientInterceptor())"
+        variadic_type: "__dd_connect.ClientOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_unary_handler:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewUnaryHandler
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_unary_handler_simple:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewUnaryHandlerSimple
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_client_stream_handler:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewClientStreamHandler
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_client_stream_handler_simple:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewClientStreamHandlerSimple
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_server_stream_handler:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewServerStreamHandler
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_server_stream_handler_simple:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewServerStreamHandlerSimple
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
+
+new_bidi_stream_handler:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/**"
+  where:
+    function_call: connectrpc.com/connect.NewBidiStreamHandler
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
+  imports:
+    __dd_connect: connectrpc.com/connect
+    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2

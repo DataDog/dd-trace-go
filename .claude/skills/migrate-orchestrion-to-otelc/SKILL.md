@@ -77,22 +77,24 @@ The harness suites never build a `package main`, and only exercise call sites in
 - **Call-site rules.** Add a harness test case for each constructor or call form the rules wrap,
   and one that calls the library under an import alias, in its own file where the library is only
   imported under the alias (`chi/alias.go`).
-- **A `target: main` rule.** It never fires under `go test`, which builds no `package main`. Check
-  it in `otelc-autostart`, the one test that builds an app with otelc.
+- **A `target: main` rule, or a rule that adds an import to the file that holds `main`.** The first
+  never fires under `go test`, which builds no `package main`. The second can clash with the
+  tracer start rule, which adds `tracer` to that file. Check both in `otelc-autostart`, the one
+  test that builds an app with otelc.
 - **Dependency modules**, when a call-site rule targets `**`. Such a rule exists to also rewrite
   call sites inside third-party dependencies, as orchestrion does. Every call site in the suites
   belongs to `_integration`, the module being built, so a rule that never reaches a dependency
   passes them anyway. Add a small module under `_integration/internal/<lib>dep/` (module path
-  `example.com/<lib>dep`) that calls the library, `require` and `replace` it in
-  `_integration/go.mod`, and add a `TestCaseDependency` that calls it (`chi/dependency.go`). It has
-  to be a separate module, not a package of `_integration`, to count as a dependency.
+  `example.com/<lib>dep`) that calls the library. Add a `TestCaseDependency` that imports and
+  calls the module (`chi/dependency.go`). Then run `make fix-modules` to update `_integration/go.mod`.
+  Use a separate module, not a package of `_integration`, so the test exercises a dependency.
 - **The rules module bringing its contrib into an application**, when a rule adds an import of the
   contrib (`imports:`) or the hook package uses it. The suites can't check this, because
-  `_integration/go.mod` requires every contrib. Call the library from
-  `internal/apps/otelc-external-app/libraries.go`, a separate module that never imports the
-  contribs, and make the library a direct require there (`GOWORK=off go mod tidy` in that
-  directory). The External Application Build job then fails if the rules module stops pulling in
-  its contrib. Use one call a rule matches that needs no network: a constructor for a call rule
+  `_integration/go.mod` requires every contrib. Add a new `lib_<name>.go` file in
+  `internal/apps/otelc-external-app`. In `init`, use `registerLibrary` to register the check.
+  Make the library a direct requirement in that module (`GOWORK=off go mod tidy` in that
+  directory). The External Application Build job fails if the rules module does not supply its
+  contrib. Use one call that a rule matches and that needs no network: a constructor for a call rule
   (`gin.New()`, `options.Client()`), or one in-process use of the hooked type for a hook rule (an
   `httptest` request, `fasthttp.ServeConn` on a closed `net.Pipe`). Never import the contrib in the
   app, or the build passes either way. Skip it when:
@@ -108,6 +110,7 @@ on `PATH`, or the app is built with whatever older binary is there.
 ## Build enough context first
 
 From the sources in `references.md`, learn:
+
 - Orchestrion: the full set of join points and advice, and what advice templates can read (the `.`
   accessors).
 - otelc: every rule kind, the `where` and `where.file` selectors, the target forms and `version`
@@ -164,23 +167,25 @@ wrap its call sites with `wrap_call` instead (see "Rules" under "Design rules").
    - Blank-import it from `otelc/all`, the way `orchestrion/all` lists integrations. otelc stops at
      nested modules, so `otelc/all` must name this module directly. Applications import
      `otelc/all`, so nothing else needs editing.
-   - By hand, add the new module's `require` and `replace` to `otelc/all/go.mod`, and its
-     `replace` to `internal/apps/otelc-external-app/go.mod`. `make fix-modules` cannot add them:
-     it tidies modules in module path order and stops at the first failure, and the external app
-     (`example.com/otelcexternalapp`) sorts before `otelc/all`. Every pass then fails with
-     `module github.com/DataDog/dd-trace-go@latest found (...), but does not contain package`.
    - Add it to `go.work` (`make fix-modules` does not touch the workspace).
-   - Add the contrib and its `otelc` module to `OTELC_MODULES` in `.github/workflows/otelc.yml`,
-     which CI tidies before running otelc. Every module otelc reads needs a current `go.mod`.
-   - Add the suite to `OTELC_TEST_PACKAGES` in the same workflow, or the OTelc lane never runs it.
-   - In `.github/ci-components.yml`, map the contrib and its `otelc` module to the suite (the
-     module to suites table), and add `contrib/<name>/**` to the `otelc-integrations` component
-     so a change to the contrib runs the OTelc lane.
+   - Run `make fix-modules`. It syncs local `replace` directives first (rewriting changed replace
+     sets into one sorted `replace (...)` block), runs `go mod tidy` in dependency order so
+     `otelc/all` tidies before `internal/apps/otelc-external-app` and
+     `internal/orchestrion/_integration`, and re-syncs replace blocks afterward. Brand-new local
+     requires receive `v2.0.0-00010101000000-000000000000` until release tagging.
+   - If `contrib/<name>` has a `go.mod` and a non-empty `integration-suites.modules` entry, do not
+     edit `.github/ci-components.yml`. CI derives the `otelc-integrations` path from
+     `contrib/<name>/otelc/go.mod`, and the hook module inherits the parent's suite list. If the
+     parent module has no suite list, add a non-empty list for the parent module (or an explicit
+     hook module entry if the parent keeps a deliberate empty list). If the
+     parent has no `go.mod`, add an explicit hook module entry, such as `contrib/os/otelc`. Add an
+     explicit entry if the hook module needs a different suite list. For suites outside `contrib/`
+     without a `*/otelc` entry, use `integration-suites.otelc-extra-suites`. Do not edit
+     `.github/workflows/otelc.yml`. See [Wiring the module in](../../../contrib/OTELC.md#wiring-the-module-in).
 6. Run the validation steps, plus the main app and dependency tests your rules need, and diff the
    otelc spans against the orchestrion ones.
 7. From the repository root, in a shell **without** `GOWORK=off`:
-   - `make fix-modules`, repeatedly until it stops changing files. A brand new module needs two or
-     three passes; the first often fails with `unknown revision 000000000000`.
+   - `make fix-modules`, verifying a second run leaves `git diff` empty.
    - `make lint`, which covers only the root module and `internal/orchestrion/_integration`. Also
      run `golangci-lint run ./...` inside `contrib/<name>` and `contrib/<name>/otelc`.
    - `otelc cleanup`, then `make generate`, and commit what it changes (a new contrib dependency

@@ -270,6 +270,12 @@ call `instr.OperationName` and do not add `buildOpName` builders to the integrat
 span, ctx := tracer.StartSpanFromContext(ctx, "mylib.request", startOpts...)
 ```
 
+### Truncating tag values
+
+Tag values must be valid UTF-8. To cap a tag such as a query or a request body at a byte limit, use
+`instrumentation.TruncateUTF8(s, limit)` rather than `s[:limit]`, which can split a multi-byte
+character.
+
 ### Tag performance
 
 #### Favor a cached `StartSpanConfig` and `WithTags` over per-operation `Tag` closures
@@ -423,8 +429,12 @@ Run these in order and commit every change they produce. CI fails on a non-clean
 
    Use the otelc CLI at `OTELC_VERSION` from `.github/workflows/otelc.yml`.
 
-6. Register the integration with the otelc lane. Name the module in `OTELC_MODULES` and
-   `OTELC_TEST_PACKAGES` in `.github/workflows/otelc.yml`, add the parent subtree to the
-   `otelc-integrations` component in `.github/ci-components.yml`, and add the module's entry to the
-   same file's `integration-suites.modules` mapping. The CI selector derives the suite coverage from
-   those entries, and `make lint/misc` fails until the mapping covers every module.
+6. Check the suite list for `contrib/<name>` in `.github/ci-components.yml` under
+   `integration-suites.modules`. If the parent module has no suites, add a non-empty list there,
+   or add an explicit entry for the hook module if the parent keeps a deliberate empty list.
+   For a standard `contrib/<name>/otelc` with a non-empty parent list, do not edit the file.
+   CI derives the `otelc-integrations` path from `contrib/<name>/otelc/go.mod`, and the hook module
+   inherits the parent's suite list. Add an explicit entry for a hook module without a parent
+   `go.mod`, such as `contrib/os/otelc`, or to override the inherited list. Add suites outside
+   `contrib/` without a `*/otelc` entry to `integration-suites.otelc-extra-suites`. Do not edit
+   `.github/workflows/otelc.yml`. See [Wiring the module in](./OTELC.md#wiring-the-module-in).

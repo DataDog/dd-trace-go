@@ -83,6 +83,59 @@
 //
 // The provider automatically looks for a targeting key "targetingKey" (OpenFeature standard)
 //
+// # Evaluation Telemetry and Exposures
+//
+// A provider has two independent ProviderConfig switches, each on by default
+// and set per provider in code:
+//
+//   - EvaluationTelemetryEnabled: when false, the provider sends no flag
+//     evaluation events, records no feature_flag.evaluations metric, and does
+//     not enrich spans.
+//   - ExposuresEnabled: when false, evaluations are not exposures. None is
+//     recorded, deduplicated, sent to Datadog, or reported as an exposure to an
+//     ExposureHook.
+//
+// Neither switch changes flag values, variants, or allocation selection. The
+// provider copies both at construction.
+//
+// To look up the variant a subject gets before the subject experiences it, for
+// example to decide which version of a notification to send, register a second
+// provider under its own OpenFeature domain with both switches off:
+//
+//	live, err := ddopenfeature.NewDatadogProvider(ddopenfeature.ProviderConfig{})
+//	// Handle err.
+//	peek, err := ddopenfeature.NewDatadogProvider(ddopenfeature.ProviderConfig{
+//	    EvaluationTelemetryEnabled: new(false),
+//	    ExposuresEnabled:           new(false),
+//	})
+//	// Handle err.
+//	if err := of.SetNamedProviderAndWait("live", live); err != nil {
+//	    log.Printf("live provider not ready: %v", err)
+//	}
+//	if err := of.SetNamedProviderAndWait("peek", peek); err != nil {
+//	    log.Printf("peek provider not ready: %v", err)
+//	}
+//
+//	evalCtx := of.NewEvaluationContext("user-123", nil)
+//	// At send time: the variant, with no exposure or evaluation telemetry.
+//	planned, err := of.NewClient("peek").StringValue(ctx, "digest-subject-line", "control", evalCtx)
+//	// When the subject opens the notification: the same variant, and the exposure.
+//	seen, err := of.NewClient("live").StringValue(ctx, "digest-subject-line", "control", evalCtx)
+//
+// For the same flag, targeting key, attributes, and configuration, both
+// providers return the same variant. An inspection does not mark the subject
+// as exposed, so the later live evaluation still sends the exposure. Hooks that
+// the application registers itself, at the API or client level, still run.
+//
+// With Remote Config, every provider receives the same configuration updates.
+// With the agentless source, each provider polls Datadog on its own schedule, so
+// right after a configuration change the two providers can briefly hold
+// different configurations.
+//
+// ExposuresEnabled differs from DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED=false,
+// which keeps exposures for ExposureHook and deduplication and only stops
+// sending them to Datadog.
+//
 // # Evaluation Telemetry Opt-Out
 //
 // Applications can enable a per-evaluation telemetry opt-out parameter:
@@ -101,7 +154,10 @@
 // An explicit new(true) or new(false) option overrides the environment setting.
 // Activation defaults to false. The provider copies the resolved value at construction.
 // When enabled, only boolean true in the final merged context suppresses new
-// evaluation events, evaluation metrics, and automatic flag span enrichment.
+// evaluation events and automatic flag span enrichment. The aggregate
+// feature_flag.evaluations OpenTelemetry metric remains active because it does
+// not contain subject identifiers or evaluation context. Opt-out does not alter
+// the OpenTelemetry context used to record the metric.
 // Missing values, false, null, strings, and numbers preserve existing behavior.
 // The provider reads the parameter on every evaluation. It does not remember a
 // subject's decision. Supply the parameter before each evaluation, either in its
@@ -238,8 +294,8 @@
 // matching doLog=false allocation in the configuration received by the SDK.
 // Immediate withdrawal can change an enrolled subject's experience without notifying
 // experiment analysis. Customers must account for that change in their analysis.
-// No withdrawal event is emitted. Evaluation telemetry remains enabled unless separately
-// suppressed with the evaluation telemetry opt-out parameter.
+// No withdrawal event is emitted. Experimentation opt-out does not suppress evaluation
+// events or automatic span enrichment; the evaluation telemetry opt-out parameter does.
 //
 // To continue older experiments, set the environment value to "future_experiments_only"
 // or configure ExperimentationOptOutFutureExperimentsOnly. Use the same subject attribute.
@@ -554,13 +610,16 @@
 //
 //   - DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED: Default
 //     "false". Set to "true" to enable the dd_evaluation_telemetry_opt_out context
-//     parameter. This setting does not globally disable evaluation telemetry.
+//     parameter. This setting does not globally disable evaluation telemetry;
+//     see ProviderConfig.EvaluationTelemetryEnabled for one provider.
 //     An explicit ProviderConfig.EnableEvaluationTelemetryOptOutParameter overrides it.
 //
 //   - DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED: Default "true". Set to
 //     "false" to disable only Datadog exposure delivery. The provider snapshots
 //     this setting at construction. Customer hooks and exposure deduplication
 //     remain active. Evaluation telemetry and flag values are unchanged.
+//     To stop one provider's evaluations from being exposures, use
+//     ProviderConfig.ExposuresEnabled.
 //
 //   - DD_FEATURE_FLAGS_EXPERIMENTATION_OPT_OUT_MODE: Default "disabled". Set to
 //     "immediate" or "future_experiments_only" to enable the

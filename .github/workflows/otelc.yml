@@ -34,120 +34,11 @@ concurrency:
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.2.1-0.20261125163415-3a1f245d819e' }}
-  # Modules otelc reads, tidied by both jobs next to the application each one
-  # builds.
-  OTELC_MODULES: >-
-    otelc/all
-    contrib/99designs/gqlgen
-    contrib/99designs/gqlgen/otelc
-    contrib/IBM/sarama
-    contrib/IBM/sarama/otelc
-    contrib/Shopify/sarama
-    contrib/Shopify/sarama/otelc
-    contrib/aws/aws-sdk-go-v2
-    contrib/aws/aws-sdk-go-v2/otelc
-    contrib/aws/aws-sdk-go
-    contrib/aws/aws-sdk-go/otelc
-    contrib/cloud.google.com/go/pubsub.v1
-    contrib/cloud.google.com/go/pubsub.v1/otelc
-    contrib/cloud.google.com/go/pubsub.v2
-    contrib/cloud.google.com/go/pubsub.v2/otelc
-    contrib/confluentinc/confluent-kafka-go/kafka
-    contrib/confluentinc/confluent-kafka-go/kafka/otelc
-    contrib/confluentinc/confluent-kafka-go/kafka.v2
-    contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc
-    contrib/net/http
-    contrib/net/http/otelc
-    contrib/rs/zerolog
-    contrib/rs/zerolog/otelc
-    contrib/database/sql
-    contrib/database/sql/otelc
-    contrib/gin-gonic/gin
-    contrib/gin-gonic/gin/otelc
-    contrib/go-chi/chi
-    contrib/go-chi/chi/otelc
-    contrib/go-chi/chi.v5
-    contrib/go-chi/chi.v5/otelc
-    contrib/gofiber/fiber.v2
-    contrib/gofiber/fiber.v2/otelc
-    contrib/gocql/gocql
-    contrib/gocql/gocql/otelc
-    contrib/julienschmidt/httprouter
-    contrib/julienschmidt/httprouter/otelc
-    contrib/k8s.io/client-go
-    contrib/k8s.io/client-go/otelc
-    contrib/gomodule/redigo
-    contrib/gomodule/redigo/otelc
-    contrib/google.golang.org/grpc
-    contrib/google.golang.org/grpc/otelc
-    contrib/go-redis/redis
-    contrib/go-redis/redis/otelc
-    contrib/go-redis/redis.v7
-    contrib/go-redis/redis.v7/otelc
-    contrib/go-redis/redis.v8
-    contrib/go-redis/redis.v8/otelc
-    contrib/redis/go-redis.v9
-    contrib/redis/go-redis.v9/otelc
-    contrib/gorm.io/gorm.v1
-    contrib/gorm.io/gorm.v1/otelc
-    contrib/jackc/pgx.v5
-    contrib/jackc/pgx.v5/otelc
-    contrib/go.mongodb.org/mongo-driver
-    contrib/go.mongodb.org/mongo-driver/otelc
-    contrib/go.mongodb.org/mongo-driver.v2
-    contrib/go.mongodb.org/mongo-driver.v2/otelc
-    contrib/gorilla/mux
-    contrib/gorilla/mux/otelc
-    contrib/labstack/echo.v4
-    contrib/labstack/echo.v4/otelc
-    contrib/labstack/echo.v5
-    contrib/labstack/echo.v5/otelc
-    contrib/segmentio/kafka-go
-    contrib/segmentio/kafka-go/otelc
-    contrib/valyala/fasthttp
-    contrib/valyala/fasthttp/otelc
-  # Suites under internal/orchestrion/_integration that run with otelc.
-  OTELC_TEST_PACKAGES: >-
-    otelc
-    gls
-    gls-leak
-    gls-unfinished
-    otelc-autostart
-    net_http
-    sql
-    gin
-    chi
-    chi.v5
-    fiber.v2
-    julienschmidt_httprouter
-    k8s_client_go
-    redigo
-    grpc
-    gorilla_mux
-    99designs.gqlgen
-    ibm_sarama
-    shopify_sarama
-    go-redis.v0
-    go-redis.v7
-    go-redis.v8
-    go-redis.v9
-    gorm
-    aws.v2
-    pgx
-    mongo
-    mongo.v2
-    gcp_pubsub.v1
-    gcp_pubsub.v2
-    confluent-kafka-go.v1
-    confluent-kafka-go.v2
-    echo.v4
-    echo.v5
-    aws.v1
-    valyala_fasthttp
-    gocql
-    segmentio_kafka.v0
-    zerolog
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261208161908-8843b0e94402' }}
+  # Suites that also run with the buildtag tag, as the orchestrion lane does in
+  # DRIVER mode.
+  OTELC_BUILDTAG_TEST_PACKAGES: >-
+    dd-span
 
 jobs:
   # Classifies the PR diff against .github/ci-components.yml. Fails open: every
@@ -198,7 +89,31 @@ jobs:
           echo -n "json="                      >> "${GITHUB_OUTPUT}"
           go run ./internal/orchestrion/matrix >> "${GITHUB_OUTPUT}"
 
+  # The same service containers as the orchestrion lane, so the suites reuse
+  # them on Linux instead of starting their own with default settings.
+  service-containers:
+    name: Service containers
+    needs:
+      - changes
+    if: >-
+      github.event_name != 'pull_request' ||
+      (needs.changes.outputs.otelc == 'true' &&
+      needs.changes.outputs.otelc-suites != 'NONE')
+    runs-on: ubuntu-latest
+    outputs:
+      services_json: ${{ steps.set-services.outputs.services_json }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Define Services JSON
+        id: set-services
+        run: |
+          echo "SERVICES_JSON=$(jq -c . ./internal/orchestrion/_integration/ci-services.json)" >> "${GITHUB_OUTPUT}"
+
   integration-test:
+    services: ${{ fromJSON(matrix.runs-on == 'ubuntu' && needs.service-containers.outputs.services_json || '{}') }}
     env:
       REPORT: gotestsum-report-otelc.xml
       # The suites the classifier selected: space-separated names, or the
@@ -212,6 +127,7 @@ jobs:
     needs:
       - changes
       - go-versions-matrix
+      - service-containers
     if: >-
       github.event_name != 'pull_request' ||
       (needs.changes.outputs.otelc == 'true' &&
@@ -297,7 +213,11 @@ jobs:
         shell: bash
         run: |-
           source .github/workflows/apps/go-retry.sh
-          for dir in internal/orchestrion/_integration ${OTELC_MODULES}; do
+          otelc_modules_file="$(mktemp)"
+          trap 'rm -f "${otelc_modules_file}"' EXIT
+          retry_on_corruption_to_file "${otelc_modules_file}" go run ./scripts/ciselect -list-otelc-modules
+          OTELC_MODULES="$(cat "${otelc_modules_file}")"
+          for dir in ${OTELC_MODULES} internal/orchestrion/_integration; do
             retry_on_corruption go -C "${dir}" mod tidy
           done
 
@@ -308,6 +228,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |-
           docker compose -f "${{ github.workspace }}/instrumentation/testutils/containers/images/docker-compose.yaml" pull
+
+      # The Redis service needs memory overcommit. The setting is not namespaced,
+      # so it is set on the host.
+      - name: Enable memory overcommit
+        if: runner.os == 'Linux'
+        run: sudo sysctl vm.overcommit_memory=1
 
       - name: Run Tests
         shell: bash
@@ -323,7 +249,13 @@ jobs:
           "" | "NONE" | "ALL")
             # NONE widens to the full list on purpose: it can only arrive
             # with the gate off, so this arm is the last resort.
-            SUITES="${OTELC_TEST_PACKAGES}"
+            # Use relative paths from working-directory (internal/orchestrion/_integration)
+            # instead of ${{ github.workspace }} so Windows Git Bash does not see backslashes.
+            source ../../../.github/workflows/apps/go-retry.sh
+            otelc_suites_file="$(mktemp)"
+            trap 'rm -f "${otelc_suites_file}"' EXIT
+            retry_on_corruption_to_file "${otelc_suites_file}" go -C ../../.. run ./scripts/ciselect -list-otelc-suites
+            SUITES="$(cat "${otelc_suites_file}")"
             ;;
           *)
             SUITES="${OTELC_SUITES}"
@@ -331,6 +263,7 @@ jobs:
           esac
 
           PACKAGE_NAMES=""
+          OUTSIDE_GOTESTSUM=""
           for pkg in ${SUITES}; do
             # Some suites only build on Linux in CI (//go:build linux || !githubci),
             # and otelc fails on a package with no Go files left to build.
@@ -338,20 +271,55 @@ jobs:
               echo "Skipping ${pkg}: no Go files for this platform"
               continue
             fi
+            # These suites fail tests on purpose. They run outside gotestsum,
+            # so those failures stay out of the report uploaded to CI App.
+            case "${pkg}" in
+              civisibility | civisibility_failnow | civisibility_failnow_retry)
+                OUTSIDE_GOTESTSUM+=" ${PREFIX}/${pkg}"
+                continue
+                ;;
+            esac
             PACKAGE_NAMES+=" ${PREFIX}/${pkg}"
           done
-          if [[ -z "${PACKAGE_NAMES}" ]]; then
+          if [[ -z "${PACKAGE_NAMES}" && -z "${OUTSIDE_GOTESTSUM}" ]]; then
             echo "No otelc suites to run on this platform"
             exit 0
           fi
           echo "Running otelc tests for: ${PACKAGE_NAMES}"
 
+          # A buildtag suite only runs when its suite runs.
+          BUILDTAG_PACKAGE_NAMES=""
+          for pkg in ${OTELC_BUILDTAG_TEST_PACKAGES}; do
+            if [[ " ${PACKAGE_NAMES} " == *" ${PREFIX}/${pkg} "* ]]; then
+              BUILDTAG_PACKAGE_NAMES+=" ${PREFIX}/${pkg}"
+            fi
+          done
+
           # One invocation for all the suites builds their shared dependency
           # closure once. An invocation per suite re-ran otelc's build plan
           # and rebuilt that closure every time, which made the lane take hours.
-          # shellcheck disable=SC2086
-          gotestsum --junitfile "${XML_PATH}" --raw-command -- \
-            otelc go test -json -shuffle=on ${PACKAGE_NAMES}
+          rc=0
+          # A selection of only those suites leaves PACKAGE_NAMES empty, and go
+          # test without packages would test the current directory instead.
+          if [[ -n "${PACKAGE_NAMES}" ]]; then
+            # shellcheck disable=SC2086
+            gotestsum --junitfile "${XML_PATH}" --raw-command -- \
+              otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
+          fi
+          if [[ -n "${OUTSIDE_GOTESTSUM}" ]]; then
+            echo "Running otelc tests outside gotestsum for: ${OUTSIDE_GOTESTSUM}"
+            # shellcheck disable=SC2086
+            otelc go test -shuffle=on ${OUTSIDE_GOTESTSUM} || rc=$?
+          fi
+          if [[ -n "${BUILDTAG_PACKAGE_NAMES}" ]]; then
+            echo "Running otelc tests with the buildtag tag for: ${BUILDTAG_PACKAGE_NAMES}"
+            # The command line -tags replaces the one in GOFLAGS, so githubci
+            # is repeated here.
+            # shellcheck disable=SC2086
+            gotestsum --junitfile "${XML_PATH%.xml}-buildtag.xml" --raw-command -- \
+              otelc go test -json -shuffle=on -tags=githubci,buildtag ${BUILDTAG_PACKAGE_NAMES} || rc=$?
+          fi
+          exit "${rc}"
         working-directory: internal/orchestrion/_integration
         env:
           # otelc-autostart shells out to a nested `otelc go build`, which
@@ -359,6 +327,8 @@ jobs:
           # than a normal test run.
           GOFLAGS: -timeout=30m ${{ matrix.runs-on == 'ubuntu' && '-p=4' || '' }} -tags=githubci
           XML_PATH: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}${{ env.REPORT }}
+          # Ryuk is problematic with concurrent executions, and unnecessary in ephemeral environments like GHA.
+          TESTCONTAINERS_RYUK_DISABLED: true
 
       - name: Run Config Inverter Check
         if: always()
@@ -367,17 +337,21 @@ jobs:
           cd scripts/configinverter && go run main.go -input ../../internal/env/supported_configurations.json check
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
+        # Also when the tests fail: the upload below needs the key to report those failures
+        if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
 
@@ -422,7 +396,11 @@ jobs:
         shell: bash
         run: |-
           source .github/workflows/apps/go-retry.sh
-          for dir in internal/apps/otelc-external-app ${OTELC_MODULES}; do
+          otelc_modules_file="$(mktemp)"
+          trap 'rm -f "${otelc_modules_file}"' EXIT
+          retry_on_corruption_to_file "${otelc_modules_file}" go run ./scripts/ciselect -list-otelc-modules
+          OTELC_MODULES="$(cat "${otelc_modules_file}")"
+          for dir in ${OTELC_MODULES} internal/apps/otelc-external-app; do
             retry_on_corruption go -C "${dir}" mod tidy
           done
 
@@ -436,6 +414,7 @@ jobs:
     needs:
       - changes
       - go-versions-matrix
+      - service-containers
       - integration-test
       - external-app
     runs-on: ubuntu-latest
@@ -452,6 +431,8 @@ jobs:
           needs.changes.result != 'success'
           || contains(fromJSON('["failure", "cancelled"]'),
           needs.go-versions-matrix.result)
+          || contains(fromJSON('["failure", "cancelled"]'),
+          needs.service-containers.result)
           || contains(fromJSON('["failure", "cancelled"]'),
           needs.integration-test.result)
           || contains(fromJSON('["failure", "cancelled"]'),

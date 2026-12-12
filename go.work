@@ -6,6 +6,7 @@ use (
 	./contrib/99designs/gqlgen
 	./contrib/99designs/gqlgen/otelc
 	./contrib/aerospike/aerospike-client-go.v7
+	./contrib/aerospike/aerospike-client-go.v7/otelc
 	./contrib/IBM/sarama
 	./contrib/IBM/sarama/otelc
 	./contrib/Shopify/sarama
@@ -16,21 +17,25 @@ use (
 	./contrib/aws/aws-sdk-go-v2
 	./contrib/aws/aws-sdk-go-v2/otelc
 	./contrib/aws/datadog-lambda-go
+	./contrib/aws/datadog-lambda-go/otelc
 	./contrib/bradfitz/gomemcache
 	./contrib/cloud.google.com/go/pubsub.v1
 	./contrib/cloud.google.com/go/pubsub.v1/otelc
 	./contrib/cloud.google.com/go/pubsub.v2
 	./contrib/cloud.google.com/go/pubsub.v2/otelc
 	./contrib/cloudevents/sdk-go.v2
+	./contrib/cloudevents/sdk-go.v2/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka
 	./contrib/confluentinc/confluent-kafka-go/kafka/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc
 	./contrib/connectrpc.com/connect
+	./contrib/connectrpc.com/connect/otelc
 	./contrib/database/sql
 	./contrib/database/sql/otelc
 	./contrib/dimfeld/httptreemux.v5
 	./contrib/elastic/go-elasticsearch.v6
+	./contrib/elastic/go-elasticsearch.v6/otelc
 	./contrib/emicklei/go-restful.v3
 	./contrib/envoyproxy/go-control-plane
 	./contrib/gin-gonic/gin
@@ -52,6 +57,7 @@ use (
 	./contrib/go.mongodb.org/mongo-driver.v2
 	./contrib/go.mongodb.org/mongo-driver.v2/otelc
 	./contrib/go.uber.org/zap
+	./contrib/go.uber.org/zap/otelc
 	./contrib/gocql/gocql
 	./contrib/gocql/gocql/otelc
 	./contrib/gofiber/fiber.v2
@@ -67,10 +73,13 @@ use (
 	./contrib/gorm.io/gorm.v1
 	./contrib/gorm.io/gorm.v1/otelc
 	./contrib/graph-gophers/graphql-go
+	./contrib/graph-gophers/graphql-go/otelc
 	./contrib/graphql-go/graphql
+	./contrib/graphql-go/graphql/otelc
 	./contrib/haproxy/stream-processing-offload
 	./contrib/hashicorp/consul
 	./contrib/hashicorp/vault
+	./contrib/hashicorp/vault/otelc
 	./contrib/jackc/pgx.v5
 	./contrib/jackc/pgx.v5/otelc
 	./contrib/jmoiron/sqlx
@@ -84,28 +93,36 @@ use (
 	./contrib/labstack/echo.v5
 	./contrib/labstack/echo.v5/otelc
 	./contrib/log/slog
+	./contrib/log/slog/otelc
 	./contrib/mark3labs/mcp-go
 	./contrib/miekg/dns
 	./contrib/modelcontextprotocol/go-sdk
 	./contrib/net/http
 	./contrib/net/http/otelc
+	./contrib/os/otelc
 	./contrib/olivere/elastic.v5
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
 	./contrib/opensearch-project/opensearch-go.v4
+	./contrib/opensearch-project/opensearch-go.v4/otelc
 	./contrib/redis/rueidis
+	./contrib/redis/rueidis/otelc
 	./contrib/rs/zerolog
 	./contrib/rs/zerolog/otelc
 	./contrib/segmentio/kafka-go
 	./contrib/segmentio/kafka-go/otelc
 	./contrib/sirupsen/logrus
+	./contrib/sirupsen/logrus/otelc
 	./contrib/syndtr/goleveldb
 	./contrib/tidwall/buntdb
 	./contrib/twmb/franz-go
+	./contrib/twmb/franz-go/otelc
 	./contrib/twitchtv/twirp
+	./contrib/twitchtv/twirp/otelc
 	./contrib/uptrace/bun
 	./contrib/urfave/negroni
 	./contrib/valkey-io/valkey-go
+	./contrib/valkey-io/valkey-go/otelc
 	./contrib/valyala/fasthttp
 	./contrib/valyala/fasthttp/otelc
 	./instrumentation/internal/namingschematest

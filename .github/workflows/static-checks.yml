@@ -177,7 +177,8 @@ jobs:
       # These validate CI configuration, not Go code: that every workflow is
       # registered in .github/ci-components.yml, that native paths: filters are
       # declared and still live, that each join job depends on `changes`, and
-      # that the GitLab benchmark filter covers every benchmark it gates. They
+      # that every GitLab microbenchmark registration resolves to one benchmark
+      # and every group runs through the selection job. They
       # also run under `make lint/misc` in the copyright job, but that gate is
       # off for a CI-config-only change -- which is exactly when these files are
       # the thing being edited. scripts/ciselect/workflows_test.go asserts this
@@ -218,6 +219,8 @@ jobs:
           ./scripts/fix_modules.sh
       - name: Check for changes
         run: git diff --exit-code
+      - name: Test fixmodules module
+        run: cd scripts/fixmodules && GOWORK=off go test -tags=scripts -race -count=1 ./...
       - name: Test errtrackaudit module
         # The root-module test suites never cross the nested-module boundary,
         # and the advisory errtrack-audit workflow is ignored by all-green,
@@ -394,6 +397,7 @@ jobs:
         run: make lint/errlog
 
       - name: Get GitHub Token via dd-octo-sts
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         id: generate-token
         uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         with:
@@ -403,7 +407,7 @@ jobs:
       - name: shellcheck
         uses: reviewdog/action-shellcheck@950c9d71535c8c49e5c029c33a438ade63b9009c # v1.35.1
         with:
-          github_token: ${{ steps.generate-token.outputs.token }}
+          github_token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
           reporter: github-pr-review
           fail_level: warning
           path: ./scripts
