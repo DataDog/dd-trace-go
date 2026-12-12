@@ -48,6 +48,11 @@ var githubActionsDiagDirsDarwin = []string{
 // githubCheckRunIDRegex is used to extract the check_run_id from Worker log files
 var githubCheckRunIDRegex = regexp.MustCompile(`"k"\s*:\s*"check_run_id"\s*,\s*"v"\s*:\s*([0-9]+)(?:\.0)?`)
 
+var (
+	ciMergeRefRegex  = regexp.MustCompile(`^refs/pull/[0-9]+/merge$`)
+	ciNumericPRRegex = regexp.MustCompile(`^[0-9]+$`)
+)
+
 // diagJobData represents the JSON structure of GitHub Actions diagnostics files
 type diagJobData struct {
 	Job struct {
@@ -305,6 +310,9 @@ func getProviderTags() map[string]string {
 		tags = provider()
 	}
 
+	// Preserve CI-identified merge commit SHA before explicit user Git overrides.
+	addMergeCommitTag(tags)
+
 	// replace with user specific tags
 	replaceWithUserSpecificTags(tags)
 
@@ -334,8 +342,71 @@ func getProviderTags() map[string]string {
 	return tags
 }
 
+// isFullCommitSHA reports whether value is a 40- or 64-character hexadecimal Git commit SHA.
+func isFullCommitSHA(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	for i := range len(value) {
+		c := value[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeCommitSHAs lowercases full hexadecimal Git commit SHAs in known commit SHA tags.
+func normalizeCommitSHAs(tags map[string]string) {
+	for _, key := range []string{
+		constants.GitCommitSHA,
+		constants.GitHeadCommit,
+		constants.GitPrBaseCommit,
+		constants.GitPrBaseHeadCommit,
+		constants.CIGitMergeCommitSHA,
+	} {
+		if sha := tags[key]; isFullCommitSHA(sha) {
+			tags[key] = strings.ToLower(sha)
+		}
+	}
+}
+
+// addMergeCommitTag sets ci.git.merge_commit_sha when the detected CI provider positively identifies a merge commit.
+func addMergeCommitTag(tags map[string]string) {
+	var sha string
+	switch tags[constants.CIProviderName] {
+	case "appveyor":
+		commit := env.Get("APPVEYOR_REPO_COMMIT")
+		head := env.Get("APPVEYOR_PULL_REQUEST_HEAD_COMMIT")
+		if ciNumericPRRegex.MatchString(env.Get("APPVEYOR_PULL_REQUEST_NUMBER")) && isFullCommitSHA(head) && !strings.EqualFold(commit, head) {
+			sha = commit
+		}
+	case "azurepipelines":
+		if env.Get("BUILD_REASON") == "PullRequest" && ciMergeRefRegex.MatchString(env.Get("BUILD_SOURCEBRANCH")) {
+			sha = env.Get("BUILD_SOURCEVERSION")
+		}
+	case "github":
+		if ciMergeRefRegex.MatchString(env.Get("GITHUB_REF")) {
+			sha = env.Get("GITHUB_SHA")
+		}
+	case "gitlab":
+		event := env.Get("CI_MERGE_REQUEST_EVENT_TYPE")
+		if env.Get("CI_MERGE_REQUEST_IID") != "" && (event == "merged_result" || event == "merge_train") {
+			sha = env.Get("CI_COMMIT_SHA")
+		}
+	case "travisci":
+		if env.Get("TRAVIS_EVENT_TYPE") == "pull_request" && ciNumericPRRegex.MatchString(env.Get("TRAVIS_PULL_REQUEST")) {
+			sha = env.Get("TRAVIS_COMMIT")
+		}
+	}
+	if isFullCommitSHA(sha) {
+		tags[constants.CIGitMergeCommitSHA] = strings.ToLower(sha)
+	}
+}
+
 // normalizeTags normalizes specific tags to remove prefixes and sensitive information.
 func normalizeTags(tags map[string]string) {
+	normalizeCommitSHAs(tags)
 	if tag, ok := tags[constants.GitBranch]; ok && tag != "" {
 		if strings.Contains(tag, "refs/tags") || strings.Contains(tag, "origin/tags") || strings.Contains(tag, "refs/heads/tags") {
 			tags[constants.GitTag] = normalizeRef(tag)
@@ -381,6 +452,7 @@ func replaceWithUserSpecificTags(tags map[string]string) {
 	replace(constants.GitCommitCommitterDate, "DD_GIT_COMMIT_COMMITTER_DATE")
 	replace(constants.GitPrBaseBranch, "DD_GIT_PULL_REQUEST_BASE_BRANCH")
 	replace(constants.GitPrBaseCommit, "DD_GIT_PULL_REQUEST_BASE_BRANCH_SHA")
+	replace(constants.GitHeadCommit, "DD_GIT_COMMIT_HEAD_SHA")
 }
 
 // getEnvironmentVariableIfIsNotEmpty returns the environment variable value if it is not empty, otherwise returns the default value.
@@ -479,6 +551,7 @@ func extractAzurePipelines() map[string]string {
 
 	tags[constants.GitRepositoryURL] = firstEnv("SYSTEM_PULLREQUEST_SOURCEREPOSITORYURI", "BUILD_REPOSITORY_URI")
 	tags[constants.GitCommitSHA] = firstEnv("SYSTEM_PULLREQUEST_SOURCECOMMITID", "BUILD_SOURCEVERSION")
+	tags[constants.GitHeadCommit] = env.Get("SYSTEM_PULLREQUEST_SOURCECOMMITID")
 	tags[constants.GitBranch] = branch
 	tags[constants.GitTag] = tag
 	tags[constants.GitCommitMessage] = env.Get("BUILD_SOURCEVERSIONMESSAGE")
