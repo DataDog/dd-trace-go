@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -180,7 +181,7 @@ func (l *Listener) AddDistributionMetric(metric string, value float64, timestamp
 	// capacity is capped so that the append always copies: tags may be a
 	// sub-slice of a caller's buffer, which we must neither overwrite nor keep
 	// sharing with the queued metric.
-	tags = append(tags[:len(tags):len(tags)], runtimeTag)
+	tags = append(slices.Clip(tags), runtimeTag)
 
 	if l.isAgentRunning {
 		err := l.statsdClient.Distribution(metric, value, tags, 1)
