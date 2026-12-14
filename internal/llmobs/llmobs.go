@@ -553,10 +553,11 @@ func (l *LLMObs) StartSpan(ctx context.Context, kind SpanKind, name string, cfg 
 	}
 	apmSpan, ctx := l.Tracer.StartSpan(ctx, spanName, startCfg)
 	span := &Span{
-		name:      spanName,
-		apm:       apmSpan,
-		spanID:    apmSpan.SpanID(),
-		startTime: cfg.StartTime,
+		name:       spanName,
+		apm:        apmSpan,
+		spanID:     apmSpan.SpanID(),
+		apmTraceID: apmSpan.TraceID(),
+		startTime:  cfg.StartTime,
 	}
 	if !l.Config.Enabled {
 		log.Warn("llmobs: LLMObs span was started without enabling LLMObs") //errtrack:ignore caller used the LLMObs API before enabling it
