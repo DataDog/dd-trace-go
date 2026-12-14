@@ -845,6 +845,13 @@ type nilConnectErrorWrapper struct{}
 func (nilConnectErrorWrapper) Error() string { return "wrapped nil connect error" }
 func (nilConnectErrorWrapper) Unwrap() error { return (*connectrpc.Error)(nil) }
 
+// panickingAs is an error whose As method panics. errors.Is, which normalization walks the chain
+// with, never calls it.
+type panickingAs struct{}
+
+func (panickingAs) Error() string { return "as panics" }
+func (panickingAs) As(any) bool   { panic("As panicked") }
+
 // connectErrorAs yields err through its As method, without wrapping it.
 type connectErrorAs struct{ err *connectrpc.Error }
 

@@ -412,3 +412,11 @@ func TestLibraryDefaults(t *testing.T) {
 	assert.Equal(t, "unknown", spans[0].Tag(tagConnectErrorCode))
 	assert.Empty(t, tagsWithPrefix(spans[0], connectProtocol.statusDetailsPrefix))
 }
+
+// TestHoldsVerdictPanic checks that a panic of HoldsVerdict, which may call As methods that
+// normalization doesn't, reports no verdict.
+func TestHoldsVerdictPanic(t *testing.T) {
+	lib := testLibrary
+	lib.HoldsVerdict = func(error) bool { panic("As panicked") }
+	require.NotPanics(t, func() { assert.False(t, lib.holdsVerdict(newTestError(CodeCanceled, "local"))) })
+}

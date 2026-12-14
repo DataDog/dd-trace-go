@@ -1887,6 +1887,43 @@ func TestStreamingClientConnectionReset(t *testing.T) {
 	}
 }
 
+// TestClientVerdictWalkPanic checks that a client call returns a live call's local CodeCanceled
+// whose cause panics in its As method, and finishes its span: deciding whether the error holds a
+// peer's verdict calls that method, which normalization doesn't.
+func TestClientVerdictWalkPanic(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "message spans", opts: []Option{WithStreamCalls(false)}},
+	} {
+		for _, rpc := range []struct {
+			name string
+			spec connectrpc.Spec
+		}{
+			{name: "unary", spec: unarySpec},
+			{name: "bidi", spec: bidiSpec},
+		} {
+			t.Run(mode.name+"/"+rpc.name, func(t *testing.T) {
+				mt := startMockTracer(t)
+				canceled := connectrpc.NewError(connectrpc.CodeCanceled, "local").WithCause(panickingAs{})
+				stream, err := traceFakeClient(t.Context(), rpc.spec, &fakeClientStream{receive: returns(canceled)}, mode.opts...)
+				require.NoError(t, err)
+				require.NoError(t, stream.Send(wrapperspb.String("hello")))
+				require.NotPanics(t, func() { assert.Equal(t, canceled, stream.Receive(new(wrapperspb.StringValue))) })
+				require.NoError(t, stream.Close())
+				assert.Empty(t, mt.OpenSpans())
+				spans := mt.FinishedSpans()
+				require.NotEmpty(t, spans)
+				last := spans[len(spans)-1]
+				assert.Equal(t, "canceled", last.Tag(tagConnectErrorCode), last.OperationName())
+				assert.Contains(t, last.Tag(ext.ErrorMsg), "local", last.OperationName())
+			})
+		}
+	}
+}
+
 // TestClientLocalCancellation checks that a client span records a local CodeCanceled that the call
 // returns while its context isn't done, and that other cancellations stay suppressed by default.
 func TestClientLocalCancellation(t *testing.T) {

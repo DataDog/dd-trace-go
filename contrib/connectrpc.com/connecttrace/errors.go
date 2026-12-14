@@ -49,7 +49,8 @@ type Library struct {
 	// on the first *connect.Error that errors.As finds, doesn't report: one that an interceptor
 	// wrapped in a *connect.Error of its own or joined with other errors, or connect v1's wire error
 	// (see connect.IsWireError), which the server transports forward as the handler's own. It is only
-	// called for the rule of SpanFinish.CallContext, as connect v1's IsWireError allocates.
+	// called for the rule of SpanFinish.CallContext, as connect v1's IsWireError allocates. If it
+	// panics, err holds no verdict.
 	HoldsVerdict func(err error) bool
 	// ErrorDetails tags, with TagErrorDetails, the details of the *connect.Error in err's chain.
 	ErrorDetails func(err error, tags ErrorDetailTags)
@@ -66,7 +67,11 @@ func (l *Library) isNotModified(err error) bool {
 	return l.IsNotModified != nil && l.IsNotModified(err)
 }
 
-func (l *Library) holdsVerdict(err error) bool {
+// holdsVerdict reports what HoldsVerdict does, or false if it panics: it walks err's tree into the
+// causes of *connect.Error values and calls their As methods, which normalizeError, whose errors.Is
+// walk calls none, can't vouch for.
+func (l *Library) holdsVerdict(err error) (verdict bool) {
+	defer func() { _ = recover() }()
 	return l.HoldsVerdict != nil && l.HoldsVerdict(err)
 }
 
