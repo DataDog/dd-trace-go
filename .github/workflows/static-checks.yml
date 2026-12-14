@@ -465,6 +465,18 @@ jobs:
     needs: [changes]
     if: github.event_name != 'pull_request' || needs.changes.outputs.cross-compile == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: linux-x86
+            ports: linux/386 linux/amd64
+          - group: linux-arm
+            ports: linux/arm linux/arm64
+          - group: darwin
+            ports: darwin/amd64 darwin/arm64
+          - group: windows
+            ports: windows/386 windows/amd64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -475,5 +487,9 @@ jobs:
         with:
           go-version: ${{ inputs.go-version || 'stable' }}
           cache: false
-      - name: Cross-compile all first-class Go ports
-        run: ./scripts/cross_build.sh
+      - name: Cross-compile first-class Go ports
+        env:
+          PORTS: ${{ matrix.ports }}
+        run: |
+          read -r -a ports <<< "$PORTS"
+          ./scripts/cross_build.sh "${ports[@]}"

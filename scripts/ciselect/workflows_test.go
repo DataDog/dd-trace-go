@@ -46,6 +46,51 @@ func parseWorkflow(t *testing.T, path string) (map[string]any, map[string]any) {
 	return doc, on
 }
 
+func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
+	root, err := repoRoot(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := readText(t, root, "scripts/cross_build.sh")
+	match := regexp.MustCompile(`(?m)^platforms=\(\s*([^)]*)\)`).FindStringSubmatch(script)
+	if match == nil {
+		t.Fatal("cross_build.sh has no default platforms array")
+	}
+	want := strings.Fields(match[1])
+	if len(want) == 0 {
+		t.Fatal("cross_build.sh has no default platforms")
+	}
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
+	jobs, ok := doc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("static-checks.yml has no jobs")
+	}
+	job, ok := jobs["cross-compile"].(map[string]any)
+	if !ok {
+		t.Fatal("static-checks.yml has no cross-compile job")
+	}
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	include, _ := matrix["include"].([]any)
+	var got []string
+	for _, entry := range include {
+		group, ok := entry.(map[string]any)
+		if !ok {
+			t.Fatalf("cross-compile matrix entry %T is not a map", entry)
+		}
+		ports, ok := group["ports"].(string)
+		if !ok || len(strings.Fields(ports)) == 0 {
+			t.Fatalf("cross-compile matrix group %v has no ports", group["group"])
+		}
+		got = append(got, strings.Fields(ports)...)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("cross-compile matrix ports = %v, cross_build.sh defaults = %v", got, want)
+	}
+}
+
 func workflowPaths(t *testing.T) (root string, files []string) {
 	t.Helper()
 	root, err := repoRoot(".")
