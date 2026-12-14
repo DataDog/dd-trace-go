@@ -1467,7 +1467,7 @@ func TestStreamingClientPanics(t *testing.T) {
 		},
 		{
 			name: "opening the stream after the transport reported the protocol", wantPanic: "open panic", wantSpans: 1,
-			openPanic:  func(info *connectrpc.CallInfo) { info.Protocol = connectrpc.ProtocolNameGRPC },
+			openPanic:  func(info *connectrpc.CallInfo) { info.Spec, info.Protocol = bidiSpec, connectrpc.ProtocolNameGRPC },
 			wantSystem: ext.RPCSystemGRPC,
 		},
 		{
@@ -1903,10 +1903,17 @@ func TestClientUnknownProtocol(t *testing.T) {
 			}
 		}
 	}
+	openFails := func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) { return nil, failure }
+	ownStream := func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
+		return &fakeClientStream{send: returns(failure), closeSend: returns(failure), receive: returns(failure)}, nil
+	}
 	for _, test := range []struct {
 		name string
 		// open opens the stream in place of the transport, unless it is nil.
 		open connectrpc.ClientFunc
+		// nested makes open first call another procedure with the call's context, through an
+		// untraced client of the same server: that call's transport fills in the shared CallInfo.
+		nested bool
 		// inner, if set, is an interceptor within the tracing one that fails or panics once the
 		// transport has opened the stream: the transport carried the call.
 		inner     connectrpc.ClientInterceptor
@@ -1925,29 +1932,32 @@ func TestClientUnknownProtocol(t *testing.T) {
 			name: "opening panics", wantPanic: "open panic",
 			open: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) { panic("open panic") },
 		},
-		{
-			name: "opening fails",
-			open: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) { return nil, failure },
-		},
-		{
-			name: "a stream that an interceptor returns",
-			open: func(context.Context, connectrpc.Spec) (connectrpc.ClientStream, error) {
-				return &fakeClientStream{send: returns(failure), closeSend: returns(failure), receive: returns(failure)}, nil
-			},
-		},
+		{name: "opening fails", open: openFails},
+		{name: "a stream that an interceptor returns", open: ownStream},
+		{name: "opening fails after a nested call", open: openFails, nested: true},
+		{name: "a stream that an interceptor returns after a nested call", open: ownStream, nested: true},
 	} {
 		for _, tt := range testTransports {
 			t.Run(test.name+"/"+tt.name, func(t *testing.T) {
 				tr, agent, err := tracertest.Bootstrap(t, tracer.WithPeerServiceDefaults(true), tracer.WithLogger(testutils.DiscardLogger()))
 				require.NoError(t, err)
+				rig := newTestRig(t, tt, rigOptions{})
 				interceptors := []connectrpc.ClientInterceptor{NewClientInterceptor()}
-				if test.open != nil {
-					interceptors = append(interceptors, func(connectrpc.ClientFunc) connectrpc.ClientFunc { return test.open })
+				if open := test.open; open != nil {
+					if test.nested {
+						untraced := rig.client()
+						open = func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+							_, err := callUnary(ctx, untraced, "nested")
+							require.NoError(t, err)
+							return test.open(ctx, spec)
+						}
+					}
+					interceptors = append(interceptors, func(connectrpc.ClientFunc) connectrpc.ClientFunc { return open })
 				}
 				if test.inner != nil {
 					interceptors = append(interceptors, test.inner)
 				}
-				client := newTestRig(t, tt, rigOptions{}).client(interceptors...)
+				client := rig.client(interceptors...)
 				o := outcomeOf(t, func() { _, _ = callClientStream(context.Background(), client, "hello") })
 				assert.Equal(t, callOutcome{panicked: test.wantPanic != nil, value: test.wantPanic}, o)
 				tr.Flush()
@@ -1975,7 +1985,7 @@ func TestClientUnknownProtocol(t *testing.T) {
 					}
 					return
 				}
-				for _, key := range []string{ext.RPCSystem, ext.GRPCFullMethod, tagConnectErrorCode, tagGRPCStatusCode, ext.PeerService} {
+				for _, key := range append([]string{ext.RPCSystem, ext.GRPCFullMethod, tagConnectErrorCode, tagGRPCStatusCode, ext.PeerService}, peerTagKeys...) {
 					assert.NotContains(t, call.Tags, key)
 				}
 				assert.EqualValues(t, 1, call.Error)

@@ -93,7 +93,10 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 			stream = nil
 			return
 		}
-		peer := connecttrace.NewPeerTags(info.PeerAddr)
+		var peer connecttrace.PeerTags
+		if carried(spec, info) {
+			peer = connecttrace.NewPeerTags(info.PeerAddr)
+		}
 		peer.Set(span)
 		// An interceptor within this one, or a call that it made sharing the CallInfo, may have
 		// changed the trace headers. The transport sends them at the first SendHeaders, Send or
@@ -152,9 +155,20 @@ func (t *injectedTarget) InjectPassedThrough() {
 // protocol only if a transport carried it: an interceptor within this one may fail it before the
 // transport runs, or after it opened the stream.
 func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo) *connecttrace.Protocol {
-	protocol := transportProtocol(info)
+	protocol := connecttrace.ProtocolFor("")
+	if carried(spec, info) {
+		protocol = transportProtocol(info)
+	}
 	connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
 	return protocol
+}
+
+// carried reports whether the transport fields of info, which the transport that carries a call
+// fills in with the call's Spec, may describe the call to spec. They describe another call when an
+// interceptor within this one made a call to another procedure sharing the CallInfo, then failed
+// this one or returned its own stream without calling the transport.
+func carried(spec connectrpc.Spec, info *connectrpc.CallInfo) bool {
+	return info.Spec.Procedure == spec.Procedure
 }
 
 // clientStream traces the operations of a client stream. Its call finishes the call span once the
