@@ -52,9 +52,11 @@ func init() {
 //
 // When AppSec blocks a hijacked request, it sends the block through
 // fasthttp's RequestCtx.TimeoutErrorWithResponse so fasthttp does not reuse
-// the context while the hijacked handler may still read it. Do not enable
-// [tracer.WithSpanPool] with hijacked requests, because the hijacked handler
-// may still read the finished span from the context.
+// the context while the hijacked handler may still read it. Response changes
+// made by middleware registered before this middleware do not apply to that
+// detached block response. Register this middleware first or use [Wrap]. Do
+// not enable [tracer.WithSpanPool] with hijacked requests, because the hijacked
+// handler may still read the finished span from the context.
 func Middleware(opts ...Option) func(c *fiber.Ctx) error {
 	cfg := new(config)
 	defaults(cfg)
