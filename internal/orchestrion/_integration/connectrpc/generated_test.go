@@ -21,6 +21,10 @@ func TestAliasedImport(t *testing.T) {
 	harness.Run(t, new(TestCaseAliasedImport))
 }
 
+func TestAppendArgsEdgeCases(t *testing.T) {
+	harness.Run(t, new(TestCaseAppendArgsEdgeCases))
+}
+
 func TestBidiStream(t *testing.T) {
 	harness.Run(t, new(TestCaseBidiStream))
 }

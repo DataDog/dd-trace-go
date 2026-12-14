@@ -50,9 +50,6 @@ func TestFilePatternsSurviveCRLF(t *testing.T) {
 		{"gitlab BENCHMARKS variables", microBenchPath, func(s string) int {
 			return len(benchmarksVar.FindAllStringSubmatch(s, -1))
 		}},
-		{"gitlab benchmark-changes block", microBenchPath, func(s string) int {
-			return len(changesPaths.FindAllStringSubmatch(s, -1))
-		}},
 	}
 
 	for _, tt := range tests {

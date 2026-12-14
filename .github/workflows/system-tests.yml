@@ -36,7 +36,7 @@ permissions:
   packages: write
 
 env:
-  SYSTEM_TESTS_REF: 1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
+  SYSTEM_TESTS_REF: 8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
 
 jobs:
   # Classifies the PR diff against .github/ci-components.yml. Fails open: every
@@ -136,7 +136,7 @@ jobs:
       - build-system-tests-binaries
     if: github.ref != 'refs/heads/main'
     name: System Tests (pull request set)
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write
@@ -227,7 +227,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     needs:
       - build-system-tests-binaries
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@1b4fc3b39c45ba04d10f751d35edbf8444ba651d # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write

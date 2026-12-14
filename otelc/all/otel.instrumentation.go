@@ -35,6 +35,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/aerospike/aerospike-client-go.v7/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v1/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2"
