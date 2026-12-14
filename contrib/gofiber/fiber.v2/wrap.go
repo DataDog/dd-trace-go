@@ -97,7 +97,7 @@ func Wrap(app *fiber.App, opts ...Option) *fiber.App {
 			// change another route's handlers when installing these guards.
 			handlers := slices.Clone(route.Handlers)
 			for i := start; i < len(handlers); i++ {
-				handlers[i] = guardRouteParams(handlers[i])
+				handlers[i] = guardRouteParams(handlers[i], i == 0)
 			}
 			route.Handlers = handlers
 			guarded[route] = len(handlers)

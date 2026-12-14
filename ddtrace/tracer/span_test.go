@@ -16,11 +16,13 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	tinternal "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer/internal"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace"
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
 	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
@@ -631,6 +633,22 @@ func TestSpanSetMetaStruct(t *testing.T) {
 		})
 	}
 
+	t.Run("otlp export mode", func(t *testing.T) {
+		tracer, _, _, stop, err := startTestTracer(t, func(c *config) {
+			c.internalConfig.SetOTLPExportMode(true, internalconfig.OriginCode)
+		})
+		require.NoError(t, err)
+		defer stop()
+
+		agentFeatures := tracer.config.agent.load()
+		agentFeatures.metaStructAvailable = true
+		tracer.config.agent.store(agentFeatures)
+
+		span := newBasicSpan("web.request")
+		assert.False(t, span.SetMetaStruct("key", &testMsgpStruct{A: "test"}))
+		assert.NotContains(t, span.metaStruct, "key")
+	})
+
 	t.Run("concurrent", func(t *testing.T) {
 		tracer, _, _, stop, err := startTestTracer(t)
 		require.NoError(t, err)
@@ -712,7 +730,29 @@ func TestSpanSetTagError(t *testing.T) {
 		v, _ := span.meta.Get(ext.ErrorHandlingStack)
 		assert.NotEmpty(t, v)
 	})
+
+	t.Run("message-copied", func(t *testing.T) {
+		for name, record := range map[string]func(*Span, error){
+			"SetTag": func(s *Span, err error) { s.SetTag(ext.Error, err) },
+			"Finish": func(s *Span, err error) { s.Finish(WithError(err)) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				span := newBasicSpan("web.request")
+				err := &bufferViewError{buf: []byte("/first")}
+				record(span, err)
+				copy(err.buf, "/secnd")
+				v, _ := span.meta.Get(ext.ErrorMsg)
+				assert.Equal(t, "/first", v)
+			})
+		}
+	})
 }
+
+// bufferViewError returns a zero-copy view of buf from Error, like errors built
+// from request values in zero-copy frameworks such as Fiber.
+type bufferViewError struct{ buf []byte }
+
+func (e *bufferViewError) Error() string { return unsafe.String(&e.buf[0], len(e.buf)) }
 
 func TestTraceManualKeepAndManualDrop(t *testing.T) {
 	for _, scenario := range []struct {
@@ -2159,4 +2199,33 @@ func TestSpanErrorStackNoDebugStackInteraction(t *testing.T) {
 	)
 	errorStack, _ := getMeta(sp, "error.stack")
 	assert.Equal(t, "boom", errorStack)
+}
+
+func TestSpanFinished(t *testing.T) {
+	assert.True(t, spanFinished(nil))
+
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	s := tracer.StartSpan("op")
+	assert.False(t, spanFinished(s))
+	s.Finish()
+	assert.True(t, spanFinished(s))
+}
+
+// A borrowed OpenTelemetry view of the span must stop recording when tracing is
+// disabled: the tracer drops the span, but the span is finished.
+func TestSpanFinishedTracingDisabled(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+	t.Cleanup(func() { internalconfig.CreateNew() })
+
+	// The span must start while tracing is on, because startSpan returns nil
+	// when tracing is already off.
+	s := tracer.StartSpan("op")
+	tracer.config.internalConfig.SetTracingEnabled(false, telemetry.OriginCode, internalconfig.ProductTracer)
+	s.Finish()
+	assert.True(t, spanFinished(s))
 }

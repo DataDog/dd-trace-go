@@ -35,11 +35,9 @@ type config struct {
 // OTEL_METRIC_EXPORT_TIMEOUT (in milliseconds) when set, otherwise fall back
 // to the package defaults.
 func newConfig() *config {
-	intervalMs := getMillisecondsConfig(envOtelMetricExportInterval, defaultExportIntervalMs)
-	timeoutMs := getMillisecondsConfig(envOtelMetricExportTimeout, defaultExportTimeoutMs)
 	return &config{
-		exportInterval: time.Duration(intervalMs.value) * time.Millisecond,
-		exportTimeout:  time.Duration(timeoutMs.value) * time.Millisecond,
+		exportInterval: internalconfig.Get().RuntimeMetricsExportInterval(),
+		exportTimeout:  internalconfig.Get().RuntimeMetricsExportTimeout(),
 	}
 }
 
@@ -63,6 +61,9 @@ func WithResource(opts ...resource.Option) Option {
 }
 
 // WithHTTPExporter allows customization of the OTLP HTTP exporter with additional options.
+//
+// The options only apply to the http/protobuf exporter. They are ignored, with a
+// warning, when the protocol is http/json, which uses dd-trace-go's own exporter.
 func WithHTTPExporter(opts ...otlpmetrichttp.Option) Option {
 	return optionFunc(func(c *config) {
 		c.httpExporterOptions = append(c.httpExporterOptions, opts...)
@@ -83,18 +84,24 @@ func WithExporter(opts ...otlpmetrichttp.Option) Option {
 }
 
 // WithExportInterval sets the interval at which metrics are exported.
-// Default is 60 seconds.
+// Default is 10 seconds. Nonpositive values use the environment value or default.
 func WithExportInterval(interval time.Duration) Option {
 	return optionFunc(func(c *config) {
 		c.exportInterval = interval
+		if interval <= 0 {
+			c.exportInterval = internalconfig.Get().RuntimeMetricsExportInterval()
+		}
 	})
 }
 
 // WithExportTimeout sets the timeout for each export operation.
-// Default is 30 seconds.
+// Default is 7.5 seconds. Nonpositive values use the environment value or default.
 func WithExportTimeout(timeout time.Duration) Option {
 	return optionFunc(func(c *config) {
 		c.exportTimeout = timeout
+		if timeout <= 0 {
+			c.exportTimeout = internalconfig.Get().RuntimeMetricsExportTimeout()
+		}
 	})
 }
 

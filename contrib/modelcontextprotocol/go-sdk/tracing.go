@@ -23,15 +23,11 @@ func AddTracing(server *mcp.Server, opts ...Option) {
 		opt(cfg)
 	}
 
-	// Middleware in run in the ordering in this slice.
-	middlewares := []mcp.Middleware{tracingMiddleware}
-
-	// Intent capture is added after tracing so that the intent can be annotated on the existing span.
-	if cfg.intentCapturePredicate != nil {
-		middlewares = append(middlewares, intentCaptureReceivingMiddlewareFor(cfg.intentCapturePredicate))
-	}
-
-	server.AddReceivingMiddleware(middlewares...)
+	// Middleware run in the order of this slice. Enrichment runs after tracing so it can annotate the existing span.
+	server.AddReceivingMiddleware(
+		tracingMiddleware,
+		enrichmentReceivingMiddlewareFor(instrmcp.EnrichmentEnabled(), cfg.intentCapturePredicate),
+	)
 }
 
 func tracingMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
@@ -50,6 +46,7 @@ func tracingMiddleware(next mcp.MethodHandler) mcp.MethodHandler {
 
 func traceToolCallRequest(next mcp.MethodHandler, ctx context.Context, method string, req *mcp.CallToolRequest) (mcp.Result, error) {
 	toolSpan, ctx := llmobs.StartToolSpan(ctx, req.Params.Name, llmobs.WithIntegration(string(instrumentation.PackageModelContextProtocolGoSDK)))
+	annotateTags(toolSpan, toolCallClientInfoTags(req))
 
 	var res mcp.Result
 	var err error
@@ -84,6 +81,8 @@ func traceInitializeRequest(next mcp.MethodHandler, ctx context.Context, method 
 				instrmcp.MCPClientNameTag:    clientName,
 				instrmcp.MCPClientVersionTag: clientName + "_" + clientVersion,
 			}))
+			info := initParams.ClientInfo
+			annotateTags(taskSpan, instrmcp.ClientInfoTags(info.Name, info.Title, info.Version))
 		}
 	}
 
@@ -100,6 +99,29 @@ func traceInitializeRequest(next mcp.MethodHandler, ctx context.Context, method 
 
 	res, err = next(ctx, method, req)
 	return res, err
+}
+
+// toolCallClientInfoTags reads the client's identity from the request's _meta
+// (2026-07-28 protocol), falling back to the session's initialize handshake.
+func toolCallClientInfoTags(req *mcp.CallToolRequest) map[string]string {
+	if req.Params != nil {
+		if tags := instrmcp.ClientInfoTagsFromValue(req.Params.Meta[instrmcp.MetaKeyClientInfo]); len(tags) > 0 {
+			return tags
+		}
+	}
+	if req.Session == nil {
+		return nil
+	}
+	if params := req.Session.InitializeParams(); params != nil && params.ClientInfo != nil {
+		return instrmcp.ClientInfoTags(params.ClientInfo.Name, params.ClientInfo.Title, params.ClientInfo.Version)
+	}
+	return nil
+}
+
+func annotateTags(span llmobs.Span, tags map[string]string) {
+	if len(tags) > 0 {
+		span.Annotate(llmobs.WithAnnotatedTags(tags))
+	}
 }
 
 func tagWithSessionID(req mcp.Request, span llmobs.Span) {
@@ -152,9 +174,18 @@ func finishSpanWithIO[S textIOSpan](span S, method string, req mcp.Request, outp
 	if err != nil {
 		span.Finish(llmobs.WithError(err))
 	} else if toolResult, ok := output.(*mcp.CallToolResult); ok && toolResult != nil && toolResult.IsError {
-		// Use generic error message since details are already in the output field
-		span.Finish(llmobs.WithError(errors.New("tool resulted in an error")))
+		span.Finish(llmobs.WithError(toolResultError(toolResult)))
 	} else {
 		span.Finish()
 	}
+}
+
+// toolResultError uses the result's first text content as the error message.
+func toolResultError(result *mcp.CallToolResult) error {
+	for _, c := range result.Content {
+		if tc, ok := c.(*mcp.TextContent); ok && tc != nil && tc.Text != "" {
+			return errors.New(tc.Text)
+		}
+	}
+	return errors.New("tool resulted in an error")
 }

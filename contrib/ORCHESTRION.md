@@ -30,8 +30,10 @@ References:
 
 ## orchestrion.yml
 
-An `orchestrion.yml` contains aspects. Each aspect is a join point (where to act) and advice (what to
-inject).
+An `orchestrion.yml` has a `meta` section and an `aspects` section. `meta` is required and must have a
+`name` (by convention, the module path of the integration) and a `description`. A file can use
+`extends` to load other files in place of, or in addition to, its own `aspects`. Each aspect has an `id`,
+a join point (where to act) and advice (what to inject).
 
 Advice templates are rendered with Go `text/template`, where `.` gives access to the matched code and
 its surroundings:
@@ -45,9 +47,11 @@ its surroundings:
   nodes and fields.
 - `{{ .Function }}`: the function enclosing the matched node, available when the match is inside a
   function body (for example a `function-body` join point). Its accessors return an error when they
-  do not apply: `{{ .Function.Receiver }}` fails if the function is not a method,
-  `{{ .Function.Argument 0 }}` fails if there is no such argument. Also `Name`, `Result`,
-  `ArgumentOfType`, `ResultOfType`.
+  do not apply: `{{ .Function.Receiver }}` fails if the function is not a method, and
+  `{{ .Function.Argument 0 }}` fails if there is no such argument. It also has `Name` and `Result`.
+  `{{ .Function.ArgumentOfType "context.Context" }}` and `ResultOfType` return the name of the first
+  argument or result of that type. If no argument or result has that type, they return an empty
+  string, not an error. Use `{{ if }}` to check the value before you use it.
 - `{{ .DirectiveArgs "name" }}`: the arguments of a matching directive comment.
 - `{{ Version }}`: the version of Orchestrion weaving the build, as a plain function call.
 
@@ -149,6 +153,15 @@ GLS is a tracer-internal mechanism (see the caveat in `gls.orchestrion.yml`) and
 Integration authors normally do not touch it directly: use `context.Context` and the tracer's
 context-aware helpers, and the tracer plus Orchestrion manage the GLS for you.
 
+### Limitation: spans that never finish
+
+A span leaves the GLS when it finishes. A span that never finishes stays on the GLS of its goroutine
+until an enclosing span on the same goroutine finishes or the goroutine exits. Until then, a span
+that starts on that goroutine without a span in its context takes the open span as parent, and the
+trace of the open span cannot complete. Datadog and OpenTelemetry spans behave the same. Fix the
+leak where the span starts: end every span. The
+[gls-unfinished](../internal/orchestrion/_integration/gls-unfinished) suite shows this behavior.
+
 ### Limitation: goroutine boundaries
 
 The GLS is per-goroutine, so a value on it does not follow work onto a new goroutine. If a span lives
@@ -171,6 +184,22 @@ goroutines, rely on context-based propagation, not the GLS.
 
 For propagating context across process boundaries (distributed tracing), see the context propagation
 section in [INTEGRATIONS.md](./INTEGRATIONS.md).
+
+## OpenTelemetry API bridge
+
+With `DD_TRACE_OTEL_ENABLED=true`, an Orchestrion build links the OpenTelemetry trace API to the
+tracer. `ddtrace/tracer/doc.go` describes the behavior. Two aspect files do the weaving:
+
+- `ddtrace/opentelemetry/orchestrion.yml` weaves `go.opentelemetry.io/otel`:
+  `trace.SpanFromContext` and the global tracer call the bridge in `ddtrace/opentelemetry/bridge.go`
+  through `go:linkname`. The aspects read private OpenTelemetry identifiers. Their
+  `meta.description` names them and the tested otel version.
+- `ddtrace/tracer/otel-bridge.orchestrion.yml` weaves the tracer, so that the span pool does not
+  reuse a span that the bridge pinned. The plain-Go part is in `ddtrace/tracer/otel_bridge.go`.
+
+The `otel_api`, `otel_api_provider`, and `otel_api_disabled` suites in
+`internal/orchestrion/_integration` test the woven behavior. See
+[Integration tests](#integration-tests).
 
 ## Integration tests
 

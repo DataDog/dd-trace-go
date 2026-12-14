@@ -6,6 +6,7 @@
 package openfeature
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 var errInvalidSemverComparand = errors.New("invalid semantic version comparand")
 
 func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
+	logOnboarding("starting remote_config configuration source (Agent Remote Configuration)")
 	provider := newDatadogProviderWithSourceAndEVP(
 		config,
 		internalffe.SourceRemoteConfig,
@@ -29,21 +31,16 @@ func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
 	)
 
 	// Subscribe via the internal package, which serializes with tracer subscription
-	// and starts RC only if needed (slow path).
-	tracerOwnsSubscription, err := internalffe.SubscribeProvider(provider.rcCallback)
-	if err != nil {
+	// and starts RC only if needed (slow path). Every provider then attaches to the
+	// same subscription.
+	if err := internalffe.SubscribeProvider(); err != nil {
 		return nil, fmt.Errorf("failed to subscribe to Remote Config: %w", err)
 	}
-
-	if !tracerOwnsSubscription {
-		log.Debug("openfeature: successfully subscribed to Remote Config updates")
-		return provider, nil
-	}
 	if !attachProvider(provider) {
-		// This shouldn't happen since SubscribeProvider just told us tracer subscribed.
-		return nil, errors.New("failed to attach to tracer's RC subscription")
+		// This shouldn't happen since SubscribeProvider just ensured the subscription.
+		return nil, errors.New("failed to attach to the Remote Config subscription")
 	}
-	log.Debug("openfeature: attached to tracer's RC subscription")
+	log.Debug("openfeature: attached to the Remote Config subscription")
 	return provider, nil
 }
 
@@ -63,7 +60,7 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc.ApplyStatus {
 	// Handle configuration deletion (nil data means the config was removed)
 	if data == nil {
-		log.Debug("openfeature: remote config: removing configuration %q", path)
+		logOnboarding("remote_config configuration %q removed", path)
 		// For now, we treat deletion as clearing the configuration
 		// In a multi-config scenario, we might track configs per path
 		provider.updateConfiguration(nil)
@@ -73,11 +70,14 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 	}
 
 	// Parse the configuration
-	log.Debug("openfeature: remote config: processing configuration update %q", path)
+	logOnboarding("remote_config configuration %q received", path)
 
 	var config universalFlagsConfiguration
 	if err := json.Unmarshal(data, &config); err != nil {
-		log.Error("openfeature: remote config: failed to unmarshal configuration %q: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
+		// Remote Config callbacks run on the Remote Config client goroutine.
+		containLoggerPanic(func() {
+			log.Error("openfeature: remote config: failed to unmarshal configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
+		})
 		return rc.ApplyStatus{
 			State: rc.ApplyStateError,
 			Error: fmt.Sprintf("failed to unmarshal configuration: %v", err),
@@ -87,7 +87,10 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 	// Validate the configuration
 	err := validateConfiguration(&config)
 	if err != nil {
-		log.Error("openfeature: remote config: invalid configuration %q: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
+		// Remote Config callbacks run on the Remote Config client goroutine.
+		containLoggerPanic(func() {
+			log.Error("openfeature: remote config: invalid configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
+		})
 		return rc.ApplyStatus{
 			State: rc.ApplyStateError,
 			Error: fmt.Sprintf("invalid configuration: %v", err),
@@ -96,7 +99,15 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 
 	// Update the provider with the new configuration
 	provider.updateConfiguration(&config)
-	log.Debug("openfeature: remote config: successfully applied configuration %q with %d flags", path, len(config.Flags))
+	if log.DebugEnabled() {
+		// sdk_env is the environment the Remote Config client reports to the
+		// Agent; config_env is the one the delivered configuration names.
+		logOnboarding("remote_config configuration %q applied successfully (%d flag(s), %d rejected, sdk_env=%s, config_env=%s, created_at=%s)",
+			path, len(config.Flags), len(config.invalidFlags),
+			cmp.Or(remoteconfig.ActiveEnv(), "unset"), cmp.Or(config.Environment.Name, "unset"),
+			formatCreatedAt(config.CreatedAt))
+		logRejectedFlags(fmt.Sprintf("remote_config configuration %q", path), &config)
+	}
 
 	return rc.ApplyStatus{
 		State: rc.ApplyStateAcknowledged,
@@ -253,16 +264,15 @@ func validateFlag(flagKey string, flag *flag) error {
 	return nil
 }
 
-// stopRemoteConfig unsubscribes from Remote Config updates.
-// This should be called when shutting down the application or when
-// the OpenFeature provider is no longer needed.
-//
-// Note: In the slow path, this package discards the subscription token from
-// Subscribe(), so we cannot call Unsubscribe(). Instead we unregister the
-// capability which stops updates. In the fast path (tracer subscribed),
-// the subscription is owned by the tracer.
-func stopRemoteConfig() error {
-	log.Debug("openfeature: unregistered from Remote Config")
-	_ = remoteconfig.UnregisterCapability(remoteconfig.FFEFlagEvaluation)
-	return nil
+// stopRemoteConfig detaches the provider from Remote Config updates. When the
+// last provider detaches, the FFE_FLAGS evaluation capability is unregistered;
+// the subscription itself stays, because the tracer may own it.
+func (p *DatadogProvider) stopRemoteConfig() {
+	p.mu.Lock()
+	detach := p.rcDetach
+	p.rcDetach = nil
+	p.mu.Unlock()
+	if detach != nil {
+		detach()
+	}
 }
