@@ -2208,7 +2208,7 @@ func (p panickingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error 
 
 // TestPassedThroughInjectionPanic checks that a call passed through to a traced call, whose
 // injection of the traced call's trace headers panics, doesn't keep the traced call's span from
-// finishing.
+// finishing, nor drop the members that the application added to the baggage header.
 func TestPassedThroughInjectionPanic(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -2232,7 +2232,7 @@ func TestPassedThroughInjectionPanic(t *testing.T) {
 			propagator := panickingPropagator{Propagator: tracer.NewPropagator(nil), armed: &armed}
 			tr, agent, err := tracertest.Bootstrap(t, tracer.WithPropagator(propagator), tracer.WithLogger(testutils.DiscardLogger()))
 			require.NoError(t, err)
-			base, _ := connectrpc.NewClientContext(context.Background())
+			base, info := connectrpc.NewClientContext(context.Background())
 			ctx, cancel := context.WithCancel(base)
 			defer cancel()
 			// The interceptor within the tracing one opens, on Send, a call to the same procedure
@@ -2253,12 +2253,14 @@ func TestPassedThroughInjectionPanic(t *testing.T) {
 			}
 			stream, err := NewClientInterceptor()(inner)(ctx, bidiSpec)
 			require.NoError(t, err)
+			info.RequestHeader().Add("baggage", "tenant=acme")
 			if test.recover {
 				require.NoError(t, stream.Send(wrapperspb.String("hello")))
 				require.Equal(t, "propagator bug", recovered)
 			} else {
 				require.PanicsWithValue(t, "propagator bug", func() { _ = stream.Send(wrapperspb.String("hello")) })
 			}
+			assert.Equal(t, []string{"tenant=acme"}, info.RequestHeader().Values("baggage"))
 			if test.end != nil {
 				test.end(t, stream, cancel)
 			}

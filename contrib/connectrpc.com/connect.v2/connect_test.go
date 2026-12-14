@@ -32,6 +32,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 
@@ -2829,84 +2830,101 @@ func TestAddedTraceHeaderValues(t *testing.T) {
 }
 
 // TestAddedBaggageKeptOnReinjection checks that the members that the application added to the W3C
-// baggage of a stream are still sent when the stream injects its trace headers again, after another
-// call sharing the CallInfo, while the stream opened or once it was open: an untraced call, which
-// removes the injected trace headers, or a call to the same procedure, passed through.
+// baggage of a stream are still sent, once, when the stream injects its trace headers again, after
+// another call sharing the CallInfo, while the stream opened or once it was open: an untraced call,
+// which removes the injected trace headers, or a call to the same procedure, passed through. With
+// LLM Observability, the tracer merges the baggage header that it injects into with its own.
 func TestAddedBaggageKeptOnReinjection(t *testing.T) {
-	for _, mode := range []struct {
-		name string
-		opts []Option
-		// traced is whether the stream is wrapped, so that it injects its trace headers again
-		// before it sends the request header.
-		traced bool
-	}{
-		{name: "call span", traced: true},
-		{name: "message spans", opts: []Option{WithStreamCalls(false)}, traced: true},
-		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
-	} {
-		for _, other := range []struct {
+	for _, llmobs := range []bool{false, true} {
+		for _, mode := range []struct {
 			name string
-			call func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error)
+			opts []Option
+			// traced is whether the stream is wrapped, so that it injects its trace headers again
+			// before it sends the request header.
+			traced bool
 		}{
-			{
-				name: "an untraced call",
-				call: func(ctx context.Context, _ []Option) (connectrpc.ClientStream, error) {
-					return traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)}, WithUntracedMethods(unaryProcedure))
-				},
-			},
-			{
-				name: "a call passed through",
-				call: func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error) {
-					return traceFakeClient(ctx, bidiSpec, &fakeClientStream{}, opts...)
-				},
-			},
+			{name: "call span", traced: true},
+			{name: "message spans", opts: []Option{WithStreamCalls(false)}, traced: true},
+			{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
 		} {
-			for _, opening := range []bool{true, false} {
-				if !opening && !mode.traced && other.name == "an untraced call" {
-					// Documented: nothing injects the trace headers again.
-					continue
-				}
-				when := "once the stream is open"
-				if opening {
-					when = "while the stream opens"
-				}
-				t.Run(mode.name+"/"+other.name+" "+when, func(t *testing.T) {
-					startMockTracer(t)
-					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
-					defer parent.Finish()
-					parent.SetBaggageItem("user", "alice")
-					ctx, info := connectrpc.NewClientContext(ctx)
-					header := info.RequestHeader()
-					// addAndCall adds a member to the baggage, then makes the other call.
-					addAndCall := func(ctx context.Context) {
-						require.Contains(t, header.Get("baggage"), "user=alice")
-						header.Add("baggage", "tenant=acme")
-						stream, err := other.call(ctx, mode.opts)
-						require.NoError(t, err)
-						require.NoError(t, stream.Close())
+			for _, other := range []struct {
+				name string
+				call func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error)
+			}{
+				{
+					name: "an untraced call",
+					call: func(ctx context.Context, _ []Option) (connectrpc.ClientStream, error) {
+						return traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)}, WithUntracedMethods(unaryProcedure))
+					},
+				},
+				{
+					name: "a call passed through",
+					call: func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error) {
+						return traceFakeClient(ctx, bidiSpec, &fakeClientStream{}, opts...)
+					},
+				},
+			} {
+				for _, opening := range []bool{true, false} {
+					if !opening && !mode.traced && other.name == "an untraced call" {
+						// Documented: nothing injects the trace headers again.
+						continue
 					}
-					// The other call is made with the context that the tracing interceptor gave the
-					// interceptors and transport that it wraps, as their stream wrappers would.
-					var nextCtx context.Context
-					next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
-						nextCtx = ctx
-						if opening {
-							addAndCall(ctx)
+					when := "once the stream is open"
+					if opening {
+						when = "while the stream opens"
+					}
+					t.Run(fmt.Sprintf("llmobs=%v/%s/%s %s", llmobs, mode.name, other.name, when), func(t *testing.T) {
+						if llmobs {
+							t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+							collector := llmobstest.New(t)
+							_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
+								tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+							require.NoError(t, err)
+						} else {
+							startMockTracer(t)
 						}
-						return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
-					}
-					stream, err := NewClientInterceptor(mode.opts...)(next)(ctx, bidiSpec)
-					require.NoError(t, err)
-					defer func() { _ = stream.Close() }()
-					if !opening {
-						addAndCall(nextCtx)
-					}
+						parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+						defer parent.Finish()
+						parent.SetBaggageItem("user", "alice")
+						ctx, info := connectrpc.NewClientContext(ctx)
+						header := info.RequestHeader()
+						// addAndCall adds a member to the baggage, then makes the other call.
+						addAndCall := func(ctx context.Context) {
+							require.Contains(t, header.Get("baggage"), "user=alice")
+							header.Add("baggage", "tenant=acme")
+							header.Add("baggage", "llmobs.parent_id=stale")
+							stream, err := other.call(ctx, mode.opts)
+							require.NoError(t, err)
+							require.NoError(t, stream.Close())
+						}
+						// The other call is made with the context that the tracing interceptor
+						// gave the interceptors and transport that it wraps, as their stream
+						// wrappers would.
+						var nextCtx context.Context
+						next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+							nextCtx = ctx
+							if opening {
+								addAndCall(ctx)
+							}
+							return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+						}
+						stream, err := NewClientInterceptor(mode.opts...)(next)(ctx, bidiSpec)
+						require.NoError(t, err)
+						defer func() { _ = stream.Close() }()
+						if !opening {
+							addAndCall(nextCtx)
+						}
 
-					sendHello(stream)
-					baggage := strings.Join(header.Values("baggage"), ",")
-					assert.Contains(t, baggage, "user=alice")
-					assert.Equal(t, 1, strings.Count(baggage, "tenant=acme"), baggage)
-				})
+						sendHello(stream)
+						baggage := strings.Join(header.Values("baggage"), ",")
+						assert.Contains(t, baggage, "user=alice")
+						assert.Equal(t, 1, strings.Count(baggage, "tenant=acme"), baggage)
+						// The application's members are sent as it added them, as they would be
+						// had no other call shared the CallInfo: the tracer, with LLM
+						// Observability, neither merges them nor drops the llmobs.* ones.
+						assert.Equal(t, 1, strings.Count(baggage, "llmobs.parent_id=stale"), baggage)
+					})
+				}
 			}
 		}
 	}

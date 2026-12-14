@@ -409,20 +409,27 @@ func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 // keepAddedBaggage runs reinject, which injects the trace headers into header again, keeping the
 // members that the application added to the W3C baggage header, as dropAdded does: reinject
 // replaces them if it writes the baggage header. A call sharing the CallInfo that injected its own
-// baggage has already replaced them, as any injection does.
+// baggage has already replaced them, as any injection does. reinject doesn't see them: with LLM
+// Observability, the tracer merges the baggage header that it injects into with its own, dropping
+// the llmobs.* members, and they would then be sent twice. They are added back as they were, which
+// the call would have sent had no other call shared the CallInfo, even if reinject panics.
 func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
 	added := header.Values("baggage")
 	if isInjected(added) {
 		added = added[1:]
 	}
-	added = slices.Clone(added)
-	reinject()
-	if len(added) == 0 || !isInjected(header.Values("baggage")) {
+	if len(added) == 0 {
+		reinject()
 		return
 	}
-	for _, value := range added {
-		header.Add("baggage", value)
-	}
+	added = slices.Clone(added)
+	header.Delete("baggage")
+	defer func() {
+		for _, value := range added {
+			header.Add("baggage", value)
+		}
+	}()
+	reinject()
 }
 
 // injectionChanged reports whether the injected values of header are no longer exactly those of
