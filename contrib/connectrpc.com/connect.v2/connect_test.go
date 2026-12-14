@@ -1983,6 +1983,30 @@ func TestHeaderCarrier(t *testing.T) {
 		assert.Empty(t, header.Values(tracer.DefaultTraceIDHeader))
 	})
 
+	// The tracer extracts only the last W3C baggage value, but the client sends the members that the
+	// application adds as values of their own. This needs the real tracer, and W3C propagation only:
+	// the Datadog headers carry the span's baggage too.
+	t.Run("extracts every baggage value", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PROPAGATION_STYLE", "tracecontext,baggage")
+		_, _, err := tracertest.Bootstrap(t, tracer.WithLogger(testutils.DiscardLogger()))
+		require.NoError(t, err)
+		parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+		defer parent.Finish()
+		parent.SetBaggageItem("user", "alice")
+		header := new(connectrpc.Header)
+		newConfig().core.Inject(ctx, headerCarrier{header: header})
+		header.Add("baggage", "tenant=acme")
+		spanContext, err := tracer.Extract(headerCarrier{header: header})
+		require.NoError(t, err)
+		baggage := map[string]string{}
+		spanContext.ForeachBaggageItem(func(key, value string) bool {
+			baggage[key] = value
+			return true
+		})
+		assert.Equal(t, map[string]string{"user": "alice", "tenant": "acme"}, baggage)
+		assert.Equal(t, []string{"user=alice", "tenant=acme"}, header.Values("baggage"), "header unchanged")
+	})
+
 	// A CallInfo reused across calls keeps its request header.
 	t.Run("replaces earlier values", func(t *testing.T) {
 		startMockTracer(t)

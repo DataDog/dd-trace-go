@@ -377,9 +377,15 @@ func compareInjected(header *connectrpc.Header, injected []injectedSlice) (kept 
 	return kept, false
 }
 
-// ForeachKey calls handler with every value of every key, like tracer.HTTPHeadersCarrier.
+// ForeachKey calls handler with every value of every key, like tracer.HTTPHeadersCarrier, except
+// that it joins the values of W3C baggage, a list that a header may repeat, into one: the tracer
+// extracts only the last, and the client sends the members that the application adds as values of
+// their own.
 func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
 	for key, values := range c.header.All() {
+		if len(values) > 1 && strings.EqualFold(key, "baggage") {
+			values = []string{strings.Join(values, ",")}
+		}
 		for _, value := range values {
 			if err := handler(key, value); err != nil {
 				return err
