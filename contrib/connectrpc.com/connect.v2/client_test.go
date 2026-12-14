@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2357,6 +2358,36 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
 	})
 
+	// connect.ClientStream documents that the first Receive sends the request header, as a custom
+	// transport may do in any connect version.
+	t.Run("Receive first sends the request over a custom transport", func(t *testing.T) {
+		mt := startMockTracer(t)
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		info.RequestHeader().Set("X-Subscription", "example")
+		var sentParent string
+		fake := &fakeClientStream{receive: func() error {
+			sentParent = info.RequestHeader().Get(tracer.DefaultParentIDHeader)
+			return io.EOF
+		}}
+		stream, err := traceFakeClient(ctx, bidiSpec, fake, WithMetadataTags())
+		require.NoError(t, err)
+		// A call sharing the CallInfo replaces the trace headers.
+		other, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)})
+		require.NoError(t, err)
+		require.NoError(t, other.Close())
+		require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+		require.NoError(t, stream.Close())
+		var clientSpan *mocktracer.Span
+		for _, span := range spansNamed(mt.FinishedSpans(), operationClient) {
+			if span.Tag(tagMethodKind) == methodKindBidiStream {
+				clientSpan = span
+			}
+		}
+		require.NotNil(t, clientSpan)
+		assert.Equal(t, strconv.FormatUint(clientSpan.SpanID(), 10), sentParent)
+		assert.Equal(t, "example", metadataTag(clientSpan, "x-subscription"))
+	})
+
 	// A Receive before any write sends the request where receiveSendsRequest says so.
 	for _, transport := range testTransports {
 		t.Run("Receive first sends the request/"+transport.name, func(t *testing.T) {
@@ -2477,12 +2508,9 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 	}
 
 	// The first operation that may send the request reads the metadata, before connect sends it:
-	// the write side, and Receive where receiveSendsRequest says so. Elsewhere, Receive may run
-	// concurrently with the application setting it. The fake transport uses the Connect protocol.
-	receiveFirstValue, receiveFirstMessage := "late", 1
-	if receiveSendsRequest(connectTransport) {
-		receiveFirstValue, receiveFirstMessage = "early", 0
-	}
+	// the write side, and Receive, which sends the request as connect.ClientStream documents on
+	// every transport but connecthttp before connect v2.1.0 (see receiveSendsRequest). The fake
+	// transport uses the Connect protocol, without connecthttp's ClientInfo.
 	for _, test := range []struct {
 		name string
 		spec connectrpc.Spec // bidiSpec if zero
@@ -2495,7 +2523,7 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		wantValue  string
 	}{
 		{
-			name: "Receive first, then Send", wantTagged: -1, wantValue: receiveFirstValue,
+			name: "Receive first, then Send", wantTagged: -1, wantValue: "early",
 			run: func(stream connectrpc.ClientStream, set func(string)) {
 				_ = stream.Receive(nil)
 				set("late")
@@ -2525,7 +2553,7 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		},
 		{
 			name: "without a call span, Receive first, then Send", opts: []Option{WithStreamCalls(false)},
-			wantTagged: receiveFirstMessage, wantValue: receiveFirstValue,
+			wantTagged: 0, wantValue: "early",
 			run: func(stream connectrpc.ClientStream, set func(string)) {
 				_ = stream.Receive(nil)
 				set("late")

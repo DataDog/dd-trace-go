@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	connectrpc "connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
 
 	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -132,6 +133,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		if span != nil || cfg.core.StreamMessages() {
 			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
 			traced.injectCtx, traced.injected = ctx, injected
+			traced.receiveAwaitsWrite = overConnectHTTPV20(spec, info)
 			cfg.core.LinkPassThroughTarget(ctx, traced)
 			stream = traced
 		} else if _, ok := tracer.SpanFromContext(ctx); ok {
@@ -235,6 +237,9 @@ type clientStream struct {
 	receiveStarted  atomic.Bool
 	responseDropped bool
 	closing         atomic.Bool
+	// receiveAwaitsWrite is set on a stream whose first Receive doesn't send the request header
+	// but waits for a write-side operation to (see overConnectHTTPV20).
+	receiveAwaitsWrite bool
 	// prepareOnce runs prepare once, in the first operation that may send the request header.
 	prepareOnce sync.Once
 	// injectCtx holds the call span, if any, that the trace headers are injected from again, and
@@ -341,7 +346,7 @@ func (s *clientStream) Receive(message any) (err error) {
 		if traced && s.traceMessages {
 			span = s.messages.Start()
 		}
-		if s.receiveSendsRequest() {
+		if !s.receiveAwaitsWrite {
 			s.prepare(span, traced)
 		}
 		closedBefore := s.closing.Load()
@@ -446,8 +451,8 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 }
 
 // prepare runs once per stream, in the first operation that may send the request header:
-// SendHeaders and Send, CloseSend on a transport with a wire protocol, and Receive where
-// receiveSendsRequest reports it. A transport without a wire protocol, like connectinprocess,
+// SendHeaders and Send, CloseSend on a transport with a wire protocol, and Receive unless
+// receiveAwaitsWrite is set. A transport without a wire protocol, like connectinprocess,
 // dispatches the request at the first SendHeaders, Send or Receive, but never at CloseSend, so
 // there CloseSend doesn't run prepare. It injects the trace headers again if a call sharing the
 // CallInfo replaced them since the stream opened, such as one that a stream wrapper made from
@@ -472,13 +477,23 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 	s.call.TagPendingMetadata(messageSpan)
 }
 
-// receiveSendsRequest reports whether the stream's first Receive sends the request header, unless
-// a write-side operation already has: connectinprocess dispatches the request there, and so does
-// connecthttp in connect v2.1.0 and later (connectrpc/connect-go#1109, #1123). Elsewhere, Receive
-// doesn't run prepare, as it may run concurrently with the application setting the request
-// header, which connect v2.1.0 and later no longer allow (connectrpc/connect-go#1128).
-func (s *clientStream) receiveSendsRequest() bool {
-	return connectV21OrLater || s.protocol == connecttrace.InProcessProtocol()
+// overConnectHTTPV20 reports whether connecthttp of connect v2.0.x carries the call to spec, whose
+// stream next has just opened. The first Receive of a stream sends the request header, unless a
+// write-side operation already has, as connect.ClientStream documents and as connectinprocess and
+// custom transports may do, but connecthttp only does so in connect v2.1.0 and later
+// (connectrpc/connect-go#1109, #1123). Before, its Receive doesn't run prepare, as it may run
+// concurrently with the application setting the request header, which connect v2.1.0 and later no
+// longer allow (connectrpc/connect-go#1128). connecthttp sets its ClientInfo as the CallInfo's
+// TransportInfo when it opens the stream, and the CallInfo's transport fields may describe another
+// call (see carried): the stream is then taken to follow connect.ClientStream.
+//
+// TODO: remove once the go.mod minimum of connect is v2.1.0 or later.
+func overConnectHTTPV20(spec connectrpc.Spec, info *connectrpc.CallInfo) bool {
+	if connectV21OrLater || !carried(spec, info) {
+		return false
+	}
+	_, ok := info.TransportInfo.(*connecthttp.ClientInfo)
+	return ok
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call

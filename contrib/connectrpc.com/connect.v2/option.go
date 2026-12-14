@@ -123,8 +123,8 @@ func WithUntracedMethods(methods ...string) OptionFn {
 // first message that dispatches the request or, if it has none, the next one. Clients report the
 // metadata set on the CallInfo's request header as of the first operation that may send it:
 // SendHeaders, Send, CloseSend or Receive. A transport without a wire protocol, such as
-// connectinprocess, doesn't send it at CloseSend, and with connect v2.0.2 and earlier, only such a
-// transport sends it at Receive. Servers report every request header the transport received. Binary
+// connectinprocess, doesn't send it at CloseSend, and with connect v2.0.2 and earlier, connecthttp
+// doesn't send it at Receive. Servers report every request header the transport received. Binary
 // ("-bin") keys and common propagation and credential keys are excluded; use WithIgnoredMetadata
 // for application-specific sensitive keys.
 func WithMetadataTags() OptionFn {
