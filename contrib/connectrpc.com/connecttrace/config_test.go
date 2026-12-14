@@ -411,6 +411,40 @@ func TestService(t *testing.T) {
 		}
 	}
 
+	// Message spans under a call span start with the interceptor's service instead of inheriting
+	// the call span's, so a service that the application sets on a call span after it starts
+	// doesn't reach them.
+	for _, test := range []struct {
+		name    string
+		setters []func(*Config)
+		service string
+	}{
+		{name: "no service set", service: binaryService},
+		{name: "WithService", setters: []func(*Config){func(c *Config) { c.SetService("opt-svc") }}, service: "opt-svc"},
+	} {
+		t.Run("renamed call span/"+test.name, func(t *testing.T) {
+			testutils.SetGlobalServiceName(t, "") // restored after the tracer, which sets it, stops
+			tr, agent, err := tracertest.Bootstrap(t, tracer.WithLogger(testutils.DiscardLogger()))
+			require.NoError(t, err)
+			cfg := newTestConfig(test.setters...)
+			for _, side := range sides {
+				call, ctx := cfg.StartCallSpan(context.Background(), side.component, bidiSpec, &grpcProtocol, nil)
+				call.SetTag(ext.ServiceName, "renamed")
+				startMessageSpan(ctx, cfg, side.component).Finish()
+				call.Finish()
+			}
+			tr.Flush()
+			require.Equal(t, 2*len(sides), agent.CountSpans())
+			for _, span := range agent.(agenttest.SpanLister).Spans() {
+				want := test.service
+				if span.Operation != operationMessage {
+					want = "renamed"
+				}
+				assert.Equal(t, want, span.Service, span.Operation)
+			}
+		})
+	}
+
 	// With the real tracer and no DD_SERVICE, the spans have the tracer's default service and no
 	// service source.
 	t.Run("empty default reports no service source", func(t *testing.T) {

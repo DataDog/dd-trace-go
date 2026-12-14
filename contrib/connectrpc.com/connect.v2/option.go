@@ -38,7 +38,10 @@ func newConfig(opts ...Option) *config {
 	return cfg
 }
 
-// WithService sets the service name for spans created by the interceptor.
+// WithService sets the service name for spans created by the interceptor. Message spans under a
+// call span start with this service, or the tracer's default, instead of inheriting the call
+// span's: a service that the application sets on a call span after it starts doesn't reach its
+// message spans. Set it with WithService or WithSpanOptions to change it on every span.
 func WithService(name string) OptionFn {
 	return func(cfg *config) {
 		cfg.core.SetService(name)
