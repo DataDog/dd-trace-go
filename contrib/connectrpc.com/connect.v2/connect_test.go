@@ -3081,6 +3081,31 @@ func TestInjectionAfterCallSpanFinished(t *testing.T) {
 			require.NoError(t, stream.Close())
 			assert.Empty(t, spansNamed(mt.FinishedSpans(), operationClient))
 		})
+
+		// The injection once the stream is open restores the values injected before.
+		t.Run("opening "+mode.name+" while the application's span finishes", func(t *testing.T) {
+			startMockTracer(t)
+			base, info := connectrpc.NewClientContext(context.Background())
+			header := info.RequestHeader()
+			parent, ctx := tracer.StartSpanFromContext(base, "parent")
+			parentID := spanID(parent)
+			next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				// A call sharing the CallInfo replaces the trace headers.
+				other, err := traceFakeClient(base, unarySpec, &fakeClientStream{receive: returns(nil)})
+				if err != nil {
+					return nil, err
+				}
+				_ = other.Close()
+				parent.Finish()
+				parent.SetBaggageItem("reused", "true")
+				return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+			}
+			stream, err := NewClientInterceptor(mode.opts...)(next)(ctx, bidiSpec)
+			require.NoError(t, err)
+			assert.Equal(t, parentID, header.Get(tracer.DefaultParentIDHeader))
+			assert.Empty(t, header.Values(reusedHeader))
+			require.NoError(t, stream.Close())
+		})
 	}
 
 	// aborts are the ways that a transport fails to open a stream.

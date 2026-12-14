@@ -100,9 +100,15 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		peer.Set(span)
 		// An interceptor within this one, or a call that it made sharing the CallInfo, may have
 		// changed the trace headers. The transport sends them at the first SendHeaders, Send or
-		// CloseSend.
+		// CloseSend. Without a call span, they are the application's span's, which the
+		// application may have finished while next opened the stream: they are written back
+		// without reading it again.
 		if injectionChanged(header, injected) {
-			cfg.inject(ctx, header)
+			if span == nil {
+				restoreInjected(header, injected)
+			} else {
+				cfg.inject(ctx, header)
+			}
 			injected = injectedSlices(header)
 		}
 		// The calls passed through to this one get its trace headers from the stream or, without
