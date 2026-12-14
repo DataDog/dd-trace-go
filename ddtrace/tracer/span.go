@@ -832,8 +832,14 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		if cfg.noDebugStack {
 			return
 		}
-		switch v.(type) {
-		case xerrors.Formatter, fmt.Formatter, *errortrace.TracerError:
+		switch err := v.(type) {
+		case *errortrace.TracerError:
+			// A TracerError holds the stack recorded where it was created.
+			// It is not a fmt.Formatter, so %+v would print only its message.
+			if stack := err.Format(); stack != "" {
+				s.setMetaLocked(ext.ErrorStack, stack)
+			}
+		case xerrors.Formatter, fmt.Formatter:
 			s.setMetaLocked(ext.ErrorStack, safeErrorDetails(v))
 		}
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)

@@ -1112,6 +1112,38 @@ func TestErrorStack(t *testing.T) {
 	})
 }
 
+// TestErrorStackTracerError checks that error.stack holds the stack that
+// errortrace recorded for the error, not only its message.
+func TestErrorStackTracerError(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	traced := errortrace.New("Something wrong")
+	require.NotEmpty(t, traced.Format())
+
+	t.Run("SetTag", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, traced)
+		span.Finish()
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("NoDebugStack", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced), NoDebugStack())
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+}
+
 func TestSpanError(t *testing.T) {
 	assert := assert.New(t)
 	tracer, err := newTracer(withTransport(newDefaultTransport()))
