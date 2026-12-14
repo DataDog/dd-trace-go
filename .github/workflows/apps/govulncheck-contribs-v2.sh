@@ -23,6 +23,7 @@ for dir in "${modules[@]}"; do
   case "$dir" in
     ./contrib/go-chi/chi | ./contrib/go-chi/chi/otelc)
       # GO-2026-4316 has no fix for chi v1; the SARIF job still scans these modules.
+      # https://github.com/DataDog/dd-trace-go/issues/5116 tracks removal of chi v1.
       echo "::warning::skipping $dir: GO-2026-4316 has no fixed version for github.com/go-chi/chi v1"
       continue
       ;;
