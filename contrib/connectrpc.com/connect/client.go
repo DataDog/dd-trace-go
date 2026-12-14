@@ -100,10 +100,14 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 // open, unless the stream linked its own. The streams passed through to the call then don't read
 // the span of ctx: FinishOnOpenAbort is about to finish a call span, and the application may
 // finish its own before a stream is passed through, or before the opening failed.
+//
+// The opening panicked or called runtime.Goexit: a panic of the propagator would replace that
+// failure, so it is dropped, and the call is left without a target.
 func (cfg *config) linkAbortedOpen(ctx context.Context, procedure string, opening *tracer.SpanContext) {
 	if cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil) != nil {
 		return
 	}
+	defer func() { _ = recover() }()
 	headers := new(traceHeaders)
 	headers.injectSpanContext(opening, cfg, make(http.Header))
 	cfg.core.LinkPassThroughHeaderTarget(ctx, headers)

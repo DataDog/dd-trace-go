@@ -2571,6 +2571,69 @@ func TestStreamingClientWithoutTraceHeaders(t *testing.T) {
 	assert.Empty(t, passed.header)
 }
 
+// injectPanicPropagator panics when it injects.
+type injectPanicPropagator struct{}
+
+func (injectPanicPropagator) Inject(*tracer.SpanContext, any) error { panic("propagator bug") }
+
+func (injectPanicPropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
+}
+
+// TestStreamingClientAbortedOpenInjectionPanic checks that a propagator that panics as a stream
+// whose opening failed links the trace headers of its span leaves the failure to the caller.
+func TestStreamingClientAbortedOpenInjectionPanic(t *testing.T) {
+	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(injectPanicPropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no call span", opts: []Option{WithStreamCalls(false)}},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, abort := range []struct {
+			name string
+			// next is the transport: it fails, or returns a stream whose opening then fails.
+			next func() connectrpc.StreamingClientConn
+			// wantPanic is what the caller recovers; nil for runtime.Goexit.
+			wantPanic any
+		}{
+			{name: "panic", next: func() connectrpc.StreamingClientConn { panic("open failed") }, wantPanic: "open failed"},
+			{name: "runtime.Goexit", next: func() connectrpc.StreamingClientConn {
+				runtime.Goexit()
+				return nil
+			}},
+			{name: "panic once the transport returned", next: func() connectrpc.StreamingClientConn {
+				conn := newFakeClientConn()
+				conn.peer = func() connectrpc.Peer { panic("open failed") }
+				return conn
+			}, wantPanic: "open failed"},
+		} {
+			t.Run(mode.name+"/"+abort.name, func(t *testing.T) {
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				defer parent.Finish()
+				open := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(context.Context, connectrpc.Spec) connectrpc.StreamingClientConn {
+					return abort.next()
+				})
+				var recovered any
+				returned := false
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					defer func() { recovered = recover() }()
+					open(ctx, bidiClientSpec)
+					returned = true
+				}()
+				<-done
+				assert.False(t, returned)
+				assert.Equal(t, abort.wantPanic, recovered)
+			})
+		}
+	}
+}
+
 // TestStreamingClientTraceHeadersSpanPool checks that the trace headers of a stream, and of a
 // stream passed through to it, are written once its span has finished without reading the span: the
 // tracer recycles it, with the span pool, for the spans that another goroutine starts, so reading
