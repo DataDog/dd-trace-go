@@ -2277,7 +2277,7 @@ func TestToolsCacheVersionKeyComesFromRepoAction(t *testing.T) {
 						filepath.Base(file), jobName, m[1])
 					continue
 				}
-				if !strings.HasPrefix(source, "./.github/actions/setup-go") {
+				if source != "./.github/actions/setup-go" && source != "./dd-trace-go/.github/actions/setup-go" {
 					t.Errorf("%s job %s: tools-cache reads go-version-key from %q, want the repository's setup-go action",
 						filepath.Base(file), jobName, source)
 				}

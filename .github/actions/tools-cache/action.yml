@@ -38,6 +38,10 @@ inputs:
       binaries built by one patch serve the next. Keying on the patch
       would invalidate every tools cache on each patch release. A tool that ever
       needs the stdlib importer must be re-checked against this rule.
+  repo-root:
+    required: false
+    default: ""
+    description: Repository checkout path relative to the workspace.
   tools-bin:
     required: false
     default: ""
@@ -96,19 +100,27 @@ runs:
         # change must also change a hashed file or be added to the key.
         # The tools directory is not in the key either: actions/cache mixes
         # the cache paths into the entry version.
-        key: ${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.go-version-key }}-tools-${{ hashFiles('_tools/go.mod', '_tools/go.sum', '_tools/tools.go', 'scripts/install_tools.sh') }}
+        key: >-
+          ${{ runner.os }}-${{ runner.arch }}-go-${{
+          inputs.go-version-key }}-tools-${{
+          inputs.repo-root == '' && hashFiles('_tools/go.mod', '_tools/go.sum',
+          '_tools/tools.go', 'scripts/install_tools.sh') ||
+          hashFiles(format('{0}/_tools/go.mod', inputs.repo-root),
+          format('{0}/_tools/go.sum', inputs.repo-root),
+          format('{0}/_tools/tools.go', inputs.repo-root),
+          format('{0}/scripts/install_tools.sh', inputs.repo-root)) }}
 
     - name: Install development tools
       if: steps.cache-tools-restore.outputs.cache-hit != 'true'
       shell: bash
       env:
         TOOLS_BIN: ${{ steps.tools-dir.outputs.tools-bin }}
+        REPO_ROOT: ${{ inputs.repo-root }}
       run: |-
-        # bash's $(pwd) is a POSIX path on every runner, sidestepping the
-        # Windows backslash mangling that callers previously normalized
-        # around.
-        ./scripts/install_tools.sh \
-          --tools-dir "$(pwd)/_tools" \
+        # Use a POSIX path so Windows backslashes do not reach the shell.
+        repo_root="$(pwd)${REPO_ROOT:+/${REPO_ROOT}}"
+        "${repo_root}/scripts/install_tools.sh" \
+          --tools-dir "${repo_root}/_tools" \
           --bin-dir "$TOOLS_BIN"
 
     # Save after a successful install instead of waiting for the calling
