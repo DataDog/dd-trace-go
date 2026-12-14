@@ -1404,6 +1404,8 @@ func TestClientLocalCancellation(t *testing.T) {
 		{name: "wrapped server's cancellation", err: fmt.Errorf("call: %w", sent)},
 		// An interceptor inside the tracing one adds context to the server's error.
 		{name: "server's cancellation in another connect error", err: connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", sent))},
+		// An interceptor inside the tracing one joins its own error with the server's.
+		{name: "server's cancellation joined after a local one", err: errors.Join(reset, sent)},
 		{name: "uncoded cancellation", err: context.Canceled},
 		// What connect returns once an interceptor inside the tracing one has canceled the context
 		// that it passed on.

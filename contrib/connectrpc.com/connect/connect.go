@@ -8,6 +8,7 @@ package connect
 import (
 	"context"
 	"errors"
+	"slices"
 
 	connectrpc "connectrpc.com/connect"
 
@@ -147,18 +148,45 @@ var library = connecttrace.Library{
 	},
 }
 
-// isWireError reports whether err's chain holds a wire error, even behind another
+// isWireError reports whether err's tree holds a wire error, even behind another
 // *connectrpc.Error, as an interceptor that adds context to the server's error with
-// connectrpc.NewError(connectrpc.CodeOf(err), err) returns.
+// connectrpc.NewError(connectrpc.CodeOf(err), err) returns, or beside other errors, as an
+// interceptor that joins them with errors.Join returns.
 func isWireError(err error) bool {
-	for {
-		connectErr, ok := errors.AsType[*connectrpc.Error](err)
-		if !ok || connectErr == nil {
+	for err != nil {
+		if connectErr, ok := asConnectError(err); ok {
+			if connectErr == nil {
+				return false
+			}
+			if connectrpc.IsWireError(connectErr) {
+				return true
+			}
+			err = connectErr.Unwrap()
+			continue
+		}
+		switch wrapper := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapper.Unwrap()
+		case interface{ Unwrap() []error }:
+			return slices.ContainsFunc(wrapper.Unwrap(), isWireError)
+		default:
 			return false
 		}
-		if connectrpc.IsWireError(connectErr) {
-			return true
-		}
-		err = connectErr.Unwrap()
 	}
+	return false
+}
+
+// asConnectError returns the *connectrpc.Error that err is, or that its As method yields, as
+// errors.As checks each error of a tree.
+func asConnectError(err error) (*connectrpc.Error, bool) {
+	if connectErr, ok := err.(*connectrpc.Error); ok {
+		return connectErr, true
+	}
+	if as, ok := err.(interface{ As(any) bool }); ok {
+		var connectErr *connectrpc.Error
+		if as.As(&connectErr) {
+			return connectErr, true
+		}
+	}
+	return nil, false
 }

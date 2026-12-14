@@ -45,11 +45,11 @@ type Library struct {
 	InspectError func(err error) ErrorInfo
 	// IsNotModified reports whether err is connect's not-modified error.
 	IsNotModified func(err error) bool
-	// HoldsVerdict reports whether err's chain holds a peer's verdict that ErrorInfo, which reports
-	// on the first *connect.Error of the chain, doesn't report: one that an interceptor wrapped in a
-	// *connect.Error of its own, or connect v1's wire error (see connect.IsWireError), which the
-	// server transports forward as the handler's own. It is only called for the rule of
-	// SpanFinish.CallContext, as connect v1's IsWireError allocates.
+	// HoldsVerdict reports whether err's tree holds a peer's verdict that ErrorInfo, which reports
+	// on the first *connect.Error that errors.As finds, doesn't report: one that an interceptor
+	// wrapped in a *connect.Error of its own or joined with other errors, or connect v1's wire error
+	// (see connect.IsWireError), which the server transports forward as the handler's own. It is only
+	// called for the rule of SpanFinish.CallContext, as connect v1's IsWireError allocates.
 	HoldsVerdict func(err error) bool
 	// ErrorDetails tags, with TagErrorDetails, the details of the *connect.Error in err's chain.
 	ErrorDetails func(err error, tags ErrorDetailTags)

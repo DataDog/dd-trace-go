@@ -845,6 +845,19 @@ type nilConnectErrorWrapper struct{}
 func (nilConnectErrorWrapper) Error() string { return "wrapped nil connect error" }
 func (nilConnectErrorWrapper) Unwrap() error { return (*connectrpc.Error)(nil) }
 
+// connectErrorAs yields err through its As method, without wrapping it.
+type connectErrorAs struct{ err *connectrpc.Error }
+
+func (e connectErrorAs) Error() string { return "as: " + e.err.Error() }
+
+func (e connectErrorAs) As(target any) bool {
+	if p, ok := target.(**connectrpc.Error); ok {
+		*p = e.err
+		return true
+	}
+	return false
+}
+
 // derefError dereferences its receiver in every method, like a typed-nil custom error would.
 type derefError struct{ cause error }
 

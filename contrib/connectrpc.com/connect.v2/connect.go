@@ -195,22 +195,49 @@ var library = connecttrace.Library{
 	},
 }
 
-// holdsVerdict reports whether err's chain holds a peer's verdict, even behind another
+// holdsVerdict reports whether err's tree holds a peer's verdict, even behind another
 // *connectrpc.Error, as an interceptor that adds context to the server's error with
-// connectrpc.NewError(connectrpc.CodeOf(err), message).WithCause(err) returns. A verdict is remote,
-// without a cause with connect v2.1.0 and later (see connectV21OrLater).
+// connectrpc.NewError(connectrpc.CodeOf(err), message).WithCause(err) returns, or beside other
+// errors, as errors.Join joins them, and so does WithCause for an error that has a cause. A
+// verdict is remote, without a cause with connect v2.1.0 and later (see connectV21OrLater).
 func holdsVerdict(err error) bool {
-	for {
-		connectErr, ok := errors.AsType[*connectrpc.Error](err)
-		if !ok || connectErr == nil {
+	for err != nil {
+		if connectErr, ok := asConnectError(err); ok {
+			if connectErr == nil {
+				return false
+			}
+			cause := connectErr.Unwrap()
+			if connectErr.IsRemote() && (!connectV21OrLater || cause == nil) {
+				return true
+			}
+			err = cause
+			continue
+		}
+		switch wrapper := err.(type) {
+		case interface{ Unwrap() error }:
+			err = wrapper.Unwrap()
+		case interface{ Unwrap() []error }:
+			return slices.ContainsFunc(wrapper.Unwrap(), holdsVerdict)
+		default:
 			return false
 		}
-		cause := connectErr.Unwrap()
-		if connectErr.IsRemote() && (!connectV21OrLater || cause == nil) {
-			return true
-		}
-		err = cause
 	}
+	return false
+}
+
+// asConnectError returns the *connectrpc.Error that err is, or that its As method yields, as
+// errors.As checks each error of a tree.
+func asConnectError(err error) (*connectrpc.Error, bool) {
+	if connectErr, ok := err.(*connectrpc.Error); ok {
+		return connectErr, true
+	}
+	if as, ok := err.(interface{ As(any) bool }); ok {
+		var connectErr *connectrpc.Error
+		if as.As(&connectErr) {
+			return connectErr, true
+		}
+	}
+	return nil, false
 }
 
 // cloneHeader copies header, keys and value slices: connect.Header has no Clone method.

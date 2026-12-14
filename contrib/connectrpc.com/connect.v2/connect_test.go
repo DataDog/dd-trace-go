@@ -2332,6 +2332,16 @@ func TestLibrary(t *testing.T) {
 		assert.True(t, library.HoldsVerdict(upstream))
 		// Two interceptors' errors.
 		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "retry").WithCause(upstream)))
+		// An interceptor's error joined with the server's, after it: errors.Join joins them, and so
+		// does WithCause for an error that has a cause.
+		local := connectrpc.NewError(connectrpc.CodeCanceled, "canceled")
+		assert.True(t, library.HoldsVerdict(errors.Join(local, verdict)))
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "retry").WithCause(local).WithCause(verdict)))
+		assert.False(t, library.HoldsVerdict(errors.Join(local, context.Canceled)))
+		// An error whose As method yields the server's.
+		assert.True(t, library.HoldsVerdict(connectErrorAs{err: verdict}))
+		assert.True(t, library.HoldsVerdict(errors.Join(local, connectErrorAs{err: verdict})))
+		assert.False(t, library.HoldsVerdict(connectErrorAs{err: local}))
 		// connect v2.1.0 and later also mark remote the errors that the client side produces, with
 		// their cause.
 		clientSide := connectrpc.NewError(connectrpc.CodeCanceled, "reset").WithCause(io.ErrUnexpectedEOF).WithRemote()
@@ -2343,6 +2353,7 @@ func TestLibrary(t *testing.T) {
 		require.NotPanics(t, func() {
 			assert.False(t, library.HoldsVerdict((*connectrpc.Error)(nil)))
 			assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(nilConnectErrorWrapper{})))
+			assert.True(t, library.HoldsVerdict(errors.Join(nilConnectErrorWrapper{}, verdict)))
 		})
 	})
 

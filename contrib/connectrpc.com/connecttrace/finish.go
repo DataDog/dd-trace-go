@@ -81,7 +81,7 @@ type SpanFinish struct {
 	// Mode selects the non-error outcomes and the reported code.
 	Mode FinishMode
 	// CallContext, if set, is the context of the client call that the span is part of. A
-	// *connect.Error with CodeCanceled whose chain holds no peer's verdict (see ErrorInfo.ClientSide
+	// *connect.Error with CodeCanceled whose tree holds no peer's verdict (see ErrorInfo.ClientSide
 	// and Library.HoldsVerdict), that the call returns while CallContext isn't done is then not the
 	// call's cancellation, so the non-error codes don't suppress it, unless it wraps context.Canceled,
 	// as when an interceptor inside the tracing one cancels the context that it passes on: connect v1

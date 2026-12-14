@@ -480,6 +480,19 @@ type nilConnectErrorWrapper struct{}
 func (nilConnectErrorWrapper) Error() string { return "wrapped nil connect error" }
 func (nilConnectErrorWrapper) Unwrap() error { return (*connectrpc.Error)(nil) }
 
+// connectErrorAs yields err through its As method, without wrapping it.
+type connectErrorAs struct{ err *connectrpc.Error }
+
+func (e connectErrorAs) Error() string { return "as: " + e.err.Error() }
+
+func (e connectErrorAs) As(target any) bool {
+	if p, ok := target.(**connectrpc.Error); ok {
+		*p = e.err
+		return true
+	}
+	return false
+}
+
 // derefError dereferences its receiver in every method, like a typed-nil custom error would.
 type derefError struct{ cause error }
 
@@ -1645,6 +1658,15 @@ func TestLibrary(t *testing.T) {
 		// Two interceptors' errors.
 		retried := connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", wire))
 		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("retry: %w", retried))))
+		// An interceptor's error joined with the server's, after it.
+		local := connectrpc.NewError(connectrpc.CodeCanceled, errors.New("canceled"))
+		assert.True(t, library.HoldsVerdict(errors.Join(local, wire)))
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, errors.Join(local, wire))))
+		assert.False(t, library.HoldsVerdict(errors.Join(local, context.Canceled)))
+		// An error whose As method yields the server's.
+		assert.True(t, library.HoldsVerdict(connectErrorAs{err: wire}))
+		assert.True(t, library.HoldsVerdict(errors.Join(local, connectErrorAs{err: wire})))
+		assert.False(t, library.HoldsVerdict(connectErrorAs{err: local}))
 		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, errors.New("canceled"))))
 		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled)))
 		assert.False(t, library.HoldsVerdict(context.Canceled))
@@ -1652,6 +1674,7 @@ func TestLibrary(t *testing.T) {
 		require.NotPanics(t, func() {
 			assert.False(t, library.HoldsVerdict((*connectrpc.Error)(nil)))
 			assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, nilConnectErrorWrapper{})))
+			assert.True(t, library.HoldsVerdict(errors.Join(nilConnectErrorWrapper{}, wire)))
 		})
 	})
 

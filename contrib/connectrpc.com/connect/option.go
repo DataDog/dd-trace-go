@@ -79,10 +79,11 @@ func NoDebugStack() OptionFn {
 // uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout, has the code that
 // connect sends for it, CodeDeadlineExceeded. On clients, CodeCanceled only suppresses
 // cancellations: a CodeCanceled error that the call returns while its context isn't done is
-// recorded, unless its chain holds context.Canceled, as when an interceptor inside this one cancels
-// the context that it passes on, or an error that connect decoded from the response (see
-// connect.IsWireError), or WithErrorCheck suppresses it. connect reports a peer's
-// RST_STREAM(CANCEL) with that code and, since v1.21.1, a connection reset or a broken pipe.
+// recorded, unless it holds context.Canceled, as when an interceptor inside this one cancels the
+// context that it passes on, or an error that connect decoded from the response (see
+// connect.IsWireError), even wrapped in or joined with another interceptor's error, or
+// WithErrorCheck suppresses it. connect reports a peer's RST_STREAM(CANCEL) with that code and,
+// since v1.21.1, a connection reset or a broken pipe.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)
