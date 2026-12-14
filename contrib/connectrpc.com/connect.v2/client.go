@@ -406,11 +406,16 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 // dispatches the request at the first SendHeaders, Send or Receive, but never at CloseSend, so
 // there CloseSend doesn't run prepare. It injects the trace headers again if a call sharing the
 // CallInfo replaced them since the stream opened, such as one that a stream wrapper made from
-// Send, and tags the request metadata (see connecttrace.ClientCall.ClaimMetadata).
+// Send, or else drops the values that the application added to them (see dropAdded), and tags the
+// request metadata (see connecttrace.ClientCall.ClaimMetadata).
 func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 	s.prepareOnce.Do(func() {
-		if s.injectCtx != nil && injectionReplaced(s.header, s.injected) {
-			s.injectAgain(traced)
+		if s.injectCtx != nil {
+			if injectionReplaced(s.header, s.injected) {
+				s.injectAgain(traced)
+			} else {
+				dropAdded(s.header, s.injected)
+			}
 		}
 		switch _, span, keep := s.call.ClaimMetadata(messageSpan, traced); {
 		case span != nil:

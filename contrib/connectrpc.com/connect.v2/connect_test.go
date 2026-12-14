@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1956,6 +1957,32 @@ func TestHeaderCarrier(t *testing.T) {
 		cfg.core.Inject(ctx, headerCarrier{header: header})
 	}
 
+	t.Run("drops added values", func(t *testing.T) {
+		startMockTracer(t)
+		parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+		defer parent.Finish()
+		parent.SetBaggageItem("user", "alice")
+		header := new(connectrpc.Header)
+		inject(ctx, header)
+		injected := injectedSlices(header)
+		traceID := header.Get(tracer.DefaultTraceIDHeader)
+		unchanged := cloneHeader(header)
+		dropAdded(header, injected)
+		assert.Equal(t, headerSnapshot(unchanged), headerSnapshot(header), "nothing added")
+
+		header.Add(tracer.DefaultTraceIDHeader, "1")
+		header.Add(tracer.DefaultTraceIDHeader, "2")
+		header.Set(tracer.DefaultParentIDHeader, "3") // replaced, not added to
+		header.Add("baggage", "tenant=acme")
+		dropAdded(header, injected)
+		assert.Equal(t, []string{traceID}, header.Values(tracer.DefaultTraceIDHeader))
+		assert.Equal(t, []string{"3"}, header.Values(tracer.DefaultParentIDHeader))
+		assert.Len(t, header.Values("baggage"), 2)
+		// The mark survives: a later call through the CallInfo still removes the injected value.
+		clearInjected(header)
+		assert.Empty(t, header.Values(tracer.DefaultTraceIDHeader))
+	})
+
 	// A CallInfo reused across calls keeps its request header.
 	t.Run("replaces earlier values", func(t *testing.T) {
 		startMockTracer(t)
@@ -2618,6 +2645,61 @@ func TestRemoteErrorStatus(t *testing.T) {
 				assertStatus(t, transport, serverSpan, connectrpc.CodeInternal)
 				assert.Contains(t, serverSpan.Tag(ext.ErrorMsg), "upstream unavailable")
 			}
+		})
+	}
+}
+
+// TestAddedTraceHeaderValues checks that a traced stream sends its trace headers once, although
+// the application added values to them once the stream was open, as a proxy that forwards the
+// trace headers it received with Header.Add does. W3C baggage keeps the members it added.
+func TestAddedTraceHeaderValues(t *testing.T) {
+	const forwardedTraceparent = "00-00000000000000000000000000000001-0000000000000002-01"
+	for _, transport := range testTransports {
+		t.Run(transport.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			var (
+				mu       sync.Mutex
+				received *connectrpc.Header
+			)
+			record := func(next connectrpc.ServerFunc) connectrpc.ServerFunc {
+				return func(ctx context.Context, spec connectrpc.Spec, stream connectrpc.ServerStream) error {
+					info, _ := connectrpc.CallInfoForServerContext(ctx)
+					mu.Lock()
+					received = cloneHeader(info.RequestHeader())
+					mu.Unlock()
+					return next(ctx, spec, stream)
+				}
+			}
+			rig := newTestRig(t, transport, rigOptions{serverInterceptors: []connectrpc.ServerInterceptor{record, NewServerInterceptor()}})
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			parent.SetBaggageItem("user", "alice")
+			ctx, info := connectrpc.NewClientContext(ctx)
+			stream, err := rig.client(NewClientInterceptor()).CallClientStream(ctx, bidiSpec)
+			require.NoError(t, err)
+			header := info.RequestHeader()
+			header.Add(tracer.DefaultTraceIDHeader, "1")
+			header.Add(tracer.DefaultParentIDHeader, "2")
+			header.Add("traceparent", forwardedTraceparent)
+			header.Add("baggage", "tenant=acme")
+			sendHello(stream)
+			require.NoError(t, stream.CloseSend())
+			require.NoError(t, stream.Receive(&wrapperspb.StringValue{}))
+			require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+			require.NoError(t, stream.Close())
+
+			clientSpan, serverSpan := requireCallPair(t, mt, methodKindBidiStream)
+			assert.Equal(t, clientSpan.TraceID(), serverSpan.TraceID())
+			assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotNil(t, received)
+			for _, key := range []string{tracer.DefaultTraceIDHeader, tracer.DefaultParentIDHeader, "traceparent"} {
+				assert.Len(t, received.Values(key), 1, key)
+			}
+			assert.NotContains(t, received.Values("traceparent"), forwardedTraceparent)
+			assert.Contains(t, strings.Join(received.Values("baggage"), ","), "user=alice")
+			assert.Contains(t, strings.Join(received.Values("baggage"), ","), "tenant=acme")
 		})
 	}
 }

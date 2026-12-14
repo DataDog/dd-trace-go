@@ -24,7 +24,10 @@
 // connect.NewClientContext), a call removes the trace headers that an earlier call injected, before
 // injecting its own if it is traced. The headers that the application set are kept, unless an
 // injection writes the same keys, and so are up to six values that it adds with Header.Add to the
-// trace headers of an earlier call.
+// trace headers of an earlier call. Before it sends the request header, a call drops the values
+// that the application added to its own trace headers once they were injected, as a proxy that
+// forwards the trace headers it received with Header.Add may, so that the server receives them
+// once; W3C baggage keeps them, and so does a stream without spans, which isn't wrapped.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
@@ -300,6 +303,19 @@ func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
 	carrier := headerCarrier{header: header}
 	for _, slice := range injected {
 		carrier.Set(slice.key, *slice.first)
+	}
+}
+
+// dropAdded drops the values added to the trace headers of header that are still those of
+// injected, which injectedSlices returned, so that the server receives them once, as when a proxy
+// forwards the trace headers it received with Header.Add. W3C baggage keeps them: it is a list that
+// the application may extend. A trace header whose value was replaced or deleted is left as it is.
+func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
+	for key, values := range header.All() {
+		if len(values) > 1 && isInjected(values) && !strings.EqualFold(key, "baggage") &&
+			slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
+			header.SetValues(key, values[:1])
+		}
 	}
 }
 
