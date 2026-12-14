@@ -516,3 +516,107 @@ func TestDoContext(t *testing.T) {
 		assert.True(len(spans) > 0)
 	})
 }
+
+// TestPoolDoContextDefaultConnection reproduces dialling through a redis.Pool
+// with the default options, as Orchestrion and otelc do, and then using
+// redis.DoContext.
+func TestPoolDoContextDefaultConnection(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	pool := &redis.Pool{
+		DialContext: func(ctx context.Context) (redis.Conn, error) {
+			return DialContext(ctx, "tcp", "127.0.0.1:6379", WithService("my-service"))
+		},
+	}
+	defer pool.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := pool.GetContext(ctx)
+	require.NoError(t, err)
+	defer conn.Close()
+
+	_, err = redis.DoContext(conn, ctx, "SET", "ONE", "TWO")
+	require.NoError(t, err)
+	rctx, rcancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer rcancel()
+	_, err = redis.ReceiveContext(conn, rctx)
+	assert.Error(t, err) // Nothing pending; this only checks the call is forwarded.
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "SET", spans[0].Tag(ext.ResourceName))
+}
+
+func TestCrossConnectionTypes(t *testing.T) {
+	t.Run("timeout connection supports DoContext", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		client, err := Dial("tcp", "127.0.0.1:6379", WithService("my-service"), WithTimeoutConnection())
+		require.NoError(t, err)
+		defer client.Close()
+		require.IsType(t, ConnWithTimeout{}, client)
+
+		root, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+		_, err = redis.DoContext(client, ctx, "SET", "ONE", "TWO")
+		require.NoError(t, err)
+		root.Finish()
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Equal(t, "SET", spans[0].Tag(ext.ResourceName))
+		assert.Equal(t, spans[1].SpanID(), spans[0].ParentID())
+	})
+
+	t.Run("context connection supports DoWithTimeout", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		client, err := Dial("tcp", "127.0.0.1:6379", WithService("my-service"), WithContextConnection())
+		require.NoError(t, err)
+		defer client.Close()
+		require.IsType(t, ConnWithContext{}, client)
+
+		_, err = redis.DoWithTimeout(client, time.Second, "SET", "ONE", "TWO")
+		require.NoError(t, err)
+		_, err = redis.ReceiveWithTimeout(client, 10*time.Millisecond)
+		assert.Error(t, err) // Nothing pending; this only checks the call is forwarded.
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "SET", spans[0].Tag(ext.ResourceName))
+	})
+
+	t.Run("unsupported underlying connection", func(t *testing.T) {
+		p := &params{config: &dialConfig{}}
+		_, err := redis.DoContext(ConnWithTimeout{timeoutOnlyConn{}, p}, context.Background(), "GET", "k")
+		assert.ErrorContains(t, err, "does not support ConnWithContext")
+		_, err = redis.DoWithTimeout(ConnWithContext{contextOnlyConn{}, p}, time.Second, "GET", "k")
+		assert.ErrorContains(t, err, "does not support ConnWithTimeout")
+	})
+}
+
+type stubConn struct{}
+
+func (stubConn) Close() error                   { return nil }
+func (stubConn) Err() error                     { return nil }
+func (stubConn) Do(string, ...any) (any, error) { return nil, nil }
+func (stubConn) Send(string, ...any) error      { return nil }
+func (stubConn) Flush() error                   { return nil }
+func (stubConn) Receive() (any, error)          { return nil, nil }
+
+type timeoutOnlyConn struct{ stubConn }
+
+func (timeoutOnlyConn) DoWithTimeout(time.Duration, string, ...any) (any, error) {
+	return nil, nil
+}
+func (timeoutOnlyConn) ReceiveWithTimeout(time.Duration) (any, error) { return nil, nil }
+
+type contextOnlyConn struct{ stubConn }
+
+func (contextOnlyConn) DoContext(context.Context, string, ...any) (any, error) {
+	return nil, nil
+}
+func (contextOnlyConn) ReceiveContext(context.Context) (any, error) { return nil, nil }

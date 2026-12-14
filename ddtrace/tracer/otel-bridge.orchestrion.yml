@@ -8,7 +8,7 @@ meta:
   name: github.com/DataDog/dd-trace-go/v2/ddtrace/tracer/otel-bridge
   description: |-
     Keeps borrowed OpenTelemetry views of Datadog spans safe with the span pool.
-    Orchestrion only: otelc builds have no port of these aspects yet.
+    The otelc rules are in ddtrace/opentelemetry/otelc.yaml.
 
 aspects:
   # The OpenTelemetry bridge gets the span from the context snapshot. Record the

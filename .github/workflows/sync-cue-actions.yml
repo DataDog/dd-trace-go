@@ -30,7 +30,7 @@ jobs:
       - name: Sync action SHAs to CUE template
         run: |
           cd .github/workflows || exit 1
-          actions=("actions/checkout" "actions/setup-go" "datadog/agent-github-action")
+          actions=("actions/checkout" "actions/setup-go" "datadog/agent-github-action" "DataDog/datadog-workload-identity-federation-github-action/intake")
           for action in "${actions[@]}"; do
             sha=$(grep -m1 "uses: ${action}@" test-apps.yml \
               | grep -oE '@[a-f0-9]{40}' | cut -c2-)

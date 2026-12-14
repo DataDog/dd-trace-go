@@ -462,12 +462,14 @@ jobs:
           path: ${{ github.workspace }}/orchestrion/coverage/integration.out
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       # Referenced beneath dd-trace-go/ on purpose: this job's checked-out
       # copy is the one that stays on disk through the post steps. A checkout
       # into the workspace root here (as this step once did) deletes the
@@ -478,7 +480,7 @@ jobs:
         continue-on-error: true
         uses: ./dd-trace-go/.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
   # This is a simple join point to make it easy to set up branch protection rules in GitHub.

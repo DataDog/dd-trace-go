@@ -23,6 +23,7 @@ import (
 	"github.com/DataDog/orchestrion/runtime/built"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 const (
@@ -95,13 +96,13 @@ func (*TestCase) ExpectedTraces() trace.Traces {
 
 // spawnSubprocess re-execs this binary as a crash-victim subprocess. It is
 // called from TestCase.Run. Only runs when the binary was built with
-// orchestrion. Combined stdout+stderr is written to out: a panicking
+// orchestrion or otelc. Combined stdout+stderr is written to out: a panicking
 // subprocess's own crash dump is the most direct evidence available when a
 // report doesn't arrive as expected.
 func spawnSubprocess(t *testing.T, role, agentURL string, out io.Writer) *exec.Cmd {
 	t.Helper()
-	if !built.WithOrchestrion {
-		t.Skip("subprocess e2e requires orchestrion-built binary; run via orchestrion go test")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("subprocess e2e requires an orchestrion- or otelc-built binary; run via orchestrion go test or otelc go test")
 	}
 
 	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.v=false") //nolint:gosec

@@ -111,8 +111,24 @@ func main() {
 		lambda.StartHandlerFunc(func(ctx context.Context, _ map[string]any) (string, error) {
 			return ok(ctx)
 		})
+	case "StartHandlerFuncTypeArgs":
+		lambda.StartHandlerFunc[map[string]any, string](func(ctx context.Context, _ map[string]any) (string, error) {
+			return ok(ctx)
+		})
 	case "NewHandler":
 		lambda.Start(lambda.NewHandler(ok))
+	case "NewHandlerWithOptions":
+		lambda.Start(lambda.NewHandlerWithOptions(func(ctx context.Context, event map[string]any) (string, error) {
+			markInvocation(ctx)
+			return fmt.Sprintf("%T", event["n"]), nil
+		}, lambda.WithUseNumber(true)))
+	case "SpreadOptions":
+		opts := []lambda.Option{lambda.WithUseNumber(true), lambda.WithContext(base)}
+		lambda.StartWithOptions(func(ctx context.Context, event map[string]any) (string, error) {
+			markInvocation(ctx)
+			v, _ := ctx.Value(ctxKey{}).(string)
+			return fmt.Sprintf("%s %T", v, event["n"]), nil
+		}, opts...)
 	case "UseNumber":
 		lambda.StartWithOptions(func(ctx context.Context, event map[string]any) (string, error) {
 			markInvocation(ctx)

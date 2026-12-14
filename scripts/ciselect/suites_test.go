@@ -291,14 +291,15 @@ func TestSuiteSelection(t *testing.T) {
 			wantOrch:    true,
 		},
 		{
-			// The os suite is not in the otelc lane's list and nothing in
-			// the otelc lane imports it, so the suite's import closure proves the
-			// otelc lane unaffected: the coarse orchestrion-suite gate is
-			// suppressed instead of failing the lane open.
+			// civisibility_failnow_benchmark needs -bench, so it stays out of
+			// the otelc lane, and nothing in the otelc lane imports it. The
+			// suite's import closure proves the otelc lane unaffected: the
+			// coarse orchestrion-suite gate is suppressed instead of failing the
+			// lane open.
 			name:        "a suite outside the otelc lane does not turn otelc on",
-			files:       []string{"internal/orchestrion/_integration/civisibility/x.go"},
+			files:       []string{"internal/orchestrion/_integration/civisibility_failnow_benchmark/x.go"},
 			otelc:       SuiteVerdict{},
-			orchestrion: SuiteVerdict{Suites: []string{"civisibility"}},
+			orchestrion: SuiteVerdict{Suites: []string{"civisibility_failnow_benchmark"}},
 			wantOrch:    true,
 		},
 		{
@@ -400,11 +401,14 @@ func TestSuiteSelection(t *testing.T) {
 		},
 		{
 			// Suites import helper suites: parallel_testing_retries (plus the
-			// civisibility_failnow variants) import civisibilitytest, so a
-			// change to the helper runs the importers too.
+			// civisibility_failnow variants and gotesting) import
+			// civisibilitytest, so a change to the helper runs the importers
+			// too, in both lanes.
 			name:         "an imported helper suite pulls in its importers",
 			files:        []string{"internal/orchestrion/_integration/civisibilitytest/payloads.go"},
-			orchContains: []string{"civisibilitytest", "parallel_testing_retries", "civisibility_failnow", "civisibility_failnow_benchmark", "civisibility_failnow_retry"},
+			otelc:        SuiteVerdict{Suites: []string{"civisibility_failnow", "civisibility_failnow_retry", "gotesting", "parallel_testing_retries"}},
+			orchContains: []string{"civisibilitytest", "parallel_testing_retries", "civisibility_failnow", "civisibility_failnow_benchmark", "civisibility_failnow_retry", "gotesting"},
+			wantOtelc:    true,
 			wantOrch:     true,
 		},
 		{

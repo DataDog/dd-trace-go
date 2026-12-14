@@ -11,7 +11,9 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"path"
+	"strings"
 	"sync"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -59,9 +61,11 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 	// BeforeHandle can already block on the request headers, which is delivered
 	// on the request-headers message being processed right now.
 	disarm := fakeResponseWriter.armBlockDelivery(request.Context(), blockMessageFunc)
+	resource, endpoint := resourceName(request)
 	wrappedResponseWriter, spanRequest, afterHandle, blocked := httptrace.BeforeHandle(&httptrace.ServeConfig{
 		Framework: framework,
-		Resource:  request.Method + " " + path.Clean(request.URL.Path),
+		Resource:  resource,
+		Endpoint:  endpoint,
 		SpanOpts:  append(options, tracer.Tag(ext.SpanKind, ext.SpanKindServer)),
 		ClientIP:  clientIP,
 	}, fakeResponseWriter, request)
@@ -88,6 +92,42 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 		State:                           MessageTypeRequestHeaders,
 		ackBodyMessagesUntilEndOfStream: ackBodyMessagesUntilEndOfStream,
 	}, blocked
+}
+
+// resourceName returns the span resource and the http.endpoint value of a proxied request. Proxies have no
+// matched route, so both come from the simplified request path. Cleaning the escaped path keeps segment
+// boundaries intact, so an encoded slash stays inside its segment.
+func resourceName(request *http.Request) (resource string, endpoint string) {
+	endpointRequest := request
+	if escapedPath := request.URL.EscapedPath(); escapedPath != "" {
+		if cleanPath := cleanEscapedPath(escapedPath); cleanPath != escapedPath {
+			if cleanURL, err := url.Parse(cleanPath); err == nil {
+				endpointRequest = &http.Request{URL: cleanURL}
+			}
+		}
+	}
+	if endpoint, ok := httptrace.HTTPEndpoint("", endpointRequest); ok {
+		return request.Method + " " + endpoint, endpoint
+	}
+	return request.Method + " " + path.Clean(request.URL.Path), ""
+}
+
+// cleanEscapedPath removes dot segments from an escaped path, including percent-encoded ones such as
+// %2E%2E, and keeps the escaping of every other segment.
+func cleanEscapedPath(escapedPath string) string {
+	if !strings.Contains(escapedPath, "%") {
+		return path.Clean(escapedPath)
+	}
+	segments := strings.Split(escapedPath, "/")
+	for i, segment := range segments {
+		if !strings.Contains(segment, "%") {
+			continue
+		}
+		if unescaped, err := url.PathUnescape(segment); err == nil && (unescaped == "." || unescaped == "..") {
+			segments[i] = unescaped
+		}
+	}
+	return path.Clean(strings.Join(segments, "/"))
 }
 
 // PropagationHeaders creates header mutations for trace propagation

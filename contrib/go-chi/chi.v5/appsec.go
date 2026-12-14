@@ -208,13 +208,23 @@ func servedMount(rctx *chi.Context, mounts *sync.Map) mountServed {
 		// The route table lists the route of an alias of a mount (/api for
 		// /api/*), but not the handlers of the alias: Mount's handler served it,
 		// as it left "/" in RoutePath.
-		if i == n-1 && (!strings.HasSuffix(pattern, "*") || isMountHandler(route.Handlers[rctx.RouteMethod])) {
+		if i == n-1 && (!strings.HasSuffix(pattern, "*") || isMountHandler(methodHandler(route, rctx.RouteMethod))) {
 			served = mountServed{mount: true, router: route.SubRoutes != nil}
 		}
 		routes = route.SubRoutes
 	}
 	mounts.Store(key, served)
 	return served
+}
+
+// methodHandler returns the handler of route for method. From chi v5.5.0, the
+// route table lists a mounted chi router with the handler of Mount for "*" only:
+// Mount panics on a pattern that has a handler, so it serves every method.
+func methodHandler(route chi.Route, method string) http.Handler {
+	if h, ok := route.Handlers[method]; ok {
+		return h
+	}
+	return route.Handlers["*"]
 }
 
 // findRoute returns the route of pattern in the route table of routes, which
