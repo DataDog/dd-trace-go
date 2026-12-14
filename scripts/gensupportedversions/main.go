@@ -14,8 +14,8 @@
 // tests run against that version. A new major version is a new module path, so ranges
 // have no upper bound.
 //
-// The tested Go runtimes are the current stable and oldstable releases from go.dev, which
-// are the versions the GitHub Actions test matrix resolves.
+// The tested Go runtimes are the current stable and oldstable Go releases, which are the
+// versions the GitHub Actions test matrix resolves.
 //
 // Usage:
 //
@@ -23,6 +23,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,10 +32,13 @@ import (
 	"go/build"
 	"io/fs"
 	"log"
-	"net/http"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,12 +50,8 @@ const (
 	// contribModulePrefix is the module path of every published contrib module. Modules
 	// under contrib/ with another path are test fixtures that are never published.
 	contribModulePrefix = "github.com/DataDog/dd-trace-go/contrib/"
-	goReleasesURL       = "https://go.dev/dl/?mode=json"
 	goRuntimeName       = "go"
 )
-
-// retryDelay is the delay before the second go.dev request, growing linearly after that.
-var retryDelay = 2 * time.Second
 
 // entry is one element of supported_versions.json. The format is shared by all tracers
 // and checked by the one-pipeline validate-supported-versions job.
@@ -68,11 +68,6 @@ type versionGroup struct {
 	Tested         []string            `json:"tested"`
 }
 
-type goRelease struct {
-	Version string `json:"version"`
-	Stable  bool   `json:"stable"`
-}
-
 type manifest struct {
 	Name     string `yaml:"name"`
 	Packages []struct {
@@ -87,7 +82,7 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	goVersions, err := fetchGoVersions(ctx, http.DefaultClient, goReleasesURL)
+	goVersions, err := fetchGoVersions(ctx)
 	if err != nil {
 		log.Fatalf("resolving the tested Go versions: %v", err)
 	}
@@ -275,72 +270,56 @@ func isStdlib(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-// fetchGoVersions returns the stable and oldstable Go releases, oldest first, without the
-// "go" prefix (for example "1.26.11" and "1.27.4").
-func fetchGoVersions(ctx context.Context, client *http.Client, url string) ([]string, error) {
-	var lastErr error
-	for attempt := range 4 {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, errors.Join(lastErr, ctx.Err())
-			case <-time.After(time.Duration(attempt) * retryDelay):
-			}
-		}
-		versions, err := fetchGoVersionsOnce(ctx, client, url)
-		if err == nil {
-			return versions, nil
-		}
-		lastErr = err
-		log.Printf("fetching %s (attempt %d): %v", url, attempt+1, err)
+// fetchGoVersions returns the newest release of the two newest stable Go minor versions,
+// oldest first (for example "1.26.11" and "1.27.4"). They are what the stable and oldstable
+// aliases resolve to. It lists the golang.org/toolchain module through the Go module proxy,
+// which CI can reach, unlike go.dev.
+func fetchGoVersions(ctx context.Context) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-versions", "-json", "golang.org/toolchain")
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("listing golang.org/toolchain versions: %w", err)
 	}
-	return nil, lastErr
+	var mod struct{ Versions []string }
+	if err := json.Unmarshal(out, &mod); err != nil {
+		return nil, fmt.Errorf("decoding golang.org/toolchain versions: %w", err)
+	}
+	return latestStable(mod.Versions)
 }
 
-func fetchGoVersionsOnce(ctx context.Context, client *http.Client, url string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status %s", resp.Status)
-	}
-	var releases []goRelease
-	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-		return nil, fmt.Errorf("decoding releases: %w", err)
-	}
-	return latestStable(releases)
-}
+// toolchainVersion matches a stable release in the golang.org/toolchain version list,
+// such as v0.0.1-go1.27.4.linux-amd64. Release candidates and betas don't match.
+var toolchainVersion = regexp.MustCompile(`^v0\.0\.1-go(\d+)\.(\d+)(?:\.(\d+))?\.linux-amd64$`)
 
-// latestStable picks the newest release of the two newest stable Go minor versions.
-// go.dev lists releases newest first.
-func latestStable(releases []goRelease) ([]string, error) {
+// latestStable picks the newest release of the two newest stable Go minor versions from
+// the golang.org/toolchain version list.
+func latestStable(toolchains []string) ([]string, error) {
+	type release struct{ major, minor, patch int }
+	newest := map[[2]int]release{}
+	for _, t := range toolchains {
+		m := toolchainVersion.FindStringSubmatch(t)
+		if m == nil {
+			continue
+		}
+		major, _ := strconv.Atoi(m[1])
+		minor, _ := strconv.Atoi(m[2])
+		patch, _ := strconv.Atoi(m[3])
+		key := [2]int{major, minor}
+		if r, ok := newest[key]; !ok || patch > r.patch {
+			newest[key] = release{major, minor, patch}
+		}
+	}
+	releases := slices.Collect(maps.Values(newest))
+	if len(releases) < 2 {
+		return nil, fmt.Errorf("found %d stable Go minor versions, want 2", len(releases))
+	}
+	slices.SortFunc(releases, func(a, b release) int {
+		return cmp.Or(cmp.Compare(a.major, b.major), cmp.Compare(a.minor, b.minor))
+	})
 	var versions []string
-	seenMinor := map[string]bool{}
-	for _, r := range releases {
-		if !r.Stable {
-			continue
-		}
-		v := strings.TrimPrefix(r.Version, "go")
-		major, rest, _ := strings.Cut(v, ".")
-		minor, _, _ := strings.Cut(rest, ".")
-		key := major + "." + minor
-		if seenMinor[key] {
-			continue
-		}
-		seenMinor[key] = true
-		versions = append(versions, v)
-		if len(versions) == 2 {
-			slices.Reverse(versions)
-			return versions, nil
-		}
+	for _, r := range releases[len(releases)-2:] {
+		versions = append(versions, fmt.Sprintf("%d.%d.%d", r.major, r.minor, r.patch))
 	}
-	return nil, fmt.Errorf("found %d stable Go minor versions, want 2", len(versions))
+	return versions, nil
 }

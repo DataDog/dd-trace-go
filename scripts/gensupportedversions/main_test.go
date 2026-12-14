@@ -6,15 +6,10 @@
 package main
 
 import (
-	"context"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -158,32 +153,21 @@ func TestIsStdlib(t *testing.T) {
 	assert.False(t, isStdlib("github.com/redis/go-redis/v9"))
 }
 
-func TestFetchGoVersions(t *testing.T) {
-	defer func(d time.Duration) { retryDelay = d }(retryDelay)
-	retryDelay = time.Millisecond
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if calls.Add(1) == 1 {
-			http.Error(w, "unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		w.Write([]byte(`[
-			{"version": "go1.28rc1", "stable": false},
-			{"version": "go1.27.4", "stable": true},
-			{"version": "go1.27.3", "stable": true},
-			{"version": "go1.26.11", "stable": true},
-			{"version": "go1.25.9", "stable": true}
-		]`))
-	}))
-	defer srv.Close()
-
-	versions, err := fetchGoVersions(context.Background(), srv.Client(), srv.URL)
+func TestLatestStable(t *testing.T) {
+	versions, err := latestStable([]string{
+		"v0.0.1-go1.25.9.linux-amd64",
+		"v0.0.1-go1.26.10.linux-amd64",
+		"v0.0.1-go1.26.11.linux-amd64",
+		"v0.0.1-go1.26.11.darwin-arm64",
+		"v0.0.1-go1.27.0.linux-amd64",
+		"v0.0.1-go1.27.4.linux-amd64",
+		"v0.0.1-go1.28rc1.linux-amd64",
+	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"1.26.11", "1.27.4"}, versions)
-	assert.EqualValues(t, 2, calls.Load())
 }
 
 func TestLatestStableNeedsTwoMinors(t *testing.T) {
-	_, err := latestStable([]goRelease{{Version: "go1.27.4", Stable: true}, {Version: "go1.27.3", Stable: true}})
+	_, err := latestStable([]string{"v0.0.1-go1.27.4.linux-amd64", "v0.0.1-go1.27.3.linux-amd64"})
 	assert.Error(t, err)
 }
