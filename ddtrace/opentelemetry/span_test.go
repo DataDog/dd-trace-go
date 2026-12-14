@@ -190,6 +190,7 @@ func TestSpanResourceNameDefault(t *testing.T) {
 }
 
 func TestSpanContextRemote(t *testing.T) {
+	t.Cleanup(func() { internalconfig.CreateNew() })
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "tracecontext")
 	tp, _, cleanup := mockTracerProvider(t)
 	defer cleanup()
@@ -264,8 +265,11 @@ func assertSpanContextPropagation(t *testing.T, sp oteltrace.Span) {
 	assert.Equal(t, propagated.SpanID(), got.SpanID())
 	assert.Equal(t, propagated.TraceFlags(), got.TraceFlags())
 	// Datadog tracestate fields have no defined order.
-	wantFields := strings.Split(propagated.TraceState().Get("dd"), ";")
-	gotFields := strings.Split(got.TraceState().Get("dd"), ";")
+	wantDD := propagated.TraceState().Get("dd")
+	gotDD := got.TraceState().Get("dd")
+	require.NotEmpty(t, gotDD)
+	wantFields := strings.Split(wantDD, ";")
+	gotFields := strings.Split(gotDD, ";")
 	slices.Sort(wantFields)
 	slices.Sort(gotFields)
 	assert.Equal(t, wantFields, gotFields)
