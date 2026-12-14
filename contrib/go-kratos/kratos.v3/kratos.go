@@ -7,7 +7,7 @@
 // HTTP and unary gRPC clients and servers. Transport metadata and extracted
 // context are applied before caller-supplied span options, so explicit options
 // retain precedence.
-package kratos // import "github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2"
+package kratos
 
 import (
 	"context"

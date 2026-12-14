@@ -84,15 +84,16 @@ func TestHTTPResponseFilterWriter(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got int
+			var flusher, hijacker bool
 			h := HTTPServerFilter(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				_, flusher := w.(http.Flusher)
-				require.True(t, flusher)
-				_, hijacker := w.(http.Hijacker)
-				require.False(t, hijacker)
+				_, flusher = w.(http.Flusher)
+				_, hijacker = w.(http.Hijacker)
 				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
 				tc.write(w)
 			})))
 			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+			require.True(t, flusher)
+			require.False(t, hijacker)
 			assert.Equal(t, tc.want, got)
 		})
 	}
