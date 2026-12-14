@@ -73,9 +73,6 @@ presets:
       - dd-trace-go-tracer-stats-cardinality-limits
       - dd-trace-go-internal-config-source-precedence
       - dd-trace-go-internal-telemetry-dependencies-category
-      - dd-trace-go-profiler-cpu-duration-clamp
-      - dd-trace-go-profiler-withprofiletypes-forces-metrics
-      - dd-trace-go-profiler-aws-lambda-disabled
       - dd-trace-go-appsec-purpose
       - dd-trace-go-appsec-dyngo-role
       - dd-trace-go-appsec-operation-requirements
