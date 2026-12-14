@@ -283,7 +283,9 @@ func (s *clientStream) SendHeaders() (err error) {
 	traced := s.call.Begin()
 	var noSpan *tracer.Span
 	var guard connecttrace.Guard
-	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endWrite)
+	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, func(err error, isPanic bool) {
+		s.endWrite(err, isPanic, false)
+	})
 	guard.Run(func() {
 		s.prepare(nil, traced)
 		err = s.stream.SendHeaders()
@@ -299,7 +301,9 @@ func (s *clientStream) Send(message any) (err error) {
 		finish = &s.singleFinish
 	}
 	var guard connecttrace.Guard
-	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, finish, s.endWrite)
+	defer s.cfg.core.FinishOnReturn(&guard, &span, &err, finish, func(err error, isPanic bool) {
+		s.endWrite(err, isPanic, s.exitEnds(&guard))
+	})
 	guard.Run(func() {
 		switch {
 		case !traced:
@@ -320,7 +324,9 @@ func (s *clientStream) CloseSend() (err error) {
 	traced := s.call.Begin()
 	var noSpan *tracer.Span
 	var guard connecttrace.Guard
-	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endCloseSend)
+	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, func(err error, isPanic bool) {
+		s.endCloseSend(err, isPanic, s.exitEnds(&guard))
+	})
 	guard.Run(func() {
 		if s.protocol != connecttrace.InProcessProtocol() {
 			s.prepare(nil, traced)
@@ -401,11 +407,23 @@ func (s *clientStream) Close() (err error) {
 	return err
 }
 
-// endWrite ends SendHeaders and Send. An error that means that the server ended the stream (see
-// writeEnded) doesn't end it: Receive reports why. A stream with sendEOFEnds is different: its caller
-// abandons it after any failed write, so every error ends it, and an EOF is an error.
-func (s *clientStream) endWrite(err error, isPanic bool) {
-	s.call.End(err, isPanic, err != nil && (s.sendEOFEnds || !s.writeEnded(err)), s.sendEOFEnds)
+// endWrite ends SendHeaders and Send, which ends the stream if exited is set (see exitEnds). An
+// error that means that the server ended the stream (see writeEnded) doesn't end it: Receive
+// reports why. A stream with sendEOFEnds is different: its caller abandons it after any failed
+// write, so every error ends it, and an EOF is an error.
+func (s *clientStream) endWrite(err error, isPanic, exited bool) {
+	terminal := exited || (err != nil && (s.sendEOFEnds || !s.writeEnded(err)))
+	s.call.End(err, isPanic, terminal, s.sendEOFEnds)
+}
+
+// exitEnds reports whether a Send or CloseSend whose traced code guard ran ends the stream because
+// that code called runtime.Goexit, as t.FailNow does in an interceptor or fake transport.
+// connect.Client.CallServerStream runs them before it returns the stream, which it then neither
+// returns nor closes: the call span finishes there, without an error, as FinishOnReturn finishes
+// the operation's span. CallUnary closes its stream as the goroutine exits, and the callers of the
+// other RPCs hold theirs.
+func (s *clientStream) exitEnds(guard *connecttrace.Guard) bool {
+	return s.spec.StreamType == connectrpc.StreamTypeServer && guard.Exited()
 }
 
 // writeEnded reports whether err, a SendHeaders or Send error, means that the server has already
@@ -420,8 +438,10 @@ func (s *clientStream) writeEnded(err error) bool {
 	return s.cfg.core.IsExpectedStreamEOF(err)
 }
 
-func (s *clientStream) endCloseSend(err error, isPanic bool) {
-	s.call.End(err, isPanic, err != nil, s.singleRequest)
+// endCloseSend ends CloseSend, which ends the stream if it fails, or if exited is set (see
+// exitEnds).
+func (s *clientStream) endCloseSend(err error, isPanic, exited bool) {
+	s.call.End(err, isPanic, exited || err != nil, s.singleRequest)
 }
 
 func (s *clientStream) endReceive(err error, isPanic bool) {

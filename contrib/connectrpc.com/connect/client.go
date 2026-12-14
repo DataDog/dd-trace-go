@@ -310,7 +310,9 @@ func (c *streamingClientConn) Send(message any) (err error) {
 	traced := c.call.Begin()
 	var span *tracer.Span
 	var guard connecttrace.Guard
-	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, c.endSend)
+	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, func(err error, isPanic bool) {
+		c.endSend(err, isPanic, c.exitEnds(&guard))
+	})
 	guard.Run(func() {
 		// Send(nil) only flushes the request headers.
 		if message != nil && traced && c.cfg.core.StreamMessages() {
@@ -344,7 +346,9 @@ func (c *streamingClientConn) CloseRequest() (err error) {
 	traced := c.call.Begin()
 	var noSpan *tracer.Span
 	var guard connecttrace.Guard
-	defer c.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &c.messageFinish, c.endOnError)
+	defer c.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &c.messageFinish, func(err error, isPanic bool) {
+		c.endCloseRequest(err, isPanic, c.exitEnds(&guard))
+	})
 	guard.Run(func() {
 		c.headers.dedupe()
 		c.tagMetadata(nil, traced)
@@ -362,10 +366,25 @@ func (c *streamingClientConn) CloseResponse() (err error) {
 	return err
 }
 
-// endSend ends a Send. An error wrapping io.EOF means the server ended the stream, and Receive
-// reports why.
-func (c *streamingClientConn) endSend(err error, isPanic bool) {
-	c.call.End(err, isPanic, err != nil && !c.cfg.core.IsExpectedStreamEOF(err), false)
+// endSend ends a Send, which ends the stream if exited is set (see exitEnds). An error wrapping
+// io.EOF means the server ended the stream, and Receive reports why.
+func (c *streamingClientConn) endSend(err error, isPanic, exited bool) {
+	c.call.End(err, isPanic, exited || (err != nil && !c.cfg.core.IsExpectedStreamEOF(err)), false)
+}
+
+// endCloseRequest ends CloseRequest, which ends the stream if it fails, or if exited is set (see
+// exitEnds).
+func (c *streamingClientConn) endCloseRequest(err error, isPanic, exited bool) {
+	c.call.End(err, isPanic, exited || err != nil, false)
+}
+
+// exitEnds reports whether a Send or CloseRequest whose traced code guard ran ends the stream
+// because that code called runtime.Goexit, as t.FailNow does in an interceptor or fake connection.
+// connect.Client.CallServerStream runs them before it returns the stream, which it then neither
+// returns nor closes: the call span finishes there, without an error, as FinishOnReturn finishes
+// the operation's span. The callers of the other streaming RPCs hold their streams.
+func (c *streamingClientConn) exitEnds(guard *connecttrace.Guard) bool {
+	return c.spec.StreamType == connectrpc.StreamTypeServer && guard.Exited()
 }
 
 // endReceive ends a Receive, whose message span records what it returned. The call span of a
@@ -410,10 +429,6 @@ func (c *streamingClientConn) endReceive(err error, isPanic bool) {
 		c.call.SetResult(nil)
 	}
 	c.call.EndReceive(err, false, false)
-}
-
-func (c *streamingClientConn) endOnError(err error, isPanic bool) {
-	c.call.End(err, isPanic, err != nil, false)
 }
 
 func (c *streamingClientConn) endAlways(err error, isPanic bool) {

@@ -49,6 +49,7 @@ func TestGuard(t *testing.T) {
 			})
 			assert.Equal(t, test.want, o)
 			assert.Equal(t, test.wantGuard, seen)
+			assert.Equal(t, test.want.goexit, seen.Exited())
 			assert.Contains(t, stack, test.wantStack)
 		})
 	}

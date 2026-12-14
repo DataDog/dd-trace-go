@@ -1748,6 +1748,55 @@ func TestClientOpenGoexit(t *testing.T) {
 	}
 }
 
+// TestClientRequestGoexit checks that the call span finishes without an error when the Send or
+// CloseSend that connect.Client runs before it hands the stream over calls runtime.Goexit, as
+// t.FailNow does in a test interceptor or fake transport. CallUnary closes the stream as the
+// goroutine exits, but CallServerStream neither closes it nor returns it, and the context of the
+// call never ends.
+func TestClientRequestGoexit(t *testing.T) {
+	goexit := func() error {
+		runtime.Goexit()
+		return nil
+	}
+	for _, op := range []struct {
+		name   string
+		stream *fakeClientStream
+	}{
+		{name: "Send", stream: &fakeClientStream{send: goexit}},
+		{name: "CloseSend", stream: &fakeClientStream{closeSend: goexit}},
+	} {
+		for _, rpc := range []struct {
+			name, kind string
+			call       func(client *connectrpc.Client)
+		}{
+			{name: "unary", kind: methodKindUnary, call: func(client *connectrpc.Client) {
+				_ = client.CallUnary(context.Background(), unarySpec, wrapperspb.String("hello"), new(wrapperspb.StringValue))
+			}},
+			{name: "server stream", kind: methodKindServerStream, call: func(client *connectrpc.Client) {
+				_, _ = client.CallServerStream(context.Background(), serverStreamSpec, wrapperspb.String("hello"))
+			}},
+		} {
+			for _, panicNil := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/panicnil=%v", rpc.name, op.name, panicNil), func(t *testing.T) {
+					if panicNil && !runsWithPanicNil(t) {
+						return
+					}
+					mt := startMockTracer(t)
+					transport := fakeTransport(fakeClientFunc(op.stream, connectrpc.ProtocolNameConnect, fakePeerAddr))
+					client := connectrpc.NewClient(transport, NewClientInterceptor())
+					assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() { rpc.call(client) }))
+
+					assert.Empty(t, mt.OpenSpans())
+					clients := spansNamed(mt.FinishedSpans(), operationClient)
+					require.Len(t, clients, 1)
+					assert.Equal(t, rpc.kind, clients[0].Tag(tagMethodKind))
+					assert.Nil(t, clients[0].Tag(ext.ErrorMsg))
+				})
+			}
+		}
+	}
+}
+
 // resettingListener tracks the connections that it accepts, so that a test can reset them.
 type resettingListener struct {
 	net.Listener

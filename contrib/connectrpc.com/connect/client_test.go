@@ -1217,6 +1217,55 @@ func TestStreamingClientGoexit(t *testing.T) {
 	}
 }
 
+// TestServerStreamRequestGoexit checks that the call span of a server-streaming RPC finishes
+// without an error when the Send or CloseRequest that connect.Client.CallServerStream runs calls
+// runtime.Goexit, as t.FailNow does in a test interceptor or fake connection: CallServerStream
+// then neither closes the stream nor returns it, and the context of the call never ends.
+func TestServerStreamRequestGoexit(t *testing.T) {
+	goexit := func() error {
+		runtime.Goexit()
+		return nil
+	}
+	for _, test := range []struct {
+		name     string
+		conn     func(*fakeClientConn)
+		panicNil bool
+	}{
+		{name: "Send", conn: func(c *fakeClientConn) { c.send = goexit }},
+		{name: "CloseRequest", conn: func(c *fakeClientConn) { c.closeRequest = goexit }},
+		{name: "Send with panicnil", conn: func(c *fakeClientConn) { c.send = goexit }, panicNil: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.panicNil && !runsWithPanicNil(t) {
+				return
+			}
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			fake := streamingClientInterceptor(func(connectrpc.StreamingClientFunc) connectrpc.StreamingClientFunc {
+				return func(_ context.Context, spec connectrpc.Spec) connectrpc.StreamingClientConn {
+					conn := newFakeClientConn()
+					conn.spec = func() connectrpc.Spec { return spec }
+					test.conn(conn)
+					return conn
+				}
+			})
+			client := connectrpc.NewClient[wrapperspb.StringValue, wrapperspb.StringValue](
+				http.DefaultClient, "http://localhost"+serverStreamProcedure,
+				connectrpc.WithInterceptors(NewClientInterceptor(), fake),
+			)
+			assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() {
+				_, _ = client.CallServerStream(context.Background(), connectrpc.NewRequest(wrapperspb.String("hello")))
+			}))
+
+			assert.Empty(t, mt.OpenSpans())
+			calls := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, calls, 1)
+			assert.Equal(t, methodKindServerStream, calls[0].Tag(tagMethodKind))
+			assert.Nil(t, calls[0].Tag(ext.ErrorMsg))
+		})
+	}
+}
+
 // resettingListener tracks the connections that it accepts, so that a test can reset them.
 type resettingListener struct {
 	net.Listener

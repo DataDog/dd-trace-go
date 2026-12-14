@@ -40,6 +40,12 @@ func (g *Guard) Run(op func()) {
 	}
 }
 
+// Exited reports, in a function deferred by Run's caller, whether the code that Run ran called
+// runtime.Goexit: it neither returned nor panicked.
+func (g *Guard) Exited() bool {
+	return !g.returned && !g.panicked
+}
+
 func (g *Guard) reraise(value any) {
 	g.panicked, g.value = true, value
 	panic(value)
