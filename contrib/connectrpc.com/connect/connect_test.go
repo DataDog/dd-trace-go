@@ -493,6 +493,25 @@ func (e connectErrorAs) As(target any) bool {
 	return false
 }
 
+// selfAdaptingError yields, through its As method, a *connectrpc.Error with code whose cause is
+// the selfAdaptingError, as an application's error may adapt itself: that cause leads back to it.
+// It wraps cause, if any.
+type selfAdaptingError struct {
+	code  connectrpc.Code
+	cause error
+}
+
+func (e *selfAdaptingError) Error() string { return "adapted" }
+func (e *selfAdaptingError) Unwrap() error { return e.cause }
+
+func (e *selfAdaptingError) As(target any) bool {
+	if p, ok := target.(**connectrpc.Error); ok {
+		*p = connectrpc.NewError(e.code, e)
+		return true
+	}
+	return false
+}
+
 // derefError dereferences its receiver in every method, like a typed-nil custom error would.
 type derefError struct{ cause error }
 
@@ -1667,6 +1686,13 @@ func TestLibrary(t *testing.T) {
 		assert.True(t, library.HoldsVerdict(connectErrorAs{err: wire}))
 		assert.True(t, library.HoldsVerdict(errors.Join(local, connectErrorAs{err: wire})))
 		assert.False(t, library.HoldsVerdict(connectErrorAs{err: local}))
+		// An error that adapts itself through its As method, with itself as the cause: the walk
+		// checks what As yields and goes on with the error's own chain, as errors.As does.
+		requireReturns(t, "HoldsVerdict", func() {
+			assert.False(t, library.HoldsVerdict(&selfAdaptingError{code: connectrpc.CodeCanceled}))
+			assert.True(t, library.HoldsVerdict(&selfAdaptingError{code: connectrpc.CodeCanceled, cause: wire}))
+			assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, &selfAdaptingError{code: connectrpc.CodeCanceled, cause: wire})))
+		})
 		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, errors.New("canceled"))))
 		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled)))
 		assert.False(t, library.HoldsVerdict(context.Canceled))

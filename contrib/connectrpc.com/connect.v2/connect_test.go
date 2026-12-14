@@ -2349,6 +2349,13 @@ func TestLibrary(t *testing.T) {
 		assert.True(t, library.HoldsVerdict(connectErrorAs{err: verdict}))
 		assert.True(t, library.HoldsVerdict(errors.Join(local, connectErrorAs{err: verdict})))
 		assert.False(t, library.HoldsVerdict(connectErrorAs{err: local}))
+		// An error that adapts itself through its As method, with itself as the cause: the walk
+		// checks what As yields and goes on with the error's own chain, as errors.As does.
+		requireReturns(t, "HoldsVerdict", func() {
+			assert.False(t, library.HoldsVerdict(&selfAdaptingError{code: connectrpc.CodeCanceled}))
+			assert.True(t, library.HoldsVerdict(&selfAdaptingError{code: connectrpc.CodeCanceled, cause: verdict}))
+			assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(&selfAdaptingError{code: connectrpc.CodeCanceled, cause: verdict})))
+		})
 		// connect v2.1.0 and later also mark remote the errors that the client side produces, with
 		// their cause.
 		clientSide := connectrpc.NewError(connectrpc.CodeCanceled, "reset").WithCause(io.ErrUnexpectedEOF).WithRemote()

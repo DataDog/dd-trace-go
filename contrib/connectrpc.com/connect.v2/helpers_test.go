@@ -865,6 +865,25 @@ func (e connectErrorAs) As(target any) bool {
 	return false
 }
 
+// selfAdaptingError yields, through its As method, a *connectrpc.Error with code whose cause is
+// the selfAdaptingError, as an application's error may adapt itself: that cause leads back to it.
+// It wraps cause, if any.
+type selfAdaptingError struct {
+	code  connectrpc.Code
+	cause error
+}
+
+func (e *selfAdaptingError) Error() string { return "adapted" }
+func (e *selfAdaptingError) Unwrap() error { return e.cause }
+
+func (e *selfAdaptingError) As(target any) bool {
+	if p, ok := target.(**connectrpc.Error); ok {
+		*p = connectrpc.NewError(e.code, "adapted").WithCause(e)
+		return true
+	}
+	return false
+}
+
 // derefError dereferences its receiver in every method, like a typed-nil custom error would.
 type derefError struct{ cause error }
 

@@ -217,16 +217,18 @@ var library = connecttrace.Library{
 // verdict is remote, without a cause with connect v2.1.0 and later (see connectV21OrLater).
 func holdsVerdict(err error) bool {
 	for err != nil {
-		if connectErr, ok := asConnectError(err); ok {
+		if connectErr, ok := err.(*connectrpc.Error); ok {
 			if connectErr == nil {
 				return false
 			}
-			cause := connectErr.Unwrap()
-			if connectErr.IsRemote() && (!connectV21OrLater || cause == nil) {
+			if isPeerVerdict(connectErr) {
 				return true
 			}
-			err = cause
+			err = connectErr.Unwrap()
 			continue
+		}
+		if connectErr := adaptedConnectError(err); connectErr != nil && isPeerVerdict(connectErr) {
+			return true
 		}
 		switch wrapper := err.(type) {
 		case interface{ Unwrap() error }:
@@ -240,19 +242,26 @@ func holdsVerdict(err error) bool {
 	return false
 }
 
-// asConnectError returns the *connectrpc.Error that err is, or that its As method yields, as
-// errors.As checks each error of a tree.
-func asConnectError(err error) (*connectrpc.Error, bool) {
-	if connectErr, ok := err.(*connectrpc.Error); ok {
-		return connectErr, true
+// isPeerVerdict reports whether connectErr, which isn't nil, is a peer's verdict: remote, without
+// a cause with connect v2.1.0 and later (see connectV21OrLater).
+func isPeerVerdict(connectErr *connectrpc.Error) bool {
+	return connectErr.IsRemote() && (!connectV21OrLater || connectErr.Unwrap() == nil)
+}
+
+// adaptedConnectError returns the *connectrpc.Error that err's As method yields, if any, which
+// errors.As checks as it checks err. Like errors.As, holdsVerdict then goes on with err's own
+// chain, not with the yielded error's causes: an error that adapts itself with
+// connectrpc.NewError(code, message).WithCause(err) is one of them, so they may lead back to err.
+func adaptedConnectError(err error) *connectrpc.Error {
+	as, ok := err.(interface{ As(any) bool })
+	if !ok {
+		return nil
 	}
-	if as, ok := err.(interface{ As(any) bool }); ok {
-		var connectErr *connectrpc.Error
-		if as.As(&connectErr) {
-			return connectErr, true
-		}
+	var connectErr *connectrpc.Error
+	if !as.As(&connectErr) {
+		return nil
 	}
-	return nil, false
+	return connectErr
 }
 
 // cloneHeader copies header, keys and value slices: connect.Header has no Clone method.

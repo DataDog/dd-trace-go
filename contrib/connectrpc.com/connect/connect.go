@@ -154,7 +154,7 @@ var library = connecttrace.Library{
 // interceptor that joins them with errors.Join returns.
 func isWireError(err error) bool {
 	for err != nil {
-		if connectErr, ok := asConnectError(err); ok {
+		if connectErr, ok := err.(*connectrpc.Error); ok {
 			if connectErr == nil {
 				return false
 			}
@@ -163,6 +163,9 @@ func isWireError(err error) bool {
 			}
 			err = connectErr.Unwrap()
 			continue
+		}
+		if connectErr := adaptedConnectError(err); connectErr != nil && connectrpc.IsWireError(connectErr) {
+			return true
 		}
 		switch wrapper := err.(type) {
 		case interface{ Unwrap() error }:
@@ -176,17 +179,18 @@ func isWireError(err error) bool {
 	return false
 }
 
-// asConnectError returns the *connectrpc.Error that err is, or that its As method yields, as
-// errors.As checks each error of a tree.
-func asConnectError(err error) (*connectrpc.Error, bool) {
-	if connectErr, ok := err.(*connectrpc.Error); ok {
-		return connectErr, true
+// adaptedConnectError returns the *connectrpc.Error that err's As method yields, if any, which
+// errors.As checks as it checks err. Like errors.As, isWireError then goes on with err's own
+// chain, not with the yielded error's causes: an error that adapts itself with
+// connectrpc.NewError(code, err) is one of them, so they may lead back to err.
+func adaptedConnectError(err error) *connectrpc.Error {
+	as, ok := err.(interface{ As(any) bool })
+	if !ok {
+		return nil
 	}
-	if as, ok := err.(interface{ As(any) bool }); ok {
-		var connectErr *connectrpc.Error
-		if as.As(&connectErr) {
-			return connectErr, true
-		}
+	var connectErr *connectrpc.Error
+	if !as.As(&connectErr) {
+		return nil
 	}
-	return nil, false
+	return connectErr
 }

@@ -50,7 +50,9 @@ type Library struct {
 	// wrapped in a *connect.Error of its own or joined with other errors, or connect v1's wire error
 	// (see connect.IsWireError), which the server transports forward as the handler's own. It is only
 	// called for the rule of SpanFinish.CallContext, as connect v1's IsWireError allocates. If it
-	// panics, err holds no verdict.
+	// panics, err holds no verdict. Like errors.As, it checks the *connect.Error that an error's As
+	// method yields, but goes on with the error's own chain, not with the yielded error's causes,
+	// which may lead back to the error.
 	HoldsVerdict func(err error) bool
 	// ErrorDetails tags, with TagErrorDetails, the details of the *connect.Error in err's chain.
 	ErrorDetails func(err error, tags ErrorDetailTags)
