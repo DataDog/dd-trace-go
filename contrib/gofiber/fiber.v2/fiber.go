@@ -74,7 +74,13 @@ func middleware(cfg *config) fiber.Handler {
 }
 
 func middlewareWithDetach(cfg *config) func(c *fiber.Ctx, detached *bool) error {
-	instr.Logger().Debug("gofiber/fiber.v2: Middleware: %#v", cfg)
+	instr.Logger().Debug(
+		"gofiber/fiber.v2: Middleware configured (span_opts=%d, has_resource_namer=%t, has_ignore_request=%t, analytics_enabled=%t)",
+		len(cfg.spanOpts),
+		cfg.resourceNamer != nil,
+		cfg.ignoreRequest != nil,
+		!math.IsNaN(cfg.analyticsRate),
+	)
 	return func(c *fiber.Ctx, detached *bool) error {
 		if cfg.ignoreRequest(c) {
 			return c.Next()
