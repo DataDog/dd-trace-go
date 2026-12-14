@@ -273,7 +273,9 @@ func (s *clientStream) CloseSend() (err error) {
 	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &noSpan, &err, &s.messageFinish, s.endCloseSend)
 	guard.Run(func() {
-		s.prepare(nil, traced)
+		if s.protocol != connecttrace.InProcessProtocol() {
+			s.prepare(nil, traced)
+		}
 		err = s.stream.CloseSend()
 	})
 	return err
@@ -378,11 +380,12 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 	s.call.End(err, isPanic, true, false)
 }
 
-// prepare runs once per stream, in the first operation that may send the request header: the
-// write-side operations, SendHeaders, Send and CloseSend, and Receive on a transport without a wire
-// protocol, which dispatches the request on its first one. It injects the trace headers again if a
-// call sharing the CallInfo replaced them since the stream opened, such as one that a stream
-// wrapper made from Send, and tags the request metadata (see
+// prepare runs once per stream, in the first operation that may send the request header:
+// SendHeaders and Send, and CloseSend on a transport with a wire protocol. A transport without one,
+// like connectinprocess, dispatches the request at the first SendHeaders, Send or Receive, but
+// never at CloseSend, so there Receive runs prepare and CloseSend doesn't. It injects the trace
+// headers again if a call sharing the CallInfo replaced them since the stream opened, such as one
+// that a stream wrapper made from Send, and tags the request metadata (see
 // connecttrace.ClientCall.ClaimMetadata). Receive doesn't run it on other transports, as it may
 // run concurrently with the application setting the request header.
 func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {

@@ -2221,6 +2221,26 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, "example", metadataTag(client, "x-subscription"))
 	})
 
+	// connectinprocess dispatches the request at the Receive, not at the CloseSend before it.
+	t.Run("CloseSend first doesn't dispatch an in-process stream", func(t *testing.T) {
+		mt := startMockTracer(t)
+		opts := []Option{WithMetadataTags()}
+		_, client := newTracedRig(t, inProcessTransport, opts, opts)
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		stream, err := client.CallClientStream(ctx, bidiSpec)
+		require.NoError(t, err)
+		defer func() { _ = stream.Close() }()
+		require.NoError(t, stream.CloseSend())
+		info.RequestHeader().Set("X-Subscription", "example")
+		// As a call sharing the CallInfo would.
+		info.RequestHeader().Set(tracer.DefaultParentIDHeader, "1234")
+		require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+		clientSpan, serverSpan := requireCallPair(t, mt, methodKindBidiStream)
+		assert.Equal(t, "example", metadataTag(serverSpan, "x-subscription"))
+		assert.Equal(t, "example", metadataTag(clientSpan, "x-subscription"))
+		assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
+	})
+
 	for _, transport := range testTransports {
 		t.Run("tags the call spans, not the message spans/"+transport.name, func(t *testing.T) {
 			mt := startMockTracer(t)

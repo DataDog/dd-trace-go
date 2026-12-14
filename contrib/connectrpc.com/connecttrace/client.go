@@ -306,8 +306,9 @@ func (s *ClientCall) finishCall() {
 }
 
 // ClaimMetadata is called by every operation of the stream that may send the request, with its
-// message span, if any, and Begin's result: the write-side operations and, on a transport without a
-// wire protocol, Receive. Only the first one reads the request metadata, before connect sends it:
+// message span, if any, and Begin's result: the write-side operations, except CloseSend on a
+// transport without a wire protocol, which sends the request at the first SendHeaders, Send or
+// Receive instead. Only the first one reads the request metadata, before connect sends it:
 // on other transports, Receive may run concurrently with the application setting it. claimed
 // reports whether this is that operation. It then tags span with the metadata: the call span, or
 // messageSpan without one.
