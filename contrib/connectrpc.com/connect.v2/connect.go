@@ -58,7 +58,10 @@
 // fails. With the default propagation styles, they are x-datadog-trace-id, x-datadog-parent-id,
 // x-datadog-sampling-priority, x-datadog-tags, traceparent and tracestate, plus x-datadog-origin
 // for a trace with an origin, such as a Synthetic test's, baggage for W3C baggage, and
-// ot-baggage-<key> for each baggage item of the span: the list has no wildcards.
+// ot-baggage-<key> for each baggage item of the span: the list has no wildcards. Orchestrion and
+// otelc add the client interceptor to every call to connect.NewClient: for a server that can't list
+// them, opt out the call that creates its client, with an //orchestrion:ignore or //otelc:ignore
+// comment.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
