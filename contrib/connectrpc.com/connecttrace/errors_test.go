@@ -333,33 +333,6 @@ func TestIsExpectedStreamEOF(t *testing.T) {
 	})
 }
 
-func TestIsRemoteError(t *testing.T) {
-	remote := newTestError(codeNotFound, "upstream").withRemote()
-	for _, test := range []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "nil", err: nil},
-		{name: "remote error", err: remote, want: true},
-		{name: "wrapped remote error", err: fmt.Errorf("call: %w", remote), want: true},
-		{name: "remote error that the client side produced", err: newTestError(codeUnavailable, "connection refused").withClientSide()},
-		{name: "local error", err: newTestError(codeNotFound, "nope")},
-		{name: "local error caused by a remote error", err: newTestError(codeUnavailable, "retry").withCause(remote)},
-		{name: "wire error", err: newTestError(codeNotFound, "upstream").withWire()},
-		{name: "other error", err: errors.New("boom")},
-		{name: "typed nil connect error", err: (*testError)(nil)},
-		{name: "nil connect error in the chain", err: nilTestErrorWrapper{}},
-		{name: "wrapped typed nil custom error", err: wrappedDerefError},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var got bool
-			require.NotPanics(t, func() { got = newTestConfig().IsRemoteError(test.err) })
-			assert.Equal(t, test.want, got)
-		})
-	}
-}
-
 func TestNormalizeError(t *testing.T) {
 	boom := errors.New("boom")
 	for _, test := range []struct {

@@ -349,12 +349,13 @@ func (s *clientStream) Receive(message any) (err error) {
 		// Close unblocks a pending Receive, which then fails because the stream was torn down: like
 		// canceling the context, abandoning a stream with Close is not an error. A server's verdict
 		// comes from the response, which Close only discards, so a Receive that was running before
-		// Close keeps it, and so does connecthttp's error for a rejecting HTTP status (see
+		// Close keeps it, even wrapped in or joined with an interceptor's error (see
+		// isServerVerdict), and so does connecthttp's error for a rejecting HTTP status (see
 		// isHTTPStatusError). Other errors are dropped: telling them from the teardown would mean
 		// reading connecthttp's ClientInfo, which in connect v2.0.1 and earlier races the transport
 		// unless the transport's own Receive has returned, and an interceptor within this one may
 		// fail the Receive without calling it.
-		if !s.closing.Load() || (!closedBefore && (s.cfg.core.IsRemoteError(err) || isHTTPStatusError(err))) {
+		if !s.closing.Load() || (!closedBefore && (isServerVerdict(err) || isHTTPStatusError(err))) {
 			outcome = err
 		} else if response && err != nil {
 			s.responseDropped = true
@@ -362,6 +363,13 @@ func (s *clientStream) Receive(message any) (err error) {
 		s.call.TagPendingMetadata(span)
 	})
 	return err
+}
+
+// isServerVerdict reports whether err holds a peer's verdict, even wrapped in or joined with
+// another error (see holdsVerdict). A panic while unwrapping err reports false.
+func isServerVerdict(err error) (verdict bool) {
+	defer func() { _ = recover() }()
+	return holdsVerdict(err)
 }
 
 // isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status

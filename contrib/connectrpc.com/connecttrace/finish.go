@@ -161,15 +161,6 @@ func (c *Config) IsExpectedStreamEOF(err error) bool {
 	return c.lib.isExpectedStreamEOF(err)
 }
 
-// IsRemoteError reports whether err is a peer's verdict that ErrorInfo reports as Remote: a
-// *connect.Error that a transport decoded from the response, or took from the handler of an
-// in-process call, and that server transports don't forward as the handler's own. One that
-// ErrorInfo reports as ClientSide is not; neither are connect v1's wire errors, which the server
-// transports do forward, nor an error that is unsafe to inspect.
-func (c *Config) IsRemoteError(err error) bool {
-	return err != nil && c.lib.isSafeToInspect(err) && c.lib.inspect(err).isVerdict()
-}
-
 // FinishSpan finishes span, unless it is nil, with err as f classifies it. A panic in the error
 // check finishes the span with the panic, which is then re-raised.
 func (c *Config) FinishSpan(span *tracer.Span, err error, f SpanFinish) {

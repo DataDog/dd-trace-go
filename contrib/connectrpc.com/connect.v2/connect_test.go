@@ -754,6 +754,10 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 	// before it).
 	torn := connectrpc.NewError(connectrpc.CodeInternal, "protocol error: incomplete envelope: http2: response body closed")
 	verdict := connectrpc.NewError(connectrpc.CodeNotFound, "nope").WithRemote()
+	// An interceptor within the tracing one may wrap the server's verdict in an error of its own, or
+	// join it with another.
+	wrapped := connectrpc.NewError(connectrpc.CodeNotFound, "upstream").WithCause(verdict)
+	joined := errors.Join(connectrpc.NewError(connectrpc.CodeUnavailable, "retry"), verdict)
 	for _, test := range []struct {
 		name string
 		// interrupted makes Receive return once Close has been called.
@@ -765,6 +769,8 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 		{name: "close abandons a pending receive", interrupted: true, receive: torn},
 		{name: "close after a failed receive", receive: torn, wantError: torn.Error()},
 		{name: "close while a receive returns the server's verdict", interrupted: true, receive: verdict, wantError: verdict.Error()},
+		{name: "close while a receive returns the server's verdict in another error", interrupted: true, receive: wrapped, wantError: wrapped.Error()},
+		{name: "close while a receive returns the server's verdict joined with another error", interrupted: true, receive: joined, wantError: joined.Error()},
 		{name: "close while a receive returns a message", interrupted: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
