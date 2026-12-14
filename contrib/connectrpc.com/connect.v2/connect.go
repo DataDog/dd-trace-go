@@ -42,7 +42,10 @@
 // tracing one makes while it opens the stream, if the request header is sent before the stream is
 // open, nor one that the stream wrapper of such an interceptor makes; nor, for an outer call that
 // is untraced or whose stream isn't traced, a call made once its stream is open. Give such calls a
-// CallInfo of their own with connect.NewClientContext.
+// CallInfo of their own with connect.NewClientContext. A traced stream tells such a call from the
+// application by the trace headers that it injected: if the application replaces or deletes all of
+// them before the stream's first method that sends the request header, such as the only one that
+// the B3 single header propagation style injects, the stream injects them again.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
@@ -351,7 +354,8 @@ func injectionChanged(header *connectrpc.Header, injected []injectedSlice) bool 
 
 // injectionReplaced reports whether a call sharing the CallInfo has replaced the injected values of
 // header since injectedSlices returned injected: it has injected its own, or removed them all as an
-// untraced call does. The application's changes to some of them are not a replacement.
+// untraced call does. The application's changes to some of them are not a replacement, but its
+// changes to all of them are mistaken for one, as the package documentation says.
 func injectionReplaced(header *connectrpc.Header, injected []injectedSlice) bool {
 	kept, foreign := compareInjected(header, injected)
 	return foreign || (kept == 0 && len(injected) > 0)
