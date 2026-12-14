@@ -91,7 +91,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	fctx := c.Context()
 	req := convertRequest(c.UserContext(), fctx)
 
-	w := &responseWriter{fctx: fctx}
+	w := &responseWriter{fctx: fctx, isHead: fctx.IsHead()}
 	_, tr, afterHandle, handled := httpsec.BeforeHandle(w, req, span, &httpsec.Config{
 		Framework: appsecFramework,
 		// Give the WAF all the cookie and query pairs that fasthttp parses.
@@ -354,6 +354,10 @@ type responseWriter struct {
 	// response must then go out through TimeoutErrorWithResponse, so that
 	// fasthttp does not reuse the context. See stopHijack.
 	detach bool
+	// isHead records whether the incoming request method was HEAD before the
+	// handler chain ran, so a handler rewriting the request header cannot omit
+	// the block body on a non-HEAD request.
+	isHead bool
 }
 
 func (w *responseWriter) Header() http.Header {
@@ -509,7 +513,7 @@ func (w *responseWriter) detachBlock(panicked bool) bool {
 	}
 	// fasthttp sends the copy from a new context, which has no request. So it
 	// cannot see that this is a HEAD request, and it sends the body.
-	if w.fctx.IsHead() {
+	if w.isHead {
 		resp.SkipBody = true
 	}
 	w.fctx.TimeoutErrorWithResponse(resp)

@@ -841,7 +841,7 @@ func TestAppSecHijackDetachBlockPanicSendsSafeError(t *testing.T) {
 			fctx.Hijack(hijackRawHandler(&ran))
 			fctx.Response.SetBodyString("partial block")
 
-			w := &responseWriter{fctx: &fctx}
+			w := &responseWriter{fctx: &fctx, isHead: fctx.IsHead()}
 			w.discardHandlerResponse()
 			w.WriteHeader(http.StatusForbidden)
 			require.True(t, w.detachBlock(true))
@@ -855,4 +855,30 @@ func TestAppSecHijackDetachBlockPanicSendsSafeError(t *testing.T) {
 			require.False(t, ran.Load())
 		})
 	}
+}
+
+func TestAppSecHijackMethodRewriteToHeadKeepsBody(t *testing.T) {
+	startAppSecHijackRules(t)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	app.Use(Middleware())
+	app.Get("/case", func(c *fiber.Ctx) error {
+		c.Request().Header.SetMethod(fasthttp.MethodHead)
+		c.Set("X-Block", "attack")
+		c.Context().Hijack(hijackRawHandler(&ran))
+		return nil
+	})
+	app.Handler()
+
+	conn, done := servePipe(t, app.Server())
+	writeRequest(t, conn, "/case")
+
+	res, body, rest := parseFirstResponse(t, readUntilClose(t, conn))
+	requireBlockResponse(t, "method-rewrite-head", res, body)
+	require.Empty(t, rest)
+	require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+	require.False(t, ran.Load())
 }
