@@ -124,13 +124,21 @@ func (s *ClientCall) EndReceive(err error, isPanic, single bool) {
 // EndUnaryReceive ends the Receive of a unary stream's response, like EndReceive with single,
 // except that a response doesn't end the stream: the caller's result also holds the error of the
 // Close that follows (connect.Client.CallUnary joins them), so Close, or the end of the context,
-// finishes the call span. An error still ends the stream: the span then records the failure,
-// even if the caller abandons the stream without closing it.
+// finishes the call span. Neither does an error that the span's code-based rules don't record,
+// such as a not-modified error answering a GET: like a response, it is the RPC's result, which the
+// span records unless Close fails. Any other error ends the stream: the span then records the
+// failure, even if the caller abandons the stream without closing it.
 func (s *ClientCall) EndUnaryReceive(err error, isPanic bool) {
 	if s.span == nil {
 		return
 	}
-	if s.end(err, isPanic, err != nil, true, !isPanic && err == nil) {
+	var candidate terminalCandidate
+	var record bool
+	if !s.finishClaimed.Load() {
+		candidate, record = s.newTerminalCandidate(err, isPanic, true)
+	}
+	result := !isPanic && (err == nil || candidate.suppressed)
+	if s.endWith(candidate, record, !result, result) {
 		s.finishCall()
 	}
 }
@@ -160,6 +168,12 @@ func (s *ClientCall) end(err error, isPanic, terminal, keepEOF, ended bool) (fin
 	if terminal && !ended && !s.finishClaimed.Load() {
 		candidate, record = s.newTerminalCandidate(err, isPanic, keepEOF)
 	}
+	return s.endWith(candidate, record, terminal, ended)
+}
+
+// endWith is end once the operation's error has been classified: candidate, recorded if record is
+// set, even by an operation that doesn't end the stream.
+func (s *ClientCall) endWith(candidate terminalCandidate, record, terminal, ended bool) (finish bool) {
 	s.mu.Lock()
 	if ended {
 		s.responseEnded = true
@@ -167,10 +181,10 @@ func (s *ClientCall) end(err error, isPanic, terminal, keepEOF, ended bool) (fin
 	}
 	if terminal {
 		s.finishPending = true
-		if record {
-			s.recordContextCandidate()
-			s.recordTerminal(candidate)
-		}
+	}
+	if record {
+		s.recordContextCandidate()
+		s.recordTerminal(candidate)
 	}
 	s.active--
 	// active can reach 0 more than once, and errCheck may reenter the stream from finish: only the

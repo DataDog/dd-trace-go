@@ -581,6 +581,59 @@ func TestClientCallTerminalError(t *testing.T) {
 		assert.Equal(t, "304", finished.Tag(ext.HTTPCode))
 		assert.Nil(t, finished.Tag(ext.ErrorMsg))
 	})
+
+	// A unary Receive error that the span doesn't record is the RPC's result, like a response:
+	// connect.Client.CallUnary joins it with the error of the Close that follows.
+	t.Run("a suppressed unary Receive error leaves the stream to Close", func(t *testing.T) {
+		f := SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol, Mode: FinishMode{allowNotModified: true}}
+		for _, test := range []struct {
+			name string
+			// then runs once the Receive has returned the not-modified error.
+			then              func(c *ClientCall)
+			wantHTTPCode      any
+			wantCode, wantErr string
+		}{
+			{
+				name: "a Close error is recorded",
+				then: func(c *ClientCall) {
+					c.Begin()
+					c.End(newTestError(codeUnavailable, "close failed"), false, true, false)
+				},
+				wantCode: "unavailable", wantErr: "close failed",
+			},
+			{
+				name: "a clean Close keeps the not-modified response",
+				then: func(c *ClientCall) {
+					c.Begin()
+					c.End(nil, false, true, false)
+				},
+				wantHTTPCode: "304",
+			},
+			{
+				name:         "the end of the context keeps the not-modified response",
+				then:         func(c *ClientCall) { c.requestFinish(context.DeadlineExceeded) },
+				wantHTTPCode: "304",
+			},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				mt := startMockTracer(t)
+				c := new(ClientCall)
+				c.Init(context.Background(), newTestConfig(), tracer.StartSpan(operationClient), f)
+				c.Begin()
+				c.EndUnaryReceive(notModifiedError(), false)
+				assert.Empty(t, mt.FinishedSpans())
+				test.then(c)
+				finished := requireFinished(t, mt)
+				assert.Equal(t, test.wantHTTPCode, finished.Tag(ext.HTTPCode))
+				if test.wantErr == "" {
+					assert.Nil(t, finished.Tag(ext.ErrorMsg))
+					return
+				}
+				assert.Equal(t, test.wantCode, finished.Tag(tagConnectErrorCode))
+				assert.Contains(t, finished.Tag(ext.ErrorMsg), test.wantErr)
+			})
+		}
+	})
 }
 
 // crashChildEnv makes TestClientCallUnrecoveredErrorCheckPanic, run again in a child process, crash

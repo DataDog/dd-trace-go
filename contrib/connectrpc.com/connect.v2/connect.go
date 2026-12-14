@@ -79,23 +79,24 @@
 // RPC, as connect.Client then abandons the stream; a failure to open the stream; a panic in a
 // stream method; and the end of the RPC's context, whose error is not recorded if a Receive that
 // was running when it ended returns the end of the stream or the RPC's only response. A successful
-// unary response leaves its span open until Close, which connect.Client.CallUnary returns the error
-// of, or the end of the context: if the context ends first, a Close error is not recorded. Close or
-// drain client streams, or cancel their context, as connect requires, or their spans are never
-// finished. Close abandons a stream: the error of a Receive that returns once Close has been called
-// is not recorded, unless that Receive was running when Close was called and returns the server's
-// verdict: an error that holds a *connect.Error that reports IsRemote and, with connect v2.1.0 and
-// later, which also mark remote the errors that the client side produces for a call, has no cause,
-// even wrapped in or joined with an interceptor's error. connecthttp's error for a response whose
-// HTTP status rejects the call, as a proxy's or a load balancer's may, is recorded too: connect
-// v2.0.2 and earlier don't mark it remote, but its message starts with "HTTP status ". Other errors
-// that race Close are not recorded, since they cannot be distinguished reliably from teardown
-// errors. With connect v2.0.2 and earlier, whose connectinprocess returns all that the server sends
-// on a client-streaming RPC, a caller that reads past the only response gets results that the call
-// span doesn't record: the generated CloseAndReceive only reads the first. A client-streaming RPC's
-// span finishes with its response, as the CloseAndReceive that protoc-gen-connect-go generated
-// before v2.2.0 never closes the stream: an error that Close returns afterwards, which the
-// CloseAndReceive generated since then returns to the caller, is not recorded.
+// unary response, or a not-modified error answering a GET, leaves its span open until Close, which
+// connect.Client.CallUnary returns the error of, or the end of the context: if the context ends
+// first, a Close error is not recorded. Close or drain client streams, or cancel their context, as
+// connect requires, or their spans are never finished. Close abandons a stream: the error of a
+// Receive that returns once Close has been called is not recorded, unless that Receive was running
+// when Close was called and returns the server's verdict: an error that holds a *connect.Error that
+// reports IsRemote and, with connect v2.1.0 and later, which also mark remote the errors that the
+// client side produces for a call, has no cause, even wrapped in or joined with an interceptor's
+// error. connecthttp's error for a response whose HTTP status rejects the call, as a proxy's or a
+// load balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it remote, but its
+// message starts with "HTTP status ". Other errors that race Close are not recorded, since they
+// cannot be distinguished reliably from teardown errors. With connect v2.0.2 and earlier, whose
+// connectinprocess returns all that the server sends on a client-streaming RPC, a caller that reads
+// past the only response gets results that the call span doesn't record: the generated
+// CloseAndReceive only reads the first. A client-streaming RPC's span finishes with its response,
+// as the CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 never closes the
+// stream: an error that Close returns afterwards, which the CloseAndReceive generated since then
+// returns to the caller, is not recorded.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)

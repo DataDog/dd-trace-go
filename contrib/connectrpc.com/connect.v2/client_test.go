@@ -44,6 +44,15 @@ type closeDroppingStream struct{ connectrpc.ClientStream }
 
 func (closeDroppingStream) Close() error { return nil }
 
+// closeFailingStream is a stream wrapper whose Close closes the stream that it wraps, then fails
+// with err.
+type closeFailingStream struct {
+	connectrpc.ClientStream
+	err error
+}
+
+func (s closeFailingStream) Close() error { return errors.Join(s.ClientStream.Close(), s.err) }
+
 func TestUnaryClient(t *testing.T) {
 	// A stream wrapper may leave connect.Client.CallUnary's Close unforwarded: the end of the
 	// context still finishes the span of a successful call.
@@ -145,6 +154,31 @@ func TestUnaryClient(t *testing.T) {
 			assert.Nil(t, span.Tag(ext.ErrorMsg), side)
 			assert.Nil(t, span.Tag(tagConnectErrorCode), side)
 		}
+	})
+
+	// The not-modified response is the RPC's result, which CallUnary joins with the error of the
+	// Close that follows: the call span records a failing Close.
+	t.Run("GET not modified and a failing Close", func(t *testing.T) {
+		mt := startMockTracer(t)
+		rig := newTestRig(t, connectTransport, rigOptions{transportOptions: []connecthttp.Option{connecthttp.WithHTTPGet()}})
+		closeFailed := connectrpc.Errorf(connectrpc.CodeUnavailable, "close failed")
+		failClose := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				stream, err := next(ctx, spec)
+				if err != nil {
+					return nil, err
+				}
+				return closeFailingStream{ClientStream: stream, err: closeFailed}, nil
+			}
+		}
+		_, err := callUnary(context.Background(), rig.client(NewClientInterceptor(), failClose), valueNotModified)
+		require.True(t, connecthttp.IsNotModifiedError(err), "%v", err)
+		require.ErrorIs(t, err, closeFailed)
+
+		clients := spansNamed(mt.FinishedSpans(), operationClient)
+		require.Len(t, clients, 1)
+		assert.Equal(t, "unavailable", clients[0].Tag(tagConnectErrorCode))
+		assert.Contains(t, clients[0].Tag(ext.ErrorMsg), "close failed")
 	})
 
 	// Only a Connect GET is answered with a 304. connectinprocess hands the server's not-modified
