@@ -19,7 +19,7 @@ func enableOtelc(t *testing.T) {
 }
 
 func TestMarkOrSkip(t *testing.T) {
-	ring, shard := &datadogHook{}, &datadogHook{}
+	ring, shard := &datadogHook{marks: true}, &datadogHook{}
 	ctx := context.Background()
 	get, set := redis.NewStringCmd(ctx, "get", "k"), redis.NewStatusCmd(ctx, "set", "k", "v")
 
@@ -90,5 +90,42 @@ func TestReplaceHook(t *testing.T) {
 		assert.False(t, skip, "the application's hook must trace")
 		_, skip = markOrSkip(ctx, otherHook, get)
 		assert.False(t, skip, "a hook on another client must not be replaced")
+	})
+}
+
+func TestNodeHookDoesNotMark(t *testing.T) {
+	enableOtelc(t)
+	ctx := t.Context()
+	node := &datadogHook{}
+	cmd := redis.NewStringCmd(ctx, "get", "k")
+	cmds := []redis.Cmder{cmd}
+
+	marked := context.WithValue(ctx, traceMarkKey{}, &traceMark{hook: &datadogHook{marks: true}, cmd: cmd})
+	next, skip := markOrSkip(marked, node, cmd)
+	assert.Same(t, marked, next)
+	assert.True(t, skip, "a node must skip a command marked by an outer hook")
+	next, skip = markOrSkipPipeline(marked, node, cmds)
+	assert.Same(t, marked, next)
+	assert.True(t, skip, "a node must skip a pipeline marked by an outer hook")
+
+	t.Run("command allocations", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			next, skip := markOrSkip(ctx, node, cmd)
+			if next != ctx || skip {
+				t.Fatal("a standalone hook must trace without marking")
+			}
+		})
+		assert.Zero(t, allocs)
+		t.Logf("markOrSkip allocations: %g", allocs)
+	})
+	t.Run("pipeline allocations", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			next, skip := markOrSkipPipeline(ctx, node, cmds)
+			if next != ctx || skip {
+				t.Fatal("a standalone hook must trace without marking")
+			}
+		})
+		assert.Zero(t, allocs)
+		t.Logf("markOrSkipPipeline allocations: %g", allocs)
 	})
 }
