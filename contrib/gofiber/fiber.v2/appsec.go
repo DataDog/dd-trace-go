@@ -87,7 +87,10 @@ func guardRouteParams(next fiber.Handler, first bool) fiber.Handler {
 // useAppSec runs next under AppSec monitoring. It returns the handler error for
 // span tagging and whether the response is already handled. A block suppresses
 // the handler error so Fiber cannot replace the blocking response.
-func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error, handledResponse bool) {
+func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error, detached *bool) (err error, handledResponse bool) {
+	if detached == nil {
+		detached = new(bool)
+	}
 	fctx := c.Context()
 	req := convertRequest(c.UserContext(), fctx)
 
@@ -109,10 +112,9 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	// blocking response. The defer also releases monitoring state on an
 	// unrecovered panic. Recovery must run inside next for the WAF to inspect
 	// the rendered error response before finishing.
-	detached := false
 	var restoreLocals func()
 	defer func() {
-		if restoreLocals != nil && !detached {
+		if restoreLocals != nil && !*detached {
 			restoreLocals()
 		}
 	}()
@@ -120,7 +122,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 		finished := false
 		defer func() {
 			if w.detachBlock(!finished) {
-				detached = true
+				*detached = true
 			}
 		}()
 		afterHandle()

@@ -68,18 +68,19 @@ func Wrap(app *fiber.App, opts ...Option) *fiber.App {
 
 	// The app holds this handler, and the handler holds cfg. This keeps the
 	// weak config value in wrappedApps alive as long as the app is alive.
-	handler := middleware(cfg)
+	handler := middlewareWithDetach(cfg)
 	app.Use(func(c *fiber.Ctx) error {
 		if c.Locals(wrappedRequestKey{}) != nil {
 			return c.Next()
 		}
 		c.Locals(wrappedRequestKey{}, true)
+		var detached bool
 		defer func() {
-			if c.Context().LastTimeoutErrorResponse() == nil {
+			if !detached {
 				c.Locals(wrappedRequestKey{}, nil)
 			}
 		}()
-		return handler(c)
+		return handler(c, &detached)
 	})
 
 	// Fiber calls OnRoute under its setup lock, after appending or merging the

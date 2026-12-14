@@ -882,3 +882,36 @@ func TestAppSecHijackMethodRewriteToHeadKeepsBody(t *testing.T) {
 	require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
 	require.False(t, ran.Load())
 }
+
+// TestWrapCleanupUnderTimeoutHandler verifies that Wrap's deferred cleanup does
+// not read fasthttp's timeout response pointer while fasthttp.TimeoutHandler
+// writes it concurrently on deadline expiry. Run with -race.
+func TestWrapCleanupUnderTimeoutHandler(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	app := fiber.New(fiber.Config{DisableStartupMessage: true})
+	Wrap(app)
+	release := make(chan struct{})
+	handlerDone := make(chan struct{})
+	app.Get("/slow", func(c *fiber.Ctx) error {
+		defer close(handlerDone)
+		<-release
+		return c.SendString("late")
+	})
+
+	server := &fasthttp.Server{
+		Handler: fasthttp.TimeoutHandler(app.Handler(), 5*time.Millisecond, "timed out"),
+	}
+	conn, done := servePipe(t, server)
+	br := bufio.NewReader(conn)
+	writeRequest(t, conn, "/slow")
+
+	res, body := readFramed(t, conn, br)
+	require.Equal(t, http.StatusRequestTimeout, res.StatusCode)
+	require.Equal(t, "timed out", body)
+	close(release)
+	<-handlerDone
+	require.NoError(t, conn.Close())
+	require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+}

@@ -67,8 +67,15 @@ func Middleware(opts ...Option) func(c *fiber.Ctx) error {
 }
 
 func middleware(cfg *config) fiber.Handler {
-	instr.Logger().Debug("gofiber/fiber.v2: Middleware: %#v", cfg)
+	run := middlewareWithDetach(cfg)
 	return func(c *fiber.Ctx) error {
+		return run(c, nil)
+	}
+}
+
+func middlewareWithDetach(cfg *config) func(c *fiber.Ctx, detached *bool) error {
+	instr.Logger().Debug("gofiber/fiber.v2: Middleware: %#v", cfg)
+	return func(c *fiber.Ctx, detached *bool) error {
 		if cfg.ignoreRequest(c) {
 			return c.Next()
 		}
@@ -123,7 +130,7 @@ func middleware(cfg *config) fiber.Handler {
 		var err error
 		var handledResponse bool
 		if instr.AppSecEnabled() {
-			err, handledResponse = useAppSec(c, span, c.Next)
+			err, handledResponse = useAppSec(c, span, c.Next, detached)
 		} else {
 			err = c.Next()
 		}
