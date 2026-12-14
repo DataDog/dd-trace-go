@@ -187,11 +187,30 @@ var library = connecttrace.Library{
 		}
 	},
 	IsNotModified: connecthttp.IsNotModifiedError,
+	HoldsVerdict:  holdsVerdict,
 	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
 		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
 			connecttrace.TagErrorDetails(tags, connectErr.Details(), connectproto.UnmarshalErrorDetail)
 		}
 	},
+}
+
+// holdsVerdict reports whether err's chain holds a peer's verdict, even behind another
+// *connectrpc.Error, as an interceptor that adds context to the server's error with
+// connectrpc.NewError(connectrpc.CodeOf(err), message).WithCause(err) returns. A verdict is remote,
+// without a cause with connect v2.1.0 and later (see connectV21OrLater).
+func holdsVerdict(err error) bool {
+	for {
+		connectErr, ok := errors.AsType[*connectrpc.Error](err)
+		if !ok || connectErr == nil {
+			return false
+		}
+		cause := connectErr.Unwrap()
+		if connectErr.IsRemote() && (!connectV21OrLater || cause == nil) {
+			return true
+		}
+		err = cause
+	}
 }
 
 // cloneHeader copies header, keys and value slices: connect.Header has no Clone method.

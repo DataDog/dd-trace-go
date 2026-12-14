@@ -1823,7 +1823,10 @@ func TestClientLocalCancellation(t *testing.T) {
 		{name: "local cancellation of a live call", receive: reset, wantError: true},
 		{name: "local cancellation once the context is canceled", receive: reset, cancel: true},
 		{name: "remote cancellation", receive: remote},
+		// An interceptor inside the tracing one adds context to the server's error.
+		{name: "remote cancellation in another connect error", receive: connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(fmt.Errorf("upstream: %w", remote))},
 		{name: "client-side cancellation of a live call", receive: clientSide, wantError: connectV21OrLater},
+		{name: "client-side cancellation in another connect error", receive: connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(clientSide), wantError: connectV21OrLater},
 		{name: "client-side cancellation once the context is canceled", receive: clientSide, cancel: true},
 		{name: "uncoded cancellation", receive: context.Canceled},
 		// What connecthttp returns once an interceptor inside the tracing one has canceled the

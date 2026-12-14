@@ -2263,6 +2263,29 @@ func TestLibrary(t *testing.T) {
 		assert.False(t, library.IsNotModified(errors.New("boom")))
 	})
 
+	t.Run("verdict", func(t *testing.T) {
+		verdict := connectrpc.NewError(connectrpc.CodeCanceled, "canceled").WithRemote()
+		assert.True(t, library.HoldsVerdict(verdict))
+		assert.True(t, library.HoldsVerdict(fmt.Errorf("call: %w", verdict)))
+		// An interceptor's *connectrpc.Error that adds context to the server's error.
+		upstream := connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(fmt.Errorf("upstream: %w", verdict))
+		assert.True(t, library.HoldsVerdict(upstream))
+		// Two interceptors' errors.
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "retry").WithCause(upstream)))
+		// connect v2.1.0 and later also mark remote the errors that the client side produces, with
+		// their cause.
+		clientSide := connectrpc.NewError(connectrpc.CodeCanceled, "reset").WithCause(io.ErrUnexpectedEOF).WithRemote()
+		assert.Equal(t, !connectV21OrLater, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(clientSide)))
+		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "canceled")))
+		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "canceled").WithCause(context.Canceled)))
+		assert.False(t, library.HoldsVerdict(context.Canceled))
+		assert.False(t, library.HoldsVerdict(nil))
+		require.NotPanics(t, func() {
+			assert.False(t, library.HoldsVerdict((*connectrpc.Error)(nil)))
+			assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, "upstream").WithCause(nilConnectErrorWrapper{})))
+		})
+	})
+
 	t.Run("error details", func(t *testing.T) {
 		detail := errorWithDetails(connectrpc.CodeInternal).Details()[0]
 		undecodable := &connectrpc.ErrorDetail{Type: "does.not.Exist", Value: []byte{1}}
