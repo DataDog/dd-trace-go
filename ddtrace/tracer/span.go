@@ -299,13 +299,8 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applyTraceRuleSampling applies trace rule sampling to the span.
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
-// A nil rule indicates the global-rate path. All trace-level checks and
-// updates (lock state, priority, OTel probability, matched rule, and cached
-// limiter rate) run under the trace mutex so concurrent spans on the same
-// trace cannot interleave decisions. When this rule already decided the
-// trace sampling, the existing decision and cached limiter rate are reused
-// without consuming another rate-limiter token, while this span still
-// receives its sampling-rate metrics.
+// If trace sampling is already decided, it reuses the existing decision and limiter rate.
+// A nil rule uses the global rate path.
 // Returns false if span is already finished, true otherwise.
 func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
@@ -332,11 +327,6 @@ func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate f
 
 	reuse := rule != nil && t.matchedSamplingRule == rule
 	if t.locked || reuse {
-		// A sampling decision already exists for this trace. Reuse it without
-		// re-evaluating the rate sampler or consuming another rate-limiter
-		// token. When the decision came from this rule, this span still emits
-		// its sampling-rate metrics using the limiter rate captured when the
-		// rule was first evaluated.
 		if reuse {
 			s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 			delete(s.metrics, keySamplingPriorityRate)

@@ -1666,7 +1666,6 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert := assert.New(t)
 		now := time.Now()
 		span := makeSpanAt("http.request", "test-service", now)
-		// rs.traces is nil here; the call exercises the nil-limiter path.
 		span.applyTraceRuleSampling(nil, 0.0, samplernames.RuleRate, nil, now)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		assert.Equal(float64(0), rate)
@@ -2485,7 +2484,6 @@ func TestRulesSamplerRateLimitNoDoubleConsumption(t *testing.T) {
 		assert.NoError(t, err)
 		defer stop()
 
-		// Run 500 overlapping spans across 20 workers.
 		limiter := tr.rulesSampling.traces.limiter
 		initTime := limiter.PrevTime
 		start := time.Now()
@@ -2728,10 +2726,8 @@ func TestRulesSamplerLateEvaluationPreserved(t *testing.T) {
 
 func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 	t.Run("root-emits-metrics-when-child-applied-the-rule", func(t *testing.T) {
-		// A custom sampler that synchronously starts a child span makes the
-		// child apply the trace sampling rule before root sampling resumes.
-		// The root must still carry its sampling-rate metrics when it reuses
-		// the child's cached decision, without consuming another limiter token.
+		// childStartingSampler starts a child span before root sampling finishes,
+		// so root reuses the child's cached rule decision.
 		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1}]`)
 		t.Setenv("DD_TRACE_RATE_LIMIT", "1")
 		sampler := &childStartingSampler{}
@@ -2767,8 +2763,6 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		assert.Equal(t, 1.0, tr.rulesSampling.traces.limiter.Seen)
 		s.Finish()
 
-		// Finish matched the same rule. The cached decision is reused, so the
-		// limiter still counted one token, and the span kept its metrics.
 		priority, ok := getMetric(s, keySamplingPriority)
 		assert.True(t, ok)
 		assert.EqualValues(t, ext.PriorityUserKeep, priority)
@@ -2792,8 +2786,6 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		s.context.trace.setLocked(true)
 		tr.rulesSampling.traces.setTraceSampleRules(TraceSamplingRules(Rule{ResourceGlob: "mine", Rate: 0}))
 
-		// The rule changed while the trace was locked. Applying the new rule
-		// must not touch the locked trace decision or this span's metrics.
 		assert.True(t, tr.rulesSampling.SampleTrace(s))
 		appliedRate, ok := getMetric(s, keyRulesSamplerAppliedRate)
 		assert.True(t, ok)
@@ -2813,7 +2805,6 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		assert.NoError(t, err)
 		defer stop()
 
-		// First trace consumes the single burst token and records _dd.limit_psr=1.
 		s1 := tr.StartSpan("web.request")
 		priority, ok := getMetric(s1, keySamplingPriority)
 		assert.True(t, ok)
@@ -2822,8 +2813,7 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, 1.0, limiterRate)
 
-		// Move the limiter window past two seconds so the next trace rolls the
-		// window, gets rejected, and drives the current effective rate to 0.
+		// Advance past the limiter window so the next trace rolls it and sets effective rate to 0.
 		tr.rulesSampling.traces.limiter.PrevTime = time.Now().Add(-3 * time.Second)
 		s2 := tr.StartSpan("web.request")
 		s2.Finish()
@@ -2834,8 +2824,6 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, 0.0, lr2)
 
-		// Finishing s1 reuses the cached decision and must keep the original
-		// limiter rate (1.0) rather than the current window rate (0.0).
 		s1.Finish()
 		p1, ok := getMetric(s1, keySamplingPriority)
 		assert.True(t, ok)
@@ -2850,9 +2838,7 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 		t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"name":"child.op","sample_rate":1},{"name":"root.op","sample_rate":0}]`)
 		t.Setenv("DD_TRACE_RATE_LIMIT", strconv.Itoa(iterations))
 
-		// Custom sampler spawns a goroutine that starts a child span concurrently
-		// before the root receives a priority, so root (rate 0) and child (rate 1)
-		// race in applyTraceRuleSampling under different span mutexes.
+		// Race root (rate 0) and child (rate 1) in applyTraceRuleSampling.
 		sampler := &concurrentChildSampler{}
 		tr, _, _, stop, err := startTestTracer(t, WithSampler(sampler))
 		assert.NoError(t, err)
@@ -2864,9 +2850,7 @@ func TestRulesSamplerCachedDecisionKeepsMetrics(t *testing.T) {
 			sampler.wg.Wait()
 			root.Finish()
 
-			// Finish re-evaluates root.op (rate 0). Because rule and priority are
-			// published atomically under the trace mutex, Finish can never reuse a
-			// rate-0 rule paired with a child's rate-1 keep priority.
+			// Finish re-evaluates root.op (rate 0), so it must not keep child's rate-1 decision.
 			priority, ok := root.Context().SamplingPriority()
 			assert.True(t, ok)
 			assert.Equal(t, ext.PriorityUserReject, priority)

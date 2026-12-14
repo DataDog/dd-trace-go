@@ -688,16 +688,13 @@ type trace struct {
 	// Writes still happen under mu (because they also touch propagatingTags).
 	// +checkatomic
 	priority atomic.Pointer[float64]
-	// matchedSamplingRule records the last trace sampling rule applied to this trace.
-	// Re-evaluation on Inject or Finish reuses the decision when the match does not change.
+	// last trace sampling rule applied to this trace
 	// +checklocks:mu
 	matchedSamplingRule *SamplingRule
-	// matchedLimiterRate holds the effective limiter rate returned by AllowOne when
-	// matchedSamplingRule was evaluated. It is valid only when matchedLimiterRateSet is true.
+	// limiter rate cached when matchedSamplingRule was evaluated
 	// +checklocks:mu
 	matchedLimiterRate float64
-	// matchedLimiterRateSet reports whether the rate limiter took part in the
-	// decision cached in matchedSamplingRule.
+	// reports whether matchedLimiterRate was set by the rate limiter
 	// +checklocks:mu
 	matchedLimiterRateSet bool
 	// specifies if the sampling priority can be altered
