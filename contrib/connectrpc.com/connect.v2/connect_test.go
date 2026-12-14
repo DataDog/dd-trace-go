@@ -1928,6 +1928,43 @@ func TestDoubleInstrumentationIsDeduplicated(t *testing.T) {
 		}
 	}
 
+	// A call to another procedure sharing the CallInfo replaces the traced call's trace headers. A
+	// later call to the same procedure, such as a failover, sends the traced call's, even if an
+	// interceptor within its tracing one sends them while it opens the stream.
+	for _, rpc := range []testRPC{unaryRPC, bidiRPC} {
+		for _, transport := range testTransports {
+			t.Run("same procedure after a call to another one/"+rpc.name+"/"+transport.name, func(t *testing.T) {
+				mt := startMockTracer(t)
+				rig := newTestRig(t, transport, rigOptions{
+					serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()},
+					register:           registerWithSide,
+				})
+				sideClient := rig.client(NewClientInterceptor())
+				failoverClient := rig.client(NewClientInterceptor(), flushOnOpen)
+				failover := sideCallInterceptor(func(ctx context.Context) {
+					assert.NoError(t, sideClient.CallUnary(ctx, sideSpec, wrapperspb.String("side"), &wrapperspb.StringValue{}))
+					_, err := rpc.call(ctx, failoverClient, "failover")
+					assert.NoError(t, err)
+				})
+				_, err := rpc.call(context.Background(), rig.client(NewClientInterceptor(), failover), "hello")
+				require.NoError(t, err)
+
+				require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationServer)) >= 3 }, 5*time.Second, time.Millisecond)
+				clientSpans, serverSpans := spansNamed(mt.FinishedSpans(), operationClient), spansNamed(mt.FinishedSpans(), operationServer)
+				require.Len(t, clientSpans, 2)
+				require.Len(t, serverSpans, 3)
+				mainClient, sideClientSpan := spanByResource(t, clientSpans, rpc.procedure), spanByResource(t, clientSpans, sideProcedure)
+				for _, span := range serverSpans {
+					want := mainClient.SpanID()
+					if span.Tag(ext.ResourceName) == sideProcedure {
+						want = sideClientSpan.SpanID()
+					}
+					assert.Equal(t, want, span.ParentID(), "%v", span.Tag(ext.ResourceName))
+				}
+			})
+		}
+	}
+
 	// A transport that opens its streams through another traced client shares the CallInfo of the
 	// outer client's call, which traces it.
 	for _, rpc := range []testRPC{unaryRPC, bidiRPC} {

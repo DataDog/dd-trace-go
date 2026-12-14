@@ -34,26 +34,37 @@ func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next c
 		// client with the traced call's context, is passed through too: keep it in the trace. A call
 		// to an untraced procedure sends no trace headers.
 		passedThrough := cfg.core.PassedThroughTraced(ctx, instrumentation.ComponentClient, spec.Procedure, info)
+		// A call to another procedure sharing the CallInfo may have replaced the traced call's
+		// trace headers, which the interceptors and transport that next wraps may send while they
+		// open the stream: inject them first. Those within this one may change them again.
 		if !passedThrough {
 			clearInjected(info.RequestHeader())
+		} else {
+			cfg.injectPassedThrough(ctx, spec.Procedure, info)
 		}
 		stream, err := next(ctx, spec)
 		if err == nil && passedThrough {
-			if target := cfg.core.PassedThroughTarget(ctx, spec.Procedure, info); target != nil {
-				target.InjectPassedThrough()
-			} else {
-				// The traced call is still opening its stream, and an interceptor within its
-				// tracing one may have finished the application's span: inject the span that the
-				// opening started with, if any. An opening that returns links the call to the trace
-				// headers that it injected, except a stream without spans whose ctx has no span.
-				header := info.RequestHeader()
-				spanContext := cfg.core.PassedThroughSpanContext(ctx, spec.Procedure, info)
-				keepAddedBaggage(header, func() { cfg.injectSpanContext(spanContext, header) })
-			}
+			cfg.injectPassedThrough(ctx, spec.Procedure, info)
 		}
 		return stream, err
 	}
 	return cfg.traceClientCall(ctx, spec, info, next)
+}
+
+// injectPassedThrough injects into the request header of info the trace headers of the traced
+// call to procedure that the call is passed through to.
+func (cfg *config) injectPassedThrough(ctx context.Context, procedure string, info *connectrpc.CallInfo) {
+	if target := cfg.core.PassedThroughTarget(ctx, procedure, info); target != nil {
+		target.InjectPassedThrough()
+		return
+	}
+	// The traced call is still opening its stream, and an interceptor within its tracing one may
+	// have finished the application's span: inject the span that the opening started with, if any.
+	// An opening that returns links the call to the trace headers that it injected, except a
+	// stream without spans whose ctx has no span.
+	header := info.RequestHeader()
+	spanContext := cfg.core.PassedThroughSpanContext(ctx, procedure, info)
+	keepAddedBaggage(header, func() { cfg.injectSpanContext(spanContext, header) })
 }
 
 func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, info *connectrpc.CallInfo, next connectrpc.ClientFunc) (stream connectrpc.ClientStream, err error) {
