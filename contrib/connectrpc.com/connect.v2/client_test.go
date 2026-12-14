@@ -2669,13 +2669,32 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 	// Under -race, these fail if the interceptor reads the metadata from Receive. connectinprocess
 	// itself reads the metadata from the first Receive, and so does connecthttp in connect v2.1.0 and
 	// later (see receiveSendsRequest), so only the HTTP transports of earlier versions allow setting
-	// it concurrently.
+	// it concurrently. With nested, an interceptor within the tracing one makes another call
+	// sharing the CallInfo once the transport has opened the stream, which leaves the CallInfo's
+	// transport fields describing that call.
+	nestedCall := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+		return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+			stream, err := next(ctx, spec)
+			if err != nil {
+				return nil, err
+			}
+			other := connectrpc.NewClient(fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)))
+			if err := other.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), new(wrapperspb.StringValue)); err != nil {
+				_ = stream.Close()
+				return nil, err
+			}
+			return stream, nil
+		}
+	}
 	for _, mode := range []struct {
-		name string
-		opts []Option
+		name   string
+		opts   []Option
+		nested bool
 	}{
 		{name: "call span"},
 		{name: "message spans", opts: []Option{WithStreamCalls(false)}},
+		{name: "call span after a nested call", nested: true},
+		{name: "message spans after a nested call", opts: []Option{WithStreamCalls(false)}, nested: true},
 	} {
 		for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
 			t.Run("header set after Receive started/"+mode.name+"/"+transport.name, func(t *testing.T) {
@@ -2683,7 +2702,11 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 					t.Skip("the first Receive sends the request header")
 				}
 				mt := startMockTracer(t)
-				client := newTestRig(t, transport, rigOptions{}).client(NewClientInterceptor(slices.Concat(mode.opts, []Option{WithMetadataTags()})...))
+				interceptors := []connectrpc.ClientInterceptor{NewClientInterceptor(slices.Concat(mode.opts, []Option{WithMetadataTags()})...)}
+				if mode.nested {
+					interceptors = append(interceptors, nestedCall)
+				}
+				client := newTestRig(t, transport, rigOptions{}).client(interceptors...)
 				for range 20 {
 					func() {
 						ctx, info := connectrpc.NewClientContext(context.Background())
