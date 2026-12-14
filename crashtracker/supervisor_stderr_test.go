@@ -161,3 +161,26 @@ func newTestStderrTee(t *testing.T) *stderrTee {
 	go tee.copy()
 	return tee
 }
+
+func TestStderrLineScannerSignalHeadersAndPanic(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		input     string
+		wantSig   string
+		wantPanic bool
+	}{
+		{name: "SIGABRT", input: "SIGABRT: abort\nPC=0x1\n", wantSig: "SIGABRT: abort"},
+		{name: "SIGSEGV", input: "SIGSEGV: segmentation violation\n", wantSig: "SIGSEGV: segmentation violation"},
+		{name: "SIGQUIT_excluded", input: "SIGQUIT: quit\nPC=0x1\n"},
+		{name: "panic", input: "panic: boom\n", wantPanic: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var scanner stderrLineScanner
+			scanner.scan([]byte(tt.input))
+			got := scanner.snapshot()
+			if got.signalHeader != tt.wantSig || got.panicked != tt.wantPanic {
+				t.Errorf("snapshot() = (signal=%q, panicked=%t), want (signal=%q, panicked=%t)", got.signalHeader, got.panicked, tt.wantSig, tt.wantPanic)
+			}
+		})
+	}
+}
