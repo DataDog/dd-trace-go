@@ -132,13 +132,11 @@ jobs:
           go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
-      - name: Copyright
-        run: |
-          go run ./scripts/check_copyright.go
       - name: Run miscellaneous linters (copyright, Makefiles)
         run: |
           export PATH="${{ github.workspace }}/bin:${PATH}"
-          make lint/misc
+          make tools-install/checkmake
+          make -o tools-install lint/misc
 
   check-github-actions:
     needs: [changes, warm-tools-cache]
@@ -170,7 +168,7 @@ jobs:
       - name: Lint GitHub Actions workflows
         run: |
           export PATH="${{ github.workspace }}/bin:${PATH}"
-          make lint/action
+          make -o tools-install lint/action
       - name: Test workflows apps
         working-directory: .github/workflows/apps
         run: go test ./pr-triage-board/
@@ -260,7 +258,7 @@ jobs:
       - name: Update documentation
         run: |-
           export PATH="${{ github.workspace }}/bin:${PATH}"
-          make docs
+          make -o tools-install docs
       - name: Check for changes
         run: git diff --exit-code
 
@@ -294,7 +292,7 @@ jobs:
       - name: Format
         run: |-
           export PATH="${{ github.workspace }}/bin:${PATH}"
-          make format
+          make -o tools-install format
       - name: Check for changes
         run: git diff --exit-code
 

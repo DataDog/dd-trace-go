@@ -187,10 +187,12 @@ jobs:
         shell: bash
         run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
 
-      # Deliberately not tools-cache: `make tools-install` also installs
-      # checkmake, which the tools cache does not cover.
-      - name: Install development tools
-        run: make tools-install
+      - name: Restore and install development tools
+        id: tools
+        uses: ./.github/actions/tools-cache
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       # `go install` is enough: unlike the upstream Makefile's `make install`, it
       # produces a binary that resolves rules purely from this repository's tool

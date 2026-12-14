@@ -26,10 +26,14 @@ runs:
       run: echo "DD_CI_CLI_BUILD=win-x64" >> $GITHUB_ENV
     - if: runner.os == 'macOS'
       shell: bash
-      run: echo "DD_CI_CLI_BUILD=darwin-x64" >> $GITHUB_ENV
+      run: >-
+        echo "DD_CI_CLI_BUILD=${{ runner.arch == 'ARM64' &&
+        'darwin-arm64' || 'darwin-x64' }}" >> $GITHUB_ENV
     - if: runner.os == 'Linux'
       shell: bash
-      run: echo "DD_CI_CLI_BUILD=linux-x64" >> $GITHUB_ENV
+      run: >-
+        echo "DD_CI_CLI_BUILD=${{ runner.arch == 'ARM64' &&
+        'linux-arm64' || 'linux-x64' }}" >> $GITHUB_ENV
 
     - name: Datadog CI CLI cache
       id: dd-ci-cli-cache
