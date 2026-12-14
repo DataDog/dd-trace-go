@@ -41,7 +41,12 @@ func TestOtelcCrashtrackerMainInjection(t *testing.T) {
 	requireOtelcBuild(t)
 
 	workDir := t.TempDir()
-	injectedBinary := otelcBuild(t, workDir, "./crashtracker/victim")
+	// Point go build at a fresh GOCACHE inside workDir so a warm shared cache
+	// cannot skip compiling package main. When package main is served from the
+	// cache, otelc toolexec does not run for it and the debug main.go file
+	// read below is never written.
+	freshCache := filepath.Join(workDir, ".otelc-build", "gocache")
+	injectedBinary := otelcBuild(t, workDir, "./crashtracker/victim", "GOCACHE="+freshCache)
 
 	t.Run("start runs before the tracer start", func(t *testing.T) {
 		stmts := wovenMainStatements(t, filepath.Join(workDir, ".otelc-build", "debug", "main", "main.go"))
@@ -201,8 +206,9 @@ func requireOtelcBuild(t *testing.T) {
 
 // otelcBuild builds pkg, a path relative to the module root, with otelc and
 // returns the binary. otelc keeps the files it rewrote under
-// workDir/.otelc-build/debug.
-func otelcBuild(t *testing.T, workDir, pkg string) string {
+// workDir/.otelc-build/debug. Any extraEnv entries are appended to the command
+// environment.
+func otelcBuild(t *testing.T, workDir, pkg string, extraEnv ...string) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), filepath.Base(pkg))
 	if runtime.GOOS == "windows" {
@@ -215,6 +221,7 @@ func otelcBuild(t *testing.T, workDir, pkg string) string {
 	// Workspace mode resolves modules differently from the module graph otelc
 	// analyzes.
 	cmd.Env = append(os.Environ(), "GOWORK=off")
+	cmd.Env = append(cmd.Env, extraEnv...)
 	t.Log("building (slow with otelc: it recompiles the dependency closure)")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
