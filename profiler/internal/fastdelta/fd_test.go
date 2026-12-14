@@ -87,11 +87,6 @@ var implementations = []struct {
 	},
 }
 
-// dc is a package var so we can look at the heap profile after benchmarking to
-// understand heap in-use.
-// IMPORTANT: Use with -memprofilerate=1 to get useful values.
-var dc *DeltaComputer
-
 func BenchmarkDelta(b *testing.B) {
 	for _, impl := range implementations {
 		b.Run(impl.Name, func(b *testing.B) {
@@ -203,7 +198,6 @@ func BenchmarkMakeGolden(b *testing.B) {
 	}
 }
 
-var sink []byte
 var psink *profile.Profile
 
 func TestFastDeltaComputer(t *testing.T) {
@@ -366,7 +360,7 @@ func TestDurationAndTime(t *testing.T) {
 		inputBuf.Reset()
 		outputBuf.Reset()
 		require.NoError(t, inputPprof.WriteUncompressed(inputBuf))
-		err = dc.Delta(inputBuf.Bytes(), outputBuf)
+		require.NoError(t, dc.Delta(inputBuf.Bytes(), outputBuf))
 		deltaPprof, err := profile.ParseData(outputBuf.Bytes())
 		require.NoError(t, err)
 

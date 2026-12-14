@@ -481,10 +481,6 @@ type executionTraceConfig struct {
 	// of events recorded) than duration, so we use that to decide when to
 	// stop tracing.
 	Limit int
-
-	// warned is checked to prevent spamming a log every minute if the trace
-	// config is invalid
-	warned bool
 }
 
 // executionTraceEnabledDefault depends on the Go version and CPU architecture,
