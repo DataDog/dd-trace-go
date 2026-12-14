@@ -39,7 +39,7 @@ import (
 // Span pooling is disabled by default.
 //
 // After AppSec blocks a hijacked request, a call that starts later on the same
-// request calls h directly and enforces no deadline. See WrapHandler.
+// request returns without calling h. See WrapHandler.
 func TimeoutHandler(h fasthttp.RequestHandler, timeout time.Duration, msg string, opts ...TimeoutOption) fasthttp.RequestHandler {
 	return TimeoutWithCodeHandler(h, timeout, msg, fasthttp.StatusRequestTimeout, opts...)
 }
@@ -85,7 +85,7 @@ func timeoutWithCodeHandler(h fasthttp.RequestHandler, timeout time.Duration, ms
 	workers := make(chan struct{}, concurrency)
 	return func(ctx *fasthttp.RequestCtx) {
 		if requestDetached(ctx) {
-			h(ctx)
+			// AppSec already blocked this request. fasthttp drops what h writes.
 			return
 		}
 		deadline := timeoutDeadline{at: time.Now().Add(timeout), message: msg, status: statusCode}
@@ -206,6 +206,7 @@ type timeoutLayer struct {
 	workerPanicHandled bool
 	blockedResponse    *fasthttp.Response
 	blockedCommitted   bool
+	isHead             bool
 	response           fasthttp.Response
 	stopOnce           sync.Once
 
@@ -228,6 +229,7 @@ func newTimeoutLayer(ctx *fasthttp.RequestCtx, deadline timeoutDeadline) *timeou
 		workerDone:    make(chan struct{}),
 		workerExited:  make(chan struct{}),
 		firstDeadline: deadline,
+		isHead:        ctx.IsHead(),
 	}
 	layer.deadlineBuf[0] = &layer.firstDeadline
 	layer.deadlines = layer.deadlineBuf[:]
@@ -282,7 +284,7 @@ func (l *timeoutLayer) exchange(event timeoutEvent) bool {
 func (l *timeoutLayer) wrapHandler(ctx *fasthttp.RequestCtx, h fasthttp.RequestHandler, cfg *config) {
 	var scope *handlerScope
 	if !l.exchange(timeoutEvent{cfg: cfg, started: &scope}) {
-		if !l.aborted {
+		if !l.aborted && !requestDetached(ctx) {
 			h(ctx)
 		}
 		return
@@ -293,7 +295,9 @@ func (l *timeoutLayer) wrapHandler(ctx *fasthttp.RequestCtx, h fasthttp.RequestH
 		if !l.exchange(timeoutEvent{scope: scope, panicked: !returned}) {
 			// The owner has finished against a detached response. Only this
 			// worker may now change the live context's user values.
-			scope.restore()
+			if !ctx.Hijacked() {
+				scope.restore()
+			}
 		}
 	}()
 	defer activateTimeoutWorker(ctx, scope)()
@@ -336,7 +340,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 			l.panicked = !returned
 			close(l.workerDone)
 			<-l.stopped
-			if l.timedOut {
+			if l.timedOut && !l.ctx.Hijacked() {
 				for _, scope := range slices.Backward(l.scopes) {
 					scope.restore()
 				}
@@ -473,6 +477,9 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				l.finishScope(scope, &l.response, false, l.blockedCommitted)
 			}
 			if !l.blockedCommitted {
+				if l.isHead {
+					l.response.SkipBody = true
+				}
 				l.ctx.TimeoutErrorWithResponse(&l.response)
 			}
 			completed = true
@@ -487,6 +494,20 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 func (l *timeoutLayer) abort() {
 	l.timedOut = true
 	l.aborted = true
+	if !l.blockedCommitted {
+		if l.rootWorker != nil && l.rootWorker.block != nil {
+			l.blockedResponse = l.rootWorker.block
+			l.blockedCommitted = true
+		} else {
+			for _, scope := range slices.Backward(l.scopes) {
+				if scope.block != nil {
+					l.blockedResponse = scope.block
+					l.blockedCommitted = true
+					break
+				}
+			}
+		}
+	}
 	if l.blockedCommitted {
 		// fasthttp already sends the detached block.
 		l.blockedResponse.CopyTo(&l.response)
@@ -502,6 +523,9 @@ func (l *timeoutLayer) abort() {
 		}()
 	}
 	if !l.blockedCommitted {
+		if l.isHead {
+			l.response.SkipBody = true
+		}
 		l.ctx.TimeoutErrorWithResponse(&l.response)
 	}
 }
@@ -534,10 +558,13 @@ func (l *timeoutLayer) earliestDeadline() *timeoutDeadline {
 }
 
 // removeContextValue removes the layer from the context user values. It does
-// nothing when a scope of this layer detached a block: a hijacked handler can
-// still read the user values, and fasthttp never reuses that context. See
-// handlerScope.restore.
+// nothing when the context is hijacked or a scope of this layer detached a
+// block: a hijacked handler can still read the user values, and fasthttp never
+// reuses a detached context. See handlerScope.restore.
 func (l *timeoutLayer) removeContextValue() {
+	if l.ctx.Hijacked() {
+		return
+	}
 	if l.rootWorker != nil && l.rootWorker.detached {
 		return
 	}

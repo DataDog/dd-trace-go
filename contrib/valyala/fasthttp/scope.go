@@ -143,20 +143,25 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool)
 			sent := s.sentResponse(response)
 			s.appsec.writer.response = sent
 			s.appsec.writer.committed = committed || sent != response
-			s.appsec.finish()
-			if s.appsec.writer.detachBlock() {
+			finished := false
+			defer func() {
+				detached, block := s.appsec.writer.detachBlock(!finished)
+				if !detached {
+					return
+				}
 				// The outer scopes finish later on this context. Their restore
 				// must not race with the hijacked handler either. Each call of
 				// TimeoutErrorWithResponse stores a new copy, so this pointer
 				// keeps the block if application code replaces it later.
-				block := s.ctx.LastTimeoutErrorResponse()
 				for scope := s; scope != nil; scope = scope.parent {
 					scope.detached = true
-					if scope.block == nil {
+					if scope.block == nil && block != nil {
 						scope.block = block
 					}
 				}
-			}
+			}()
+			s.appsec.finish()
+			finished = true
 		}
 	})
 }

@@ -230,24 +230,15 @@ func (w *responseWriter) discardHandlerResponse() {
 	}
 }
 
-// stopHijack makes sure that the blocking response is the last thing that the
-// client gets, and that the hijack handler of the application does not run.
-// With HijackSetNoResponse(true), fasthttp skips the blocking response. This
-// function sets it to false.
+// stopHijack makes sure that the blocking response reaches the client and that
+// a pending hijack handler does not run.
 //
-// If the application set a hijack handler, the blocking response closes the
-// connection. The code that set the handler can still use the context: for
-// example, fasthttpadaptor gives the live connection to a net/http handler,
-// and that handler reads the context until it returns. fasthttp has no public
-// API to cancel a hijack handler. When it skips the handler, it does not
-// promise to keep the context out of its pool. Since v1.82.0, it resets the
-// context and reuses it. So the response goes out through
-// TimeoutErrorWithResponse (see detachBlock): fasthttp sends a copy from a new
-// context and leaves this context to the garbage collector. That new context
-// has no hijack handler. fasthttp then skips its per-request cleanup for this
-// context: it does not close io.Closer user values or remove multipart
-// temporary files. This limitation can be removed when fasthttp has a public
-// API to cancel a pending hijack handler.
+// fasthttp has no API to cancel a hijack handler, and since v1.82.0 it resets
+// and reuses the context when it skips one. Because a hijacked handler (such
+// as fasthttpadaptor) can still read the context, stopHijack closes the
+// connection and marks the block for TimeoutErrorWithResponse (see
+// detachBlock) so fasthttp sends a copy from a new context and does not reuse
+// this one.
 func (w *responseWriter) stopHijack() {
 	ctx := w.ctx
 	ctx.HijackSetNoResponse(false)
@@ -261,24 +252,39 @@ func (w *responseWriter) stopHijack() {
 
 // detachBlock sends the live response through TimeoutErrorWithResponse when a
 // block stopped a hijack handler. Call it after AppSec finishes, so that the
-// copy holds the final block response. Spans and AppSec of the enclosing scopes
-// read that copy (see handlerScope.sentResponse), so changes that code outside
-// this scope makes to the live response later do not reach the client and are
-// not reported. It reports whether the context is detached.
-func (w *responseWriter) detachBlock() bool {
-	if !w.detach || w.response != &w.ctx.Response {
-		return false
+// copy holds the final block response. If panicked is true, AppSec did not
+// finish writing the block, so detachBlock sends a 500 response instead. When
+// response is not the live response (the timeout layer sends it at the
+// deadline), detachBlock does not touch the context and returns (true, nil) so
+// the caller still marks the scope chain detached.
+func (w *responseWriter) detachBlock(panicked bool) (bool, *fasthttp.Response) {
+	if !w.detach {
+		return false, nil
 	}
-	if w.ctx.LastTimeoutErrorResponse() != nil {
+	if w.response != &w.ctx.Response {
+		return true, nil
+	}
+	if existing := w.ctx.LastTimeoutErrorResponse(); existing != nil {
 		// Another scope already detached the response. The block is
 		// committed, so this scope wrote nothing new.
-		return true
+		return true, existing
+	}
+	resp := w.response
+	if panicked {
+		// AppSec panicked before finishing the block response. Send a safe
+		// error response so fasthttp does not reuse the context or send a
+		// partial block.
+		var errResp fasthttp.Response
+		errResp.SetStatusCode(fasthttp.StatusInternalServerError)
+		errResp.SetBodyString(fasthttp.StatusMessage(fasthttp.StatusInternalServerError))
+		errResp.SetConnectionClose()
+		resp = &errResp
 	}
 	// fasthttp sends the copy from a new context, which has no request. So it
 	// cannot see that this is a HEAD request, and it sends the body.
 	if w.ctx.IsHead() {
-		w.response.SkipBody = true
+		resp.SkipBody = true
 	}
-	w.ctx.TimeoutErrorWithResponse(w.response)
-	return true
+	w.ctx.TimeoutErrorWithResponse(resp)
+	return true, w.ctx.LastTimeoutErrorResponse()
 }
