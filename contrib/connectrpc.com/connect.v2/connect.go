@@ -60,11 +60,12 @@
 // A client call span finishes once the RPC has reached a terminal state and no other stream method
 // is still running. The terminal states are Close; any Receive error (including io.EOF); the first
 // successful Receive of a client-streaming RPC, which reads its only response; any CloseSend error;
-// a SendHeaders or Send error other than io.EOF, after which Receive reports the server's error, or
-// with connect v2.0.2 and earlier any such error on a unary or server-streaming RPC, as
-// connect.Client then abandons the stream; a failure to open the stream; a panic in a stream
-// method; and the end of the RPC's context, whose error is not recorded if a Receive that was
-// running when it ended returns the end of the stream or the RPC's only response. A successful
+// a SendHeaders or Send error other than io.EOF (with connect v2.1.0 and later, other than any
+// error that matches io.EOF under errors.Is, as connect documents), after which Receive reports the
+// server's error, or with connect v2.0.2 and earlier any such error on a unary or server-streaming
+// RPC, as connect.Client then abandons the stream; a failure to open the stream; a panic in a
+// stream method; and the end of the RPC's context, whose error is not recorded if a Receive that
+// was running when it ended returns the end of the stream or the RPC's only response. A successful
 // unary response leaves its span open until Close, which connect.Client.CallUnary returns the error
 // of, or the end of the context: if the context ends first, a Close error is not recorded. Close or
 // drain client streams, or cancel their context, as connect requires, or their spans are never

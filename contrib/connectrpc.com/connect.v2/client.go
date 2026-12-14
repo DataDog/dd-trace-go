@@ -377,11 +377,23 @@ func (s *clientStream) Close() (err error) {
 	return err
 }
 
-// endWrite ends SendHeaders and Send. An error wrapping io.EOF means the server ended the stream,
-// and Receive reports why. A stream with sendEOFEnds is different: its caller abandons it after any
-// failed write, so every error ends it, and an EOF is an error.
+// endWrite ends SendHeaders and Send. An error that means that the server ended the stream (see
+// writeEnded) doesn't end it: Receive reports why. A stream with sendEOFEnds is different: its caller
+// abandons it after any failed write, so every error ends it, and an EOF is an error.
 func (s *clientStream) endWrite(err error, isPanic bool) {
-	s.call.End(err, isPanic, err != nil && (s.sendEOFEnds || !s.cfg.core.IsExpectedStreamEOF(err)), s.sendEOFEnds)
+	s.call.End(err, isPanic, err != nil && (s.sendEOFEnds || !s.writeEnded(err)), s.sendEOFEnds)
+}
+
+// writeEnded reports whether err, a SendHeaders or Send error, means that the server has already
+// ended the stream. connect.Client keeps the stream of a unary or server-streaming RPC after any
+// error that matches io.EOF under errors.Is, and connect v2.1.0 and later document that error for
+// every stream; with earlier versions, a client or bidi stream ends at an error other than
+// connect's end-of-stream signal (see connecttrace.Config.IsExpectedStreamEOF).
+func (s *clientStream) writeEnded(err error) bool {
+	if s.singleRequest || connectV21OrLater {
+		return errors.Is(err, io.EOF)
+	}
+	return s.cfg.core.IsExpectedStreamEOF(err)
 }
 
 func (s *clientStream) endCloseSend(err error, isPanic bool) {

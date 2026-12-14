@@ -786,6 +786,12 @@ func TestStreamingClientCallSpan(t *testing.T) {
 	unavailable := connectrpc.NewError(connectrpc.CodeUnavailable, "unavailable")
 	receive := func(s connectrpc.ClientStream) error { return s.Receive(nil) }
 	send := func(s connectrpc.ClientStream) error { return s.Send(wrapperspb.String("hello")) }
+	// connect v2.1.0 and later document a Send error that matches io.EOF under errors.Is as the end
+	// of the call, which Receive reports. Earlier versions document no such error.
+	codedSendOps, codedSendErrs, codedSendCode, codedSendError := []func(connectrpc.ClientStream) error{send}, []error{codedEOF}, any("internal"), "eof"
+	if connectV21OrLater {
+		codedSendOps, codedSendErrs, codedSendCode, codedSendError = []func(connectrpc.ClientStream) error{send, receive}, []error{codedEOF, nope}, "not_found", "nope"
+	}
 	for _, test := range []struct {
 		name   string
 		stream *fakeClientStream
@@ -824,9 +830,8 @@ func TestStreamingClientCallSpan(t *testing.T) {
 			wantErrs: []error{io.EOF, nope}, wantCode: "not_found", wantError: "nope",
 		},
 		{
-			name: "coded EOF from Send", stream: &fakeClientStream{send: returns(codedEOF)},
-			ops: []func(connectrpc.ClientStream) error{send}, wantErrs: []error{codedEOF},
-			wantCode: "internal", wantError: "eof",
+			name: "coded EOF from Send", stream: &fakeClientStream{send: returns(codedEOF), receive: returns(nope)},
+			ops: codedSendOps, wantErrs: codedSendErrs, wantCode: codedSendCode, wantError: codedSendError,
 		},
 		{
 			name: "coded EOF from Receive", stream: &fakeClientStream{receive: returns(codedEOF)},
@@ -1064,6 +1069,15 @@ func TestStreamingClientCallSpan(t *testing.T) {
 func TestStreamingClientTerminalError(t *testing.T) {
 	nope := connectrpc.NewError(connectrpc.CodeNotFound, "nope")
 	unavailable := connectrpc.NewError(connectrpc.CodeUnavailable, "unavailable")
+	// codedEOF is an error with a code that matches io.EOF, as a transport or an interceptor within
+	// the tracing one may return when the server has already ended the call.
+	codedEOF := connectrpc.NewError(connectrpc.CodeInternal, "stream ended").WithCause(io.EOF)
+	// A client stream's caller decides what a write error means. connect v2.1.0 and later document
+	// any error that matches io.EOF under errors.Is as the end of the call that Receive reports.
+	codedEOFCode, codedEOFError := any("internal"), "stream ended"
+	if connectV21OrLater {
+		codedEOFCode, codedEOFError = "not_found", "nope"
+	}
 	for _, test := range []struct {
 		name   string
 		spec   connectrpc.Spec
@@ -1141,6 +1155,42 @@ func TestStreamingClientTerminalError(t *testing.T) {
 			},
 			wantCode: "not_found", wantError: "nope",
 		},
+		// connect.Client keeps the stream after any error that matches io.EOF under errors.Is.
+		{
+			name: "unary: a coded Send EOF defers to Receive", spec: unarySpec,
+			stream: &fakeClientStream{send: returns(codedEOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "server stream: a coded Send EOF defers to Receive", spec: serverStreamSpec,
+			stream: &fakeClientStream{send: returns(codedEOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.CloseSend()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "server stream: a coded SendHeaders EOF defers to Receive", spec: serverStreamSpec,
+			stream: &fakeClientStream{sendHeaders: returns(codedEOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				_ = c.SendHeaders()
+				_ = c.Receive(nil)
+			},
+			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "unary: a coded Send EOF ends an abandoned stream", spec: unarySpec, abandoned: true,
+			stream:   &fakeClientStream{send: returns(codedEOF)},
+			run:      func(c *clientStream) { sendHello(c) },
+			wantCode: "internal", wantError: "stream ended",
+		},
 		{
 			name: "unary: Send EOF, then a response", spec: unarySpec,
 			stream: &fakeClientStream{send: returns(io.EOF), receive: returns(nil)},
@@ -1208,6 +1258,15 @@ func TestStreamingClientTerminalError(t *testing.T) {
 				_ = c.Receive(nil)
 			},
 			wantCode: "not_found", wantError: "nope",
+		},
+		{
+			name: "client stream: a coded Send EOF", spec: clientStreamSpec,
+			stream: &fakeClientStream{send: returns(codedEOF), receive: returns(nope)},
+			run: func(c *clientStream) {
+				sendHello(c)
+				_ = c.Receive(nil)
+			},
+			wantCode: codedEOFCode, wantError: codedEOFError,
 		},
 		{
 			name: "client stream: SendHeaders error ends the stream", spec: clientStreamSpec,
