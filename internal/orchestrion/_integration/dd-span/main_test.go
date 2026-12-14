@@ -16,13 +16,20 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/agenttest"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/maintest"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestAnnotatedMain checks that a //dd:span on func main is sent with its
 // children: the tracer must start before the main span and stop after it
 // finishes.
 func TestAnnotatedMain(t *testing.T) {
-	bin := maintest.BuildWithOrchestrion(t, "./dd-span/mainapp")
+	const pkg = "./dd-span/mainapp"
+	var bin string
+	if otelc.Enabled() {
+		bin = maintest.Build(t, pkg, true)
+	} else {
+		bin = maintest.BuildWithOrchestrion(t, pkg)
+	}
 	agent := maintest.NewAgent(t)
 	t.Logf("app output:\n%s", agent.Exec(t, bin))
 
