@@ -49,6 +49,12 @@ func init() {
 // Use [Wrap] for whole-app instrumentation. A global Middleware runs before
 // Fiber matches the endpoint and can only check its path parameters afterward;
 // it cannot prevent handler side effects from a path-parameter attack.
+//
+// When AppSec blocks a hijacked request, it sends the block through
+// fasthttp's RequestCtx.TimeoutErrorWithResponse so fasthttp does not reuse
+// the context while the hijacked handler may still read it. Do not enable
+// [tracer.WithSpanPool] with hijacked requests, because the hijacked handler
+// may still read the finished span from the context.
 func Middleware(opts ...Option) func(c *fiber.Ctx) error {
 	cfg := new(config)
 	defaults(cfg)

@@ -74,7 +74,11 @@ func Wrap(app *fiber.App, opts ...Option) *fiber.App {
 			return c.Next()
 		}
 		c.Locals(wrappedRequestKey{}, true)
-		defer c.Locals(wrappedRequestKey{}, nil)
+		defer func() {
+			if c.Context().LastTimeoutErrorResponse() == nil {
+				c.Locals(wrappedRequestKey{}, nil)
+			}
+		}()
 		return handler(c)
 	})
 

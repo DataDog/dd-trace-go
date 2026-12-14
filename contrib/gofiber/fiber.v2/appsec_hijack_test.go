@@ -152,8 +152,13 @@ func waitConnState(t *testing.T, done <-chan fasthttp.ConnState) fasthttp.ConnSt
 
 func writeRequest(t *testing.T, conn net.Conn, path string, extra ...string) {
 	t.Helper()
+	writeMethodRequest(t, conn, fasthttp.MethodGet, path, extra...)
+}
+
+func writeMethodRequest(t *testing.T, conn net.Conn, method, path string, extra ...string) {
+	t.Helper()
 	var req strings.Builder
-	req.WriteString("GET " + path + " HTTP/1.1\r\nHost: example.test\r\n")
+	req.WriteString(method + " " + path + " HTTP/1.1\r\nHost: example.test\r\n")
 	for _, line := range extra {
 		req.WriteString(line + "\r\n")
 	}
@@ -389,6 +394,10 @@ func (c *hijackContextCloser) Close() error {
 	return nil
 }
 
+// TestAppSecHijackAdaptorKeepsContext blocks the response of a net/http handler
+// that adaptor.HTTPHandler runs and that hijacked the connection. That handler
+// still reads the context after the block. fasthttp must not reset the context
+// or reuse it. fasthttp v1.82.0 and later do so when they skip a hijack handler.
 func TestAppSecHijackAdaptorKeepsContext(t *testing.T) {
 	startAppSecHijackRules(t)
 	mt := mocktracer.Start()
@@ -696,13 +705,18 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		head       bool
+		wrap       bool
 		block      bool
 		hijack     bool
 		wantClose  bool
 		wantHijack bool
 	}{
 		{name: "block-after-hijack", block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "head-block-after-hijack", head: true, block: true, hijack: true, wantClose: true, wantHijack: true},
+		{name: "wrap-block-after-hijack", wrap: true, block: true, hijack: true, wantClose: true, wantHijack: true},
 		{name: "block-without-hijack", block: true},
+		{name: "wrap-block-without-hijack", wrap: true, block: true},
 		{name: "no-block-after-hijack", hijack: true, wantHijack: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -710,8 +724,12 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 			defer mt.Stop()
 			var ran atomic.Bool
 			app := fiber.New(fiber.Config{DisableStartupMessage: true})
-			app.Use(Middleware())
-			app.Get("/", func(c *fiber.Ctx) error {
+			if tc.wrap {
+				Wrap(app)
+			} else {
+				app.Use(Middleware())
+			}
+			app.All("/", func(c *fiber.Ctx) error {
 				if tc.block {
 					c.Set("X-Block", "attack")
 				}
@@ -723,16 +741,118 @@ func TestAppSecHijackResponseFlags(t *testing.T) {
 
 			var req fasthttp.Request
 			req.SetRequestURI("http://example.test/")
+			if tc.head {
+				req.Header.SetMethod(fasthttp.MethodHead)
+			}
 			var fctx fasthttp.RequestCtx
 			fctx.Init(&req, &net.TCPAddr{}, nil)
 			app.Handler()(&fctx)
 
 			require.Equal(t, tc.wantClose, fctx.Response.ConnectionClose())
 			require.Equal(t, tc.wantHijack, fctx.Hijacked())
+			// A block that stops a hijack handler goes out from a new context,
+			// so that fasthttp does not reuse this one.
+			detached := fctx.LastTimeoutErrorResponse()
+			require.Equal(t, tc.block && tc.hijack, detached != nil)
+			if detached != nil {
+				require.Equal(t, http.StatusForbidden, detached.StatusCode())
+				require.True(t, detached.ConnectionClose())
+				require.Contains(t, string(detached.Body()), "You've been blocked")
+				// fasthttp sends the copy from a context with no request, so it
+				// cannot skip the body of a HEAD response by itself.
+				require.Equal(t, tc.head, detached.SkipBody)
+			}
+			// The hijacked handler can still read the user values of a detached
+			// context, so middleware must not restore them.
+			require.Equal(t, detached != nil, fctx.UserValue(appsecRequestKey{}) != nil)
+			require.Equal(t, tc.wrap && detached != nil, fctx.UserValue(wrappedRequestKey{}) != nil)
 			require.False(t, ran.Load(), "no test code runs a hijack handler")
 			if tc.block {
 				require.Equal(t, http.StatusForbidden, fctx.Response.StatusCode())
 			}
+		})
+	}
+}
+
+func TestAppSecHijackHeadWire(t *testing.T) {
+	startAppSecHijackRules(t)
+
+	for _, tc := range []struct {
+		name string
+		wrap bool
+	}{
+		{name: "middleware"},
+		{name: "wrap", wrap: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			var ran atomic.Bool
+			app := fiber.New(fiber.Config{DisableStartupMessage: true})
+			if tc.wrap {
+				Wrap(app)
+			} else {
+				app.Use(Middleware())
+			}
+			app.Head("/case", func(c *fiber.Ctx) error {
+				c.Set("X-Block", "attack")
+				c.Context().Hijack(hijackRawHandler(&ran))
+				return nil
+			})
+			app.Handler()
+
+			conn, done := servePipe(t, app.Server())
+			writeMethodRequest(t, conn, fasthttp.MethodHead, "/case")
+
+			raw := readUntilClose(t, conn)
+			headerEnd := bytes.Index(raw, []byte("\r\n\r\n"))
+			require.NotEqual(t, -1, headerEnd, "wire: %q", raw)
+			require.Empty(t, raw[headerEnd+4:], "HEAD block response must send no body bytes")
+
+			headReq := &http.Request{Method: http.MethodHead}
+			res, err := http.ReadResponse(bufio.NewReader(bytes.NewReader(raw)), headReq)
+			require.NoError(t, err, "wire: %q", raw)
+			require.NoError(t, res.Body.Close())
+			require.Equal(t, http.StatusForbidden, res.StatusCode)
+			require.True(t, res.Close)
+			require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+			require.False(t, ran.Load())
+		})
+	}
+}
+
+func TestAppSecHijackDetachBlockPanicSendsSafeError(t *testing.T) {
+	for _, head := range []bool{false, true} {
+		name := "GET"
+		if head {
+			name = "HEAD"
+		}
+		t.Run(name, func(t *testing.T) {
+			var req fasthttp.Request
+			req.SetRequestURI("http://example.test/case")
+			if head {
+				req.Header.SetMethod(fasthttp.MethodHead)
+			}
+			var fctx fasthttp.RequestCtx
+			fctx.Init(&req, &net.TCPAddr{}, nil)
+
+			var ran atomic.Bool
+			fctx.Hijack(hijackRawHandler(&ran))
+			fctx.Response.SetBodyString("partial block")
+
+			w := &responseWriter{fctx: &fctx}
+			w.discardHandlerResponse()
+			w.WriteHeader(http.StatusForbidden)
+			require.True(t, w.detachBlock(true))
+
+			detached := fctx.LastTimeoutErrorResponse()
+			require.NotNil(t, detached)
+			require.Equal(t, http.StatusInternalServerError, detached.StatusCode())
+			require.Equal(t, fasthttp.StatusMessage(fasthttp.StatusInternalServerError), string(detached.Body()))
+			require.True(t, detached.ConnectionClose())
+			require.Equal(t, head, detached.SkipBody)
+			require.False(t, ran.Load())
 		})
 	}
 }

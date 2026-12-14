@@ -109,7 +109,23 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	// blocking response. The defer also releases monitoring state on an
 	// unrecovered panic. Recovery must run inside next for the WAF to inspect
 	// the rendered error response before finishing.
-	finish := sync.OnceFunc(afterHandle)
+	detached := false
+	var restoreLocals func()
+	defer func() {
+		if restoreLocals != nil && !detached {
+			restoreLocals()
+		}
+	}()
+	finish := sync.OnceFunc(func() {
+		finished := false
+		defer func() {
+			if w.detachBlock(!finished) {
+				detached = true
+			}
+		}()
+		afterHandle()
+		finished = true
+	})
 	defer finish()
 
 	if handled {
@@ -126,7 +142,7 @@ func useAppSec(c *fiber.Ctx, span trace.TagSetter, next func() error) (err error
 	request := &appsecRequest{ctx: ctx, entryPath: strings.Clone(c.Path())}
 	previous := c.Locals(appsecRequestKey{})
 	c.Locals(appsecRequestKey{}, request)
-	defer c.Locals(appsecRequestKey{}, previous)
+	restoreLocals = func() { c.Locals(appsecRequestKey{}, previous) }
 	if op, ok := dyngo.FindOperation[httpsec.HandlerOperation](ctx); ok {
 		dyngo.OnData(op, func(*actions.BlockHTTP) { request.blocked.Store(true) })
 	}
@@ -334,6 +350,10 @@ type responseWriter struct {
 	// the first block response, also when the first block has no body (for
 	// example, a redirect of a POST request).
 	blockDone bool
+	// detach tells that a block stopped a pending hijack handler. The block
+	// response must then go out through TimeoutErrorWithResponse, so that
+	// fasthttp does not reuse the context. See stopHijack.
+	detach bool
 }
 
 func (w *responseWriter) Header() http.Header {
@@ -442,23 +462,56 @@ func (w *responseWriter) discardHandlerResponse() {
 			header.SetConnectionClose()
 		}
 	}
-	stopHijack(w.fctx)
+	w.stopHijack()
 }
 
-// stopHijack makes fasthttp send the blocking response before it can call a
-// hijack handler. With HijackSetNoResponse(true), fasthttp would not send the
-// blocking response at all. If the application set a hijack handler, the
-// blocking response closes the connection, so fasthttp does not call the
-// handler (see RequestCtx.Hijack). The handler stays set: fasthttpadaptor can
-// have given the live connection to a net/http handler, and fasthttp must not
-// read that connection again or reuse the context. fasthttp skips per-request
-// cleanup when it keeps the context out of the pool. This limitation can be
-// removed when fasthttp can distinguish a pending hijack callback from a
-// transferred connection and cancel only a pending callback through a public API.
-func stopHijack(ctx *fasthttp.RequestCtx) {
+// stopHijack makes sure that the blocking response reaches the client and that
+// a pending hijack handler does not run.
+//
+// fasthttp has no API to cancel a hijack handler, and since v1.82.0 it resets
+// and reuses the context when it skips one. Because a hijacked handler (such
+// as fasthttpadaptor) can still read the context, stopHijack closes the
+// connection and marks the block for TimeoutErrorWithResponse (see
+// detachBlock) so fasthttp sends a copy from a new context and does not reuse
+// this one.
+func (w *responseWriter) stopHijack() {
+	ctx := w.fctx
 	ctx.HijackSetNoResponse(false)
-	if ctx.Hijacked() && !ctx.Response.ConnectionClose() {
-		instr.Logger().Debug("gofiber/fiber.v2: AppSec blocked the request: the connection closes after the block response and the application hijack handler does not run")
-		ctx.Response.SetConnectionClose()
+	if !ctx.Hijacked() {
+		return
 	}
+	instr.Logger().Debug("gofiber/fiber.v2: AppSec blocked the request: the connection closes after the block response and the application hijack handler does not run")
+	ctx.Response.SetConnectionClose()
+	w.detach = true
+}
+
+// detachBlock sends the live response through TimeoutErrorWithResponse when a
+// block stopped a hijack handler. Call it after AppSec finishes, so that the
+// copy holds the final block response. If panicked is true, AppSec did not
+// finish writing the block, so detachBlock sends a 500 response instead.
+func (w *responseWriter) detachBlock(panicked bool) bool {
+	if !w.detach {
+		return false
+	}
+	if w.fctx.LastTimeoutErrorResponse() != nil {
+		return true
+	}
+	resp := &w.fctx.Response
+	if panicked {
+		// AppSec panicked before finishing the block response. Send a safe
+		// error response so fasthttp does not reuse the context or send a
+		// partial block.
+		var errResp fasthttp.Response
+		errResp.SetStatusCode(fasthttp.StatusInternalServerError)
+		errResp.SetBodyString(fasthttp.StatusMessage(fasthttp.StatusInternalServerError))
+		errResp.SetConnectionClose()
+		resp = &errResp
+	}
+	// fasthttp sends the copy from a new context, which has no request. So it
+	// cannot see that this is a HEAD request, and it sends the body.
+	if w.fctx.IsHead() {
+		resp.SkipBody = true
+	}
+	w.fctx.TimeoutErrorWithResponse(resp)
+	return true
 }
