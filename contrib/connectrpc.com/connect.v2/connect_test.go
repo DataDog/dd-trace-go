@@ -2153,11 +2153,11 @@ func TestHeaderCarrier(t *testing.T) {
 		}, headerSnapshot(header))
 	})
 
-	// The mark survives injectedCap-3 values that the application adds, six: with more, the injected
-	// value is kept.
+	// The mark survives injectedCap-4 values that the application adds, six: with more, the
+	// injected value is kept.
 	t.Run("values added within the mark's capacity", func(t *testing.T) {
-		require.Equal(t, 6, injectedCap-3, "the package documentation says six")
-		for _, added := range []int{injectedCap - 3, injectedCap - 2} {
+		require.Equal(t, 6, injectedCap-4, "the package documentation says six")
+		for _, added := range []int{injectedCap - 4, injectedCap - 3} {
 			header := new(connectrpc.Header)
 			headerCarrier{header: header}.Set("Baggage", "injected")
 			var want []string
@@ -2165,12 +2165,28 @@ func TestHeaderCarrier(t *testing.T) {
 				header.Add("Baggage", strconv.Itoa(i))
 				want = append(want, strconv.Itoa(i))
 			}
-			if added > injectedCap-3 {
+			if added > injectedCap-4 {
 				want = slices.Insert(want, 0, "injected")
 			}
 			clearInjected(header)
 			assert.Equal(t, want, header.Values("Baggage"), "%d added values", added)
 		}
+	})
+
+	// The application's baggage that the tracer merged into the injected value takes its place, and
+	// a write-back of the injected values keeps it with them.
+	t.Run("merged baggage", func(t *testing.T) {
+		header := new(connectrpc.Header)
+		setInjected(header, "Baggage", "user=alice,tenant=acme", "tenant=acme,llmobs.parent_id=stale")
+		header.Add("Baggage", "added")
+		injected := injectedSlices(header)
+		clearInjected(header)
+		assert.Equal(t, []string{"tenant=acme,llmobs.parent_id=stale", "added"}, header.Values("Baggage"))
+		restoreInjected(header, injected)
+		values := header.Values("Baggage")
+		require.True(t, isInjected(values))
+		assert.Equal(t, []string{"user=alice,tenant=acme"}, values)
+		assert.Equal(t, "tenant=acme,llmobs.parent_id=stale", mergedBaggage(values))
 	})
 
 	// A call that restores its trace headers, once another call sharing the CallInfo replaced them,
@@ -2840,7 +2856,8 @@ func TestAddedTraceHeaderValues(t *testing.T) {
 // baggage of a stream are still sent, once, when the stream injects its trace headers again, after
 // another call sharing the CallInfo, while the stream opened or once it was open: an untraced call,
 // which removes the injected trace headers, or a call to the same procedure, passed through. With
-// LLM Observability, the tracer merges the baggage header that it injects into with its own.
+// LLM Observability, the tracer merges the baggage header that it injects into with its own, which
+// a later injection or write-back keeps.
 func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 	for _, llmobs := range []bool{false, true} {
 		for _, mode := range []struct {
@@ -2849,8 +2866,11 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 			// traced is whether the stream is wrapped, so that it injects its trace headers again
 			// before it sends the request header.
 			traced bool
+			// span is whether the stream injects them from its call span, through the tracer,
+			// rather than writing back the values it injected.
+			span bool
 		}{
-			{name: "call span", traced: true},
+			{name: "call span", traced: true, span: true},
 			{name: "message spans", opts: []Option{WithStreamCalls(false)}, traced: true},
 			{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
 		} {
@@ -2926,15 +2946,131 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 						baggage := strings.Join(header.Values("baggage"), ",")
 						assert.Contains(t, baggage, "user=alice")
 						assert.Equal(t, 1, strings.Count(baggage, "tenant=acme"), baggage)
-						// The application's members are sent as it added them, as they would be
-						// had no other call shared the CallInfo: the tracer, with LLM
-						// Observability, neither merges them nor drops the llmobs.* ones.
-						assert.Equal(t, 1, strings.Count(baggage, "llmobs.parent_id=stale"), baggage)
+						// Written back, the application's members are sent as it added them, as
+						// they would be had no other call shared the CallInfo. Injected again from
+						// the call span, with LLM Observability, they are merged by the tracer,
+						// which drops the llmobs.* ones.
+						wantStale := 1
+						if llmobs && mode.span {
+							wantStale = 0
+						}
+						assert.Equal(t, wantStale, strings.Count(baggage, "llmobs.parent_id=stale"), baggage)
 					})
 				}
 			}
 		}
 	}
+}
+
+// TestCallerBaggageWithLLMObs checks the W3C baggage header that the application sets before a
+// call with LLM Observability, which makes the tracer merge it with the span's, dropping its
+// llmobs.* members and deleting it if none is left: the call sends the merged members, whether the
+// client stacks tracing interceptors, as manual and automatic instrumentation do, or the CallInfo
+// is reused.
+func TestCallerBaggageWithLLMObs(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// caller is the baggage header that the application sets before the calls.
+		caller string
+		// spanBaggage is whether the application's span has a baggage item, user=alice.
+		spanBaggage bool
+		// interceptors is the number of tracing interceptors that the client stacks.
+		interceptors int
+		// calls is the number of calls through the CallInfo.
+		calls int
+		opts  []Option
+		// untracedWhileOpening is whether an untraced call sharing the CallInfo, which removes the
+		// injected trace headers, is made while each call opens its stream.
+		untracedWhileOpening bool
+		// want is the baggage that every call sends, as a set of members.
+		want []string
+	}{
+		{name: "one interceptor", caller: "tenant=acme", spanBaggage: true, interceptors: 1, calls: 1, want: []string{"user=alice", "tenant=acme"}},
+		{name: "stacked interceptors", caller: "tenant=acme", spanBaggage: true, interceptors: 2, calls: 1, want: []string{"user=alice", "tenant=acme"}},
+		{name: "reused CallInfo", caller: "tenant=acme", spanBaggage: true, interceptors: 1, calls: 2, want: []string{"user=alice", "tenant=acme"}},
+		{name: "stale llmobs member", caller: "llmobs.parent_id=stale,tenant=acme", spanBaggage: true, interceptors: 2, calls: 2, want: []string{"user=alice", "tenant=acme"}},
+		{
+			name: "untraced call while a stream without a call span opens", caller: "tenant=acme", spanBaggage: true, interceptors: 1, calls: 2,
+			opts: []Option{WithStreamCalls(false)}, untracedWhileOpening: true, want: []string{"user=alice", "tenant=acme"},
+		},
+		{
+			name: "untraced call while a stream with a call span opens", caller: "tenant=acme", spanBaggage: true, interceptors: 1, calls: 2,
+			untracedWhileOpening: true, want: []string{"user=alice", "tenant=acme"},
+		},
+		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
+		{name: "only stale llmobs members, stacked interceptors", caller: "llmobs.parent_id=stale", interceptors: 2, calls: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+			collector := llmobstest.New(t)
+			_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
+				tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+			require.NoError(t, err)
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			if test.spanBaggage {
+				parent.SetBaggageItem("user", "alice")
+			}
+			var sent [][]string
+			client := connectrpc.ClientFunc(func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				info, _ := connectrpc.CallInfoForClientContext(ctx)
+				stream := &fakeClientStream{send: func() error {
+					var members []string
+					for _, value := range info.RequestHeader().Values("baggage") {
+						for member := range strings.SplitSeq(value, ",") {
+							members = append(members, strings.TrimSpace(member))
+						}
+					}
+					sent = append(sent, members)
+					return nil
+				}}
+				if test.untracedWhileOpening {
+					untraced, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)}, WithUntracedMethods(unaryProcedure))
+					require.NoError(t, err)
+					require.NoError(t, untraced.Close())
+				}
+				return fakeClientFunc(stream, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+			})
+			for range test.interceptors {
+				client = NewClientInterceptor(test.opts...)(client)
+			}
+			ctx, info := connectrpc.NewClientContext(ctx)
+			info.RequestHeader().Set("baggage", test.caller)
+			for range test.calls {
+				stream, err := client(ctx, bidiSpec)
+				require.NoError(t, err)
+				sendHello(stream)
+				require.NoError(t, stream.Close())
+			}
+			require.Len(t, sent, test.calls)
+			for i, members := range sent {
+				assert.ElementsMatch(t, test.want, members, "call %d", i)
+			}
+		})
+	}
+
+	// An untraced call through the CallInfo sends the application's baggage as it set it, which a
+	// traced call's tracer merged.
+	t.Run("untraced call after a traced one", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+		collector := llmobstest.New(t)
+		_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
+			tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+		require.NoError(t, err)
+		parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+		defer parent.Finish()
+		parent.SetBaggageItem("user", "alice")
+		ctx, info := connectrpc.NewClientContext(ctx)
+		info.RequestHeader().Set("baggage", "tenant=acme")
+		traced, err := traceFakeClient(ctx, bidiSpec, &fakeClientStream{})
+		require.NoError(t, err)
+		require.Contains(t, info.RequestHeader().Get("baggage"), "user=alice")
+		require.NoError(t, traced.Close())
+		untraced, err := traceFakeClient(ctx, bidiSpec, &fakeClientStream{}, WithUntracedMethods(bidiSpec.Procedure))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"tenant=acme"}, info.RequestHeader().Values("baggage"))
+		require.NoError(t, untraced.Close())
+	})
 }
 
 // TestReusedCallInfo checks calls that share a CallInfo, attached with connect.NewClientContext:

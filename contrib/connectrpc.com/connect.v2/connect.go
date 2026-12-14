@@ -30,7 +30,10 @@
 // the application added to its own trace headers once they were injected, as a proxy that forwards
 // the trace headers it received with Header.Add may, so that the server receives them once; W3C
 // baggage keeps them, and so does a stream without spans, which isn't wrapped. A call that injects
-// its trace headers again keeps the members that the application added to W3C baggage.
+// its trace headers again keeps the members that the application added to W3C baggage. With LLM
+// Observability, the tracer merges the W3C baggage that the application set into the baggage that
+// it injects, without the llmobs.* members, or removes it if none is left: the calls through the
+// CallInfo, and a stream that injects its trace headers again, keep the members that it merged.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
@@ -122,6 +125,7 @@ import (
 	"connectrpc.com/connect/v2/connectproto"
 
 	"github.com/DataDog/dd-trace-go/v2/contrib/connectrpc.com/connecttrace"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
@@ -290,25 +294,36 @@ type headerCarrier struct {
 // Set replaces the values of key with value, marked as injected (see clearInjected), so that
 // injecting into the header of a reused CallInfo doesn't duplicate the trace headers.
 func (c headerCarrier) Set(key, value string) {
+	setInjected(c.header, key, value, "")
+}
+
+// setInjected replaces the values of key in header with value, marked as injected. merged is the
+// application's W3C baggage that the tracer merged into value, if any (see mergingCarrier).
+func setInjected(header *connectrpc.Header, key, value, merged string) {
 	values := make([]string, 1, injectedCap)
 	values[0] = value
 	spare := values[:injectedCap]
-	spare[injectedCap-2], spare[injectedCap-1] = value, injectedMark
-	c.header.SetValues(key, values)
+	spare[injectedCap-3], spare[injectedCap-2], spare[injectedCap-1] = merged, value, injectedMark
+	header.SetValues(key, values)
 }
 
+// baggageKey is the canonical key of the W3C baggage header: connect.Header doesn't allocate to
+// canonicalize it.
+const baggageKey = "Baggage"
+
 // injectedMark is the last element of the slices that headerCarrier.Set writes, past their length,
-// after the injected value. connect keeps the request header of a reused CallInfo, and
-// connect.Header keeps the slices that SetValues is given and yields them from All: the mark tells
-// the trace headers that an earlier call injected from those of the application. The application's
-// Set or SetValues replaces a marked slice, while its Add appends to it in place, leaving the mark,
-// until the slice is full. The injected value tells one that the application overwrote in place,
-// through the slice that Header.Values returns, which aliases the header.
+// after the application's merged baggage, if any, and the injected value. connect keeps the request
+// header of a reused CallInfo, and connect.Header keeps the slices that SetValues is given and
+// yields them from All: the mark tells the trace headers that an earlier call injected from those
+// of the application. The application's Set or SetValues replaces a marked slice, while its Add
+// appends to it in place, leaving the mark, until the slice is full. The injected value tells one
+// that the application overwrote in place, through the slice that Header.Values returns, which
+// aliases the header.
 const injectedMark = "\x00dd-trace-go:injected"
 
-// injectedCap is the capacity of the slices that headerCarrier.Set writes: their injected value and
-// mark survive injectedCap-3 values added by the application.
-const injectedCap = 9
+// injectedCap is the capacity of the slices that headerCarrier.Set writes: their merged baggage,
+// injected value and mark survive injectedCap-4 values added by the application.
+const injectedCap = 10
 
 // warnIfHeaderCopiesSlices logs a warning, once, if connect.Header doesn't keep the slices that
 // SetValues is given, spare capacity included, and yield them from All, as connect v2.0.0 documents.
@@ -335,17 +350,25 @@ func headerKeepsSlices(header *connectrpc.Header) bool {
 // isInjected reports whether values start with one that headerCarrier.Set wrote, and that the
 // application hasn't overwritten since. Any others were added by the application.
 func isInjected(values []string) bool {
-	if len(values) == 0 || len(values) >= injectedCap-1 || cap(values) != injectedCap {
+	if len(values) == 0 || len(values) >= injectedCap-2 || cap(values) != injectedCap {
 		return false
 	}
 	spare := values[:injectedCap]
 	return spare[injectedCap-1] == injectedMark && spare[injectedCap-2] == values[0]
 }
 
+// mergedBaggage returns the application's W3C baggage that the tracer merged into the injected
+// value of values, which isInjected reports, if any.
+func mergedBaggage(values []string) string {
+	return values[:injectedCap][injectedCap-3]
+}
+
 // clearInjected removes the trace headers that an earlier call injected into header, keeping the
 // values that the application added to them. An injection only replaces the keys that it writes:
 // without this, a call through a reused CallInfo would send those that an earlier call wrote and
-// it doesn't, such as x-datadog-origin or baggage, or all of them if it injects nothing.
+// it doesn't, such as x-datadog-origin or baggage, or all of them if it injects nothing. The
+// application's W3C baggage that the tracer merged into an injected value takes its place, as the
+// tracer read it, so that the next injection merges it again.
 func clearInjected(header *connectrpc.Header) {
 	if header.Len() == 0 {
 		return
@@ -353,6 +376,8 @@ func clearInjected(header *connectrpc.Header) {
 	for key, values := range header.All() {
 		switch {
 		case !isInjected(values):
+		case mergedBaggage(values) != "":
+			header.SetValues(key, append([]string{mergedBaggage(values)}, values[1:]...))
 		case len(values) == 1:
 			header.Delete(key)
 		default:
@@ -369,6 +394,8 @@ type injectedSlice struct {
 	// overwrite its value, through the slice that Header.Values returns.
 	first *string
 	value string
+	// merged is the application's W3C baggage that the tracer merged into value, if any.
+	merged string
 }
 
 // holdsSlice reports whether injected holds the value slice of key whose first element is first.
@@ -389,7 +416,7 @@ func injectedSlices(header *connectrpc.Header) []injectedSlice {
 			if injected == nil {
 				injected = make([]injectedSlice, 0, header.Len())
 			}
-			injected = append(injected, injectedSlice{key: key, first: &values[0], value: values[0]})
+			injected = append(injected, injectedSlice{key: key, first: &values[0], value: values[0], merged: mergedBaggage(values)})
 		}
 	}
 	return injected
@@ -399,9 +426,8 @@ func injectedSlices(header *connectrpc.Header) []injectedSlice {
 // injectedSlices returned, without reading the span that they were injected from.
 func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
 	clearInjected(header)
-	carrier := headerCarrier{header: header}
 	for _, slice := range injected {
-		carrier.Set(slice.key, slice.value)
+		setInjected(header, slice.key, slice.value, slice.merged)
 	}
 }
 
@@ -419,29 +445,36 @@ func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 }
 
 // keepAddedBaggage runs reinject, which injects the trace headers into header again, keeping the
-// members that the application added to the W3C baggage header, as dropAdded does: reinject
-// replaces them if it writes the baggage header. A call sharing the CallInfo that injected its own
-// baggage has already replaced them, as any injection does. reinject doesn't see them: with LLM
-// Observability, the tracer merges the baggage header that it injects into with its own, dropping
-// the llmobs.* members, and they would then be sent twice. They are added back as they were, which
-// the call would have sent had no other call shared the CallInfo, even if reinject panics.
-func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
-	added := header.Values("baggage")
-	if isInjected(added) {
-		added = added[1:]
+// members that the application added to the W3C baggage header, as dropAdded does, and those that
+// the tracer merged into the injected value (see mergingCarrier): reinject replaces them if it
+// writes the baggage header, unless it reports that the tracer merged them, or deleted them, as it
+// does with LLM Observability. A call sharing the CallInfo that injected its own baggage has
+// already replaced or merged them, as any injection does. A value that the injected value written
+// back already merged, such as the one that clearInjected gave back, isn't added again.
+func keepAddedBaggage(header *connectrpc.Header, reinject func() (merged bool)) {
+	var added []string
+	if values := header.Values(baggageKey); !isInjected(values) {
+		added = slices.Clone(values)
+	} else if len(values) > 1 || mergedBaggage(values) != "" {
+		if merged := mergedBaggage(values); merged != "" {
+			added = append(added, merged)
+		}
+		added = append(added, values[1:]...)
 	}
-	if len(added) == 0 {
-		reinject()
+	if reinject() || len(added) == 0 {
 		return
 	}
-	added = slices.Clone(added)
-	header.Delete("baggage")
-	defer func() {
-		for _, value := range added {
-			header.Add("baggage", value)
-		}
-	}()
-	reinject()
+	values := header.Values(baggageKey)
+	if !isInjected(values) {
+		// reinject wrote no baggage: clearInjected kept the application's.
+		return
+	}
+	if merged := mergedBaggage(values); merged != "" && added[0] == merged {
+		added = added[1:]
+	}
+	for _, value := range added {
+		header.Add(baggageKey, value)
+	}
 }
 
 // injectionChanged reports whether the injected values of header are no longer exactly those of
@@ -494,8 +527,66 @@ func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
 }
 
 // inject replaces the trace headers that an earlier call injected into header with those of the
-// span of ctx, if any.
-func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) {
+// span of ctx, if any, and reports whether the tracer merged or deleted the application's W3C
+// baggage (see mergingCarrier).
+func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) (merged bool) {
 	clearInjected(header)
-	cfg.core.Inject(ctx, headerCarrier{header: header})
+	carrier, merging := injectionCarrier(header)
+	cfg.core.Inject(ctx, carrier)
+	return merging.finish()
+}
+
+// injectionCarrier returns the carrier to inject into header, from which clearInjected removed an
+// earlier injection: a mergingCarrier, also returned, if header holds the application's W3C
+// baggage, or a headerCarrier, which costs no allocation.
+func injectionCarrier(header *connectrpc.Header) (tracer.TextMapWriter, *mergingCarrier) {
+	if len(header.Values(baggageKey)) == 0 {
+		return headerCarrier{header: header}, nil
+	}
+	merging := &mergingCarrier{headerCarrier: headerCarrier{header: header}}
+	return merging, merging
+}
+
+// mergingCarrier is the headerCarrier of an injection into a header that holds the application's
+// W3C baggage. With LLM Observability, the tracer reads it through ForeachKey, and merges its
+// members, except the llmobs.* ones and those of the span's baggage items, into the baggage header
+// that it injects, or deletes it if it injects none. Set keeps the baggage that the tracer read
+// with the injected value, which clearInjected gives back. finish deletes the baggage that the
+// tracer would have deleted: it can only delete from its own carriers.
+type mergingCarrier struct {
+	headerCarrier
+	// read is the application's baggage that the tracer read, if it did.
+	read string
+	// set is whether the tracer set the baggage header.
+	set bool
+}
+
+func (c *mergingCarrier) ForeachKey(handler func(key, value string) error) error {
+	return c.headerCarrier.ForeachKey(func(key, value string) error {
+		if strings.EqualFold(key, baggageKey) {
+			c.read = value
+		}
+		return handler(key, value)
+	})
+}
+
+func (c *mergingCarrier) Set(key, value string) {
+	if !strings.EqualFold(key, baggageKey) {
+		c.headerCarrier.Set(key, value)
+		return
+	}
+	c.set = true
+	setInjected(c.header, key, value, c.read)
+}
+
+// finish deletes the application's baggage if the tracer read it but set no baggage header, and
+// reports whether the tracer read it, and so merged or deleted it. c may be nil.
+func (c *mergingCarrier) finish() (merged bool) {
+	if c == nil || c.read == "" {
+		return false
+	}
+	if !c.set {
+		c.header.Delete(baggageKey)
+	}
+	return true
 }
