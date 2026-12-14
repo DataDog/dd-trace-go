@@ -38,6 +38,8 @@ type FinishMode struct {
 	// liveCall is set by SpanFinish.modeFor for an error that a client call returned while its
 	// CallContext wasn't done.
 	liveCall bool
+	// handlerEnd is set by SpanFinish.modeFor to the end of its HandlerContext, if it has ended.
+	handlerEnd error
 }
 
 // UnaryFinishMode returns the finish mode of a unary call span over protocol whose request used
@@ -54,7 +56,7 @@ func UnaryFinishMode(protocol *Protocol, httpMethod string, wire bool) FinishMod
 
 func (m FinishMode) codeOf(lib *Library, err error) Code {
 	if m.Wire {
-		return lib.wireCodeOf(err, m.HTTP)
+		return lib.wireCodeOf(err, m.HTTP, m.handlerEnd)
 	}
 	return lib.codeOf(err)
 }
@@ -78,16 +80,20 @@ type SpanFinish struct {
 	Protocol *Protocol
 	// Mode selects the non-error outcomes and the reported code.
 	Mode FinishMode
-	// CallContext, if set, is the context of the client call that the span is part of. A local
-	// *connect.Error with CodeCanceled, neither remote nor a wire error, that the call returns while
-	// CallContext isn't done is then not the call's cancellation, so the non-error codes don't
-	// suppress it, unless it wraps context.Canceled, as when an interceptor inside the tracing one
-	// cancels the context that it passes on: connect v1 and connecthttp report a peer's
-	// RST_STREAM(CANCEL) with that code, and so do connect v1 since v1.21.1, and connect v2.0.2 and
-	// earlier, for a connection reset, a broken pipe or a closed HTTP/2 stream. A ClientCall
-	// initialized with it also records an end of the stream's context that an operation saw before
-	// the context watcher could run.
+	// CallContext, if set, is the context of the client call that the span is part of. A
+	// *connect.Error with CodeCanceled, neither a peer's verdict (see ErrorInfo.ClientSide) nor a
+	// wire error, that the call returns while CallContext isn't done is then not the call's
+	// cancellation, so the non-error codes don't suppress it, unless it wraps context.Canceled, as
+	// when an interceptor inside the tracing one cancels the context that it passes on: connect v1
+	// and connecthttp report a peer's RST_STREAM(CANCEL) with that code, and so do connect v1 since
+	// v1.21.1, and connect v2.0.2 and earlier, for a connection reset, a broken pipe or a closed
+	// HTTP/2 stream. A ClientCall initialized with it also records an end of the stream's context
+	// that an operation saw before the context watcher could run.
 	CallContext context.Context
+	// HandlerContext, if set, is the context of the handler whose call span finishes. With
+	// FinishMode.HTTP, a remote *connect.Error that the handler returns once it has ended is then
+	// reported with the code of its end, as connecthttp sends it in connect v2.1.0 and later.
+	HandlerContext context.Context
 }
 
 // modeFor returns the finish mode of err, which the call returns now: its CallContext may be done
@@ -95,6 +101,9 @@ type SpanFinish struct {
 func (f *SpanFinish) modeFor(err error) FinishMode {
 	mode := f.Mode
 	mode.liveCall = err != nil && f.CallContext != nil && f.CallContext.Err() == nil
+	if err != nil && f.HandlerContext != nil {
+		mode.handlerEnd = f.HandlerContext.Err()
+	}
 	return mode
 }
 
@@ -143,7 +152,7 @@ func (c *Config) isNonErrorCode(err error, code Code, mode FinishMode) bool {
 		return true
 	}
 	info := c.lib.inspect(err)
-	return !info.Coded || info.Remote || errors.Is(err, context.Canceled) || c.lib.isWireError(err)
+	return !info.Coded || info.isVerdict() || errors.Is(err, context.Canceled) || c.lib.isWireError(err)
 }
 
 // IsExpectedStreamEOF reports whether err is connect's normal end-of-stream signal. err must be
@@ -154,10 +163,11 @@ func (c *Config) IsExpectedStreamEOF(err error) bool {
 
 // IsRemoteError reports whether err is a peer's verdict that ErrorInfo reports as Remote: a
 // *connect.Error that a transport decoded from the response, or took from the handler of an
-// in-process call, and that server transports don't forward as the handler's own. connect v1's
-// wire errors, which they do forward, are not; neither is an error that is unsafe to inspect.
+// in-process call, and that server transports don't forward as the handler's own. One that
+// ErrorInfo reports as ClientSide is not; neither are connect v1's wire errors, which the server
+// transports do forward, nor an error that is unsafe to inspect.
 func (c *Config) IsRemoteError(err error) bool {
-	return err != nil && c.lib.isSafeToInspect(err) && c.lib.inspect(err).Remote
+	return err != nil && c.lib.isSafeToInspect(err) && c.lib.inspect(err).isVerdict()
 }
 
 // FinishSpan finishes span, unless it is nil, with err as f classifies it. A panic in the error

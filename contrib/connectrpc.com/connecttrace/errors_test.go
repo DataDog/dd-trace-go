@@ -37,6 +37,7 @@ type testError struct {
 	message     string
 	cause       error
 	remote      bool
+	clientSide  bool
 	wire        bool
 	notModified bool
 	details     []*testDetail
@@ -83,6 +84,14 @@ func (e *testError) withRemote() *testError {
 	return &clone
 }
 
+// withClientSide marks e remote, as an error that the client side produced for a call, as connect
+// v2.1.0 and later mark them.
+func (e *testError) withClientSide() *testError {
+	clone := *e
+	clone.remote, clone.clientSide = true, true
+	return &clone
+}
+
 func (e *testError) withWire() *testError {
 	clone := *e
 	clone.wire = true
@@ -115,7 +124,7 @@ var testLibrary = Library{
 		case testErr == nil:
 			return ErrorInfo{Coded: true, Nil: true}
 		default:
-			return ErrorInfo{Coded: true, Code: testErr.code, Remote: testErr.remote}
+			return ErrorInfo{Coded: true, Code: testErr.code, Remote: testErr.remote, ClientSide: testErr.clientSide}
 		}
 	},
 	IsNotModified: func(err error) bool {
@@ -249,13 +258,36 @@ func TestCodeOf(t *testing.T) {
 		{name: "unknown code beats an os deadline", err: newTestError(CodeUnknown, "query").withCause(osDeadline), want: CodeUnknown, wantWire: CodeUnknown},
 		{name: "cancellation beats an os deadline", err: errors.Join(osDeadline, context.Canceled), want: CodeCanceled, wantWire: CodeCanceled},
 		{name: "remote error caused by an os deadline", err: newTestError(CodeUnknown, "upstream").withCause(osDeadline).withRemote(), want: CodeUnknown, wantWire: CodeInternal},
+		// The server transports don't forward a call's outcome either when the client side produced it.
+		{name: "client-side error", err: newTestError(CodeCanceled, "canceled").withClientSide(), want: CodeCanceled, wantWire: CodeInternal},
 		// The server transports forward a wire error as the handler's own.
 		{name: "wire error", err: newTestError(codeNotFound, "upstream").withWire(), want: codeNotFound, wantWire: codeNotFound},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Equal(t, test.want, testLibrary.codeOf(test.err))
-			assert.Equal(t, test.wantWire, testLibrary.wireCodeOf(test.err, false))
-			assert.Equal(t, cmp.Or(test.wantHTTP, test.wantWire), testLibrary.wireCodeOf(test.err, true))
+			assert.Equal(t, test.wantWire, testLibrary.wireCodeOf(test.err, false, nil))
+			assert.Equal(t, cmp.Or(test.wantHTTP, test.wantWire), testLibrary.wireCodeOf(test.err, true, nil))
+		})
+	}
+
+	// connecthttp sends a remote error that a handler returns once its context has ended with the
+	// code of the end, in connect v2.1.0 and later.
+	for _, test := range []struct {
+		name       string
+		err        error
+		handlerEnd error
+		overHTTP   bool
+		want       Code
+	}{
+		{name: "remote error once canceled", err: remote, handlerEnd: context.Canceled, overHTTP: true, want: CodeCanceled},
+		{name: "remote error past the deadline", err: remote, handlerEnd: context.DeadlineExceeded, overHTTP: true, want: CodeDeadlineExceeded},
+		{name: "client-side error once canceled", err: newTestError(CodeCanceled, "canceled").withClientSide(), handlerEnd: context.Canceled, overHTTP: true, want: CodeCanceled},
+		{name: "remote error while the handler runs", err: remote, overHTTP: true, want: CodeInternal},
+		{name: "remote error once canceled, without HTTP", err: remote, handlerEnd: context.Canceled, want: CodeInternal},
+		{name: "local error once canceled", err: newTestError(codeNotFound, "nope"), handlerEnd: context.Canceled, overHTTP: true, want: codeNotFound},
+	} {
+		t.Run("handler end/"+test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, testLibrary.wireCodeOf(test.err, test.overHTTP, test.handlerEnd))
 		})
 	}
 }
@@ -311,6 +343,7 @@ func TestIsRemoteError(t *testing.T) {
 		{name: "nil", err: nil},
 		{name: "remote error", err: remote, want: true},
 		{name: "wrapped remote error", err: fmt.Errorf("call: %w", remote), want: true},
+		{name: "remote error that the client side produced", err: newTestError(codeUnavailable, "connection refused").withClientSide()},
 		{name: "local error", err: newTestError(codeNotFound, "nope")},
 		{name: "local error caused by a remote error", err: newTestError(codeUnavailable, "retry").withCause(remote)},
 		{name: "wire error", err: newTestError(codeNotFound, "upstream").withWire()},

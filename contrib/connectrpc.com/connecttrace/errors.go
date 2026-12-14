@@ -22,9 +22,18 @@ type ErrorInfo struct {
 	Nil bool
 	// Code is the code that its Code method reports. It is not used when Nil is set.
 	Code Code
-	// Remote reports whether that *connect.Error is a peer's verdict, which server transports
-	// don't forward as the handler's own.
+	// Remote reports whether that *connect.Error is the outcome of a call, which server transports
+	// don't forward as the handler's own: a peer's verdict, unless ClientSide is set.
 	Remote bool
+	// ClientSide reports whether a Remote *connect.Error is not a peer's verdict but an error that
+	// the client side produced for the call, such as the end of its context or a failed
+	// connection, which connect v2.1.0 and later also mark remote (connectrpc/connect-go#1105).
+	ClientSide bool
+}
+
+// isVerdict reports whether the *connect.Error that info describes is a peer's verdict.
+func (info ErrorInfo) isVerdict() bool {
+	return info.Remote && !info.ClientSide
 }
 
 // Library describes the errors of a connect major version. An integration declares it once. Its
@@ -80,12 +89,16 @@ func (l *Library) codeOf(err error) Code {
 }
 
 // wireCodeOf is codeOf as the server transports report a handler's error: they don't forward a
-// remote *connect.Error, the verdict of a call the handler made, as its own, but send
-// CodeInternal. Over HTTP, connect also sends an uncoded error that wraps os.ErrDeadlineExceeded,
-// unless it wraps context.Canceled, as CodeDeadlineExceeded.
-func (l *Library) wireCodeOf(err error, overHTTP bool) Code {
+// remote *connect.Error, the outcome of a call the handler made, as its own, but send
+// CodeInternal, or over HTTP the code of handlerEnd, the end of the handler's context, if it has
+// ended (see SpanFinish.HandlerContext). Over HTTP, connect also sends an uncoded error that wraps
+// os.ErrDeadlineExceeded, unless it wraps context.Canceled, as CodeDeadlineExceeded.
+func (l *Library) wireCodeOf(err error, overHTTP bool, handlerEnd error) Code {
 	info := l.inspect(err)
 	if info.Coded && info.Remote {
+		if overHTTP && handlerEnd != nil {
+			return l.codeOf(handlerEnd)
+		}
 		return CodeInternal
 	}
 	code := l.codeOf(err)

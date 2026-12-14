@@ -41,6 +41,9 @@ func (cfg *config) traceServer(ctx context.Context, spec connectrpc.Spec, unreco
 		return next(ctx, spec, cfg.messageStream(ctx, tagged, stream, protocol, header))
 	}
 	finish := connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: handlerFinishMode(ctx, protocol, unary)}
+	if connectV21OrLater {
+		finish.HandlerContext = ctx
+	}
 	span, ctx := cfg.core.StartServerCall(ctx, tagged, protocol, call, headerCarrier{header: header})
 	var guard connecttrace.Guard
 	defer cfg.core.FinishOnReturn(&guard, &span, &err, &finish, nil)

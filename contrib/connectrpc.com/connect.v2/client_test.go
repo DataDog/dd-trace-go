@@ -1749,6 +1749,10 @@ func TestStreamingClientConnectionReset(t *testing.T) {
 func TestClientLocalCancellation(t *testing.T) {
 	reset := connectrpc.NewError(connectrpc.CodeCanceled, "read: connection reset by peer")
 	remote := connectrpc.NewError(connectrpc.CodeCanceled, "canceled").WithRemote()
+	// connect v2.1.0 and later mark remote the errors that the client side produces for a call, with
+	// their cause; in earlier versions, only a peer's verdict is remote, and an in-process one may
+	// keep the cause that the handler gave it.
+	clientSide := connectrpc.NewError(connectrpc.CodeCanceled, "read: connection reset by peer").WithCause(io.ErrUnexpectedEOF).WithRemote()
 	for _, test := range []struct {
 		name string
 		// receive is what the stream's Receive returns, once it has canceled the call's context if
@@ -1760,6 +1764,8 @@ func TestClientLocalCancellation(t *testing.T) {
 		{name: "local cancellation of a live call", receive: reset, wantError: true},
 		{name: "local cancellation once the context is canceled", receive: reset, cancel: true},
 		{name: "remote cancellation", receive: remote},
+		{name: "client-side cancellation of a live call", receive: clientSide, wantError: connectV21OrLater},
+		{name: "client-side cancellation once the context is canceled", receive: clientSide, cancel: true},
 		{name: "uncoded cancellation", receive: context.Canceled},
 		// What connecthttp returns once an interceptor inside the tracing one has canceled the
 		// context that it passed on.
@@ -2432,7 +2438,8 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 	}
 
 	// Under -race, these fail if the interceptor reads the metadata from Receive. connectinprocess
-	// itself reads the metadata from the first Receive, so only the HTTP transports allow setting
+	// itself reads the metadata from the first Receive, and so does connecthttp in connect v2.1.0 and
+	// later (see receiveSendsRequest), so only the HTTP transports of earlier versions allow setting
 	// it concurrently.
 	for _, mode := range []struct {
 		name string
@@ -2443,6 +2450,9 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 	} {
 		for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
 			t.Run("header set after Receive started/"+mode.name+"/"+transport.name, func(t *testing.T) {
+				if receiveSendsRequest(transport) {
+					t.Skip("the first Receive sends the request header")
+				}
 				mt := startMockTracer(t)
 				client := newTestRig(t, transport, rigOptions{}).client(NewClientInterceptor(slices.Concat(mode.opts, []Option{WithMetadataTags()})...))
 				for range 20 {

@@ -74,13 +74,16 @@ func NoDebugStack() OptionFn {
 // stream messages, is connect's normal end of stream (io.EOF, which connecthttp wraps with
 // CodeUnknown). Any other explicit code takes precedence over the error it wraps. On servers, a
 // handler's error has the code that the transports send for it: CodeInternal for a remote error,
-// such as the error of a call it made, and, over connecthttp, CodeDeadlineExceeded for an uncoded
-// error that wraps os.ErrDeadlineExceeded, such as a network timeout. On clients, CodeCanceled only
-// suppresses cancellations: a call that returns a CodeCanceled error while its context isn't done
-// records it, unless the error is remote (see connect.Error.IsRemote) or wraps context.Canceled, as
-// when an interceptor inside this one cancels the context that it passes on, or WithErrorCheck
-// suppresses it. connecthttp reports a peer's RST_STREAM(CANCEL) with that code, and so do connect
-// v2.0.2 and earlier for a connection reset, a broken pipe or a closed HTTP/2 stream.
+// such as the error of a call it made, or over connecthttp in connect v2.1.0 and later, once the
+// handler's context has ended, the code of the end; and over connecthttp, CodeDeadlineExceeded for
+// an uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout. On clients,
+// CodeCanceled only suppresses cancellations: a call that returns a CodeCanceled error while its
+// context isn't done records it, unless the error is the server's verdict (remote, see
+// connect.Error.IsRemote, and with connect v2.1.0 and later, which also mark remote the errors
+// that the client side produces, without a cause) or wraps context.Canceled, as when an
+// interceptor inside this one cancels the context that it passes on, or WithErrorCheck suppresses
+// it. connecthttp reports a peer's RST_STREAM(CANCEL) with that code, and so do connect v2.0.2 and
+// earlier for a connection reset, a broken pipe or a closed HTTP/2 stream.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)

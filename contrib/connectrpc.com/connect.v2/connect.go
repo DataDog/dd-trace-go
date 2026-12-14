@@ -63,14 +63,15 @@
 // drain client streams, or cancel their context, as connect requires, or their spans are never
 // finished. Close abandons a stream: the error of a Receive that returns once Close has been called
 // is not recorded, unless that Receive was running when Close was called and returns the server's
-// verdict: an error whose first *connect.Error, as errors.As finds it, reports IsRemote.
-// connecthttp's error for a response whose HTTP status rejects the call, as a proxy's or a load
-// balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it remote, but its message
-// starts with "HTTP status ". Other local errors that race Close are not recorded, since they
-// cannot be distinguished reliably from teardown errors. With connect v2.0.2 and earlier, whose
-// connectinprocess returns all that the server sends on a client-streaming RPC, a caller that reads
-// past the only response gets results that the call span doesn't record: the generated
-// CloseAndReceive only reads the first.
+// verdict: an error whose first *connect.Error, as errors.As finds it, reports IsRemote and, with
+// connect v2.1.0 and later, which also mark remote the errors that the client side produces for a
+// call, has no cause. connecthttp's error for a response whose HTTP status rejects the call, as a
+// proxy's or a load balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it
+// remote, but its message starts with "HTTP status ". Other errors that race Close are not
+// recorded, since they cannot be distinguished reliably from teardown errors. With connect v2.0.2
+// and earlier, whose connectinprocess returns all that the server sends on a client-streaming RPC,
+// a caller that reads past the only response gets results that the call span doesn't record: the
+// generated CloseAndReceive only reads the first.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)
@@ -85,6 +86,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 
 	connectrpc "connectrpc.com/connect/v2"
@@ -147,6 +149,16 @@ func transportProtocol(info *connectrpc.CallInfo) *connecttrace.Protocol {
 	return connecttrace.ProtocolFor(info.Protocol)
 }
 
+// connectV21OrLater reports whether connect is v2.1.0 or later, which changed the errors of a call
+// (connectrpc/connect-go#1105): it also marks remote the errors that the client side produces for
+// a call, each wrapping its local cause, while a peer's verdict has none, and connecthttp sends a
+// remote error that a handler returns once its context has ended with the code of the end. In
+// connect v2.0.2 and earlier, only a peer's verdict is remote, and connectinprocess may keep the
+// cause that the handler gave it.
+//
+// TODO: remove once the go.mod minimum of connect is v2.1.0 or later.
+var connectV21OrLater = !strings.HasPrefix(connectrpc.Version, "2.0.")
+
 // library describes connect's errors. Code and IsRemote report a nil *connectrpc.Error as
 // CodeUnknown and not remote.
 var library = connecttrace.Library{
@@ -155,7 +167,11 @@ var library = connecttrace.Library{
 		if !ok {
 			return connecttrace.ErrorInfo{}
 		}
-		return connecttrace.ErrorInfo{Coded: true, Nil: connectErr == nil, Code: connecttrace.Code(connectErr.Code()), Remote: connectErr.IsRemote()}
+		remote := connectErr.IsRemote()
+		return connecttrace.ErrorInfo{
+			Coded: true, Nil: connectErr == nil, Code: connecttrace.Code(connectErr.Code()), Remote: remote,
+			ClientSide: remote && connectV21OrLater && connectErr.Unwrap() != nil,
+		}
 	},
 	IsNotModified: connecthttp.IsNotModifiedError,
 	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {

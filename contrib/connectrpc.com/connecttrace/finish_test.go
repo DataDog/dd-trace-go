@@ -565,6 +565,7 @@ func TestIsSuppressedTerminalError(t *testing.T) {
 		{name: "remote error on a server", err: remoteCanceled, mode: FinishMode{Wire: true}},
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},
 		{name: "remote cancellation of a live call", err: remoteCanceled, mode: FinishMode{liveCall: true}, want: true},
+		{name: "client-side cancellation of a live call", err: newTestError(CodeCanceled, "stream reset").withClientSide(), mode: FinishMode{liveCall: true}},
 		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), mode: FinishMode{liveCall: true}, want: true},
 		{name: "cancellation within a live call", err: newTestError(CodeCanceled, "canceled").withCause(context.Canceled), mode: FinishMode{liveCall: true}, want: true},
 		{
@@ -1008,6 +1009,38 @@ func TestFinishOnOpenAbort(t *testing.T) {
 	})
 }
 
+// TestSpanFinishHandlerContext checks that a server call span reports a remote error that its
+// handler returns once the handler's context has ended with the code of the end, as connecthttp
+// sends it in connect v2.1.0 and later.
+func TestSpanFinishHandlerContext(t *testing.T) {
+	remote := newTestError(codeNotFound, "upstream not found").withRemote()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Unix(0, 0))
+	defer cancelExpired()
+	for _, test := range []struct {
+		name      string
+		ctx       context.Context
+		mode      FinishMode
+		wantCode  string
+		wantError bool
+	}{
+		{name: "running handler", ctx: context.Background(), mode: FinishMode{Wire: true, HTTP: true}, wantCode: "internal", wantError: true},
+		{name: "canceled handler", ctx: canceled, mode: FinishMode{Wire: true, HTTP: true}, wantCode: "canceled"},
+		{name: "handler past its deadline", ctx: expired, mode: FinishMode{Wire: true, HTTP: true}, wantCode: "deadline_exceeded", wantError: true},
+		{name: "canceled handler without HTTP", ctx: canceled, mode: FinishMode{Wire: true}, wantCode: "internal", wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			f := SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol, Mode: test.mode, HandlerContext: test.ctx}
+			newTestConfig().FinishSpan(tracer.StartSpan("call"), remote, f)
+			span := requireFinished(t, mt)
+			assert.Equal(t, test.wantCode, span.Tag(tagConnectErrorCode))
+			assert.Equal(t, test.wantError, span.Tag(ext.ErrorMsg) != nil)
+		})
+	}
+}
+
 // TestSpanFinishCallContext checks that a local CodeCanceled that a client call returns while its
 // context isn't done is not suppressed as a cancellation, and that other cancellations still are.
 func TestSpanFinishCallContext(t *testing.T) {
@@ -1028,6 +1061,8 @@ func TestSpanFinishCallContext(t *testing.T) {
 		{name: "local cancellation of a done call", err: localCanceled, ctx: done, suppressed: true},
 		{name: "wrapped local cancellation of a live call", err: fmt.Errorf("read: %w", localCanceled), ctx: context.Background(), wantError: true},
 		{name: "remote cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withRemote(), ctx: context.Background(), suppressed: true},
+		// connect v2.1.0 and later mark remote, for example, a peer's RST_STREAM(CANCEL).
+		{name: "client-side cancellation of a live call", err: newTestError(CodeCanceled, "stream reset").withClientSide(), ctx: context.Background(), wantError: true},
 		{name: "wire cancellation of a live call", err: newTestError(CodeCanceled, "canceled").withWire(), ctx: context.Background(), suppressed: true},
 		{name: "wrapped wire cancellation of a live call", err: fmt.Errorf("call: %w", newTestError(CodeCanceled, "canceled").withWire()), ctx: context.Background(), suppressed: true},
 		{
@@ -1224,6 +1259,7 @@ func TestClassificationAllocs(t *testing.T) {
 		{name: "expected EOF", err: io.EOF, mode: FinishMode{AllowEOF: true}},
 		{name: "coded error", err: newTestError(CodeInternal, "boom")},
 		{name: "remote error on a server", err: newTestError(codeNotFound, "upstream").withRemote(), mode: FinishMode{Wire: true}},
+		{name: "remote error on an HTTP server whose handler ended", err: newTestError(codeNotFound, "upstream").withRemote(), mode: FinishMode{Wire: true, HTTP: true, handlerEnd: context.Canceled}},
 		{name: "uncoded os deadline on an HTTP server", err: fmt.Errorf("query: %w", os.ErrDeadlineExceeded), mode: FinishMode{Wire: true, HTTP: true}},
 		{name: "uncoded cancellation", err: context.Canceled},
 		{name: "local cancellation of a live call", err: newTestError(CodeCanceled, "connection reset"), mode: FinishMode{liveCall: true}},

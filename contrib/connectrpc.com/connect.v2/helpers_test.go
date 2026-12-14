@@ -112,6 +112,14 @@ var (
 // TODO: remove once the go.mod minimum of connect is past v2.0.2.
 var connectV202OrEarlier = slices.Contains([]string{"2.0.0", "2.0.1", "2.0.2"}, connectrpc.Version)
 
+// receiveSendsRequest reports whether the first Receive of a stream over tt sends the request, and
+// so reads its header, unless a write-side operation already has: connectinprocess dispatches it,
+// and connecthttp starts it in connect v2.1.0 and later (connectrpc/connect-go#1109). The
+// application can't set the request header concurrently with such a Receive.
+func receiveSendsRequest(tt testTransport) bool {
+	return tt.inProcess || !connectV202OrEarlier
+}
+
 // Request values that make the test service fail, see testHandlerError. Any other value succeeds.
 const (
 	valueNotFound      = "not-found"      // CodeNotFound

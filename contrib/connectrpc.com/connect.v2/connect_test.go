@@ -317,8 +317,9 @@ func TestUnaryErrors(t *testing.T) {
 	}
 
 	// A single-response call whose handler sends no response is an error on the client: connecthttp
-	// reports it as unimplemented, except for Connect unary calls, whose empty body is an empty
-	// message, and connectinprocess in connect v2.0.2 and earlier as an io.EOF on client streams.
+	// reports it as unimplemented, except for Connect unary calls in connect v2.0.2 and earlier, whose
+	// empty body is an empty message (connectrpc/connect-go#1108), and connectinprocess in connect
+	// v2.0.2 and earlier as an io.EOF on client streams.
 	noResponse := func(_ context.Context, _ connectrpc.Spec, stream connectrpc.ServerStream) error {
 		for {
 			if err := stream.Receive(&wrapperspb.StringValue{}); err != nil {
@@ -342,7 +343,7 @@ func TestUnaryErrors(t *testing.T) {
 				_, err := rpc.call(context.Background(), rig.client(NewClientInterceptor()), "hello")
 				clientSpan, serverSpan := requireCallPair(t, mt, rpc.kind)
 				assert.Nil(t, serverSpan.Tag(ext.ErrorMsg))
-				if transport.name == connectTransport.name && rpc.kind == methodKindUnary {
+				if transport.name == connectTransport.name && rpc.kind == methodKindUnary && connectV202OrEarlier {
 					require.NoError(t, err)
 					assert.Nil(t, clientSpan.Tag(ext.ErrorMsg))
 					return
@@ -643,8 +644,7 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 			_, client := newTracedRig(t, transport, append([]Option{WithService("server")}, opts...), append([]Option{WithService("client")}, opts...))
 			for range iterations {
 				ctx, info := connectrpc.NewClientContext(context.Background())
-				if transport.inProcess {
-					// connectinprocess copies the request header in the first Send or Receive.
+				if receiveSendsRequest(transport) {
 					info.RequestHeader().Set("X-Concurrent", "value")
 				}
 				stream, err := client.CallClientStream(ctx, bidiSpec)
@@ -663,7 +663,7 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 					}
 				})
 				wg.Go(func() {
-					if !transport.inProcess {
+					if !receiveSendsRequest(transport) {
 						info.RequestHeader().Set("X-Concurrent", "value")
 					}
 					for range messages {
@@ -2159,6 +2159,10 @@ func TestLibrary(t *testing.T) {
 				want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.CodeInternal},
 			},
 			{name: "remote error", err: remote, want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true}},
+			{
+				name: "remote error with a cause", err: notFound.WithCause(io.ErrUnexpectedEOF).WithRemote(),
+				want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true, ClientSide: !connectV202OrEarlier},
+			},
 			{name: "wrapped remote error", err: fmt.Errorf("call: %w", remote), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true}},
 			{
 				name: "local error caused by a remote error", err: connectrpc.NewError(connectrpc.CodeUnavailable, "retry").WithCause(remote),
@@ -2185,6 +2189,20 @@ func TestLibrary(t *testing.T) {
 				assert.Equal(t, connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true}, library.InspectError(err))
 			})
 		}
+
+		// connect v2.1.0 and later mark remote, with its local cause, an error that the client
+		// side produced, and v2.0.2 and earlier keep it local.
+		t.Run("client side failure", func(t *testing.T) {
+			server := httptest.NewServer(http.NotFoundHandler())
+			server.Close()
+			client := connectrpc.NewClient(connecthttp.NewTransport(server.Client(), server.URL))
+			_, err := callUnary(context.Background(), client, "hello")
+			require.Error(t, err)
+			info := library.InspectError(err)
+			assert.True(t, info.Coded, "%v", err)
+			assert.Equal(t, !connectV202OrEarlier, info.Remote, "%v", err)
+			assert.Equal(t, !connectV202OrEarlier, info.ClientSide, "%v", err)
+		})
 	})
 
 	t.Run("not modified", func(t *testing.T) {
@@ -2558,6 +2576,49 @@ func TestRemoteErrorStatus(t *testing.T) {
 				}
 			})
 		}
+	}
+
+	// connecthttp in connect v2.1.0 and later sends a remote error that a handler returns once its
+	// context has ended with the code of the end: CodeCanceled once the client has gone, which the
+	// server span doesn't record as an error.
+	for _, transport := range testTransports {
+		t.Run("remote error once the client canceled/"+transport.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			started := make(chan struct{})
+			rig := newTestRig(t, transport, rigOptions{
+				serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor()},
+				register: func(server *connectrpc.Server) {
+					server.Register(connectrpc.Method{Spec: unarySpec, Handler: func(ctx context.Context, _ connectrpc.Spec, _ connectrpc.ServerStream) error {
+						close(started)
+						<-ctx.Done()
+						return connectrpc.NewError(connectrpc.CodeUnavailable, "upstream unavailable").WithRemote()
+					}})
+				},
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go func() {
+				<-started
+				cancel()
+			}()
+			_, err := callUnary(ctx, rig.client(), "hello")
+			wantClientCode := connectrpc.CodeCanceled
+			if transport.inProcess && connectV202OrEarlier {
+				// connectinprocess runs a unary handler synchronously and returns its error.
+				wantClientCode = connectrpc.CodeInternal
+			}
+			require.Equal(t, wantClientCode, connectrpc.CodeOf(err), "%v", err)
+
+			require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationServer)) == 1 }, 5*time.Second, time.Millisecond)
+			serverSpan := spansNamed(mt.FinishedSpans(), operationServer)[0]
+			if connectV21OrLater && !transport.inProcess {
+				assertStatus(t, transport, serverSpan, connectrpc.CodeCanceled)
+				assert.Nil(t, serverSpan.Tag(ext.ErrorMsg))
+			} else {
+				assertStatus(t, transport, serverSpan, connectrpc.CodeInternal)
+				assert.Contains(t, serverSpan.Tag(ext.ErrorMsg), "upstream unavailable")
+			}
+		})
 	}
 }
 
