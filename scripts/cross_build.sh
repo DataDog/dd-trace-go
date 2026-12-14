@@ -23,6 +23,15 @@ platforms=(
   darwin/amd64 darwin/arm64
   windows/386 windows/amd64
 )
+if [[ $# -gt 0 ]]; then
+  platforms=("$@")
+fi
+for p in "${platforms[@]}"; do
+  if [[ ! $p =~ ^[^/]+/[^/]+$ ]]; then
+    echo "invalid port: $p (expected GOOS/GOARCH)" >&2
+    exit 1
+  fi
+done
 
 # go list runs in $(...) so a discovery failure trips set -e (process
 # substitution would swallow it and leave pkgs empty).
