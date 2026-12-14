@@ -64,8 +64,6 @@ func (tc *TestCaseNestedClientOptions) Run(ctx context.Context, t *testing.T) {
 	require.True(t, sent.root, "request sent under nested spans")
 }
 
-func (*TestCaseNestedClientOptions) ExpectedSpanCount() int { return 4 }
-
 func (tc *TestCaseNestedClientOptions) ExpectedTraces() trace.Traces {
 	return trace.Traces{
 		tc.clientCallSpan(unaryRPC, 0,

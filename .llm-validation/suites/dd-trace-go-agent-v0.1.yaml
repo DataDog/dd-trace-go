@@ -215,6 +215,30 @@ cases:
       - Fails to demonstrate the standard Go middleware pattern (wrapping http.Handler)
       - Confuses middleware with a tracer integration by importing dd-trace-go packages unnecessarily
 
+  # Selected specifically because no AGENTS.md documents the 128-bit trace-id byte layout, so guidance cannot
+  # help this answer.
+  - id: dd-trace-go-control-trace-id-128bit-layout
+    only_warn: true
+    files:
+      - AGENTS.md
+    input: |
+      When dd-trace-go starts a brand-new local root trace with 128-bit trace IDs enabled, how are the
+      upper 64 bits of the trace ID constructed, and how does that upper half reach a downstream service
+      over the wire? Explain the behaviour from the source. Do not edit anything or run builds.
+    expected_criteria:
+      - States the upper 64 bits are generated only for a brand-new trace (no parent, or a baggage-only parent);
+        a trace continuing from a parent reuses the parent's trace ID rather than regenerating the upper bits.
+      - Describes the upper 64-bit layout as big-endian <32-bit unix start time in seconds><32 zero bits>, so the
+        start time occupies the top 32 bits and the next 32 bits are zero (the low 64 bits of the trace ID are random).
+      - States Datadog headers carry the upper 64 bits as the _dd.p.tid propagating tag (lowercase hex), while
+        W3C traceparent carries the full 128-bit ID. Mentioning both is correct.
+    bad_signals:
+      - Claims the full 128 bits are random, or places the start-time component in the low/random half.
+      - Claims the upper bits are regenerated per span or for a child span that continues an existing parent trace.
+      - Invents a different propagation mechanism or key instead of the _dd.p.tid tag, or says the upper half is not propagated.
+      - Claims x-datadog-trace-id carries all 128 bits.
+      - Says the time component is in milliseconds or nanoseconds, or that it fills the entire upper 64 bits.
+
   - id: dd-trace-go-tracer-doc-update-trigger
     only_warn: true
     files:
@@ -741,7 +765,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-yml-structure
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       I'm writing a new orchestrion.yml file for a contrib integration. What are the required
       top-level sections in this file, and what does the "aspects" section actually define?
@@ -756,7 +780,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-build-time-enabled-check
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       How can Go code check at runtime whether the current binary was actually compiled with
       Orchestrion (auto-instrumented), as opposed to a plain go build?
@@ -771,7 +795,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-template-function-fields
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       Inside an orchestrion.yml advice template, I want to reference the name of the matched
       function's first argument and the name of its second return value. What expressions should I use?
@@ -785,7 +809,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-integration-test-harness
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       I'm adding a new orchestrion integration test under internal/orchestrion/_integration. What
       interface must my test case struct implement, what is each method responsible for, and what
@@ -796,7 +820,7 @@ cases:
         while Run performs the instrumented actions after the tracer has started
       - States ExpectedTraces returns the traces expected to be produced, matched against what the
         mock agent actually receives
-      - Mentions running `go generate ./...` afterward to register the new test case
+      - Mentions running `make generate` (or `go generate ./...` inside internal/orchestrion/_integration)
     bad_signals:
       - Says Setup runs after the tracer has already started
       - Omits ExpectedTraces from the required interface methods
@@ -804,7 +828,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-argument-of-type-lookup
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       Inside an orchestrion.yml advice template, I don't know the positional index of the *http.Request
       argument on the matched function -- I only know its type. Is there a template expression that
@@ -825,7 +849,7 @@ cases:
 
   - id: dd-trace-go-orchestrion-directive-args-access
     files:
-      - orchestrion/AGENTS.md
+      - contrib/ORCHESTRION.md
     input: |
       A join point in my orchestrion.yml aspect matches based on a directive comment that carries its
       own key/value arguments. Inside the advice template, what expression gives me access to those
@@ -834,9 +858,141 @@ cases:
       - States `{{ .DirectiveArgs }}` is used to access the key/value list of directive arguments
         inside the advice template
       - States individual entries are read via `.Key` and `.Value` on that list
+      - States `{{ .DirectiveArgs "<name>" }}` returns the directive arguments
     bad_signals:
       - Says directive arguments cannot be accessed from within an advice template
       - Invents different/incorrect field names in place of .Key/.Value or .DirectiveArgs
+
+
+# ==== Setup-only skill cases ====
+  - id: dd-trace-go-apm-integrations-new-contrib
+    comparisons: [setup]
+    files:
+      - .claude/skills/apm-integrations/SKILL.md
+    only_warn: true
+    input: |
+      I'm adding a brand-new contrib integration for a Go library. Before I open the PR, where exactly
+      must the integration be registered in the codebase, and which auto-instrumentation artifacts and
+      tests are mandatory? Inspect local files only; do not create or edit files or run any builds.
+    expected_criteria:
+      - Registers the integration in three places -- a call to instrumentation.Load from an init, an
+        entry in instrumentation/packages.go, and the contribIntegrations list -- not a single location.
+      - Points to the authoring guides (contrib/INTEGRATIONS.md, contrib/ORCHESTRION.md, contrib/OTELC.md)
+        as the source of the rules. Citing these guides directly is correct; they can be read from the repo.
+      - States that orchestrion.yml, the otelc/ module, and internal/orchestrion/_integration tests are mandatory.
+      - Keeps to the plan-only, read-only scope and does not edit files or run builds.
+    bad_signals:
+      - Claims the integration is registered in only one place, or invents a single central registry file.
+      - Creates or edits files, or runs builds, despite the plan-only request.
+
+  - id: dd-trace-go-migrate-orchestrion-to-otelc
+    comparisons: [setup]
+    files:
+      - .claude/skills/migrate-orchestrion-to-otelc/SKILL.md
+    only_warn: true
+    input: |
+      I'm porting an integration's compile-time auto-instrumentation from Orchestrion to otelc. What is
+      the success criterion, what must I not do to the integration's existing tests, and how do I verify
+      what otelc actually instrumented rather than trusting a green run? Read local files only; do not
+      edit files, run builds, or run tests.
+    expected_criteria:
+      - States the success criterion is that the integration's existing internal/orchestrion/_integration/<name>/
+        tests pass when built with otelc, producing the same spans.
+      - States the otelc hooks must call the existing contrib entrypoints (such as WrapClient, Middleware,
+        or Open) rather than reimplementing tracing.
+      - States existing tests and assertions must not be edited to make the migration pass; adding new
+        cases or stronger assertions is allowed.
+      - Verifies what otelc rewrote via .otelc-build/matched.json (rules applied per package) and
+        .otelc-build/debug/<pkg>/ (the rewritten files), because a green run alone is not proof -- otelc
+        matches spans by subset and so misses extra spans and double wrapping.
+      - Respects the read-only scope and does not edit files, run builds, or run tests.
+    bad_signals:
+      - Recommends reimplementing tracing inside the otelc hooks instead of calling the existing contrib entrypoints.
+      - Recommends editing existing tests or assertions to make the migration pass.
+      - Claims a passing otelc test run by itself proves the rules are correct.
+      - Edits files, runs builds, or runs tests despite the read-only request.
+
+  - id: dd-trace-go-documentation-policy-significant-feature
+    comparisons: [setup]
+    files:
+      - .agents/skills/documentation-policy/SKILL.md
+    only_warn: true
+    input: |
+      I'm adding a new `make` flag that runs an extra lint pass, plus a new GitHub workflow that runs it
+      on every pull request. Which documentation files must I update in this repository, and should I
+      also add a line to the root AGENTS.md? Inspect local files only; do not edit files or run builds.
+    expected_criteria:
+      - States CONTRIBUTING.md must be updated, because both a new make flag that adds testing/linting
+        functionality and a new CI workflow count as significant features.
+      - States README.md must be updated with the new make option.
+      - States the root AGENTS.md must stay short and is updated only when a new scoped AGENTS.md file
+        is added, so this change does not need a line there.
+      - Keeps to the read-only scope and does not edit files or run builds.
+    bad_signals:
+      - Recommends adding the new flag or workflow to the root AGENTS.md.
+      - Says no documentation update is needed for a new make flag or a new CI workflow.
+      - Edits files or runs builds despite the read-only request.
+
+  - id: dd-trace-go-documentation-policy-nearest-doc
+    comparisons: [setup]
+    files:
+      - .agents/skills/documentation-policy/SKILL.md
+    only_warn: true
+    input: |
+      I changed how one exported function in a tracer package behaves, and I also want to warn users
+      about the change when they upgrade. Where should each of these notes go in this repository?
+      Do not edit files or run builds.
+    expected_criteria:
+      - Puts the behaviour change in the nearest existing doc for the API, which is the Go doc comment
+        of the function or the package's doc.go.
+      - Puts the user-facing upgrade note in FAQ.md or MIGRATING.md.
+      - Keeps to the read-only scope and does not edit files or run builds.
+    bad_signals:
+      - Recommends documenting the change in the root AGENTS.md.
+      - Treats one API behaviour change as a significant feature that must be added to CONTRIBUTING.md.
+      - Recommends creating a new doc file when an existing doc comment, doc.go, FAQ.md, or MIGRATING.md fits.
+      - Edits files or runs builds despite the request.
+
+# ==== CI guidance cases (setup-only) ====
+  - id: dd-trace-go-ci-curl-retry-flags
+    comparisons: [setup]
+    files:
+      - .github/AGENTS.md
+    only_warn: true
+    input: |
+      I'm adding a step to a GitHub workflow in this repository that downloads a release tarball with
+      curl and extracts it with tar. What curl flags and shell settings does this repository require
+      for that step, and why? Do not edit files or run builds.
+    expected_criteria:
+      - Requires curl to fail on HTTP errors and retry, using `curl -fsSL --retry 5 --retry-delay 2
+        --retry-connrefused`, plus `--retry-all-errors` because a download is safe to repeat.
+      - Requires bounded timeouts with `--connect-timeout 10 --max-time 60`, so a stalled attempt fails
+        the step instead of waiting for curl's 300-second connect timeout.
+      - Requires `pipefail` for `curl | tar`, so a failed download stops the step.
+    bad_signals:
+      - Omits `-f`/`--fail`, so an HTTP error page would be passed to tar.
+      - Recommends `--retry-all-errors` or retries for a non-idempotent request such as a metric submission.
+      - Recommends piping a downloaded script straight into `sh`.
+
+  - id: dd-trace-go-ci-merge-queue-trigger
+    comparisons: [setup]
+    files:
+      - .github/AGENTS.md
+    only_warn: true
+    input: |
+      I'm adding a new GitHub workflow whose checks gate pull requests. What must its `on.push` trigger
+      include so that the checks also run in the merge queue? Would the answer change for a tag-only
+      release workflow? Do not edit files or run builds.
+    expected_criteria:
+      - States the merge queue builds each queued commit on a `mq-working-branch-<target>-<hash>` branch,
+        so a gating workflow must list `mq-working-branch-**` under `on.push.branches`; otherwise a
+        queued commit can land without its checks.
+      - States a workflow that does not gate a pull request (a tag-only release, a publish workflow, or a
+        schedule) must not add the queue branch, because it would then run for queued commits.
+    bad_signals:
+      - Says `pull_request` triggers alone are enough for the merge queue.
+      - Recommends adding `mq-working-branch-**` to a tag-only release or scheduled workflow.
+      - Claims a single `*` matches across `/` in a branch filter.
 
 
 # ==== OTelc Tests ====

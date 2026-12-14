@@ -19,7 +19,7 @@
 //	yourCode(ctx)
 //	sp.End()
 //
-// When the application is built with Orchestrion (https://github.com/DataDog/orchestrion) and
+// When the application is built with Orchestrion (https://github.com/DataDog/orchestrion) or otelc and
 // DD_TRACE_OTEL_ENABLED is true, this package also links the OpenTelemetry API to the spans
 // that Datadog integrations create:
 // trace.SpanFromContext returns the active Datadog span, and the OpenTelemetry global tracer
@@ -64,7 +64,7 @@ type TracerProvider struct {
 	tracer              *oteltracer
 	stopped             uint32 // stopped indicates whether the tracerProvider has been shutdown.
 	sync.Once
-	// bridge is true for the provider of the Orchestrion OpenTelemetry API bridge. It does not own the Datadog tracer.
+	// bridge is true for the provider of the OpenTelemetry API bridge. It does not own the Datadog tracer.
 	bridge bool
 }
 

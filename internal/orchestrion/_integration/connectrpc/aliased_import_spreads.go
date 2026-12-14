@@ -22,17 +22,17 @@ type (
 	clientOptionList  []connectv1.ClientOption
 )
 
-// TestCaseAliasedImport imports connect under another name, shadows the names of the packages that
-// the woven code uses, and spreads nil and slices of named types, which the woven code must all
-// compile with.
-type TestCaseAliasedImport struct {
+// TestCaseAliasedImportSpreads imports connect under another name, shadows the names of the
+// packages that the woven code uses, and spreads nil and slices of named types, which the woven
+// code must all compile with. TestCaseAliasedImport covers an aliased import without options.
+type TestCaseAliasedImportSpreads struct {
 	nilServer, namedServer server
 	nilClient, namedClient *echoClient
 	serverIntercepted      atomic.Int32
 	clientIntercepted      atomic.Int32
 }
 
-func (tc *TestCaseAliasedImport) Setup(_ context.Context, t *testing.T) {
+func (tc *TestCaseAliasedImportSpreads) Setup(_ context.Context, t *testing.T) {
 	connect, connecttrace := "connect", "connecttrace"
 	_, _ = connect, connecttrace
 
@@ -53,7 +53,7 @@ func (tc *TestCaseAliasedImport) Setup(_ context.Context, t *testing.T) {
 	)
 }
 
-func (tc *TestCaseAliasedImport) Run(ctx context.Context, t *testing.T) {
+func (tc *TestCaseAliasedImportSpreads) Run(ctx context.Context, t *testing.T) {
 	for _, client := range []*echoClient{tc.nilClient, tc.namedClient} {
 		res, err := client.CallUnary(ctx, connectv1.NewRequest(wrapperspb.String("hello")))
 		require.NoError(t, err)
@@ -65,9 +65,9 @@ func (tc *TestCaseAliasedImport) Run(ctx context.Context, t *testing.T) {
 	require.Equal(t, int32(1), tc.clientIntercepted.Load(), "user client interceptor calls")
 }
 
-func (*TestCaseAliasedImport) ExpectedSpanCount() int { return 8 }
+func (*TestCaseAliasedImportSpreads) ExpectedSpanCount() int { return 8 }
 
-func (tc *TestCaseAliasedImport) ExpectedTraces() trace.Traces {
+func (tc *TestCaseAliasedImportSpreads) ExpectedTraces() trace.Traces {
 	traces := make(trace.Traces, 0, 2)
 	for _, s := range []*server{&tc.nilServer, &tc.namedServer} {
 		traces = append(traces, s.clientCallSpan(unaryRPC, 0,

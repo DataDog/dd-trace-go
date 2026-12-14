@@ -42,8 +42,6 @@ func (tc *TestCaseUntracedClient) Run(ctx context.Context, t *testing.T) {
 	require.False(t, sent.traced, "request sent under a span")
 }
 
-func (*TestCaseUntracedClient) ExpectedSpanCount() int { return 3 }
-
 func (tc *TestCaseUntracedClient) ExpectedTraces() trace.Traces {
 	return trace.Traces{
 		tc.httpClientSpan(unaryRPC,

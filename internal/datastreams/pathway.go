@@ -91,6 +91,41 @@ type Pathway struct {
 	pathwayStart time.Time
 	// edgeStart is the start of the previous node.
 	edgeStart time.Time
+
+	// The fields below implement loop protection, as in the Java and Python tracers. They are not
+	// encoded, so a pathway decoded from a carrier has no direction and never collapses.
+
+	// direction is the "direction:" edge tag of the checkpoint that made this pathway, or "" if it had none.
+	direction string
+	// closestOppositeHash and closestOppositeEdgeStart are the hash and edge start of the pathway the
+	// current run of same-direction checkpoints was set on. hasClosestOpposite is false when that run
+	// started from a context with no pathway.
+	closestOppositeHash      uint64
+	closestOppositeEdgeStart time.Time
+	hasClosestOpposite       bool
+}
+
+// closestOpposite returns the pathway the current run of same-direction checkpoints was set on,
+// and false if the run started from a context with no pathway.
+func (p Pathway) closestOpposite() (Pathway, bool) {
+	if !p.hasClosestOpposite {
+		return Pathway{}, false
+	}
+	return Pathway{
+		hash:         p.closestOppositeHash,
+		pathwayStart: p.pathwayStart,
+		edgeStart:    p.closestOppositeEdgeStart,
+	}, true
+}
+
+// directionTag returns the "direction:" edge tag in edgeTags, or "" if there is none.
+func directionTag(edgeTags []string) string {
+	for _, t := range edgeTags {
+		if strings.HasPrefix(t, "direction:") {
+			return t
+		}
+	}
+	return ""
 }
 
 // Merge merges multiple pathways into one.

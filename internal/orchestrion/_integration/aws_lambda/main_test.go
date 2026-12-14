@@ -54,6 +54,7 @@ func skipUnlessLinux(t *testing.T) {
 
 func TestLambda(t *testing.T) {
 	skipUnlessLinux(t)
+	skipUnderOtelc(t)
 	bin := maintest.BuildWithOrchestrion(t, "./aws_lambda/mainapp")
 
 	okTwice := []invocation{{event: `{}`, body: `"ok"`}, {event: `{}`, body: `"ok"`}}
@@ -95,6 +96,7 @@ func TestLambda(t *testing.T) {
 // trace headers the extension reads with the request span's own context.
 func TestLambdaExtension(t *testing.T) {
 	skipUnlessLinux(t)
+	skipUnderOtelc(t)
 	ext := newFakeExtension(t)
 	// The extension counts as running when this file exists.
 	marker := filepath.Join(t.TempDir(), "datadog-agent")
