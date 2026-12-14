@@ -22,15 +22,15 @@
 // the same procedure with the context they are given shares the traced call's CallInfo, and is part
 // of its span rather than traced on its own. Through a CallInfo reused across calls (see
 // connect.NewClientContext), a call removes the trace headers that an earlier call injected, before
-// injecting its own if it is traced. The headers that the application set are kept, unless an
-// injection writes the same keys, and so are up to six values that it adds with Header.Add to the
-// trace headers of an earlier call: past six, a call can't tell the earlier call's value from the
-// application's, and keeps it too unless its own injection writes that key. Before it sends the
-// request header, a call drops the values that the application added to its own trace headers once
-// they were injected, as a proxy that forwards the trace headers it received with Header.Add may,
-// so that the server receives them once; W3C baggage keeps them, and so does a stream without
-// spans, which isn't wrapped. A call that injects its trace headers again keeps the members that
-// the application added to W3C baggage.
+// injecting its own if it is traced. The headers that the application set, or overwrote through the
+// slice that Header.Values returns, are kept, unless an injection writes the same keys, and so are
+// up to six values that it adds with Header.Add to the trace headers of an earlier call: past six,
+// a call can't tell the earlier call's value from the application's, and keeps it too unless its
+// own injection writes that key. Before it sends the request header, a call drops the values that
+// the application added to its own trace headers once they were injected, as a proxy that forwards
+// the trace headers it received with Header.Add may, so that the server receives them once; W3C
+// baggage keeps them, and so does a stream without spans, which isn't wrapped. A call that injects
+// its trace headers again keeps the members that the application added to W3C baggage.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
@@ -241,20 +241,23 @@ type headerCarrier struct {
 func (c headerCarrier) Set(key, value string) {
 	values := make([]string, 1, injectedCap)
 	values[0] = value
-	values[:injectedCap][injectedCap-1] = injectedMark
+	spare := values[:injectedCap]
+	spare[injectedCap-2], spare[injectedCap-1] = value, injectedMark
 	c.header.SetValues(key, values)
 }
 
-// injectedMark is the last element of the slices that headerCarrier.Set writes, past their length.
-// connect keeps the request header of a reused CallInfo, and connect.Header keeps the slices that
-// SetValues is given and yields them from All: the mark tells the trace headers that an earlier
-// call injected from those of the application. The application's Set or SetValues replaces a
-// marked slice, while its Add appends to it in place, leaving the mark, until the slice is full.
+// injectedMark is the last element of the slices that headerCarrier.Set writes, past their length,
+// after the injected value. connect keeps the request header of a reused CallInfo, and
+// connect.Header keeps the slices that SetValues is given and yields them from All: the mark tells
+// the trace headers that an earlier call injected from those of the application. The application's
+// Set or SetValues replaces a marked slice, while its Add appends to it in place, leaving the mark,
+// until the slice is full. The injected value tells one that the application overwrote in place,
+// through the slice that Header.Values returns, which aliases the header.
 const injectedMark = "\x00dd-trace-go:injected"
 
-// injectedCap is the capacity of the slices that headerCarrier.Set writes: their mark survives
-// injectedCap-2 values added by the application.
-const injectedCap = 8
+// injectedCap is the capacity of the slices that headerCarrier.Set writes: their injected value and
+// mark survive injectedCap-3 values added by the application.
+const injectedCap = 9
 
 // warnIfHeaderCopiesSlices logs a warning, once, if connect.Header doesn't keep the slices that
 // SetValues is given, spare capacity included, and yield them from All, as connect v2.0.0 documents.
@@ -278,11 +281,14 @@ func headerKeepsSlices(header *connectrpc.Header) bool {
 	return false
 }
 
-// isInjected reports whether values start with one that headerCarrier.Set wrote. Any others were
-// added by the application.
+// isInjected reports whether values start with one that headerCarrier.Set wrote, and that the
+// application hasn't overwritten since. Any others were added by the application.
 func isInjected(values []string) bool {
-	return len(values) > 0 && len(values) < injectedCap && cap(values) == injectedCap &&
-		values[:injectedCap][injectedCap-1] == injectedMark
+	if len(values) == 0 || len(values) >= injectedCap-1 || cap(values) != injectedCap {
+		return false
+	}
+	spare := values[:injectedCap]
+	return spare[injectedCap-1] == injectedMark && spare[injectedCap-2] == values[0]
 }
 
 // clearInjected removes the trace headers that an earlier call injected into header, keeping the

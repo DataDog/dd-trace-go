@@ -2077,7 +2077,7 @@ func TestHeaderCarrier(t *testing.T) {
 	t.Run("removes only what it injected", func(t *testing.T) {
 		header := new(connectrpc.Header)
 		header.Set("Authorization", "Bearer token")
-		for _, key := range []string{"Injected", "Set-After", "Set-Same", "Set-Multiple", "Added-After"} {
+		for _, key := range []string{"Injected", "Set-After", "Set-Same", "Set-Multiple", "Added-After", "Overwritten", "Overwritten-Added"} {
 			headerCarrier{header: header}.Set(key, "injected")
 		}
 		headerCarrier{header: header}.Set("Empty-Added", "")
@@ -2089,24 +2089,31 @@ func TestHeaderCarrier(t *testing.T) {
 		header.SetValues("Set-Multiple", []string{"injected", "application"})
 		header.Add("Added-After", "application")
 		header.Add("Added-After", "another")
+		// Header.Values returns a slice that aliases the header.
+		header.Values("Overwritten")[0] = "application"
+		header.Add("Overwritten-Added", "added")
+		header.Values("Overwritten-Added")[0] = "application"
 		header.SetValues("Spare-Capacity", append(make([]string, 0, injectedCap), "application"))
 		clearInjected(header)
 		assert.Equal(t, map[string][]string{
-			"Authorization":  {"Bearer token"},
-			"Set-After":      {"application"},
-			"Set-Same":       {"injected"},
-			"Set-Multiple":   {"injected", "application"},
-			"Added-After":    {"application", "another"},
-			"Empty-Added":    {"application"},
-			"Empty-Set":      {""},
-			"Spare-Capacity": {"application"},
+			"Authorization":     {"Bearer token"},
+			"Set-After":         {"application"},
+			"Set-Same":          {"injected"},
+			"Set-Multiple":      {"injected", "application"},
+			"Added-After":       {"application", "another"},
+			"Overwritten":       {"application"},
+			"Overwritten-Added": {"application", "added"},
+			"Empty-Added":       {"application"},
+			"Empty-Set":         {""},
+			"Spare-Capacity":    {"application"},
 		}, headerSnapshot(header))
 	})
 
-	// The mark survives injectedCap-2 values that the application adds: with more, the injected
+	// The mark survives injectedCap-3 values that the application adds, six: with more, the injected
 	// value is kept.
 	t.Run("values added within the mark's capacity", func(t *testing.T) {
-		for _, added := range []int{injectedCap - 2, injectedCap - 1} {
+		require.Equal(t, 6, injectedCap-3, "the package documentation says six")
+		for _, added := range []int{injectedCap - 3, injectedCap - 2} {
 			header := new(connectrpc.Header)
 			headerCarrier{header: header}.Set("Baggage", "injected")
 			var want []string
@@ -2114,7 +2121,7 @@ func TestHeaderCarrier(t *testing.T) {
 				header.Add("Baggage", strconv.Itoa(i))
 				want = append(want, strconv.Itoa(i))
 			}
-			if added > injectedCap-2 {
+			if added > injectedCap-3 {
 				want = slices.Insert(want, 0, "injected")
 			}
 			clearInjected(header)
@@ -2131,6 +2138,7 @@ func TestHeaderCarrier(t *testing.T) {
 		{name: "unchanged", change: func(*connectrpc.Header) {}},
 		{name: "a value added", change: func(h *connectrpc.Header) { h.Add("Baggage", "application") }},
 		{name: "a value set", change: func(h *connectrpc.Header) { h.Set("Baggage", "application") }, changed: true},
+		{name: "a value overwritten in place", change: func(h *connectrpc.Header) { h.Values("Baggage")[0] = "application" }, changed: true},
 		{name: "a value deleted", change: func(h *connectrpc.Header) { h.Delete("Baggage") }, changed: true},
 		{name: "injected again", change: func(h *connectrpc.Header) {
 			clearInjected(h)
