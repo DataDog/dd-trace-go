@@ -2541,6 +2541,69 @@ func TestStreamingClientMultiValuePropagator(t *testing.T) {
 	}
 }
 
+// appendingPropagator adds the span ID to the values of a key of a tracer.HTTPHeadersCarrier, as a
+// propagator that the application sets with tracer.WithPropagator may.
+type appendingPropagator struct{}
+
+const appendingPropagatorKey = "X-Hops"
+
+func (appendingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	header, ok := carrier.(tracer.HTTPHeadersCarrier)
+	if !ok {
+		return tracer.ErrInvalidCarrier
+	}
+	http.Header(header).Add(appendingPropagatorKey, strconv.FormatUint(ctx.SpanID(), 10))
+	return nil
+}
+
+func (appendingPropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
+}
+
+// TestStreamingClientAppendingPropagator checks that a stream, and a stream passed through to it
+// once it is open, send the value that a propagator adds to a key that the request header already
+// holds, whether or not the key's values have room for it.
+func TestStreamingClientAppendingPropagator(t *testing.T) {
+	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(appendingPropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no call span", opts: []Option{WithStreamCalls(false)}},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		// Three values added one by one leave room for a fourth.
+		for _, hops := range [][]string{{"edge"}, {"edge", "proxy", "gateway"}} {
+			t.Run(fmt.Sprintf("%s/%d values", mode.name, len(hops)), func(t *testing.T) {
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				defer parent.Finish()
+				var callCtx context.Context
+				conn := newFakeClientConn()
+				for _, hop := range hops {
+					conn.header.Add(appendingPropagatorKey, hop)
+				}
+				stream := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+					callCtx = ctx
+					return conn
+				})(ctx, bidiClientSpec)
+				injected := slices.Clone(conn.header.Values(appendingPropagatorKey))
+				require.Len(t, injected, len(hops)+1)
+				conn.header.Add(appendingPropagatorKey, "forwarded")
+				require.NoError(t, stream.Send(nil))
+				assert.Equal(t, injected, conn.header.Values(appendingPropagatorKey), "traced stream")
+
+				passed := newFakeClientConn()
+				passedStream := traceFakeClient(callCtx, passed, mode.opts...)
+				require.NoError(t, passedStream.Send(nil))
+				assert.Equal(t, injected, passed.header.Values(appendingPropagatorKey), "stream passed through")
+				require.NoError(t, stream.CloseResponse())
+			})
+		}
+	}
+}
+
 // noTraceHeadersPropagator injects nothing, as the tracer does with
 // DD_TRACE_PROPAGATION_STYLE_INJECT set to none.
 type noTraceHeadersPropagator struct{}

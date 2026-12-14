@@ -156,11 +156,13 @@ func (h *traceHeaders) init(header http.Header) {
 	h.injected = h.buf[:0]
 }
 
-// headerValues identifies the values that header key holds by their first element: http.Header's
-// Set, with which tracer.HTTPHeadersCarrier injects, stores a new slice.
+// headerValues identifies the values that header key holds by their first element and their
+// number: http.Header's Set, with which tracer.HTTPHeadersCarrier injects, stores a new slice, and
+// its Add appends in place to values that have room for one more.
 type headerValues struct {
 	key   string
 	first *string
+	n     int
 }
 
 func firstValue(values []string) *string {
@@ -182,11 +184,11 @@ func (h *traceHeaders) injectSpanContext(spanContext *tracer.SpanContext, cfg *c
 	var buf [16]headerValues
 	before := buf[:0]
 	for key, values := range header {
-		before = append(before, headerValues{key, firstValue(values)})
+		before = append(before, headerValues{key, firstValue(values), len(values)})
 	}
 	cfg.core.InjectSpanContext(spanContext, tracer.HTTPHeadersCarrier(header))
 	for key, values := range header {
-		if len(values) > 0 && !slices.Contains(before, headerValues{key, &values[0]}) {
+		if len(values) > 0 && !slices.Contains(before, headerValues{key, &values[0], len(values)}) {
 			for _, value := range values {
 				h.injected = append(h.injected, key, value)
 			}
