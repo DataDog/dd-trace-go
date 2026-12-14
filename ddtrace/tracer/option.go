@@ -1663,7 +1663,7 @@ func WithTestDefaults(statsdClient any) StartOption {
 			statsdClient = &statsd.NoOpClientDirect{}
 		}
 		c.statsdClient = statsdClient.(internal.StatsdClient)
-		c.ddTransport = newDummyTransport()
+		c.ddTransport = discardTransport{}
 	}
 }
 
