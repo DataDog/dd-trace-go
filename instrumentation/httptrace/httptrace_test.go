@@ -1788,11 +1788,12 @@ func TestBeforeHandleHTTPEndpoint(t *testing.T) {
 	defer mt.Stop()
 
 	type tc struct {
-		name   string
-		trn    string // DD_TRACE_RESOURCE_RENAMING_ENABLED
-		always string // DD_TRACE_RESOURCE_RENAMING_ALWAYS_SIMPLIFIED_ENDPOINT
-		route  string
-		expect func(*testing.T, *mocktracer.Span, *http.Request)
+		name     string
+		trn      string // DD_TRACE_RESOURCE_RENAMING_ENABLED
+		always   string // DD_TRACE_RESOURCE_RENAMING_ALWAYS_SIMPLIFIED_ENDPOINT
+		route    string
+		endpoint string // ServeConfig.Endpoint
+		expect   func(*testing.T, *mocktracer.Span, *http.Request)
 	}
 
 	route := "/api/v1/users/{id}"
@@ -1835,6 +1836,15 @@ func TestBeforeHandleHTTPEndpoint(t *testing.T) {
 				assert.Equal(t, expected, s.Tag(ext.HTTPEndpoint))
 			},
 		},
+		{
+			name:     "endpoint provided",
+			trn:      "true",
+			always:   "false",
+			endpoint: "/api/v1/accounts/{param:int}",
+			expect: func(t *testing.T, s *mocktracer.Span, r *http.Request) {
+				assert.Equal(t, "/api/v1/accounts/{param:int}", s.Tag(ext.HTTPEndpoint))
+			},
+		},
 	}
 
 	for _, c := range cases {
@@ -1845,7 +1855,7 @@ func TestBeforeHandleHTTPEndpoint(t *testing.T) {
 
 			r := httptest.NewRequest(http.MethodGet, "https://example.com/api/v1/users/123?foo=bar", nil)
 			w := httptest.NewRecorder()
-			cfg := &ServeConfig{Route: c.route}
+			cfg := &ServeConfig{Route: c.route, Endpoint: c.endpoint}
 
 			rw, rt, after, handled := BeforeHandle(cfg, w, r)
 			assert.False(t, handled)
