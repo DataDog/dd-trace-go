@@ -24,11 +24,13 @@
 // connect.NewClientContext), a call removes the trace headers that an earlier call injected, before
 // injecting its own if it is traced. The headers that the application set are kept, unless an
 // injection writes the same keys, and so are up to six values that it adds with Header.Add to the
-// trace headers of an earlier call. Before it sends the request header, a call drops the values
-// that the application added to its own trace headers once they were injected, as a proxy that
-// forwards the trace headers it received with Header.Add may, so that the server receives them
-// once; W3C baggage keeps them, and so does a stream without spans, which isn't wrapped. A call
-// that injects its trace headers again keeps the members that the application added to W3C baggage.
+// trace headers of an earlier call: past six, a call can't tell the earlier call's value from the
+// application's, and keeps it too unless its own injection writes that key. Before it sends the
+// request header, a call drops the values that the application added to its own trace headers once
+// they were injected, as a proxy that forwards the trace headers it received with Header.Add may,
+// so that the server receives them once; W3C baggage keeps them, and so does a stream without
+// spans, which isn't wrapped. A call that injects its trace headers again keeps the members that
+// the application added to W3C baggage.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
