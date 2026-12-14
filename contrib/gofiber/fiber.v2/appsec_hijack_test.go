@@ -883,9 +883,8 @@ func TestAppSecHijackMethodRewriteToHeadKeepsBody(t *testing.T) {
 	require.False(t, ran.Load())
 }
 
-// TestWrapCleanupUnderTimeoutHandler verifies that Wrap's deferred cleanup does
-// not read fasthttp's timeout response pointer while fasthttp.TimeoutHandler
-// writes it concurrently on deadline expiry. Run with -race.
+// TestWrapCleanupUnderTimeoutHandler verifies that a timeout without an
+// AppSec detach still clears the wrapped request marker.
 func TestWrapCleanupUnderTimeoutHandler(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
@@ -893,25 +892,37 @@ func TestWrapCleanupUnderTimeoutHandler(t *testing.T) {
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	Wrap(app)
 	release := make(chan struct{})
-	handlerDone := make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
 	app.Get("/slow", func(c *fiber.Ctx) error {
-		defer close(handlerDone)
 		<-release
 		return c.SendString("late")
 	})
 
-	server := &fasthttp.Server{
-		Handler: fasthttp.TimeoutHandler(app.Handler(), 5*time.Millisecond, "timed out"),
-	}
-	conn, done := servePipe(t, server)
-	br := bufio.NewReader(conn)
-	writeRequest(t, conn, "/slow")
+	handle := app.Handler()
+	wrappedLocal := make(chan any, 1)
+	handler := fasthttp.TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		handle(ctx)
+		wrappedLocal <- ctx.UserValue(wrappedRequestKey{})
+	}, 5*time.Millisecond, "timed out")
 
-	res, body := readFramed(t, conn, br)
-	require.Equal(t, http.StatusRequestTimeout, res.StatusCode)
-	require.Equal(t, "timed out", body)
-	close(release)
-	<-handlerDone
-	require.NoError(t, conn.Close())
-	require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+	// Init supplies a server with the TimeoutHandler concurrency gate initialized.
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.test/slow")
+	var ctx fasthttp.RequestCtx
+	ctx.Init(&req, &net.TCPAddr{}, nil)
+	handler(&ctx)
+
+	resp := ctx.LastTimeoutErrorResponse()
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusRequestTimeout, resp.StatusCode())
+	require.Equal(t, "timed out", string(resp.Body()))
+
+	releaseHandler()
+	select {
+	case marker := <-wrappedLocal:
+		require.Nil(t, marker, "a timeout without AppSec detach must clear the marker")
+	case <-time.After(hijackWait):
+		t.Fatal("timed-out handler did not return")
+	}
 }
