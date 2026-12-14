@@ -2621,9 +2621,13 @@ func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {
 				return conn
 			}},
 		} {
-			for _, withParent := range []bool{true, false} {
+			for _, parentEnd := range []string{"after", "while", "none"} {
 				name := mode.name + "/stream passed through after a failed opening/" + abort.name
-				if !withParent {
+				switch parentEnd {
+				case "while":
+					// An interceptor within the tracing one finishes the application's span.
+					name += " that the application's span finished during"
+				case "none":
 					// The call span is then the root of its trace, which its finish sends to be
 					// recycled. Without a call span, the stream has no trace headers.
 					if len(mode.opts) > 0 {
@@ -2637,12 +2641,15 @@ func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {
 						var traceID, parentID string
 						var parent *tracer.Span
 						ctx := context.Background()
-						if withParent {
+						if parentEnd != "none" {
 							parent, ctx = tracer.StartSpanFromContext(ctx, "parent")
 						}
 						open := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
 							callCtx = ctx
 							traceID, parentID = traceIDs(ctx)
+							if parentEnd == "while" {
+								finishParent(parent)
+							}
 							return abort.next()
 						})
 						opened := make(chan struct{})
@@ -2652,7 +2659,9 @@ func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {
 							open(ctx, bidiClientSpec)
 						}()
 						<-opened
-						finishParent(parent)
+						if parentEnd == "after" {
+							finishParent(parent)
+						}
 
 						conn := newFakeClientConn()
 						require.NoError(t, traceFakeClient(callCtx, conn).Send(nil))

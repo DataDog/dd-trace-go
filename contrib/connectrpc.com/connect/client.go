@@ -58,10 +58,16 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 		return connecttrace.ProtocolFor(peer.Protocol)
 	}, spec.Procedure)
 	opened := false
+	// The span of ctx as the stream opens: without a call span, the application's, which an
+	// interceptor within this one may finish, and the span pool recycle, before the opening fails.
+	var opening *tracer.SpanContext
+	if span, ok := tracer.SpanFromContext(ctx); ok {
+		opening = span.Context()
+	}
 	// Before FinishOnOpenAbort finishes span.
 	defer func() {
 		if !opened {
-			cfg.linkAbortedOpen(ctx, spec.Procedure)
+			cfg.linkAbortedOpen(ctx, spec.Procedure, opening)
 		}
 	}()
 	guard.Run(func() {
@@ -89,16 +95,17 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 	return conn
 }
 
-// linkAbortedOpen links the trace headers of the span of ctx to the call to procedure that ctx is
-// marked as handling, whose stream failed to open, unless the stream linked its own. The streams
-// passed through to the call then don't read the span of ctx: FinishOnOpenAbort is about to finish
-// a call span, and the application may finish its own before a stream is passed through.
-func (cfg *config) linkAbortedOpen(ctx context.Context, procedure string) {
+// linkAbortedOpen links the trace headers of opening, the context of the span of ctx as the stream
+// began to open, to the call to procedure that ctx is marked as handling, whose stream failed to
+// open, unless the stream linked its own. The streams passed through to the call then don't read
+// the span of ctx: FinishOnOpenAbort is about to finish a call span, and the application may
+// finish its own before a stream is passed through, or before the opening failed.
+func (cfg *config) linkAbortedOpen(ctx context.Context, procedure string, opening *tracer.SpanContext) {
 	if cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil) != nil {
 		return
 	}
 	headers := new(traceHeaders)
-	headers.inject(ctx, cfg, make(http.Header))
+	headers.injectSpanContext(opening, cfg, make(http.Header))
 	cfg.core.LinkPassThroughHeaderTarget(ctx, headers)
 }
 
@@ -156,11 +163,21 @@ func firstValue(values []string) *string {
 	return &values[0]
 }
 
-// inject injects the trace headers of the span of ctx, if any, into header, and records them. It
-// injects through a tracer.HTTPHeadersCarrier, as for unary calls, which propagators may require.
+// inject injects the trace headers of the span of ctx, if any, into header, and records them.
 func (h *traceHeaders) inject(ctx context.Context, cfg *config, header http.Header) {
+	var spanContext *tracer.SpanContext
+	if span, ok := tracer.SpanFromContext(ctx); ok {
+		spanContext = span.Context()
+	}
+	h.injectSpanContext(spanContext, cfg, header)
+}
+
+// injectSpanContext injects the trace headers of spanContext, unless it is nil, into header, and
+// records them. It injects through a tracer.HTTPHeadersCarrier, as for unary calls, which
+// propagators may require.
+func (h *traceHeaders) injectSpanContext(spanContext *tracer.SpanContext, cfg *config, header http.Header) {
 	h.init(header)
-	if _, ok := tracer.SpanFromContext(ctx); !ok {
+	if spanContext == nil {
 		return
 	}
 	// A request header holds a few keys when the stream opens.
@@ -169,7 +186,7 @@ func (h *traceHeaders) inject(ctx context.Context, cfg *config, header http.Head
 	for key, values := range header {
 		before = append(before, headerValues{key, firstValue(values)})
 	}
-	cfg.core.Inject(ctx, tracer.HTTPHeadersCarrier(header))
+	cfg.core.InjectSpanContext(spanContext, tracer.HTTPHeadersCarrier(header))
 	for key, values := range header {
 		if len(values) == 1 && !slices.Contains(before, headerValues{key, &values[0]}) {
 			h.injected = append(h.injected, key, values[0])

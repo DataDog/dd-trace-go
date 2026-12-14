@@ -33,6 +33,13 @@ func (c *Config) Inject(ctx context.Context, carrier tracer.TextMapWriter) {
 	inject(ctx, carrier, c.instr.Logger(), c.logPrefix)
 }
 
+// InjectSpanContext injects spanContext into carrier, as Inject does the span of a context. A
+// span's context stays valid once the span has finished, even with the span pool, which recycles
+// the span: a stream can inject the span it was opened with after the application has finished it.
+func (c *Config) InjectSpanContext(spanContext *tracer.SpanContext, carrier tracer.TextMapWriter) {
+	injectSpanContext(spanContext, carrier, c.instr.Logger(), c.logPrefix)
+}
+
 // inject injects the span of ctx, if any, into carrier. A failure is logged as a warning that
 // starts with logPrefix.
 func inject(ctx context.Context, carrier tracer.TextMapWriter, logger instrumentation.Logger, logPrefix string) {
@@ -40,7 +47,13 @@ func inject(ctx context.Context, carrier tracer.TextMapWriter, logger instrument
 	if !ok {
 		return
 	}
-	if err := tracer.Inject(span.Context(), carrier); err != nil {
+	injectSpanContext(span.Context(), carrier, logger, logPrefix)
+}
+
+// injectSpanContext injects spanContext into carrier. A failure is logged as a warning that starts
+// with logPrefix.
+func injectSpanContext(spanContext *tracer.SpanContext, carrier tracer.TextMapWriter, logger instrumentation.Logger, logPrefix string) {
+	if err := tracer.Inject(spanContext, carrier); err != nil {
 		logger.Warn("%s: failed to inject trace context: %s", logPrefix, err.Error())
 	}
 }
