@@ -42,12 +42,13 @@ func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next c
 			if target := cfg.core.PassedThroughTarget(ctx, spec.Procedure, info); target != nil {
 				target.InjectPassedThrough()
 			} else {
-				// Either the traced call is still opening its stream, so the span of ctx, its call
-				// span or the application's, hasn't finished, or ctx has no span to read: an opening
-				// that returns links the call to the trace headers that it injected, except a stream
-				// without spans whose ctx has no span.
+				// The traced call is still opening its stream, and an interceptor within its
+				// tracing one may have finished the application's span: inject the span that the
+				// opening started with, if any. An opening that returns links the call to the trace
+				// headers that it injected, except a stream without spans whose ctx has no span.
 				header := info.RequestHeader()
-				keepAddedBaggage(header, func() { cfg.inject(ctx, header) })
+				spanContext := cfg.core.PassedThroughSpanContext(ctx, spec.Procedure, info)
+				keepAddedBaggage(header, func() { cfg.injectSpanContext(spanContext, header) })
 			}
 		}
 		return stream, err
@@ -143,6 +144,15 @@ func (cfg *config) linkFailedOpen(ctx context.Context, procedure string, info *c
 		return
 	}
 	cfg.core.LinkPassThroughTarget(ctx, &injectedTarget{header: header, injected: injected})
+}
+
+// injectSpanContext replaces the trace headers that an earlier call injected into header with
+// those of spanContext, unless it is nil.
+func (cfg *config) injectSpanContext(spanContext *tracer.SpanContext, header *connectrpc.Header) {
+	clearInjected(header)
+	if spanContext != nil {
+		cfg.core.InjectSpanContext(spanContext, headerCarrier{header: header})
+	}
 }
 
 // injectedTarget is the connecttrace.PassThroughTarget of a client call without a traced stream:

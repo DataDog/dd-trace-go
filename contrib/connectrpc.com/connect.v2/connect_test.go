@@ -3521,6 +3521,34 @@ func TestInjectionAfterCallSpanFinished(t *testing.T) {
 					})
 				}
 			}
+			// An interceptor within the tracing one may finish the application's span while the
+			// stream opens, then make a call passed through to it: the call injects the span that the
+			// opening started with, and so does the stream.
+			t.Run(mode.name+"/call passed through after the application's span finished during the opening", func(t *testing.T) {
+				for range 100 {
+					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+					ctx, info := connectrpc.NewClientContext(ctx)
+					header := info.RequestHeader()
+					var traceID, parentID, passedTraceID, passedParentID string
+					next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+						traceID, parentID = header.Get(tracer.DefaultTraceIDHeader), header.Get(tracer.DefaultParentIDHeader)
+						finishParent(parent)
+						if _, err := traceFakeClient(ctx, spec, &fakeClientStream{}, mode.opts...); err != nil {
+							return nil, err
+						}
+						passedTraceID, passedParentID = header.Get(tracer.DefaultTraceIDHeader), header.Get(tracer.DefaultParentIDHeader)
+						return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+					}
+					stream, err := NewClientInterceptor(mode.opts...)(next)(ctx, bidiSpec)
+					require.NoError(t, err)
+					require.NotEmpty(t, parentID)
+					require.Equal(t, traceID, passedTraceID)
+					require.Equal(t, parentID, passedParentID)
+					require.Equal(t, traceID, header.Get(tracer.DefaultTraceIDHeader))
+					require.Equal(t, parentID, header.Get(tracer.DefaultParentIDHeader))
+					require.NoError(t, stream.Close())
+				}
+			})
 		}
 	})
 }

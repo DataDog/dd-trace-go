@@ -246,6 +246,37 @@ func TestPassThroughHeaderTarget(t *testing.T) {
 	}
 }
 
+// TestPassedThroughSpanContext checks that a traced client call records the context of its span,
+// its call span or the application's, as the call is marked.
+func TestPassedThroughSpanContext(t *testing.T) {
+	startMockTracer(t)
+	cfg := newTestConfig(func(c *Config) { c.SetUntracedMethods(MethodSet(unaryProcedure)) })
+	span, ctx := cfg.StartCallSpan(context.Background(), instrumentation.ComponentClient, Spec{Procedure: bidiProcedure}, &connectProtocol, nil)
+	defer span.Finish()
+	assert.Same(t, span.Context(), cfg.PassedThroughSpanContext(ctx, bidiProcedure, nil), "a call span")
+	parent, parentCtx := tracer.StartSpanFromContext(context.Background(), "parent")
+	handled := cfg.MarkHandled(parentCtx, instrumentation.ComponentClient, bidiProcedure, nil)
+	parent.Finish()
+	assert.Same(t, parent.Context(), cfg.PassedThroughSpanContext(handled, bidiProcedure, nil), "the application's span")
+
+	serverSpan, serverCtx := cfg.StartCallSpan(context.Background(), instrumentation.ComponentServer, Spec{Procedure: bidiProcedure}, &connectProtocol, nil)
+	defer serverSpan.Finish()
+	untracedCtx, traced := cfg.ClaimCall(ctx, instrumentation.ComponentClient, unaryProcedure, nil)
+	require.False(t, traced)
+	for _, test := range []struct {
+		name      string
+		ctx       context.Context
+		procedure string
+	}{
+		{name: "another procedure", ctx: ctx, procedure: unaryProcedure},
+		{name: "no span", ctx: cfg.MarkHandled(context.Background(), instrumentation.ComponentClient, bidiProcedure, nil), procedure: bidiProcedure},
+		{name: "a server call", ctx: serverCtx, procedure: bidiProcedure},
+		{name: "an untraced call", ctx: untracedCtx, procedure: unaryProcedure},
+	} {
+		assert.Nil(t, cfg.PassedThroughSpanContext(test.ctx, test.procedure, nil), test.name)
+	}
+}
+
 // TestCallIdentityAllocs checks that call identities and context keys are compared and boxed
 // without allocating.
 func TestCallIdentityAllocs(t *testing.T) {
@@ -265,6 +296,7 @@ func TestCallIdentityAllocs(t *testing.T) {
 		_ = cfg.PassedThroughTraced(handled, instrumentation.ComponentClient, unaryProcedure, id)
 		cfg.LinkPassThroughTarget(handled, target)
 		_ = cfg.PassedThroughTarget(handled, unaryProcedure, id)
+		_ = cfg.PassedThroughSpanContext(handled, unaryProcedure, id)
 		cfg.LinkPassThroughHeaderTarget(stream, headerTarget)
 		_ = cfg.PassedThroughHeaderTarget(stream, bidiProcedure, nil)
 	}))

@@ -39,6 +39,9 @@ type callMarker struct {
 	id any
 	// span is the call span, or the span that was active when the call was handled without one.
 	span *tracer.Span
+	// spanContext is the context of span as a traced client call was marked. It stays valid once
+	// span has finished, which the span pool may then recycle, unlike span.
+	spanContext *tracer.SpanContext
 	// traced is false for untraced procedures.
 	traced bool
 	// target holds the PassThroughTarget or PassThroughHeaderTarget linked to a client call, if
@@ -97,7 +100,7 @@ func (c *Config) LinkPassThroughTarget(ctx context.Context, target PassThroughTa
 
 // PassedThroughTarget returns the PassThroughTarget linked to the traced client call that ClaimCall
 // passes the call to procedure that id identifies through to (see PassedThroughTraced), or nil if
-// none is linked, such as while the traced call opens its stream.
+// none is linked, such as while the traced call opens its stream: see PassedThroughSpanContext.
 func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id any) PassThroughTarget {
 	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
 	if marker == nil || !marker.traced {
@@ -105,6 +108,19 @@ func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id a
 	}
 	target, _ := marker.target.Load().(PassThroughTarget)
 	return target
+}
+
+// PassedThroughSpanContext returns the context of the span of the traced client call that ClaimCall
+// passes the call to procedure that id identifies through to (see PassedThroughTraced), as the call
+// was marked: its call span or, without one, the application's span. The application may finish its
+// span while the call opens its stream, before a target is linked, and the span pool then recycle
+// it: the context stays valid. It returns nil if the call has no span.
+func (c *Config) PassedThroughSpanContext(ctx context.Context, procedure string, id any) *tracer.SpanContext {
+	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
+	if marker == nil || !marker.traced {
+		return nil
+	}
+	return marker.spanContext
 }
 
 // A PassThroughHeaderTarget injects a traced client call's trace headers into the request headers
@@ -138,10 +154,15 @@ func (c *Config) PassedThroughHeaderTarget(ctx context.Context, procedure string
 }
 
 // markHandled marks ctx as handling the call described by marker on side. A nil marker.span is
-// replaced with the active span.
+// replaced with the active span. The context of the span of a traced client call is recorded (see
+// PassedThroughSpanContext), as its interceptor injects it: an untraced call's span is not read, as
+// the application may have finished it, and the span pool recycled it.
 func (c *Config) markHandled(ctx context.Context, side instrumentation.Component, marker callMarker) context.Context {
 	if marker.span == nil {
 		marker.span, _ = tracer.SpanFromContext(ctx)
+	}
+	if marker.traced && side == instrumentation.ComponentClient {
+		marker.spanContext = marker.span.Context()
 	}
 	return context.WithValue(ctx, c.callKey(side), &marker)
 }

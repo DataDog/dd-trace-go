@@ -2671,5 +2671,36 @@ func TestStreamingClientTraceHeadersSpanPool(t *testing.T) {
 				})
 			}
 		}
+		// An interceptor within the tracing one may finish the application's span while the stream
+		// opens, and open a stream passed through to it meanwhile: both streams inject the span that
+		// the opening started with.
+		for _, passed := range []bool{false, true} {
+			name := mode.name + "/stream whose opening outlived the application's span"
+			if passed {
+				name = mode.name + "/stream passed through after the application's span finished during the opening"
+			}
+			t.Run(name, func(t *testing.T) {
+				for range 100 {
+					var traceID, parentID string
+					conn, passedConn := newFakeClientConn(), newFakeClientConn()
+					parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+					stream := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+						traceID, parentID = traceIDs(ctx)
+						finishParent(parent)
+						if passed {
+							require.NoError(t, traceFakeClient(ctx, passedConn).Send(nil))
+						}
+						return conn
+					})(ctx, bidiClientSpec)
+					header := conn.header
+					if passed {
+						header = passedConn.header
+					}
+					require.Equal(t, []string{traceID}, header.Values(tracer.DefaultTraceIDHeader))
+					require.Equal(t, []string{parentID}, header.Values(tracer.DefaultParentIDHeader))
+					require.NoError(t, stream.CloseResponse())
+				}
+			})
+		}
 	}
 }

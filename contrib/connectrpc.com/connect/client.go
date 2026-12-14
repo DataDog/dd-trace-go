@@ -59,7 +59,7 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 	}, spec.Procedure)
 	opened := false
 	// The span of ctx as the stream opens: without a call span, the application's, which an
-	// interceptor within this one may finish, and the span pool recycle, before the opening fails.
+	// interceptor within this one may finish, and the span pool recycle, while the stream opens.
 	var opening *tracer.SpanContext
 	if span, ok := tracer.SpanFromContext(ctx); ok {
 		opening = span.Context()
@@ -80,11 +80,11 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 			peerTags.Set(span)
 		}
 		if span != nil || cfg.core.StreamMessages() {
-			conn = newStreamingClientConn(ctx, cfg, conn, span, spec, protocol, peerTags)
-		} else if _, ok := tracer.SpanFromContext(ctx); ok {
+			conn = newStreamingClientConn(ctx, cfg, conn, span, opening, spec, protocol, peerTags)
+		} else if opening != nil {
 			// Without spans, the stream has the trace headers of the application's span.
 			stream := &injectingClientConn{StreamingClientConn: conn}
-			stream.headers.inject(ctx, cfg, conn.RequestHeader())
+			stream.headers.injectSpanContext(opening, cfg, conn.RequestHeader())
 			cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
 			if len(stream.headers.injected) > 0 {
 				conn = stream
@@ -117,9 +117,10 @@ func (cfg *config) passThrough(ctx context.Context, procedure string, conn conne
 		stream.headers.init(conn.RequestHeader())
 		target.InjectPassedThroughInto(&stream.headers)
 	} else {
-		// The traced stream is still opening, so the span of ctx, its call span or the
-		// application's, hasn't finished: an opening that fails links the trace headers first.
-		stream.headers.inject(ctx, cfg, conn.RequestHeader())
+		// The traced stream is still opening, and an interceptor within its tracing one may have
+		// finished the application's span: inject the span that the opening started with. An
+		// opening that fails links the trace headers first.
+		stream.headers.injectSpanContext(cfg.core.PassedThroughSpanContext(ctx, procedure, nil), cfg, conn.RequestHeader())
 	}
 	if len(stream.headers.injected) == 0 {
 		return conn
@@ -161,15 +162,6 @@ func firstValue(values []string) *string {
 		return nil
 	}
 	return &values[0]
-}
-
-// inject injects the trace headers of the span of ctx, if any, into header, and records them.
-func (h *traceHeaders) inject(ctx context.Context, cfg *config, header http.Header) {
-	var spanContext *tracer.SpanContext
-	if span, ok := tracer.SpanFromContext(ctx); ok {
-		spanContext = span.Context()
-	}
-	h.injectSpanContext(spanContext, cfg, header)
 }
 
 // injectSpanContext injects the trace headers of spanContext, unless it is nil, into header, and
@@ -265,7 +257,10 @@ type streamingClientConn struct {
 	call          connecttrace.ClientCall
 }
 
-func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.StreamingClientConn, span *tracer.Span, spec connectrpc.Spec, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *streamingClientConn {
+// newStreamingClientConn wraps conn, the stream of a call to spec that opened with the span
+// context opening: the call span's, or without one the application's span's, which the
+// application may have finished while the stream opened.
+func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.StreamingClientConn, span *tracer.Span, opening *tracer.SpanContext, spec connectrpc.Spec, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *streamingClientConn {
 	stream := &streamingClientConn{
 		StreamingClientConn: conn,
 		cfg:                 cfg,
@@ -275,7 +270,7 @@ func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.St
 	}
 	// Before Init starts the context watcher, which may finish span: the streams passed through to
 	// this one then no longer read it.
-	stream.headers.inject(ctx, cfg, conn.RequestHeader())
+	stream.headers.injectSpanContext(opening, cfg, conn.RequestHeader())
 	cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
 	if cfg.core.StreamMessages() {
 		stream.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
