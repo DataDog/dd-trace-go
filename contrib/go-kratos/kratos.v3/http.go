@@ -8,6 +8,7 @@ package kratos
 import (
 	"bufio"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -90,7 +91,8 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 			ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 				return func(r io.Reader) (int64, error) {
 					n, err := next(r)
-					if n > 0 {
+					// net/http commits 200 before rejecting an oversized first write.
+					if n > 0 || errors.Is(err, http.ErrContentLength) {
 						state.record(http.StatusOK)
 					}
 					return n, err

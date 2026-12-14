@@ -324,7 +324,7 @@ func TestClientHTTPMetadataAndBaggage(t *testing.T) {
 
 	req, err := http.NewRequest(http.MethodGet, "http://payments.internal:8443/test", nil)
 	require.NoError(t, err)
-	header := testHeader{}
+	header := testHeader(req.Header)
 	tr := &testTransport{
 		kind:      transport.KindHTTP,
 		operation: "/example.v1.Service/Test",
@@ -340,7 +340,7 @@ func TestClientHTTPMetadataAndBaggage(t *testing.T) {
 	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 	assert.Equal(t, "payments.internal", span.Tag(ext.NetworkDestinationName))
 	assert.Equal(t, float64(8443), span.Tag(ext.NetworkDestinationPort))
-	assert.Equal(t, "user.id=1234", header.Get("baggage"))
+	assert.Equal(t, "user.id=1234", req.Header.Get("baggage"))
 }
 
 func TestServerPropagatesExtractedBaggage(t *testing.T) {

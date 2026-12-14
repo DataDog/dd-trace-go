@@ -165,8 +165,10 @@ func Client(opts ...Option) middleware.Middleware {
 			if header := tr.RequestHeader(); header != nil {
 				var carrier any = headerCarrier{Header: header}
 				if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
-					if request := httpTr.Request(); request != nil && request.Header == nil {
-						request.Header = make(http.Header)
+					if request := httpTr.Request(); request != nil {
+						if request.Header == nil {
+							request.Header = make(http.Header)
+						}
 						carrier = tracer.HTTPHeadersCarrier(request.Header)
 					}
 				}

@@ -41,9 +41,12 @@ func TestHTTPClientQueryPrivacyAndNilHeader(t *testing.T) {
 			for key, value := range tags {
 				assert.NotContains(t, fmt.Sprint(value), "secret", key)
 			}
-			_, err := Client()(func(context.Context, any) (any, error) { return nil, nil })(transport.NewClientContext(context.Background(), tr), nil)
-			require.NoError(t, err)
-			assert.NotEmpty(t, req.Header)
+			handler := Client()(func(context.Context, any) (any, error) { return nil, nil })
+			for range 2 {
+				_, err := handler(transport.NewClientContext(context.Background(), tr), nil)
+				require.NoError(t, err)
+				assert.NotEmpty(t, req.Header)
+			}
 		})
 	}
 }
@@ -89,6 +92,25 @@ func TestHTTPResponseFilterEmptyReadFrom(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, resp.StatusCode, <-observed)
+}
+
+func TestHTTPResponseFilterReadFromContentLengthError(t *testing.T) {
+	observed := make(chan int, 1)
+	writeErrors := make(chan error, 1)
+	srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+		w.Header().Set("Content-Length", "0")
+		_, err := io.Copy(w, readerOnly{strings.NewReader("too long")})
+		writeErrors <- err
+		w.WriteHeader(http.StatusInternalServerError)
+	})))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.ErrorIs(t, <-writeErrors, http.ErrContentLength)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, resp.StatusCode, <-observed)
 }
 
