@@ -49,6 +49,17 @@
 // them before the stream's first method that sends the request header, such as the only one that
 // the B3 single header propagation style injects, the stream injects them again.
 //
+// With connecthttp.WithWebSocket, in connect v2.2.0 and later, a client sends the request header
+// of a client-streaming or bidi RPC in the first WebSocket message, and the server fails the RPC
+// with CodeInternal if it holds a header that the server didn't list with
+// connecthttp.WithWebSocketAllowedHeaders; the list is empty by default. The client interceptor
+// can't tell such a call before connect sends the request header, so it injects the trace headers
+// as for any other call: list those that the client's tracer injects on the server, or the RPC
+// fails. With the default propagation styles, they are x-datadog-trace-id, x-datadog-parent-id,
+// x-datadog-sampling-priority, x-datadog-tags, traceparent and tracestate, plus x-datadog-origin
+// for a trace with an origin, such as a Synthetic test's, baggage for W3C baggage, and
+// ot-baggage-<key> for each baggage item of the span: the list has no wildcards.
+//
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
 // client chose their procedure, so their spans have the resource and rpc.method "_OTHER", as
@@ -73,18 +84,18 @@
 // drain client streams, or cancel their context, as connect requires, or their spans are never
 // finished. Close abandons a stream: the error of a Receive that returns once Close has been called
 // is not recorded, unless that Receive was running when Close was called and returns the server's
-// verdict: an error whose first *connect.Error, as errors.As finds it, reports IsRemote and, with
-// connect v2.1.0 and later, which also mark remote the errors that the client side produces for a
-// call, has no cause. connecthttp's error for a response whose HTTP status rejects the call, as a
-// proxy's or a load balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it
-// remote, but its message starts with "HTTP status ". Other errors that race Close are not
-// recorded, since they cannot be distinguished reliably from teardown errors. With connect v2.0.2
-// and earlier, whose connectinprocess returns all that the server sends on a client-streaming RPC,
-// a caller that reads past the only response gets results that the call span doesn't record: the
-// generated CloseAndReceive only reads the first. A client-streaming RPC's span finishes with its
-// response, as the CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 never closes
-// the stream: an error that Close returns afterwards, which the CloseAndReceive generated since
-// then returns to the caller, is not recorded.
+// verdict: an error that holds a *connect.Error that reports IsRemote and, with connect v2.1.0 and
+// later, which also mark remote the errors that the client side produces for a call, has no cause,
+// even wrapped in or joined with an interceptor's error. connecthttp's error for a response whose
+// HTTP status rejects the call, as a proxy's or a load balancer's may, is recorded too: connect
+// v2.0.2 and earlier don't mark it remote, but its message starts with "HTTP status ". Other errors
+// that race Close are not recorded, since they cannot be distinguished reliably from teardown
+// errors. With connect v2.0.2 and earlier, whose connectinprocess returns all that the server sends
+// on a client-streaming RPC, a caller that reads past the only response gets results that the call
+// span doesn't record: the generated CloseAndReceive only reads the first. A client-streaming RPC's
+// span finishes with its response, as the CloseAndReceive that protoc-gen-connect-go generated
+// before v2.2.0 never closes the stream: an error that Close returns afterwards, which the
+// CloseAndReceive generated since then returns to the caller, is not recorded.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)

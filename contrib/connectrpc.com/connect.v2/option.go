@@ -79,15 +79,19 @@ func NoDebugStack() OptionFn {
 // handler's error has the code that the transports send for it: CodeInternal for a remote error,
 // such as the error of a call it made, or over connecthttp in connect v2.1.0 and later, once the
 // handler's context has ended, the code of the end; and over connecthttp, CodeDeadlineExceeded for
-// an uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout. On clients,
-// CodeCanceled only suppresses cancellations: a call that returns a CodeCanceled error while its
-// context isn't done records it, unless it holds the server's verdict, even wrapped in or joined
-// with another interceptor's error (remote, see connect.Error.IsRemote, and with connect v2.1.0
-// and later, which also mark remote the errors that the client side produces, without a cause), or
-// wraps context.Canceled, as when an interceptor inside this one cancels the context that it passes
-// on, or WithErrorCheck suppresses it. connecthttp reports a peer's RST_STREAM(CANCEL) with that
-// code, and so do connect v2.0.2 and earlier for a connection reset, a broken pipe or a closed
-// HTTP/2 stream.
+// an uncoded error that wraps os.ErrDeadlineExceeded, such as a network timeout. The handler's
+// context is the one that the server interceptor is given, while connecthttp checks the request's,
+// which interceptors can't read: if an interceptor outside this one ends the context that it passes
+// on while the request's is live, connecthttp sends CodeInternal for a remote error, and the span
+// records the code of the end, which with this default is not an error for CodeCanceled. On
+// clients, CodeCanceled only suppresses cancellations: a call that returns a CodeCanceled error
+// while its context isn't done records it, unless it holds the server's verdict, even wrapped in or
+// joined with another interceptor's error (remote, see connect.Error.IsRemote, and with connect
+// v2.1.0 and later, which also mark remote the errors that the client side produces, without a
+// cause), or wraps context.Canceled, as when an interceptor inside this one cancels the context
+// that it passes on, or WithErrorCheck suppresses it. connecthttp reports a peer's
+// RST_STREAM(CANCEL) with that code, and so do connect v2.0.2 and earlier for a connection reset,
+// a broken pipe or a closed HTTP/2 stream.
 func NonErrorCodes(codes ...connectrpc.Code) OptionFn {
 	return func(cfg *config) {
 		connecttrace.SetNonErrorCodes(cfg.core, codes)
