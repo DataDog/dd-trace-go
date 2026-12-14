@@ -40,12 +40,19 @@ func Wrap(err error) *TracerError {
 // WrapN takes in an error and records the stack trace at the moment that it was thrown.
 // Note: The n parameter is ignored; internal/stacktrace uses its own default depth.
 // The skip parameter specifies how many stack frames to skip before capturing.
+// If err is a *TracerError, WrapN returns it. If err wraps one, WrapN wraps err
+// with the stack trace recorded for that *TracerError.
 func WrapN(err error, skip uint) *TracerError {
 	if err == nil {
 		return nil
 	}
 	if e, ok := errors.AsType[*TracerError](err); ok {
-		return e
+		if e == err {
+			return e
+		}
+		// err wraps a TracerError. Keep err, so its message and its own error
+		// types stay, and reuse the stack recorded for the TracerError.
+		return &TracerError{rawStack: e.rawStack, inner: err}
 	}
 
 	telemetry.Count(telemetry.NamespaceTracers, "errorstack.source", []string{"source:TracerError"}).Submit(1)
