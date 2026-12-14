@@ -311,7 +311,7 @@ func (s *clientStream) Receive(message any) (err error) {
 		if traced && s.traceMessages {
 			span = s.messages.Start()
 		}
-		if s.protocol == connecttrace.InProcessProtocol() {
+		if s.receiveSendsRequest() {
 			s.prepare(span, traced)
 		}
 		closedBefore := s.closing.Load()
@@ -395,13 +395,12 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 }
 
 // prepare runs once per stream, in the first operation that may send the request header:
-// SendHeaders and Send, and CloseSend on a transport with a wire protocol. A transport without one,
-// like connectinprocess, dispatches the request at the first SendHeaders, Send or Receive, but
-// never at CloseSend, so there Receive runs prepare and CloseSend doesn't. It injects the trace
-// headers again if a call sharing the CallInfo replaced them since the stream opened, such as one
-// that a stream wrapper made from Send, and tags the request metadata (see
-// connecttrace.ClientCall.ClaimMetadata). Receive doesn't run it on other transports, as it may
-// run concurrently with the application setting the request header.
+// SendHeaders and Send, CloseSend on a transport with a wire protocol, and Receive where
+// receiveSendsRequest reports it. A transport without a wire protocol, like connectinprocess,
+// dispatches the request at the first SendHeaders, Send or Receive, but never at CloseSend, so
+// there CloseSend doesn't run prepare. It injects the trace headers again if a call sharing the
+// CallInfo replaced them since the stream opened, such as one that a stream wrapper made from
+// Send, and tags the request metadata (see connecttrace.ClientCall.ClaimMetadata).
 func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 	s.prepareOnce.Do(func() {
 		if s.injectCtx != nil && injectionReplaced(s.header, s.injected) {
@@ -415,6 +414,15 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 		}
 	})
 	s.call.TagPendingMetadata(messageSpan)
+}
+
+// receiveSendsRequest reports whether the stream's first Receive sends the request header, unless
+// a write-side operation already has: connectinprocess dispatches the request there, and so does
+// connecthttp in connect v2.1.0 and later (connectrpc/connect-go#1109, #1123). Elsewhere, Receive
+// doesn't run prepare, as it may run concurrently with the application setting the request
+// header, which connect v2.1.0 and later no longer allow (connectrpc/connect-go#1128).
+func (s *clientStream) receiveSendsRequest() bool {
+	return connectV21OrLater || s.protocol == connecttrace.InProcessProtocol()
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call

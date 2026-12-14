@@ -113,11 +113,12 @@ func WithUntracedMethods(methods ...string) OptionFn {
 // "rpc.request.metadata.<key>". Unary RPCs tag their call span. On streams, the call span is tagged
 // or, with WithStreamCalls(false), a single message span: on servers the first one, on clients the
 // first message that dispatches the request or, if it has none, the next one. Clients report the
-// metadata set on the CallInfo's request header as of their first SendHeaders, Send or CloseSend,
-// or the first Receive on a transport without a wire protocol, such as connectinprocess. Servers
-// report every request header the transport received. Binary ("-bin") keys and common propagation
-// and credential keys are excluded; use WithIgnoredMetadata for application-specific sensitive
-// keys.
+// metadata set on the CallInfo's request header as of the first operation that may send it:
+// SendHeaders, Send, CloseSend or Receive. A transport without a wire protocol, such as
+// connectinprocess, doesn't send it at CloseSend, and with connect v2.0.2 and earlier, only such a
+// transport sends it at Receive. Servers report every request header the transport received. Binary
+// ("-bin") keys and common propagation and credential keys are excluded; use WithIgnoredMetadata
+// for application-specific sensitive keys.
 func WithMetadataTags() OptionFn {
 	return func(cfg *config) {
 		cfg.core.EnableMetadataTags()

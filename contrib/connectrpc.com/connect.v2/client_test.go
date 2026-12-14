@@ -2257,6 +2257,52 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
 	})
 
+	// A Receive before any write sends the request where receiveSendsRequest says so.
+	for _, transport := range testTransports {
+		t.Run("Receive first sends the request/"+transport.name, func(t *testing.T) {
+			if !receiveSendsRequest(transport) {
+				t.Skip("the first Receive waits for a write to send the request")
+			}
+			mt := startMockTracer(t)
+			opts := []Option{WithMetadataTags()}
+			rig := newTestRig(t, transport, rigOptions{
+				serverInterceptors: []connectrpc.ServerInterceptor{NewServerInterceptor(opts...)},
+				register: func(server *connectrpc.Server) {
+					server.Register(connectrpc.Method{Spec: bidiSpec, Handler: func(_ context.Context, _ connectrpc.Spec, stream connectrpc.ServerStream) error {
+						return stream.Send(wrapperspb.String("hello"))
+					}})
+				},
+			})
+			ctx, info := connectrpc.NewClientContext(context.Background())
+			stream, err := rig.client(NewClientInterceptor(opts...)).CallClientStream(ctx, bidiSpec)
+			require.NoError(t, err)
+			defer func() { _ = stream.Close() }()
+			info.RequestHeader().Set("X-Subscription", "example")
+			// A call sharing the CallInfo replaces the trace headers.
+			other, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)})
+			require.NoError(t, err)
+			require.NoError(t, other.Close())
+			require.NoError(t, stream.Receive(&wrapperspb.StringValue{}))
+			require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+			require.Eventually(t, func() bool {
+				spans := mt.FinishedSpans()
+				return len(spansNamed(spans, operationClient)) == 2 && len(spansNamed(spans, operationServer)) == 1
+			}, 5*time.Second, time.Millisecond)
+			spans := mt.FinishedSpans()
+			var clientSpan *mocktracer.Span
+			for _, span := range spansNamed(spans, operationClient) {
+				if span.Tag(tagMethodKind) == methodKindBidiStream {
+					clientSpan = span
+				}
+			}
+			require.NotNil(t, clientSpan)
+			serverSpan := spansNamed(spans, operationServer)[0]
+			assert.Equal(t, "example", metadataTag(serverSpan, "x-subscription"))
+			assert.Equal(t, "example", metadataTag(clientSpan, "x-subscription"))
+			assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
+		})
+	}
+
 	for _, transport := range testTransports {
 		t.Run("tags the call spans, not the message spans/"+transport.name, func(t *testing.T) {
 			mt := startMockTracer(t)
@@ -2330,8 +2376,13 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		})
 	}
 
-	// Only the write side reads the metadata, before connect sends it: Receive may run
-	// concurrently with the application setting it.
+	// The first operation that may send the request reads the metadata, before connect sends it:
+	// the write side, and Receive where receiveSendsRequest says so. Elsewhere, Receive may run
+	// concurrently with the application setting it. The fake transport uses the Connect protocol.
+	receiveFirstValue, receiveFirstMessage := "late", 1
+	if receiveSendsRequest(connectTransport) {
+		receiveFirstValue, receiveFirstMessage = "early", 0
+	}
 	for _, test := range []struct {
 		name string
 		spec connectrpc.Spec // bidiSpec if zero
@@ -2344,7 +2395,7 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		wantValue  string
 	}{
 		{
-			name: "Receive first, then Send", wantTagged: -1, wantValue: "late",
+			name: "Receive first, then Send", wantTagged: -1, wantValue: receiveFirstValue,
 			run: func(stream connectrpc.ClientStream, set func(string)) {
 				_ = stream.Receive(nil)
 				set("late")
@@ -2373,7 +2424,8 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 			},
 		},
 		{
-			name: "without a call span, Receive first, then Send", opts: []Option{WithStreamCalls(false)}, wantTagged: 1, wantValue: "late",
+			name: "without a call span, Receive first, then Send", opts: []Option{WithStreamCalls(false)},
+			wantTagged: receiveFirstMessage, wantValue: receiveFirstValue,
 			run: func(stream connectrpc.ClientStream, set func(string)) {
 				_ = stream.Receive(nil)
 				set("late")
