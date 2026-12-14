@@ -215,7 +215,7 @@ type timeoutLayer struct {
 	// was hijacked, later wrappers check this flag so they do not reuse it.
 	completed atomic.Bool
 	response  fasthttp.Response
-	stopOnce           sync.Once
+	stopOnce  sync.Once
 
 	// Storage for the usual number of deadlines and scopes. These fields avoid
 	// allocations for each request.
