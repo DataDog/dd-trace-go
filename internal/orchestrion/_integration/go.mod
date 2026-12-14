@@ -6,8 +6,8 @@ require (
 	cloud.google.com/go/pubsub v1.50.1
 	cloud.google.com/go/pubsub/v2 v2.0.0
 	connectrpc.com/connect v1.21.1
-	connectrpc.com/connect/v2 v2.0.0
-	connectrpc.com/grpchealth/v2 v2.0.0
+	connectrpc.com/connect/v2 v2.2.0
+	connectrpc.com/grpchealth/v2 v2.1.0
 	connectrpc.com/grpcreflect/v2 v2.0.0
 	example.com/aerospikedep v0.0.0-00010101000000-000000000000
 	example.com/awsv1dep v0.0.0-00010101000000-000000000000
