@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/examples/helloworld/helloworld"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
-	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseSpreadOpts verifies the append-args weaving of grpc.NewServer and
@@ -26,11 +25,6 @@ import (
 // spare capacity (len < cap): the injected interceptor options must never leak
 // into it, which would silently mutate the caller's slice or race across
 // concurrent calls sharing it (DataDog/dd-trace-go#5486).
-//
-// TODO: otelc's append_args appends to a spread slice in place, so only
-// Orchestrion builds check the spare capacity. Check otelc builds too once
-// that is fixed:
-// https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
 type TestCaseSpreadOpts struct {
 	*grpc.Server
 	addr string
@@ -57,9 +51,7 @@ func (tc *TestCaseSpreadOpts) Setup(_ context.Context, t *testing.T) {
 	serverSpare := serverOpts[:cap(serverOpts)]
 	tc.Server = grpc.NewServer(serverOpts...)
 	require.Len(t, serverOpts, 2, "woven call must not grow the caller's option slice")
-	if !otelc.Enabled() {
-		assert.Nil(t, serverSpare[2], "woven call must not write into the caller's spare capacity")
-	}
+	assert.Nil(t, serverSpare[2], "woven call must not write into the caller's spare capacity")
 
 	helloworld.RegisterGreeterServer(tc.Server, &server{})
 
@@ -92,9 +84,7 @@ func (tc *TestCaseSpreadOpts) Run(ctx context.Context, t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, conn.Close()) }()
 	require.Len(t, clientOpts, 3, "woven call must not grow the caller's option slice")
-	if !otelc.Enabled() {
-		assert.Nil(t, clientSpare[3], "woven call must not write into the caller's spare capacity")
-	}
+	assert.Nil(t, clientSpare[3], "woven call must not write into the caller's spare capacity")
 
 	client := helloworld.NewGreeterClient(conn)
 	resp, err := client.SayHello(ctx, &helloworld.HelloRequest{Name: "rob"})
