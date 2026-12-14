@@ -210,7 +210,7 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 		if ctx.Value(instrumentation.PackageGoKratosV3) == ext.SpanKindServer+":"+info.FullMethod {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, false)
 			if span, ok := tracer.SpanFromContext(ctx); ok {
-				if instr.AppSecEnabled() {
+				if _, ignored := cfg.untracedMethods[info.FullMethod]; !ignored && instr.AppSecEnabled() {
 					handler = appsecUnaryHandlerMiddleware(info.FullMethod, span, handler)
 				}
 				return handler(ctx, req)

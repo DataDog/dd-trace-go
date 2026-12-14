@@ -163,7 +163,14 @@ func Client(opts ...Option) middleware.Middleware {
 				span.SetBaggageItem(key, value)
 			}
 			if header := tr.RequestHeader(); header != nil {
-				if injectErr := tracer.Inject(span.Context(), headerCarrier{Header: header}); injectErr != nil {
+				var carrier any = headerCarrier{Header: header}
+				if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
+					if request := httpTr.Request(); request != nil && request.Header == nil {
+						request.Header = make(http.Header)
+						carrier = tracer.HTTPHeadersCarrier(request.Header)
+					}
+				}
+				if injectErr := tracer.Inject(span.Context(), carrier); injectErr != nil {
 					instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", injectErr.Error())
 				}
 			}
@@ -174,10 +181,16 @@ func Client(opts ...Option) middleware.Middleware {
 
 func startSpanTags(cfg *config, tr transport.Transporter, spanKind string) map[string]any {
 	tags := make(map[string]any, 12)
-	tags[ext.ResourceName] = resourceName(tr)
+	resource, operation := resourceName(tr), tr.Operation()
+	httpClient := tr.Kind() == transport.KindHTTP && spanKind == ext.SpanKindClient
+	if httpClient {
+		resource, _, _ = strings.Cut(resource, "?")
+		operation, _, _ = strings.Cut(operation, "?")
+	}
+	tags[ext.ResourceName] = resource
 	tags[ext.RPCSystem] = "kratos"
 
-	service, method := splitOperation(tr.Operation())
+	service, method := splitOperation(operation)
 	if service != "" {
 		tags[ext.RPCService] = service
 	}
@@ -211,11 +224,15 @@ func startSpanTags(cfg *config, tr transport.Transporter, spanKind string) map[s
 					tags[ext.NetworkDestinationPort] = port
 				}
 			}
-			if route := httpTr.PathTemplate(); route != "" {
+			route := httpTr.PathTemplate()
+			if httpClient {
+				route, _, _ = strings.Cut(route, "?")
+			}
+			if route != "" {
 				tags[ext.HTTPRoute] = route
 			}
 			if cfg.otelEnabled {
-				setOTelHTTPTags(tags, req, httpTr.PathTemplate(), spanKind, cfg.queryString)
+				setOTelHTTPTags(tags, req, route, spanKind, cfg.queryString)
 			}
 		}
 	} else if tr.Kind() == transport.KindGRPC {
@@ -387,15 +404,12 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 	var finishOpts []tracer.FinishOption
 	if markError {
 		if tr.Kind() == transport.KindHTTP && cfg.otelEnabled && hasProtocolStatus {
-			span.SetTag(ext.Error, err)
+			setSpanError(span, err, cfg.noDebugStack)
 			code := int(kratosErr.Code)
 			if httpStatus > 0 {
 				code = httpStatus
 			}
 			span.SetTag(ext.ErrorType, strconv.Itoa(code))
-			if cfg.noDebugStack {
-				span.SetTag("error.stack", "")
-			}
 			span.Finish()
 			return
 		}
@@ -427,11 +441,8 @@ func finishInferredHTTPSpan(span *tracer.Span, err error, cfg *config, responseS
 		return
 	}
 	if cfg.otelEnabled {
-		span.SetTag(ext.Error, err)
+		setSpanError(span, err, cfg.noDebugStack)
 		span.SetTag(ext.ErrorType, strconv.Itoa(statusCode))
-		if cfg.noDebugStack {
-			span.SetTag("error.stack", "")
-		}
 		span.Finish()
 		return
 	}
@@ -440,6 +451,14 @@ func finishInferredHTTPSpan(span *tracer.Span, err error, cfg *config, responseS
 		finishOpts = append(finishOpts, tracer.NoDebugStack())
 	}
 	span.Finish(finishOpts...)
+}
+
+func setSpanError(span *tracer.Span, err error, noStack bool) {
+	key := ext.Error
+	if noStack {
+		key = ext.ErrorNoStackTrace
+	}
+	span.SetTag(key, err)
 }
 
 func setHTTPStatus(span *tracer.Span, statusCode int, cfg *config) {

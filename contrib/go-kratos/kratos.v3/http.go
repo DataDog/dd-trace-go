@@ -89,8 +89,11 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 			},
 			ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 				return func(r io.Reader) (int64, error) {
-					state.record(http.StatusOK)
-					return next(r)
+					n, err := next(r)
+					if n > 0 {
+						state.record(http.StatusOK)
+					}
+					return n, err
 				}
 			},
 			Flush: func(next httpsnoop.FlushFunc) httpsnoop.FlushFunc {

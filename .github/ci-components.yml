@@ -141,6 +141,7 @@ integration-suites:
     contrib/globalsign/mgo: []
     contrib/go-chi/chi: [ chi ]
     contrib/go-chi/chi.v5: [ chi.v5 ]
+    contrib/go-kratos/kratos.v3: [ kratos ]
     contrib/go-pg/pg.v10: []
     contrib/go-redis/redis: [ go-redis.v0 ]
     contrib/go-redis/redis.v7: [ go-redis.v7 ]

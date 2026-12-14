@@ -7,18 +7,90 @@ package kratos
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/go-kratos/kratos/v3/transport"
 	kratoshttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestHTTPClientQueryPrivacyAndNilHeader(t *testing.T) {
+	for _, otel := range []bool{false, true} {
+		t.Run(strconv.FormatBool(otel), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/items?token=secret", nil)
+			req.Header = nil
+			tr := &testTransport{kind: transport.KindHTTP, operation: "/items?token=secret", pathTemplate: "/items?token=secret", header: testHeader(nil), request: req}
+			cfg := new(config)
+			clientDefaults(cfg)
+			cfg.otelEnabled = otel
+			cfg.queryString = false
+			tags := startSpanTags(cfg, tr, ext.SpanKindClient)
+			for key, value := range tags {
+				assert.NotContains(t, fmt.Sprint(value), "secret", key)
+			}
+			_, err := Client()(func(context.Context, any) (any, error) { return nil, nil })(transport.NewClientContext(context.Background(), tr), nil)
+			require.NoError(t, err)
+			assert.NotEmpty(t, req.Header)
+		})
+	}
+}
+
+type readerOnly struct{ io.Reader }
+
+func TestOTelNoDebugStackRealTracer(t *testing.T) {
+	tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"))
+	defer tracer.Stop()
+	for _, inferred := range []bool{false, true} {
+		for _, noStack := range []bool{false, true} {
+			span := tracer.StartSpan("stack-regression")
+			cfg := new(config)
+			serverDefaults(cfg)
+			cfg.otelEnabled, cfg.noDebugStack = true, noStack
+			if inferred {
+				finishInferredHTTPSpan(span, errors.New("failed"), cfg, 500)
+			} else {
+				finishSpan(span, &testTransport{kind: transport.KindHTTP}, errors.New("failed"), ext.SpanKindServer, cfg, 500)
+			}
+			tags := span.AsMap()
+			if noStack {
+				assert.Empty(t, tags["error.stack"])
+				assert.Empty(t, tags["error.handling_stack"])
+			} else {
+				assert.NotEmpty(t, tags["error.handling_stack"])
+			}
+		}
+	}
+}
+
+func TestHTTPResponseFilterEmptyReadFrom(t *testing.T) {
+	observed := make(chan int, 1)
+	srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+		_, _ = io.Copy(w, readerOnly{strings.NewReader("")})
+		w.WriteHeader(http.StatusInternalServerError)
+	})))
+	defer srv.Close()
+	resp, err := http.Get(srv.URL)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Equal(t, resp.StatusCode, <-observed)
+}
 
 func TestHTTPFinalResponseStatus(t *testing.T) {
 	for _, otel := range []bool{false, true} {
