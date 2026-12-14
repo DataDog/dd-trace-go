@@ -27,21 +27,22 @@
 // trace headers of an earlier call. Before it sends the request header, a call drops the values
 // that the application added to its own trace headers once they were injected, as a proxy that
 // forwards the trace headers it received with Header.Add may, so that the server receives them
-// once; W3C baggage keeps them, and so does a stream without spans, which isn't wrapped.
+// once; W3C baggage keeps them, and so does a stream without spans, which isn't wrapped. A call
+// that injects its trace headers again keeps the members that the application added to W3C baggage.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
 // application headers with it, and resets the outer call's CallInfo. Its trace headers replace the
 // outer call's (an untraced call removes them), and application headers that its injection
-// overwrote stay overwritten. The outer call injects its trace headers again once its stream is
-// open and, if the stream is traced (it has a call span or message spans), before its first method
-// that sends the request header. That covers calls made before then, such as by the stream wrapper
-// of an interceptor outside the tracing one, the order Orchestrion and otelc use. It doesn't cover
-// a call that an interceptor within the tracing one makes while it opens the stream, if the
-// request header is sent before the stream is open, nor one that the stream wrapper of such an
-// interceptor makes; nor, for an outer call that is untraced or whose stream isn't traced, a call
-// made once its stream is open. Give such calls a CallInfo of their own with
-// connect.NewClientContext.
+// overwrote stay overwritten, members that the application added to W3C baggage included. The outer
+// call injects its trace headers again once its stream is open and, if the stream is traced (it has
+// a call span or message spans), before its first method that sends the request header. That covers
+// calls made before then, such as by the stream wrapper of an interceptor outside the tracing one,
+// the order Orchestrion and otelc use. It doesn't cover a call that an interceptor within the
+// tracing one makes while it opens the stream, if the request header is sent before the stream is
+// open, nor one that the stream wrapper of such an interceptor makes; nor, for an outer call that
+// is untraced or whose stream isn't traced, a call made once its stream is open. Give such calls a
+// CallInfo of their own with connect.NewClientContext.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the
@@ -319,6 +320,25 @@ func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 			slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
 			header.SetValues(key, values[:1])
 		}
+	}
+}
+
+// keepAddedBaggage runs reinject, which injects the trace headers into header again, keeping the
+// members that the application added to the W3C baggage header, as dropAdded does: reinject
+// replaces them if it writes the baggage header. A call sharing the CallInfo that injected its own
+// baggage has already replaced them, as any injection does.
+func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
+	added := header.Values("baggage")
+	if isInjected(added) {
+		added = added[1:]
+	}
+	added = slices.Clone(added)
+	reinject()
+	if len(added) == 0 || !isInjected(header.Values("baggage")) {
+		return
+	}
+	for _, value := range added {
+		header.Add("baggage", value)
 	}
 }
 

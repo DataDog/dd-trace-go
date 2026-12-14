@@ -46,7 +46,8 @@ func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next c
 				// span or the application's, hasn't finished, or ctx has no span to read: an opening
 				// that returns links the call to the trace headers that it injected, except a stream
 				// without spans whose ctx has no span.
-				cfg.inject(ctx, info.RequestHeader())
+				header := info.RequestHeader()
+				keepAddedBaggage(header, func() { cfg.inject(ctx, header) })
 			}
 		}
 		return stream, err
@@ -104,11 +105,13 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		// application may have finished while next opened the stream: they are written back
 		// without reading it again.
 		if injectionChanged(header, injected) {
-			if span == nil {
-				restoreInjected(header, injected)
-			} else {
-				cfg.inject(ctx, header)
-			}
+			keepAddedBaggage(header, func() {
+				if span == nil {
+					restoreInjected(header, injected)
+				} else {
+					cfg.inject(ctx, header)
+				}
+			})
 			injected = injectedSlices(header)
 		}
 		// The calls passed through to this one get its trace headers from the stream or, without
@@ -152,7 +155,7 @@ type injectedTarget struct {
 // InjectPassedThrough implements connecttrace.PassThroughTarget: it writes back the values that
 // the call injected.
 func (t *injectedTarget) InjectPassedThrough() {
-	restoreInjected(t.header, t.injected)
+	keepAddedBaggage(t.header, func() { restoreInjected(t.header, t.injected) })
 }
 
 // openedProtocol returns the protocol of the call that next opened a stream for, or failed or
@@ -443,11 +446,13 @@ func (s *clientStream) receiveSendsRequest() bool {
 // are then those of the application's span, which the application may finish while the stream is
 // open.
 func (s *clientStream) injectAgain(traced bool) {
-	if traced && s.span != nil {
-		s.cfg.inject(s.injectCtx, s.header)
-		return
-	}
-	restoreInjected(s.header, s.injected)
+	keepAddedBaggage(s.header, func() {
+		if traced && s.span != nil {
+			s.cfg.inject(s.injectCtx, s.header)
+			return
+		}
+		restoreInjected(s.header, s.injected)
+	})
 }
 
 // InjectPassedThrough implements connecttrace.PassThroughTarget, for a call to the same procedure
