@@ -435,28 +435,42 @@ func TestAppSecWindowsDevDriveWiring(t *testing.T) {
 	}
 }
 
-// TestSeedGatesAndTraceCheckPairing pins the literals that decide whether
-// the nightly run seeds: the three seed gates must stay identical and
-// unconditional (any go-version spelling seeds; the setup-go action keys on
-// the resolved Go minor and floors unsupported toolchains itself), and the
-// push-gated version matrix must keep the single highest version on pushes.
-// It also pins the trace-check artifact
-// name/pattern pairing: a one-sided edit passes every check and silently
-// drops a lane's results.
 func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	root, _ := workflowPaths(t)
 
-	// The three seed gates are identical and unconditional: the
-	// resolved-minor keying moved version policy into the action.
 	ui := readText(t, filepath.Join(root, workflowDir), "unit-integration-tests.yml")
 	gates := regexp.MustCompile(`(?m)^\s+seed: .+$`).FindAllString(ui, -1)
-	const wantGate = `seed: "true"`
 	if len(gates) != 3 {
 		t.Fatalf("unit-integration-tests.yml has %d seed literals, want 3", len(gates))
 	}
-	for i, gate := range gates {
-		if got := strings.TrimSpace(gate); got != wantGate {
-			t.Errorf("seed gate %d = %q, want %q", i+1, got, wantGate)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	for _, jobID := range []string{"test-contrib-matrix", "test-core", "test-telemetry-errors-e2e"} {
+		job, _ := jobs[jobID].(map[string]any)
+		steps, _ := job["steps"].([]any)
+		var got any
+		for _, raw := range steps {
+			step, _ := raw.(map[string]any)
+			if step["uses"] == "./.github/actions/setup-go" {
+				with, _ := step["with"].(map[string]any)
+				got = with["seed"]
+			}
+		}
+		want := "true"
+		if jobID == "test-core" {
+			want = "${{ matrix.shard == 'all' }}"
+		}
+		if got != want {
+			t.Errorf("%s seed gate = %q, want %q", jobID, got, want)
+		}
+		if jobID == "test-core" {
+			strategy, _ := job["strategy"].(map[string]any)
+			matrix, _ := strategy["matrix"].(map[string]any)
+			shardExpr, _ := matrix["shard"].(string)
+			const wantShardExpr = `${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["all"]' || '["0/3", "1/3", "2/3"]') }}`
+			if shardExpr != wantShardExpr {
+				t.Errorf("test-core shard matrix = %q, want %q", shardExpr, wantShardExpr)
+			}
 		}
 	}
 
@@ -469,8 +483,6 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	}
 
 	// The trace-check download pattern pairs with the upload name.
-	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
-	jobs, _ := doc["jobs"].(map[string]any)
 	var name, pattern string
 	for _, jobAny := range []any{jobs["test-contrib-matrix"], jobs["test-contrib"]} {
 		job, _ := jobAny.(map[string]any)
