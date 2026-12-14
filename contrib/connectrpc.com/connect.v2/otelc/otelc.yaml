@@ -31,11 +31,11 @@ new_client:
     - wrap_call:
         replace: |-
           (func(__dd_transport __dd_connect_client.Transport, __dd_interceptors ...__dd_connect_client.ClientInterceptor) *__dd_connect_client.Client {
-            return __dd_connect_client.NewClient(__dd_transport, __dd_slices.Concat(__dd_interceptors, []__dd_connect_client.ClientInterceptor{__dd_connecttrace.NewClientInterceptor()})...)
+            return __dd_connect_client.NewClient(__dd_transport, __dd_slices.Concat(__dd_interceptors, []__dd_connect_client.ClientInterceptor{__dd_connecttrace_v2.NewClientInterceptor()})...)
           })({{ .CallArguments }})
   imports:
     __dd_connect_client: connectrpc.com/connect/v2
-    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    __dd_connecttrace_v2: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
     __dd_slices: slices
 
 new_server:
@@ -49,9 +49,9 @@ new_server:
     - wrap_call:
         replace: |-
           (func(__dd_interceptors ...__dd_connect_server.ServerInterceptor) *__dd_connect_server.Server {
-            return __dd_connect_server.NewServer(__dd_slices.Concat(__dd_interceptors, []__dd_connect_server.ServerInterceptor{__dd_connecttrace.NewServerInterceptor()})...)
+            return __dd_connect_server.NewServer(__dd_slices.Concat(__dd_interceptors, []__dd_connect_server.ServerInterceptor{__dd_connecttrace_v2.NewServerInterceptor()})...)
           })({{ .CallArguments }})
   imports:
     __dd_connect_server: connectrpc.com/connect/v2
-    __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+    __dd_connecttrace_v2: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
     __dd_slices: slices

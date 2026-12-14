@@ -25,6 +25,10 @@ func TestBidiStream(t *testing.T) {
 	harness.Run(t, new(TestCaseBidiStream))
 }
 
+func TestBothMajors(t *testing.T) {
+	harness.Run(t, new(TestCaseBothMajors))
+}
+
 func TestClientSpread(t *testing.T) {
 	harness.Run(t, new(TestCaseClientSpread))
 }
