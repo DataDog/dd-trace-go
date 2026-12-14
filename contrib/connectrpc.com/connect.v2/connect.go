@@ -74,7 +74,10 @@
 // recorded, since they cannot be distinguished reliably from teardown errors. With connect v2.0.2
 // and earlier, whose connectinprocess returns all that the server sends on a client-streaming RPC,
 // a caller that reads past the only response gets results that the call span doesn't record: the
-// generated CloseAndReceive only reads the first.
+// generated CloseAndReceive only reads the first. A client-streaming RPC's span finishes with its
+// response, as the CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 never closes
+// the stream: an error that Close returns afterwards, which the CloseAndReceive generated since
+// then returns to the caller, is not recorded.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)

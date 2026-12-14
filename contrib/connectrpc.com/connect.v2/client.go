@@ -381,10 +381,10 @@ func (s *clientStream) endReceive(err error, isPanic bool) {
 
 // endResponse ends the first Receive of a single-response stream, which reads its only response:
 // an io.EOF means that the server sent none. A client stream ends there, as its caller may never
-// call Close (the generated CloseAndReceive doesn't). A unary stream's response doesn't end it:
-// connect.Client.CallUnary always calls Close, and returns its error too. A Receive whose error
-// Close made it drop read no response either: it ends the stream as Close does, so that the end of
-// the context while it ran is still recorded.
+// call Close: the CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 doesn't. A
+// unary stream's response doesn't end it: connect.Client.CallUnary always calls Close, and returns
+// its error too. A Receive whose error Close made it drop read no response either: it ends the
+// stream as Close does, so that the end of the context while it ran is still recorded.
 func (s *clientStream) endResponse(err error, isPanic bool) {
 	switch {
 	case s.responseDropped:
