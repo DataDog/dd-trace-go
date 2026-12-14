@@ -139,7 +139,7 @@ var library = connecttrace.Library{
 		}
 	},
 	IsNotModified: connectrpc.IsNotModifiedError,
-	IsWireError:   isWireError,
+	HoldsVerdict:  isWireError,
 	ErrorDetails: func(err error, tags connecttrace.ErrorDetailTags) {
 		if connectErr, ok := errors.AsType[*connectrpc.Error](err); ok && connectErr != nil {
 			connecttrace.TagErrorDetails(tags, connectErr.Details(), (*connectrpc.ErrorDetail).Value)

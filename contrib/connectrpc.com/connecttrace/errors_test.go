@@ -131,7 +131,7 @@ var testLibrary = Library{
 		testErr, ok := errors.AsType[*testError](err)
 		return ok && testErr != nil && testErr.notModified
 	},
-	IsWireError: func(err error) bool {
+	HoldsVerdict: func(err error) bool {
 		testErr, ok := errors.AsType[*testError](err)
 		return ok && testErr != nil && testErr.wire
 	},
@@ -427,7 +427,7 @@ func TestLibraryDefaults(t *testing.T) {
 	assert.Equal(t, CodeCanceled, lib.codeOf(newTestError(CodeInternal, "canceled").withCause(context.Canceled)))
 	assert.True(t, lib.isUncodedCancellation(newTestError(CodeInternal, "canceled").withCause(context.Canceled)))
 	assert.False(t, lib.isNotModified(notModifiedError()))
-	assert.False(t, lib.isWireError(newTestError(CodeCanceled, "canceled").withWire()))
+	assert.False(t, lib.holdsVerdict(newTestError(CodeCanceled, "canceled").withWire()))
 	assert.True(t, lib.isExpectedStreamEOF(newTestError(CodeInternal, "EOF").withCause(io.EOF)))
 
 	mt := startMockTracer(t)

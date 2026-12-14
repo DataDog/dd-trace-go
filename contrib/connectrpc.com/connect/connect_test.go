@@ -1637,21 +1637,21 @@ func TestLibrary(t *testing.T) {
 
 	t.Run("wire error", func(t *testing.T) {
 		wire := connectrpc.NewWireError(connectrpc.CodeCanceled, errors.New("canceled"))
-		assert.True(t, library.IsWireError(wire))
-		assert.True(t, library.IsWireError(fmt.Errorf("call: %w", wire)))
+		assert.True(t, library.HoldsVerdict(wire))
+		assert.True(t, library.HoldsVerdict(fmt.Errorf("call: %w", wire)))
 		// An interceptor's *connectrpc.Error that adds context to the server's error.
-		assert.True(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, wire)))
-		assert.True(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", wire))))
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, wire)))
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", wire))))
 		// Two interceptors' errors.
 		retried := connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("upstream: %w", wire))
-		assert.True(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("retry: %w", retried))))
-		assert.False(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, errors.New("canceled"))))
-		assert.False(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled)))
-		assert.False(t, library.IsWireError(context.Canceled))
-		assert.False(t, library.IsWireError(nil))
+		assert.True(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, fmt.Errorf("retry: %w", retried))))
+		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, errors.New("canceled"))))
+		assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, context.Canceled)))
+		assert.False(t, library.HoldsVerdict(context.Canceled))
+		assert.False(t, library.HoldsVerdict(nil))
 		require.NotPanics(t, func() {
-			assert.False(t, library.IsWireError((*connectrpc.Error)(nil)))
-			assert.False(t, library.IsWireError(connectrpc.NewError(connectrpc.CodeCanceled, nilConnectErrorWrapper{})))
+			assert.False(t, library.HoldsVerdict((*connectrpc.Error)(nil)))
+			assert.False(t, library.HoldsVerdict(connectrpc.NewError(connectrpc.CodeCanceled, nilConnectErrorWrapper{})))
 		})
 	})
 
