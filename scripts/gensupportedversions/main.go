@@ -84,20 +84,20 @@ func main() {
 	defer cancel()
 	goVersions, err := fetchGoVersions(ctx)
 	if err != nil {
-		log.Fatalf("resolving the tested Go versions: %v", err)
+		log.Fatalf("resolving the tested Go versions: %s", err.Error())
 	}
 
 	entries, err := generate(*root, goVersions, isStdlib)
 	if err != nil {
-		log.Fatalf("generating supported versions: %v", err)
+		log.Fatalf("generating supported versions: %s", err.Error())
 	}
 
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
-		log.Fatalf("encoding supported versions: %v", err)
+		log.Fatalf("encoding supported versions: %s", err.Error())
 	}
 	if err := os.WriteFile(*out, append(data, '\n'), 0o644); err != nil {
-		log.Fatalf("writing %s: %v", *out, err)
+		log.Fatalf("writing %s: %s", *out, err.Error())
 	}
 	log.Printf("wrote %d entries to %s (Go %s)", len(entries), *out, strings.Join(goVersions, ", "))
 }
