@@ -390,7 +390,25 @@ jobs:
       - name: Run
         shell: bash
         run: |
-          env ${{ matrix.env }} ./run.sh ${{ matrix.scenario }}
+          # Retry once on transient container startup failures before any test runs.
+          # Real test failures exit immediately without a retry.
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+
+          for attempt in 1 2; do
+            rc=0
+            env ${{ matrix.env }} ./run.sh ${{ matrix.scenario }} 2>&1 | tee "$log" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ] && grep -aqE "Container .* can't be started" "$log"; then
+              echo "::warning::Container startup failed on attempt 1. Removing leftover logs and retrying once."
+              rm -rf logs*/
+              continue
+            fi
+            exit "$rc"
+          done
 
       - name: Upload test results to Test Optimization
         if: ${{ always() }}
