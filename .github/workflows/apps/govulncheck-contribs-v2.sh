@@ -5,6 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=.github/workflows/apps/go-retry.sh
 source "${SCRIPT_DIR}/go-retry.sh"
 
+# Use go.work as the authoritative module list — avoids nested test go.mod files.
 # A process substitution would hide a failed list producer and permit a partial scan.
 if ! module_list=$(grep -E '^\s+\./contrib/' go.work | awk '{print $1}') || [[ -z $module_list ]]; then
   echo "::error::no ./contrib/ modules found in go.work"
