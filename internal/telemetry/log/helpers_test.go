@@ -8,6 +8,7 @@ package log
 import (
 	"errors"
 	"log/slog"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -266,6 +267,26 @@ type panickyError struct{}
 
 func (panickyError) Error() string { panic("boom") }
 
+// growStackForWindowsException grows the current goroutine stack before a
+// deliberate nil-pointer dereference on Windows. On windows/amd64, Go 1.26.12
+// and Go 1.27.5 can crash with "exception dispatched below goroutine stack
+// bottom" when a hardware exception fires on a small goroutine stack.
+// See https://github.com/golang/go/issues/81238.
+//
+//go:noinline
+func growStackForWindowsException() {
+	if runtime.GOOS != "windows" {
+		return
+	}
+	var buf [32 << 10]byte
+	touchStackBuf(&buf)
+}
+
+//go:noinline
+func touchStackBuf(buf *[32 << 10]byte) {
+	buf[0] = 1
+}
+
 func TestLogAndReportError_TypedNilError(t *testing.T) {
 	var captured telemetry.Record
 
@@ -279,6 +300,7 @@ func TestLogAndReportError_TypedNilError(t *testing.T) {
 
 	var typedNil *nilDerefError
 	var err error = typedNil
+	growStackForWindowsException()
 	assert.NotPanics(t, func() {
 		LogAndReportError("sdk defect with typed-nil error", err)
 	})
@@ -324,6 +346,7 @@ func TestLogAndReportPanic_TypedNilError(t *testing.T) {
 	defer undo()
 
 	var typedNil *nilDerefError
+	growStackForWindowsException()
 	assert.NotPanics(t, func() {
 		LogAndReportPanic("unexpected panic in goroutine", typedNil)
 	})
