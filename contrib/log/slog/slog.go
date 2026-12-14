@@ -73,22 +73,22 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 	// In case the user has created group loggers, we ignore those and
 	// set them at the root level.
 	span, ok := tracer.SpanFromContext(ctx)
-	if ok && span.Context().TraceID() != tracer.TraceIDZero && !h.correlatedByOuter(ctx) {
-		var traceID string
-		if cfg.log128bits {
-			traceID = span.Context().TraceID()
-		} else {
-			traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
-		}
+	if ok && !h.correlatedByOuter(ctx) {
+		traceID := span.Context().TraceID()
+		if traceID != tracer.TraceIDZero {
+			if !cfg.log128bits {
+				traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+			}
 
-		spanID := strconv.FormatUint(span.Context().SpanID(), 10)
+			spanID := strconv.FormatUint(span.Context().SpanID(), 10)
 
-		attrs := []slog.Attr{
-			slog.String(ext.LogKeyTraceID, traceID),
-			slog.String(ext.LogKeySpanID, spanID),
+			attrs := []slog.Attr{
+				slog.String(ext.LogKeyTraceID, traceID),
+				slog.String(ext.LogKeySpanID, spanID),
+			}
+			reqHandler = reqHandler.WithAttrs(attrs)
+			ctx = markCorrelated(ctx, correlatedIDs{traceID: traceID, spanID: spanID})
 		}
-		reqHandler = reqHandler.WithAttrs(attrs)
-		ctx = markCorrelated(ctx, correlatedIDs{traceID: traceID, spanID: spanID})
 	}
 	for _, g := range h.groups {
 		reqHandler = reqHandler.WithGroup(g.name)

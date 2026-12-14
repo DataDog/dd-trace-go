@@ -47,11 +47,14 @@ func (d DDContextLogHook) Run(e *zerolog.Event, _ zerolog.Level, _ string) {
 	if !found || correlatedByOther(ctx, e) {
 		return
 	}
-	if cfg.log128bits && span.Context().TraceID() != tracer.TraceIDZero {
-		e.Str(ext.LogKeyTraceID, span.Context().TraceID())
-	} else {
-		e.Str(ext.LogKeyTraceID, strconv.FormatUint(span.Context().TraceIDLower(), 10))
+	var traceID string
+	if cfg.log128bits {
+		traceID = span.Context().TraceID()
 	}
+	if !cfg.log128bits || traceID == tracer.TraceIDZero {
+		traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+	}
+	e.Str(ext.LogKeyTraceID, traceID)
 	e.Str(ext.LogKeySpanID, strconv.FormatUint(span.Context().SpanID(), 10))
 	markCorrelated(ctx, e)
 }

@@ -62,6 +62,25 @@ func startSpan(t *testing.T) context.Context {
 	return ctx
 }
 
+func TestCorrelatedByOuterSkipsTraceIDFormatting(t *testing.T) {
+	setOtelcEnabled(t, true)
+	ctx := startSpan(t)
+	ids := correlatedIDs{traceID: "outer trace", spanID: "outer span"}
+	ctx = markCorrelated(ctx, ids)
+	h := &handler{wrapped: slog.DiscardHandler, rootIDs: ids}
+	orig := cfg.log128bits
+	t.Cleanup(func() { cfg.log128bits = orig })
+	for _, log128bits := range []bool{true, false} {
+		cfg.log128bits = log128bits
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := h.Handle(ctx, slog.Record{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		assert.Zero(t, allocs, "log128bits=%v", log128bits)
+	}
+}
+
 func TestNestedHandler(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
