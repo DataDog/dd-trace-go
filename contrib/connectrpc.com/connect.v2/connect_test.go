@@ -2129,6 +2129,21 @@ func TestHeaderCarrier(t *testing.T) {
 		}
 	})
 
+	// A call that restores its trace headers, once another call sharing the CallInfo replaced them,
+	// writes the values that it injected, not those that the application overwrote them with in
+	// place: the other call's injection overwrote those.
+	t.Run("restores the injected values", func(t *testing.T) {
+		header := new(connectrpc.Header)
+		headerCarrier{header: header}.Set("Traceparent", "parent")
+		injected := injectedSlices(header)
+		header.Values("Traceparent")[0] = "application"
+		clearInjected(header)
+		headerCarrier{header: header}.Set("Traceparent", "other")
+		restoreInjected(header, injected)
+		assert.Equal(t, []string{"parent"}, header.Values("Traceparent"))
+		assert.True(t, isInjected(header.Values("Traceparent")))
+	})
+
 	// A call that shares the CallInfo replaces the injection, and the application may change it.
 	for _, test := range []struct {
 		name              string

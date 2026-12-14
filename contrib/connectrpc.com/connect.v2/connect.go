@@ -310,11 +310,24 @@ func clearInjected(header *connectrpc.Header) {
 	}
 }
 
-// injectedSlice identifies a value slice that headerCarrier.Set wrote into a header.
+// injectedSlice identifies a value slice that headerCarrier.Set wrote into a header, and holds
+// the value injected.
 type injectedSlice struct {
 	key string
-	// first is the slice's first element, the injected value.
+	// first is the slice's first element, which identifies the slice: the application may
+	// overwrite its value, through the slice that Header.Values returns.
 	first *string
+	value string
+}
+
+// holdsSlice reports whether injected holds the value slice of key whose first element is first.
+func holdsSlice(injected []injectedSlice, key string, first *string) bool {
+	for _, slice := range injected {
+		if slice.key == key && slice.first == first {
+			return true
+		}
+	}
+	return false
 }
 
 // injectedSlices returns the value slices of header that headerCarrier.Set wrote.
@@ -325,7 +338,7 @@ func injectedSlices(header *connectrpc.Header) []injectedSlice {
 			if injected == nil {
 				injected = make([]injectedSlice, 0, header.Len())
 			}
-			injected = append(injected, injectedSlice{key: key, first: &values[0]})
+			injected = append(injected, injectedSlice{key: key, first: &values[0], value: values[0]})
 		}
 	}
 	return injected
@@ -337,7 +350,7 @@ func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
 	clearInjected(header)
 	carrier := headerCarrier{header: header}
 	for _, slice := range injected {
-		carrier.Set(slice.key, *slice.first)
+		carrier.Set(slice.key, slice.value)
 	}
 }
 
@@ -348,7 +361,7 @@ func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
 func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 	for key, values := range header.All() {
 		if len(values) > 1 && isInjected(values) && !strings.EqualFold(key, "baggage") &&
-			slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
+			holdsSlice(injected, key, &values[0]) {
 			header.SetValues(key, values[:1])
 		}
 	}
@@ -396,7 +409,7 @@ func compareInjected(header *connectrpc.Header, injected []injectedSlice) (kept 
 		if !isInjected(values) {
 			continue
 		}
-		if !slices.Contains(injected, injectedSlice{key: key, first: &values[0]}) {
+		if !holdsSlice(injected, key, &values[0]) {
 			return kept, true
 		}
 		kept++
