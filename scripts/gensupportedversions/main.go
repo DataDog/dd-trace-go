@@ -219,7 +219,8 @@ func manifestEntries(dir string, goVersions []string, isStdlib func(string) bool
 	if err != nil {
 		return nil, err
 	}
-	mod, err := modfile.ParseLax("go.mod", modData, nil)
+	// Parse, not ParseLax: ParseLax drops replace directives.
+	mod, err := modfile.Parse("go.mod", modData, nil)
 	if err != nil {
 		return nil, fmt.Errorf("parsing go.mod: %w", err)
 	}
@@ -229,20 +230,39 @@ func manifestEntries(dir string, goVersions []string, isStdlib func(string) bool
 		if !ok {
 			return nil, fmt.Errorf("go.mod doesn't require %s, which manifest.yaml lists", p.Name)
 		}
+		// +incompatible is build metadata: it doesn't change the version order, and npm
+		// semver ranges reject it.
+		supportedRange := ">=" + strings.TrimSuffix(version, "+incompatible")
+		if pinned, ok := pinnedVersion(mod, p.Name); ok {
+			// The contrib only works with this version, e.g. Shopify/sarama before the
+			// IBM/sarama fork changed the module path.
+			version = pinned
+			supportedRange = strings.TrimSuffix(pinned, "+incompatible")
+		}
 		entries = append(entries, entry{
 			LibraryName:      p.Name,
 			IntegrationName:  m.Name,
 			AutoInstrumented: auto,
 			Versions: []versionGroup{{
 				TestedRuntimes: runtimes,
-				// +incompatible is build metadata: it doesn't change the version order,
-				// and npm semver ranges reject it.
-				SupportedRange: ">=" + strings.TrimSuffix(version, "+incompatible"),
+				SupportedRange: supportedRange,
 				Tested:         []string{version},
 			}},
 		})
 	}
 	return entries, nil
+}
+
+// pinnedVersion returns the version path is pinned to by a replace directive that keeps the
+// same module path and applies to every version, such as
+// "replace github.com/Shopify/sarama => github.com/Shopify/sarama v1.38.1".
+func pinnedVersion(mod *modfile.File, path string) (string, bool) {
+	for _, r := range mod.Replace {
+		if r.Old.Path == path && r.Old.Version == "" && r.New.Path == path && r.New.Version != "" {
+			return r.New.Version, true
+		}
+	}
+	return "", false
 }
 
 func requiredVersion(mod *modfile.File, path string) (string, bool) {

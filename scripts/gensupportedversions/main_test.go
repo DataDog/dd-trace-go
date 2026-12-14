@@ -56,6 +56,10 @@ func TestGenerate(t *testing.T) {
 		// +incompatible versions, no auto-instrumentation.
 		"contrib/twitchtv/twirp/go.mod":        goMod("github.com/DataDog/dd-trace-go/contrib/twitchtv/twirp/v2", "github.com/twitchtv/twirp v8.1.3+incompatible"),
 		"contrib/twitchtv/twirp/manifest.yaml": "name: github.com/twitchtv/twirp\npackages:\n- name: github.com/twitchtv/twirp\n",
+		// Pinned to one version with a replace directive: published as that exact version.
+		"contrib/Shopify/sarama/go.mod": goMod("github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/v2", "github.com/Shopify/sarama v1.38.1") +
+			"\nreplace github.com/Shopify/sarama => github.com/Shopify/sarama v1.38.1\n",
+		"contrib/Shopify/sarama/manifest.yaml": "name: github.com/Shopify/sarama\npackages:\n- name: github.com/Shopify/sarama\n",
 		// Standard library integration.
 		"contrib/net/http/go.mod":        goMod("github.com/DataDog/dd-trace-go/contrib/net/http/v2"),
 		"contrib/net/http/manifest.yaml": "name: net/http\npackages: []\n",
@@ -77,6 +81,11 @@ func TestGenerate(t *testing.T) {
 		return []versionGroup{{TestedRuntimes: runtimes, SupportedRange: supported, Tested: tested}}
 	}
 	assert.Equal(t, []entry{
+		{
+			LibraryName:     "github.com/Shopify/sarama",
+			IntegrationName: "github.com/Shopify/sarama",
+			Versions:        group("v1.38.1", "v1.38.1"),
+		},
 		{
 			LibraryName:      "github.com/elastic/go-elasticsearch/v6",
 			IntegrationName:  "github.com/elastic/go-elasticsearch/v6",
