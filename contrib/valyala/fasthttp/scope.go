@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/valyala/fasthttp"
 
@@ -42,8 +43,9 @@ type handlerScope struct {
 	namerPanicked bool
 	// detached tells that this scope or a nested scope sent a block through
 	// TimeoutErrorWithResponse. A hijacked handler can still read the context
-	// user values, so restore must not change them.
-	detached bool
+	// user values, so restore must not change them. Atomic because the timeout
+	// owner can set it at the deadline while the worker checks requestDetached.
+	detached atomic.Bool
 	// block is the detached block response, saved when the block is queued.
 	// A later ctx.TimeoutError* call does not change it, so every path reports
 	// the same block.
@@ -65,7 +67,7 @@ var errResourceNamerPanic = errors.New("resource namer panicked")
 // wrappers must not write them. It only reads the user values.
 func requestDetached(ctx *fasthttp.RequestCtx) bool {
 	scope, _ := ctx.UserValue(handlerScopeKey{}).(*handlerScope)
-	return scope != nil && scope.detached
+	return scope != nil && scope.detached.Load()
 }
 
 func startHandlerScope(ctx *fasthttp.RequestCtx, cfg *config) *handlerScope {
@@ -154,7 +156,7 @@ func (s *handlerScope) finishAppSec(response *fasthttp.Response, committed bool)
 				// TimeoutErrorWithResponse stores a new copy, so this pointer
 				// keeps the block if application code replaces it later.
 				for scope := s; scope != nil; scope = scope.parent {
-					scope.detached = true
+					scope.detached.Store(true)
 					if scope.block == nil && block != nil {
 						scope.block = block
 					}
@@ -205,7 +207,7 @@ func (s *handlerScope) sentResponse(response *fasthttp.Response) *fasthttp.Respo
 
 func (s *handlerScope) restore() {
 	s.restoreOnce.Do(func() {
-		if s.detached {
+		if s.detached.Load() {
 			// fasthttp never reuses a detached context, so the old values do
 			// not leak into another request.
 			return

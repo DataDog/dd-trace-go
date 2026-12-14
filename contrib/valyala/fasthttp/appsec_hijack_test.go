@@ -1269,7 +1269,7 @@ func TestAppSecHijackPanicInFinishDetachesSafeError(t *testing.T) {
 				scope.finish()
 			})
 
-			require.True(t, scope.detached)
+			require.True(t, scope.detached.Load())
 			require.NotNil(t, fctx.UserValue(handlerScopeKey{}))
 			detached := fctx.LastTimeoutErrorResponse()
 			require.NotNil(t, detached)
@@ -1618,4 +1618,161 @@ func TestAppSecHijackHeadWire(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTimeoutHandlerDetachedFlagSynchronizedAcrossDeadline(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran atomic.Bool
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	earlyBlock := WrapHandler(func(*fasthttp.RequestCtx) {})
+	nestedWrap := WrapHandler(func(*fasthttp.RequestCtx) {})
+	nestedTimeout := TimeoutHandler(func(*fasthttp.RequestCtx) {}, time.Hour, "nested")
+	exited := make(chan (<-chan struct{}), 1)
+
+	timed := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		layer := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+		exited <- layer.workerExited
+		ctx.Hijack(hijackRawHandler(&ran))
+		earlyBlock(ctx)
+		deadline := timeoutDeadline{at: time.Now().Add(5 * time.Millisecond), message: "timeout", status: fasthttp.StatusRequestTimeout}
+		layer.exchange(timeoutEvent{deadline: &deadline, addDeadline: true})
+		for {
+			nestedWrap(ctx)
+			nestedTimeout(ctx)
+			select {
+			case <-release:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}, time.Hour, "timeout")
+
+	srv := &fasthttp.Server{Handler: timed}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case", "X-Attack: attack")
+
+	requireBlockThenClose(t, "early-request", conn, done, &ran)
+	releaseOnce.Do(func() { close(release) })
+	waitTimeoutWorker(t, <-exited)
+}
+
+func TestTimeoutHandlerNestedSkipsHandlerAfterDetachedExchangeFailure(t *testing.T) {
+	startAppSecRules(t, appSecHijackRules)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var ran, nestedRan atomic.Bool
+	blockSent := make(chan struct{})
+	exited := make(chan (<-chan struct{}), 1)
+	earlyBlock := WrapHandler(func(*fasthttp.RequestCtx) {})
+	nested := TimeoutHandler(func(*fasthttp.RequestCtx) {
+		nestedRan.Store(true)
+	}, time.Hour, "nested")
+
+	timed := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+		layer := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+		exited <- layer.workerExited
+		ctx.Hijack(hijackRawHandler(&ran))
+		earlyBlock(ctx)
+		deadline := timeoutDeadline{at: time.Now(), message: "timeout", status: fasthttp.StatusRequestTimeout}
+		layer.exchange(timeoutEvent{deadline: &deadline, addDeadline: true})
+		<-blockSent
+		// Simulate passing the entry check before the owner stops by calling
+		// nested only after the owner has already stopped and detached.
+		// Because exchange fails and requestDetached is true, nested must skip h.
+		nested(ctx)
+		// Also test the failed-exchange branch directly on a stopped layer.
+		var directRan bool
+		if active := activeTimeoutLayer(ctx); active != nil {
+			d := timeoutDeadline{at: time.Now().Add(time.Hour), message: "nested", status: fasthttp.StatusRequestTimeout}
+			if !active.exchange(timeoutEvent{deadline: &d, addDeadline: true}) && !active.aborted && !requestDetached(ctx) {
+				directRan = true
+			}
+		}
+		if directRan {
+			nestedRan.Store(true)
+		}
+	}, time.Hour, "timeout")
+
+	srv := &fasthttp.Server{Handler: timed}
+	conn, done := servePipe(t, srv)
+	writeRequest(t, conn, "/case", "X-Attack: attack")
+
+	requireBlockThenClose(t, "early-request", conn, done, &ran)
+	close(blockSent)
+	waitTimeoutWorker(t, <-exited)
+	require.False(t, nestedRan.Load())
+}
+
+func TestTimeoutHandlerCompletedHijackDoesNotDisableLaterWrappers(t *testing.T) {
+	t.Run("later-wrap-traces-and-blocks", func(t *testing.T) {
+		startAppSecRules(t, appSecHijackRules)
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		var ran atomic.Bool
+		first := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+			ctx.Hijack(hijackRawHandler(&ran))
+		}, time.Hour, "first")
+		second := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+			ctx.Response.Header.Set("X-Block", "attack")
+		}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "second" }))
+
+		srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			first(ctx)
+			second(ctx)
+		}}
+		conn, done := servePipe(t, srv)
+		writeRequest(t, conn, "/case")
+
+		requireBlockThenClose(t, "response", conn, done, &ran)
+		spans := timeoutServerSpans(mt)
+		require.Len(t, spans, 1)
+		require.Equal(t, "second", spans[0].Tag(ext.ResourceName))
+		require.Equal(t, "403", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("later-timeout-enforces-deadline", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		var ran atomic.Bool
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		exited := make(chan (<-chan struct{}), 1)
+
+		first := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+			ctx.Hijack(hijackRawHandler(&ran))
+		}, time.Hour, "first")
+		second := TimeoutHandler(func(ctx *fasthttp.RequestCtx) {
+			exited <- ctx.UserValue(timeoutContextKey{}).(*timeoutLayer).workerExited
+			<-release
+		}, 20*time.Millisecond, "second timeout")
+
+		srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+			first(ctx)
+			second(ctx)
+		}}
+		conn, done := servePipe(t, srv)
+		br := bufio.NewReader(conn)
+		writeRequest(t, conn, "/case")
+
+		res, body := readFramed(t, conn, br)
+		require.Equal(t, http.StatusRequestTimeout, res.StatusCode)
+		require.Equal(t, "second timeout", body)
+
+		releaseOnce.Do(func() { close(release) })
+		require.NoError(t, conn.Close())
+		require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+		waitTimeoutWorker(t, <-exited)
+		require.False(t, ran.Load())
+	})
 }

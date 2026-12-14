@@ -9,6 +9,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/valyala/fasthttp"
@@ -89,10 +90,12 @@ func timeoutWithCodeHandler(h fasthttp.RequestHandler, timeout time.Duration, ms
 			return
 		}
 		deadline := timeoutDeadline{at: time.Now().Add(timeout), message: msg, status: statusCode}
-		if layer, ok := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer); ok {
+		if layer := activeTimeoutLayer(ctx); layer != nil {
 			nested := &deadline
 			if layer.exchange(timeoutEvent{deadline: nested, addDeadline: true}) {
 				defer layer.exchange(timeoutEvent{deadline: nested})
+			} else if layer.aborted || requestDetached(ctx) {
+				return
 			}
 			h(ctx)
 			return
@@ -207,7 +210,11 @@ type timeoutLayer struct {
 	blockedResponse    *fasthttp.Response
 	blockedCommitted   bool
 	isHead             bool
-	response           fasthttp.Response
+	// completed tells that the worker finished before the deadline. When
+	// removeContextValue leaves the layer in the context because the request
+	// was hijacked, later wrappers check this flag so they do not reuse it.
+	completed atomic.Bool
+	response  fasthttp.Response
 	stopOnce           sync.Once
 
 	// Storage for the usual number of deadlines and scopes. These fields avoid
@@ -452,6 +459,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 			for _, scope := range l.scopes[:l.outerCount] {
 				scope.layer = nil
 			}
+			l.completed.Store(true)
 			completed = true
 			if l.panicked {
 				panic(l.panicValue)
@@ -557,6 +565,17 @@ func (l *timeoutLayer) earliestDeadline() *timeoutDeadline {
 	return earliest
 }
 
+// activeTimeoutLayer returns the timeout layer stored in ctx if it is still
+// active or timed out. A layer that completed normally may remain in ctx when
+// the request was hijacked, so later wrappers must ignore it.
+func activeTimeoutLayer(ctx *fasthttp.RequestCtx) *timeoutLayer {
+	layer, _ := ctx.UserValue(timeoutContextKey{}).(*timeoutLayer)
+	if layer == nil || layer.completed.Load() {
+		return nil
+	}
+	return layer
+}
+
 // removeContextValue removes the layer from the context user values. It does
 // nothing when the context is hijacked or a scope of this layer detached a
 // block: a hijacked handler can still read the user values, and fasthttp never
@@ -565,11 +584,11 @@ func (l *timeoutLayer) removeContextValue() {
 	if l.ctx.Hijacked() {
 		return
 	}
-	if l.rootWorker != nil && l.rootWorker.detached {
+	if l.rootWorker != nil && l.rootWorker.detached.Load() {
 		return
 	}
 	for _, scope := range l.scopes {
-		if scope.detached {
+		if scope.detached.Load() {
 			return
 		}
 	}
