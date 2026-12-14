@@ -137,8 +137,10 @@ func (cfg *config) passThrough(ctx context.Context, procedure string, conn conne
 // reading the span, which the span pool may recycle once its finish has been claimed.
 type traceHeaders struct {
 	header http.Header
-	// injected holds the canonical keys and the values of the trace headers, in pairs. It starts
-	// in buf, which fits those of the default propagation styles.
+	// injected holds the canonical keys and the values of the trace headers, in pairs: a key with
+	// several values, which a propagator may add through the tracer.HTTPHeadersCarrier, has a pair
+	// per value, one after the other. It starts in buf, which fits those of the default propagation
+	// styles.
 	injected   []string
 	buf        [12]string
 	dedupeOnce sync.Once
@@ -180,17 +182,24 @@ func (h *traceHeaders) injectSpanContext(spanContext *tracer.SpanContext, cfg *c
 	}
 	cfg.core.InjectSpanContext(spanContext, tracer.HTTPHeadersCarrier(header))
 	for key, values := range header {
-		if len(values) == 1 && !slices.Contains(before, headerValues{key, &values[0]}) {
-			h.injected = append(h.injected, key, values[0])
+		if len(values) > 0 && !slices.Contains(before, headerValues{key, &values[0]}) {
+			for _, value := range values {
+				h.injected = append(h.injected, key, value)
+			}
 		}
 	}
 }
 
 // Set implements tracer.TextMapWriter, which InjectPassedThroughInto writes the trace headers of
-// the traced stream into.
+// the traced stream into: it replaces the values of key, and adds the later values of a key that
+// has several, which follow one another.
 func (h *traceHeaders) Set(key, value string) {
 	key = textproto.CanonicalMIMEHeaderKey(key)
-	h.header[key] = []string{value}
+	if n := len(h.injected); n > 0 && h.injected[n-2] == key {
+		h.header[key] = append(h.header[key], value)
+	} else {
+		h.header[key] = []string{value}
+	}
 	h.injected = append(h.injected, key, value)
 }
 
@@ -212,16 +221,28 @@ func (h *traceHeaders) dedupe() {
 const baggageHeader = "Baggage"
 
 func (h *traceHeaders) dropAdded() {
-	for i := 0; i < len(h.injected); i += 2 {
-		key, value := h.injected[i], h.injected[i+1]
-		if key == baggageHeader {
-			// The application's members, which the server's tracer may read.
-			continue
+	for i := 0; i < len(h.injected); {
+		key := h.injected[i]
+		n := 1 // the values injected into key
+		for i+2*n < len(h.injected) && h.injected[i+2*n] == key {
+			n++
 		}
-		if values := h.header[key]; len(values) > 1 && values[0] == value {
-			h.header[key] = values[:1:1]
+		// W3C baggage keeps the application's members, which the server's tracer may read.
+		if values := h.header[key]; key != baggageHeader && len(values) > n && h.injectedAt(i, values[:n]) {
+			h.header[key] = values[:n:n]
+		}
+		i += 2 * n
+	}
+}
+
+// injectedAt reports whether values are those of the key whose first pair starts at i.
+func (h *traceHeaders) injectedAt(i int, values []string) bool {
+	for j, value := range values {
+		if h.injected[i+2*j+1] != value {
+			return false
 		}
 	}
+	return true
 }
 
 // injectingClientConn is a stream without spans whose trace headers are deduplicated (see

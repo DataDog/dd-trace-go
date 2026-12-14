@@ -2479,6 +2479,66 @@ func TestStreamingClientPropagatorCarrier(t *testing.T) {
 	}
 }
 
+// multiValuePropagator injects the trace and span IDs as two values of one key into a
+// tracer.HTTPHeadersCarrier, as a propagator that the application sets with tracer.WithPropagator
+// may.
+type multiValuePropagator struct{}
+
+const multiValuePropagatorKey = "X-Ids"
+
+func (multiValuePropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	header, ok := carrier.(tracer.HTTPHeadersCarrier)
+	if !ok {
+		return tracer.ErrInvalidCarrier
+	}
+	http.Header(header).Del(multiValuePropagatorKey)
+	http.Header(header).Add(multiValuePropagatorKey, strconv.FormatUint(ctx.TraceIDLower(), 10))
+	http.Header(header).Add(multiValuePropagatorKey, strconv.FormatUint(ctx.SpanID(), 10))
+	return nil
+}
+
+func (multiValuePropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
+}
+
+// TestStreamingClientMultiValuePropagator checks that a stream, and a stream passed through to it
+// once it is open, send every value that a propagator injects into one key, once.
+func TestStreamingClientMultiValuePropagator(t *testing.T) {
+	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(multiValuePropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
+	require.NoError(t, err)
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no call span", opts: []Option{WithStreamCalls(false)}},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			var callCtx context.Context
+			conn := newFakeClientConn()
+			stream := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+				callCtx = ctx
+				return conn
+			})(ctx, bidiClientSpec)
+			injected := slices.Clone(conn.header.Values(multiValuePropagatorKey))
+			require.Len(t, injected, 2)
+			conn.header.Add(multiValuePropagatorKey, "forwarded")
+			require.NoError(t, stream.Send(nil))
+			assert.Equal(t, injected, conn.header.Values(multiValuePropagatorKey), "traced stream")
+
+			passed := newFakeClientConn()
+			passedStream := traceFakeClient(callCtx, passed, mode.opts...)
+			passed.header.Add(multiValuePropagatorKey, "forwarded")
+			require.NoError(t, passedStream.Send(nil))
+			assert.Equal(t, injected, passed.header.Values(multiValuePropagatorKey), "stream passed through")
+			require.NoError(t, stream.CloseResponse())
+		})
+	}
+}
+
 // noTraceHeadersPropagator injects nothing, as the tracer does with
 // DD_TRACE_PROPAGATION_STYLE_INJECT set to none.
 type noTraceHeadersPropagator struct{}
