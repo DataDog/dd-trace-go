@@ -18,8 +18,8 @@ variables:
   # Disable one-pipeline shared pipeline (packaging/publish/system-test) as dd-trace-go runs those in its own way.
   SKIP_SHARED_PIPELINE: "true"
   REPO_NOTIFICATION_CHANNEL: "#guild-dd-trace-go-notifications"
-  # Turns on the one-pipeline jobs that generate, validate, and upload supported_versions.json
-  # to the APM Integrations Portal. SKIP_SHARED_PIPELINE doesn't turn them off.
+  # Turns on the one-pipeline jobs that generate, validate, and upload supported_versions.json.
+  # SKIP_SHARED_PIPELINE doesn't turn them off.
   SUPPORTED_VERSIONS_GENERATOR: ".gitlab/generate_supported_versions.sh"
 
 workflow:

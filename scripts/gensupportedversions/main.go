@@ -6,7 +6,7 @@
 // Command gensupportedversions writes supported_versions.json, the list of library
 // versions each contrib integration supports. The one-pipeline
 // generate-supported-versions job runs it through .gitlab/generate_supported_versions.sh,
-// validates the file, and uploads it to the APM Integrations Portal.
+// validates the file, and uploads it.
 //
 // Each contrib/**/manifest.yaml gives an integration and the modules it traces. For each
 // module, the contrib's go.mod gives the minimum version: Go's minimum version selection
