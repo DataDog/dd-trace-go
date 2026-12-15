@@ -327,7 +327,7 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 	var state strings.Builder
 	state.WriteString(priority)
 	if parents := out.Get("traceparent"); len(parents) > 0 {
-		if parts := strings.Split(parents[0], "-"); len(parts) >= 4 && len(parts[2]) == 16 {
+		if parts := strings.Split(parents[len(parents)-1], "-"); len(parts) >= 4 && len(parts[2]) == 16 {
 			state.WriteString(";p:" + parts[2])
 		}
 	}

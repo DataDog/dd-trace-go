@@ -27,11 +27,12 @@ func TestSamplingLimiterRefund(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			limiter := NewRateLimiter(2)
 			now := limiter.PrevTime
-			for range 2 {
-				ok, _ := limiter.AllowOne(now)
-				assert.True(t, ok)
-			}
-			limiter.RefundOne()
+			first, _ := limiter.Decide(now)
+			assert.True(t, first.Allowed)
+			ok, _ := limiter.AllowOne(now)
+			assert.True(t, ok)
+			first.Cancel()
+			first.Cancel() // idempotent
 			for i := range 3 {
 				ok, _ := limiter.AllowOne(now.Add(tc.wait))
 				assert.Equal(t, i < tc.want, ok)
@@ -39,6 +40,61 @@ func TestSamplingLimiterRefund(t *testing.T) {
 			assert.Equal(t, 2.0, limiter.Limit())
 		})
 	}
+}
+
+func TestSamplingLimiterDelayedRefund(t *testing.T) {
+	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			limiter := NewRateLimiter(1)
+			start := limiter.PrevTime
+			first, _ := limiter.Decide(start)
+			assert.True(t, first.Allowed)
+			now := start.Add(delay)
+			if delay == 0 {
+				first.Cancel()
+			}
+			ok, _ := limiter.AllowOne(now)
+			assert.True(t, ok)
+			if delay != 0 {
+				first.Cancel()
+			}
+			ok, effective := limiter.AllowOne(now)
+			assert.False(t, ok)
+			assert.Equal(t, 0.5, effective)
+		})
+	}
+}
+
+func TestSamplingLimiterPartialRefill(t *testing.T) {
+	limiter := NewRateLimiter(2)
+	start := limiter.PrevTime
+	first, _ := limiter.Decide(start)
+	assert.True(t, first.Allowed)
+	now := start.Add(250 * time.Millisecond)
+	ok, _ := limiter.AllowOne(now)
+	assert.True(t, ok)
+	first.Cancel()
+	ok, _ = limiter.AllowOne(now)
+	assert.True(t, ok)
+	ok, _ = limiter.AllowOne(now)
+	assert.False(t, ok)
+}
+
+func TestSamplingLimiterInterleavedRefund(t *testing.T) {
+	limiter := NewRateLimiter(2)
+	start := limiter.PrevTime
+	first, _ := limiter.Decide(start)
+	second, _ := limiter.Decide(start)
+	now := start.Add(500 * time.Millisecond)
+	ok, _ := limiter.AllowOne(now)
+	assert.True(t, ok)
+	second.Cancel()
+	first.Cancel()
+	ok, _ = limiter.AllowOne(now)
+	assert.True(t, ok)
+	ok, effective := limiter.AllowOne(now)
+	assert.False(t, ok)
+	assert.Equal(t, 2.0/3, effective)
 }
 
 func TestSamplingLimiter(t *testing.T) {

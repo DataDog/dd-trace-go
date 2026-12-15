@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -144,7 +145,8 @@ func (sr *SamplingRule) AllowOne(now time.Time) (bool, float64) {
 	if sr.limiter == nil {
 		return true, 1.0
 	}
-	return sr.limiter.AllowOne(now)
+	decision, effective := sr.limiter.decide(now, false)
+	return decision.Allowed, effective
 }
 
 // EqualsFalseNegative compares two SamplingRules. The result may be false
@@ -501,55 +503,130 @@ type RateLimiter struct {
 	PrevAllowed float64   // +checklocks:mu
 	PrevSeen    float64   // +checklocks:mu
 	refunds     int       // +checklocks:mu
+	// Keep at most one ID per outstanding token. Refill retires the
+	// oldest debits first, independently of the statistics windows.
+	debits      []uint64  // +checklocks:mu
+	lastDebit   time.Time // +checklocks:mu
+	sequence    uint64    // +checklocks:mu
+	currentFrom uint64    // +checklocks:mu
+	prevFrom    uint64    // +checklocks:mu
 }
 
 // AllowOne returns whether a single event is allowed and the effective rate.
 func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
+	decision, effective := r.Decide(now)
+	return decision.Allowed, effective
+}
+
+// Decision identifies one limiter attempt. The span owns it until the
+// sampling rule is finalized; do not copy it after handing it to the span.
+type Decision struct {
+	limiter *RateLimiter
+	id      uint64
+	Allowed bool
+}
+
+// From reports whether this is a live decision from the given limiter.
+func (d Decision) From(r *RateLimiter) bool {
+	return r != nil && d.limiter == r
+}
+
+// Decide records a sampling attempt that may be canceled by a later rule.
+func (r *RateLimiter) Decide(now time.Time) (Decision, float64) {
+	return r.decide(now, true)
+}
+
+func (r *RateLimiter) decide(now time.Time, reversible bool) (Decision, float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if d := now.Sub(r.PrevTime); d >= time.Second {
 		if d.Truncate(time.Second) == time.Second && r.Seen > 0 {
+			r.prevFrom = r.currentFrom
 			r.PrevAllowed = r.Allowed
 			r.PrevSeen = r.Seen
 		} else {
+			r.prevFrom = r.sequence + 1
 			r.PrevAllowed = 0
 			r.PrevSeen = 0
 		}
+		r.currentFrom = r.sequence + 1
 		r.PrevTime = now
 		r.Allowed = 0
 		r.Seen = 0
 	}
 	r.Seen++
-	sampled := r.allowLocked(now)
+	r.sequence++
+	sampled := r.allowLocked(now, reversible)
 	if sampled {
 		r.Allowed++
 	}
 	er := (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
-	return sampled, er
+	return Decision{limiter: r, id: r.sequence, Allowed: sampled}, er
 }
 
-// RefundOne releases a provisional allowance when the final rule discards
-// the trace. The next event consumes the credit before drawing another token.
-func (r *RateLimiter) RefundOne() {
+// Cancel removes a discarded attempt from its original statistics window.
+// Once the bucket has refilled, its old debits cannot create new capacity.
+func (d *Decision) Cancel() {
+	r := d.limiter
+	if r == nil {
+		return
+	}
+	d.limiter = nil
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.refunds = min(r.refunds+1, r.Limiter.Burst())
+	if d.Allowed {
+		if i, ok := slices.BinarySearch(r.debits, d.id); ok {
+			r.debits = slices.Delete(r.debits, i, i+1)
+			if i == 0 {
+				// Natural refill may have already paid part of this debit.
+				// Only the later, whole debits remain at the last draw.
+				r.Limiter = rate.NewLimiter(r.Limiter.Limit(), r.Limiter.Burst())
+				r.Limiter.AllowN(r.lastDebit, len(r.debits))
+				r.refunds = 0
+			} else {
+				r.refunds++
+			}
+		}
+	}
+	switch {
+	case d.id >= r.currentFrom:
+		r.Seen--
+		if d.Allowed {
+			r.Allowed--
+		}
+	case d.id >= r.prevFrom:
+		r.PrevSeen--
+		if d.Allowed {
+			r.PrevAllowed--
+		}
+	}
 }
 
 // +checklocks:r.mu
-func (r *RateLimiter) allowLocked(now time.Time) bool {
-	if r.refunds > 0 {
-		// Credits and natural refill share the same burst ceiling. Once
-		// full, discard any excess and resume with a full token bucket.
-		burst := r.Limiter.Burst()
-		if r.Limiter.TokensAt(now)+float64(r.refunds) < float64(burst) {
-			r.refunds--
-			return true
-		}
-		r.refunds = 0
-		r.Limiter = rate.NewLimiter(r.Limiter.Limit(), burst)
+func (r *RateLimiter) allowLocked(now time.Time, reversible bool) bool {
+	// Ordinary single-span limiters never need cancellation bookkeeping.
+	if !reversible && len(r.debits) == 0 {
+		return r.Limiter.AllowN(now, 1)
 	}
-	return r.Limiter.AllowN(now, 1)
+	burst := r.Limiter.Burst()
+	remaining := burst - int(r.Limiter.TokensAt(now)) - r.refunds
+	if remaining <= 0 {
+		r.debits = r.debits[:0]
+		if r.refunds > 0 {
+			r.refunds = 0
+			r.Limiter = rate.NewLimiter(r.Limiter.Limit(), burst)
+		}
+	} else if remaining < len(r.debits) {
+		r.debits = r.debits[len(r.debits)-remaining:]
+	}
+	if r.refunds > 0 {
+		r.refunds--
+	} else if !r.Limiter.AllowN(now, 1) {
+		return false
+	}
+	r.debits = append(r.debits, r.sequence)
+	r.lastDebit = now
+	return true
 }
 
 // Limit returns the configured rate limit in events per second.

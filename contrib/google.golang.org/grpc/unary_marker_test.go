@@ -140,6 +140,10 @@ func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
 			defer child.Finish()
 			out := metadata.MD{}
 			require.NoError(t, tracer.Inject(child.Context(), grpcutil.MDCarrier(out)))
+			// A previous interceptor appended a new parent. Both refreshed
+			// W3C fields must describe the same outgoing span.
+			parent := out.Get("traceparent")[0]
+			out.Set("traceparent", "00-11111111111111111111111111111111-2222222222222222-00", parent)
 			out.Set("custom-tenant", "later")
 			out.Set("tracestate", "vendor=current-value, dd=s:0;p:0000000000000001;o:current;t.dm:-0;t.other:keep", "ot=rv:123456789abcde;th:0;future:keep,other=ok")
 			ctx = metadata.NewOutgoingContext(ctx, out)
@@ -153,10 +157,11 @@ func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
 				assert.Equal(t, []string{tc.want}, md.Get(priority))
 				assert.Equal(t, []string{tc.sampled}, md.Get("x-b3-sampled"))
 				for _, key := range []string{"traceparent", "b3"} {
-					original := out.Get(key)[0]
+					values := out.Get(key)
+					original := values[len(values)-1]
 					assert.Equal(t, []string{original[:len(original)-1] + tc.sampled}, md.Get(key), key)
 				}
-				assert.Contains(t, md.Get("tracestate")[0], "dd=s:"+tc.want+";p:"+strings.Split(out.Get("traceparent")[0], "-")[2])
+				assert.Contains(t, md.Get("tracestate")[0], "dd=s:"+tc.want+";p:"+strings.Split(parent, "-")[2])
 				state := strings.Join(md.Get("tracestate"), ",")
 				assert.Contains(t, state, ";o:current;t.other:keep")
 				assert.Contains(t, state, ",vendor=current-value,ot=rv:123456789abcde;future:keep,other=ok")

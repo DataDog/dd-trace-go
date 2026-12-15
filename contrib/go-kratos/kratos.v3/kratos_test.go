@@ -746,6 +746,32 @@ func (openBreaker) Allow() error { return errors.New("open") }
 func (openBreaker) MarkSuccess() {}
 func (openBreaker) MarkFailed()  {}
 
+func TestHTTPClientLocalKratosError(t *testing.T) {
+	for _, endpoint := range []string{"http://example.com", "discovery:///svc"} {
+		t.Run(endpoint, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			local := kratoserrors.InternalServer("LOCAL", "middleware stopped the request")
+			stop := func(middleware.Handler) middleware.Handler {
+				return func(context.Context, any) (any, error) { return nil, local }
+			}
+			client, err := kratoshttp.NewClient(t.Context(),
+				kratoshttp.WithEndpoint(endpoint),
+				kratoshttp.WithTransport(unavailableTransport{}),
+				kratoshttp.WithMiddleware(Client(), stop),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+			err = client.Invoke(t.Context(), http.MethodGet, "/test", nil, nil)
+			require.Same(t, local, err)
+			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+			assert.Nil(t, span.Tag(ext.HTTPCode))
+			assert.Nil(t, span.Tag("kratos.status_code"))
+			assert.Equal(t, local.Error(), span.Tag(ext.ErrorMsg))
+		})
+	}
+}
+
 func TestHTTPClientErrorSource(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

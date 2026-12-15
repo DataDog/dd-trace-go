@@ -166,9 +166,7 @@ type Span struct {
 	// +checklocks:mu
 	statSpan *tracerStatSpan `msg:"-"`
 	// +checklocks:mu
-	ruleLimiter *samplingrules.RateLimiter `msg:"-"`
-	// +checklocks:mu
-	ruleAllowed bool `msg:"-"`
+	ruleDecision samplingrules.Decision `msg:"-"`
 
 	goExecTraced bool         `msg:"-"`
 	noDebugStack bool         `msg:"-"` // disables debug stack traces
@@ -219,8 +217,7 @@ func (s *Span) clear() {
 	s.spanLinks = nil
 	s.spanEvents = nil
 	s.statSpan = nil
-	s.ruleLimiter = nil
-	s.ruleAllowed = false
+	s.ruleDecision = samplingrules.Decision{}
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
@@ -316,16 +313,16 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 
 	// Span start, preparatory propagation and final injection share a
 	// single allowance. Only refund an actual debit, never a user tag.
-	reuse := staged && limiter != nil && s.ruleLimiter == limiter
+	reuse := staged && s.ruleDecision.From(limiter)
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
 	trace := s.context.trace
 	if !sampledByRate(s.traceID, rate) {
-		if reuse && s.ruleAllowed {
-			limiter.RefundOne()
+		if reuse {
+			s.ruleDecision.Cancel()
 		}
-		s.ruleLimiter = nil
+		s.ruleDecision = samplingrules.Decision{}
 		delete(s.metrics, keyRulesSamplerLimiterRate)
 		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
 		if trace != nil {
@@ -340,16 +337,13 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		}
 		return true
 	}
-	var sampled bool
 	var limiterRate float64
 	if reuse {
-		sampled = s.ruleAllowed
 		limiterRate = s.metrics[keyRulesSamplerLimiterRate]
 	} else {
-		sampled, limiterRate = limiter.AllowOne(now)
-		s.ruleLimiter, s.ruleAllowed = limiter, sampled
+		s.ruleDecision, limiterRate = limiter.Decide(now)
 	}
-	if sampled {
+	if s.ruleDecision.Allowed {
 		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
 		if trace != nil {
 			trace.setOtelProbability(s.traceID, rate)
