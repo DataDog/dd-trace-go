@@ -7,6 +7,7 @@ package grpc
 
 import (
 	"context"
+	"maps"
 	"net"
 	"sync/atomic"
 
@@ -278,15 +279,16 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	if !ok {
 		return ctx
 	}
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if ok {
-		// we have to copy the metadata because its not safe to modify
-		md = md.Copy()
-	} else {
-		md = metadata.MD{}
-	}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
+	// Inject separately so a distinct client span replaces pre-injected
+	// propagation fields instead of appending a second traceparent.
+	fields := metadata.MD{}
+	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(fields)); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
+		return ctx
 	}
-	return metadata.NewOutgoingContext(ctx, md)
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		maps.Copy(md, fields)
+		return metadata.NewOutgoingContext(ctx, md)
+	}
+	return metadata.NewOutgoingContext(ctx, fields)
 }

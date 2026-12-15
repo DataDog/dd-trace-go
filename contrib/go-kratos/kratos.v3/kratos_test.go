@@ -318,6 +318,31 @@ func TestFinishInferredHTTPSpan(t *testing.T) {
 	}
 }
 
+func TestClientGRPCOpaqueBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	for _, existing := range []bool{false, true} {
+		t.Run("outgoing="+strconv.FormatBool(existing), func(t *testing.T) {
+			header := testHeader{}
+			tr := &testTransport{kind: transport.KindGRPC, header: header}
+			ctx := transport.NewClientContext(t.Context(), tr)
+			if existing {
+				ctx = metadata.AppendToOutgoingContext(ctx, "custom", "value")
+			}
+			ctx = baggage.Set(ctx, "tenant%41", "v")
+			ctx = baggage.Set(ctx, "normal_key", "ok")
+			_, err := Client()(func(context.Context, any) (any, error) {
+				return nil, nil
+			})(ctx, nil)
+			require.NoError(t, err)
+			assert.NotContains(t, header, "ot-baggage-tenant%2541")
+			assert.Equal(t, "ok", header.Get("ot-baggage-normal_key"))
+			assert.Contains(t, header.Get("baggage"), "tenant%41=v")
+		})
+	}
+}
+
 func TestClientGRPC(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()

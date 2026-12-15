@@ -357,9 +357,8 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		if tr.Kind() == transport.KindGRPC {
 			// Kratos appends its headers to outgoing metadata. Remove only the
 			// keys actually injected, from a copy of the caller's metadata.
-			if md, _ = metadata.FromOutgoingContext(ctx); md != nil {
-				carrier = grpcCarrier{Header: header, md: md}
-			}
+			md, _ = metadata.FromOutgoingContext(ctx)
+			carrier = grpcCarrier{Header: header, md: md}
 		}
 	} else if isHTTP && tr.Kind() == transport.KindHTTP {
 		if req := httpTr.Request(); req != nil {
@@ -398,6 +397,17 @@ type grpcCarrier struct {
 }
 
 func (c grpcCarrier) Set(key, value string) {
+	// Opaque W3C baggage keys may contain '%' in their legacy header
+	// names. gRPC rejects the entire RPC for an invalid metadata key.
+	key = strings.ToLower(key)
+	if key == "" {
+		return
+	}
+	for _, ch := range key {
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' || ch == '.') {
+			return
+		}
+	}
 	c.Header.Set(key, value)
 	c.md.Delete(key)
 }

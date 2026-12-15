@@ -122,6 +122,9 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if span == nil {
 		return ctx, nil
 	}
+	if cfg.serviceSource == instrumentation.ServiceSourceWithServiceOption {
+		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: cfg.serviceName.String(), Source: cfg.serviceSource})
+	}
 	if cfg.analyticsRate != nil {
 		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
@@ -150,21 +153,68 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	return ctx, span
 }
 
+// samplingCarrier collects only sampling fields. The Datadog propagator knows
+// the configured priority key, which can look like a baggage header.
+type samplingCarrier struct {
+	grpcutil.MDCarrier
+	outgoing metadata.MD
+}
+
+func (c samplingCarrier) SetDatadogSamplingPriority(key, value string) {
+	c.MDCarrier.Set(key, value)
+}
+
+func (c samplingCarrier) Set(key, value string) {
+	switch key {
+	case "x-b3-sampled", "x-datadog-tags":
+	case "traceparent", "b3":
+		// W3C and single-header B3 include the parent and sampling bit
+		// in one field. Keep the IDs injected by the intervening span.
+		if current := c.outgoing.Get(key); len(current) > 0 {
+			old, fresh := strings.Split(current[0], "-"), strings.Split(value, "-")
+			index := 2
+			if key == "traceparent" {
+				index = 3
+			}
+			if len(old) < index || len(fresh) <= index {
+				return
+			}
+			if len(old) == index {
+				old = append(old, fresh[index])
+			} else {
+				old[index] = fresh[index]
+			}
+			value = strings.Join(old, "-")
+		}
+	case "tracestate":
+		// The Datadog p: subfield must agree with traceparent.
+		if current := c.outgoing.Get("traceparent"); len(current) > 0 {
+			parts := strings.Split(current[0], "-")
+			if len(parts) >= 4 && len(parts[2]) == 16 {
+				if before, after, ok := strings.Cut(value, ";p:"); ok && len(after) >= 16 {
+					value = before + ";p:" + parts[2] + after[16:]
+				}
+			}
+		}
+	default:
+		return
+	}
+	c.MDCarrier.Set(key, value)
+}
+
 // Another interceptor may have changed the span since Kratos injected it.
-// Compare the configured propagator's output with the actual outgoing headers,
-// preserving baggage and unrelated metadata added by other interceptors.
 func refreshSampling(ctx context.Context, span *tracer.Span) context.Context {
+	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(fields)); err != nil {
+	if err := tracer.Inject(span.Context(), samplingCarrier{grpcutil.MDCarrier(fields), md}); err != nil {
 		return ctx
 	}
-	md, _ := metadata.FromOutgoingContext(ctx)
 	if md == nil {
 		md = metadata.MD{}
 	}
 	changed := false
 	for key, values := range fields {
-		if key == tracer.DefaultBaggageHeader || strings.HasPrefix(key, tracer.DefaultBaggageHeaderPrefix) || slices.Equal(md[key], values) {
+		if slices.Equal(md[key], values) {
 			continue
 		}
 		md[key] = values

@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -112,6 +114,53 @@ func TestUnaryMarkerCustomPriorityHeader(t *testing.T) {
 	}
 }
 
+func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
+	const method = "/example.Service/Call"
+	const priority = "ot-baggage-priority"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{
+		PriorityHeader: priority, BaggagePrefix: "custom-", ParentHeader: "custom-parent",
+		InjectStyle: "datadog,tracecontext,b3,b3 single header,baggage",
+	})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, tc := range []struct {
+		tag, initial, want, sampled string
+	}{
+		{ext.ManualKeep, ext.ManualDrop, "2", "1"},
+		{ext.ManualDrop, ext.ManualKeep, "-1", "0"},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			span.SetTag(tc.initial, true)
+			span.SetBaggageItem("tenant", "original")
+			child, _ := tracer.StartSpanFromContext(ctx, "interceptor")
+			defer child.Finish()
+			out := metadata.MD{}
+			require.NoError(t, tracer.Inject(child.Context(), grpcutil.MDCarrier(out)))
+			out.Set("custom-tenant", "later")
+			ctx = metadata.NewOutgoingContext(ctx, out)
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			intercept := UnaryClientInterceptor(WithCustomTag(tc.tag, true))
+			err := intercept(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+				md, _ := metadata.FromOutgoingContext(ctx)
+				for _, key := range []string{"custom-tenant", "custom-parent", "x-b3-traceid", "x-b3-spanid", tracer.DefaultTraceIDHeader} {
+					assert.Equal(t, out.Get(key), md.Get(key), key)
+				}
+				assert.Equal(t, []string{tc.want}, md.Get(priority))
+				assert.Equal(t, []string{tc.sampled}, md.Get("x-b3-sampled"))
+				for _, key := range []string{"traceparent", "b3"} {
+					original := out.Get(key)[0]
+					assert.Equal(t, []string{original[:len(original)-1] + tc.sampled}, md.Get(key), key)
+				}
+				assert.Contains(t, md.Get("tracestate")[0], "dd=s:"+tc.want+";p:"+strings.Split(out.Get("traceparent")[0], "-")[2])
+				return nil
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestUnaryMarkerTags(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
@@ -121,13 +170,13 @@ func TestUnaryMarkerTags(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
 			if kind == ext.SpanKindClient {
-				err := UnaryClientInterceptor(WithAnalytics(true))(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+				err := UnaryClientInterceptor(WithService("payments"), WithAnalytics(true))(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
 					return nil
 				})
 				require.NoError(t, err)
 			} else {
 				ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("region", "west", "authorization", "secret"))
-				intercept := UnaryServerInterceptor(WithAnalyticsRate(0.25), WithRequestTags(), WithMetadataTags())
+				intercept := UnaryServerInterceptor(WithService("payments"), WithAnalyticsRate(0.25), WithRequestTags(), WithMetadataTags())
 				_, err := intercept(ctx, wrapperspb.String("hello"), &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
 					return nil, nil
 				})
@@ -136,6 +185,8 @@ func TestUnaryMarkerTags(t *testing.T) {
 			span.Finish()
 			spans := mt.FinishedSpans()
 			require.Len(t, spans, 1)
+			assert.Equal(t, "payments", spans[0].Tag(ext.ServiceName))
+			assert.Equal(t, instrumentation.ServiceSourceWithServiceOption, spans[0].Tag(ext.KeyServiceSource))
 			if kind == ext.SpanKindClient {
 				assert.Equal(t, 1.0, spans[0].Tag(ext.EventSampleRate))
 			} else {
@@ -149,6 +200,7 @@ func TestUnaryMarkerTags(t *testing.T) {
 }
 
 func TestUnaryMarkerExplicitStartOptions(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "tracecontext")
 	const method = "/example.Service/Call"
 	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
 		t.Run(kind, func(t *testing.T) {
@@ -160,11 +212,23 @@ func TestUnaryMarkerExplicitStartOptions(t *testing.T) {
 			opt := WithSpanOptions(tracer.Tag("explicit", "configured"))
 			var downstream context.Context
 			if kind == ext.SpanKindClient {
+				md := metadata.Pairs("custom", "value")
+				require.NoError(t, tracer.Inject(span.Context(), grpcutil.MDCarrier(md)))
+				ctx = metadata.NewOutgoingContext(ctx, md)
 				err := UnaryClientInterceptor(opt)(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
 					downstream = ctx
 					return nil
 				})
 				require.NoError(t, err)
+				out, _ := metadata.FromOutgoingContext(downstream)
+				require.Len(t, out.Get("traceparent"), 1)
+				assert.Equal(t, []string{"value"}, out.Get("custom"))
+				parent, err := tracer.Extract(grpcutil.MDCarrier(out))
+				require.NoError(t, err)
+				child, ok := tracer.SpanFromContext(downstream)
+				require.True(t, ok)
+				assert.Equal(t, child.Context().SpanID(), parent.SpanID())
+				assert.NotEqual(t, md.Get("traceparent"), out.Get("traceparent"))
 			} else {
 				_, err := UnaryServerInterceptor(opt)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {
 					downstream = ctx
