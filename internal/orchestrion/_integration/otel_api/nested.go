@@ -15,6 +15,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseNested checks that the OpenTelemetry API sees a Datadog span that starts inside an
@@ -22,8 +23,8 @@ import (
 type TestCaseNested struct{ bridgeEnabled }
 
 func (*TestCaseNested) Setup(_ context.Context, t *testing.T) {
-	if !built.WithOrchestrion {
-		t.Skip("orchestrion weaves the OpenTelemetry API bridge")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("orchestrion or otelc weaves the OpenTelemetry API bridge")
 	}
 }
 

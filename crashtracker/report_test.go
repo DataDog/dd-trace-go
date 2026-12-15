@@ -52,8 +52,7 @@ func TestBuildDDTags(t *testing.T) {
 		t.Errorf("buildDDTags() = %q, want a uuid tag", tags)
 	}
 
-	// Every element must be a well-formed "key:value" pair: a non-empty key
-	// with no embedded colon, and a value.
+	// Each tag must have a non-empty key and value.
 	for pair := range strings.SplitSeq(tags, ",") {
 		key, value, ok := strings.Cut(pair, ":")
 		if !ok {
@@ -63,12 +62,51 @@ func TestBuildDDTags(t *testing.T) {
 		if key == "" {
 			t.Errorf("tag %q has an empty key", pair)
 		}
-		if strings.Contains(key, ":") {
-			t.Errorf("tag %q key contains a raw colon", pair)
-		}
 		if value == "" {
 			t.Errorf("tag %q has an empty value", pair)
 		}
+	}
+}
+
+func TestBuildDDTagsGitBranch(t *testing.T) {
+	for _, tt := range []struct {
+		name, branch, tags, want string
+		disabled                 bool
+	}{
+		{name: "unset"},
+		{name: "environment", branch: "feature/crashtracker", want: "feature/crashtracker"},
+		{name: "strip refs/heads prefix", branch: "refs/heads/feature/crashtracker", want: "feature/crashtracker"},
+		{name: "strip origin prefix", branch: "origin/feature/crashtracker", want: "feature/crashtracker"},
+		{name: "strip refs/tags prefix", branch: "refs/tags/v1.2.3", want: "v1.2.3"},
+		{name: "DD_TAGS fallback", tags: "env:prod,git.branch:refs/heads/tag-branch", want: "tag-branch"},
+		{name: "environment takes precedence", branch: "feature/crashtracker", tags: "git.branch:tag-branch", want: "feature/crashtracker"},
+		{name: "omit comma in branch", branch: "release/one,two"},
+		{name: "disabled", branch: "feature/crashtracker", tags: "git.branch:tag-branch", disabled: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			enabled := "true"
+			if tt.disabled {
+				enabled = "false"
+			}
+			t.Setenv("DD_TRACE_GIT_METADATA_ENABLED", enabled)
+			t.Setenv("DD_GIT_BRANCH", tt.branch)
+			t.Setenv("DD_TAGS", tt.tags)
+
+			tags := buildDDTags(nil, newTestCompleteReport())
+			var got []string
+			for tag := range strings.SplitSeq(tags, ",") {
+				if branch, ok := strings.CutPrefix(tag, "git.branch:"); ok {
+					got = append(got, branch)
+				}
+			}
+			if tt.want == "" {
+				if len(got) != 0 {
+					t.Errorf("git.branch tags = %q, want no git.branch", got)
+				}
+			} else if len(got) != 1 || got[0] != tt.want {
+				t.Errorf("git.branch tags = %q, want [%q]", got, tt.want)
+			}
+		})
 	}
 }
 

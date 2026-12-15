@@ -37,7 +37,7 @@ func (tr *Tracer) SetConsumeDSMCheckpoint(msg Message) {
 	if tr.kafkaCfg.ConsumerGroupID != "" {
 		// only track Kafka lag if a consumer group is set.
 		// since there is no ack mechanism, we consider that messages read are committed right away.
-		tracer.TrackKafkaCommitOffsetWithCluster(tr.ClusterID(), tr.kafkaCfg.ConsumerGroupID, msg.GetTopic(), int32(msg.GetPartition()), msg.GetOffset())
+		tracer.TrackKafkaCommitOffsetWithCluster(tr.ClusterID(), tr.kafkaCfg.ConsumerGroupID, msg.GetTopic(), int32(msg.GetPartition()), msg.GetOffset()+1)
 	}
 }
 

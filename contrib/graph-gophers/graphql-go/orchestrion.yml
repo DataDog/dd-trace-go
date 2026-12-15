@@ -10,16 +10,30 @@ meta:
     The goal of this project is to provide full support of the [October 2021 GraphQL specification](https://spec.graphql.org/October2021/) with a set of idiomatic, easy to use Go packages.
 
 aspects:
+  # The default tracer goes before the caller's options, so a tracer the caller
+  # passes wins: graphql-go keeps the last graphql.Tracer. The closure takes the
+  # call's arguments as written, so a spread slice is never written to.
   - id: ParseSchema
     join-point:
-      one-of:
-        - function-call: github.com/graph-gophers/graphql-go.MustParseSchema
-        - function-call: github.com/graph-gophers/graphql-go.ParseSchema
+      function-call: github.com/graph-gophers/graphql-go.ParseSchema
     advice:
-      - append-args:
-          type: any
-          values:
-            - imports:
-                graphql: github.com/graph-gophers/graphql-go
-                graphqltrace: github.com/DataDog/dd-trace-go/contrib/graph-gophers/graphql-go/v2
-              template: graphql.Tracer(graphqltrace.NewTracer())
+      - wrap-expression:
+          imports:
+            graphql: github.com/graph-gophers/graphql-go
+            graphqltrace: github.com/DataDog/dd-trace-go/contrib/graph-gophers/graphql-go/v2
+          template: |-
+            func(schemaString string, resolver interface{}, opts ...graphql.SchemaOpt) (*graphql.Schema, error) {
+              return graphql.ParseSchema(schemaString, resolver, append([]graphql.SchemaOpt{graphql.Tracer(graphqltrace.NewTracer())}, opts...)...)
+            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
+  - id: MustParseSchema
+    join-point:
+      function-call: github.com/graph-gophers/graphql-go.MustParseSchema
+    advice:
+      - wrap-expression:
+          imports:
+            graphql: github.com/graph-gophers/graphql-go
+            graphqltrace: github.com/DataDog/dd-trace-go/contrib/graph-gophers/graphql-go/v2
+          template: |-
+            func(schemaString string, resolver interface{}, opts ...graphql.SchemaOpt) *graphql.Schema {
+              return graphql.MustParseSchema(schemaString, resolver, append([]graphql.SchemaOpt{graphql.Tracer(graphqltrace.NewTracer())}, opts...)...)
+            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})

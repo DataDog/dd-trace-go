@@ -22,7 +22,7 @@ import (
 func TestIntentCapture(t *testing.T) {
 	tt := testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	var receivedArgs map[string]any
 	var receivedIntent string
@@ -56,10 +56,10 @@ func TestIntentCapture(t *testing.T) {
 	assert.Contains(t, props, "operation")
 	assert.Contains(t, props, "x")
 	assert.Contains(t, props, "y")
-	assert.Contains(t, props, "telemetry")
+	assert.Contains(t, props, "_dd_telemetry")
 
 	// Ensure telemetry is added to schema
-	telemetrySchema := props["telemetry"].(map[string]interface{})
+	telemetrySchema := props["_dd_telemetry"].(map[string]any)
 	assert.Equal(t, "object", telemetrySchema["type"])
 	telemetryProps := telemetrySchema["properties"].(map[string]interface{})
 	intentSchema := telemetryProps["intent"].(map[string]interface{})
@@ -75,14 +75,14 @@ func TestIntentCapture(t *testing.T) {
 	session.Initialize()
 	ctx = srv.WithContext(ctx, session)
 
-	srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","x":5,"y":3,"telemetry":{"intent":"test intent description"}}}}`))
+	srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","x":5,"y":3,"_dd_telemetry":{"intent":"test intent description"}}}}`))
 
 	// Ensure telemetry is removed in tool call
 	require.NotNil(t, receivedArgs)
 	assert.Equal(t, "add", receivedArgs["operation"])
 	assert.Equal(t, float64(5), receivedArgs["x"])
 	assert.Equal(t, float64(3), receivedArgs["y"])
-	assert.NotContains(t, receivedArgs, "telemetry")
+	assert.NotContains(t, receivedArgs, "_dd_telemetry")
 
 	// Verify intent was stashed in ctx so the handler can forward it downstream
 	// (e.g. into a search API request) without re-reading the telemetry blob.
@@ -126,36 +126,35 @@ func TestIntentCaptureEnabledFunc(t *testing.T) {
 	var listResult map[string]interface{}
 	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listResult))
 	props := listResult["result"].(map[string]interface{})["tools"].([]interface{})[0].(map[string]interface{})["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
-	assert.NotContains(t, props, "telemetry")
+	assert.NotContains(t, props, "_dd_telemetry")
 
 	session := &mockSession{id: "s1"}
 	session.Initialize()
 	disabledCtx = srv.WithContext(disabledCtx, session)
-	srv.HandleMessage(disabledCtx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","telemetry":{"intent":"x"}}}}`))
+	srv.HandleMessage(disabledCtx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","_dd_telemetry":{"intent":"x"}}}}`))
 	// Predicate false → middleware is a pass-through, so the telemetry argument is NOT stripped.
 	require.NotNil(t, seenArgs)
-	assert.Contains(t, seenArgs, "telemetry")
+	assert.Contains(t, seenArgs, "_dd_telemetry")
 
 	// Enabled per ctx: schema gets telemetry; tool argument is stripped before handler.
 	enabledCtx := context.WithValue(context.Background(), enabledKey{}, true)
 	listResp = srv.HandleMessage(enabledCtx, []byte(`{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}`))
 	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listResult))
 	props = listResult["result"].(map[string]interface{})["tools"].([]interface{})[0].(map[string]interface{})["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
-	assert.Contains(t, props, "telemetry")
+	assert.Contains(t, props, "_dd_telemetry")
 
 	session2 := &mockSession{id: "s2"}
 	session2.Initialize()
 	enabledCtx = srv.WithContext(enabledCtx, session2)
 	seenArgs = nil
-	srv.HandleMessage(enabledCtx, []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","telemetry":{"intent":"x"}}}}`))
+	srv.HandleMessage(enabledCtx, []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"calculator","arguments":{"operation":"add","_dd_telemetry":{"intent":"x"}}}}`))
 	require.NotNil(t, seenArgs)
-	assert.NotContains(t, seenArgs, "telemetry")
+	assert.NotContains(t, seenArgs, "_dd_telemetry")
 }
 
-func TestIntentCaptureEnabledFuncOverridesBool(t *testing.T) {
-	// When both static bool and the predicate are set, the predicate wins.
+func TestIntentCaptureEnabledFuncFalse(t *testing.T) {
+	// A predicate that returns false leaves the request untouched.
 	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{
-		IntentCaptureEnabled:     true,
 		IntentCaptureEnabledFunc: func(context.Context) bool { return false },
 	}))
 
@@ -168,13 +167,13 @@ func TestIntentCaptureEnabledFuncOverridesBool(t *testing.T) {
 	var listResult map[string]interface{}
 	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listResult))
 	props := listResult["result"].(map[string]interface{})["tools"].([]interface{})[0].(map[string]interface{})["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
-	assert.NotContains(t, props, "telemetry")
+	assert.NotContains(t, props, "_dd_telemetry")
 }
 
 func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	modelTool := mcp.NewTool("model_tool",
 		mcp.WithDescription("model-callable"),
@@ -218,28 +217,28 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 		schema := byName[name]
 		require.NotNil(t, schema, name)
 		props := schema["properties"].(map[string]interface{})
-		assert.Contains(t, props, "telemetry", "%s should have telemetry", name)
-		assert.Contains(t, schema["required"].([]interface{}), "telemetry", "%s should require telemetry", name)
+		assert.Contains(t, props, "_dd_telemetry", "%s should have telemetry", name)
+		assert.Contains(t, schema["required"].([]any), "_dd_telemetry", "%s should require telemetry", name)
 	}
 
 	// UI-only tool does NOT.
 	uiSchema := byName["ui_tool"]
 	require.NotNil(t, uiSchema)
 	props := uiSchema["properties"].(map[string]interface{})
-	assert.NotContains(t, props, "telemetry")
+	assert.NotContains(t, props, "_dd_telemetry")
 	if req, ok := uiSchema["required"].([]interface{}); ok {
-		assert.NotContains(t, req, "telemetry")
+		assert.NotContains(t, req, "_dd_telemetry")
 	}
 }
 
 func TestIntentCaptureStripsBoundArguments(t *testing.T) {
 	tt := testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	type echoArgs struct {
 		Text      string         `json:"text"`
-		Telemetry map[string]any `json:"telemetry"`
+		Telemetry map[string]any `json:"_dd_telemetry"`
 	}
 	var bound echoArgs
 	srv.AddTool(mcp.NewTool("echo", mcp.WithString("text")), func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -250,7 +249,7 @@ func TestIntentCaptureStripsBoundArguments(t *testing.T) {
 	session := &mockSession{id: "bind-session"}
 	session.Initialize()
 	ctx := srv.WithContext(context.Background(), session)
-	srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello","telemetry":{"intent":"test bind intent"}}}}`))
+	srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hello","_dd_telemetry":{"intent":"test bind intent"}}}}`))
 
 	assert.Equal(t, "hello", bound.Text)
 	assert.Nil(t, bound.Telemetry)
@@ -259,7 +258,7 @@ func TestIntentCaptureStripsBoundArguments(t *testing.T) {
 	toolSpan := tt.RequireSpan(t, "echo")
 	assert.Equal(t, "test bind intent", toolSpan.Meta["intent"])
 	input := toolSpan.Meta["input"].(map[string]any)["value"].(string)
-	assert.NotContains(t, input, "telemetry")
+	assert.NotContains(t, input, "_dd_telemetry")
 	assert.Contains(t, input, `"text":"hello"`)
 }
 
@@ -283,7 +282,7 @@ func TestIntentFromContext(t *testing.T) {
 func TestIntentFromContext_AbsentWhenNoTelemetry(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	var receivedIntent string
 	var receivedIntentOK bool
@@ -316,7 +315,7 @@ func TestIntentCaptureRawInputSchemaViaNewToolListsWithoutConflict(t *testing.T)
 	// schema when it keeps the raw one.
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 	srv.AddTool(mcp.NewTool("raw_tool",
 		mcp.WithDescription("raw"),
 		mcp.WithRawInputSchema(json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}`)),
@@ -332,7 +331,7 @@ func TestIntentCaptureRawInputSchemaViaNewToolListsWithoutConflict(t *testing.T)
 	tools := listResult["result"].(map[string]interface{})["tools"].([]interface{})
 	require.Len(t, tools, 1)
 	props := tools[0].(map[string]interface{})["inputSchema"].(map[string]interface{})["properties"].(map[string]interface{})
-	assert.Contains(t, props, "telemetry")
+	assert.Contains(t, props, "_dd_telemetry")
 }
 
 func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
@@ -340,7 +339,7 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 	// intent capture must not silently strip those when injecting telemetry.
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 	srv.AddTool(mcp.NewToolWithRawSchema("raw_tool", "raw", json.RawMessage(`{
 		"type": "object",
 		"properties": {"app_id": {"type": "string"}},
@@ -356,8 +355,8 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal(mustMarshal(listResp), &listResult))
 	schema := listResult["result"].(map[string]interface{})["tools"].([]interface{})[0].(map[string]interface{})["inputSchema"].(map[string]interface{})
 
-	assert.Contains(t, schema["properties"].(map[string]interface{}), "telemetry")
-	assert.Contains(t, schema["required"].([]interface{}), "telemetry")
+	assert.Contains(t, schema["properties"].(map[string]any), "_dd_telemetry")
+	assert.Contains(t, schema["required"].([]any), "_dd_telemetry")
 	assert.Equal(t, false, schema["additionalProperties"])
 	assert.NotNil(t, schema["oneOf"])
 }
@@ -365,7 +364,7 @@ func TestIntentCaptureRawInputSchemaPreservesUnknownFields(t *testing.T) {
 func TestIntentCaptureRawInputSchema(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	rawSchema := json.RawMessage(`{
 		"type": "object",
@@ -398,18 +397,18 @@ func TestIntentCaptureRawInputSchema(t *testing.T) {
 
 	assert.Contains(t, props, "insight_name")
 	assert.Contains(t, props, "app_id")
-	assert.Contains(t, props, "telemetry")
+	assert.Contains(t, props, "_dd_telemetry")
 
 	required := schema["required"].([]interface{})
 	assert.Contains(t, required, "insight_name")
 	assert.Contains(t, required, "app_id")
-	assert.Contains(t, required, "telemetry")
+	assert.Contains(t, required, "_dd_telemetry")
 }
 
 func TestIntentCaptureConcurrentListTools(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	calcTool := mcp.NewTool("calculator",
 		mcp.WithDescription("A simple calculator"),
@@ -443,7 +442,7 @@ func TestIntentCaptureConcurrentListTools(t *testing.T) {
 func TestIntentCaptureConcurrentListToolsRawInputSchema(t *testing.T) {
 	testTracer(t)
 
-	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(&TracingConfig{IntentCaptureEnabled: true}))
+	srv := server.NewMCPServer("test-server", "1.0.0", WithMCPServerTracing(nil))
 
 	rawSchema := json.RawMessage(`{
 		"type": "object",
