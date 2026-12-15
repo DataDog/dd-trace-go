@@ -2035,17 +2035,23 @@ func (*propagatorBaggage) injectTextMap(ctx *SpanContext, writer TextMapWriter) 
 		}
 		return b.add(encodeKey(k), encodeValue(v))
 	})
-	// Without LLMObs, a caller's baggage header is replaced as it always was. With
-	// LLMObs enabled, its members are kept after ours, except the llmobs.* members,
-	// so a carrier reused for another request does not keep an earlier parent.
-	callerHeader := false
-	if llmobsOn {
+	// A transport that replaces its trace headers can supply the original
+	// baggage separately. Other carriers keep their existing LLMObs behavior.
+	var caller string
+	if c, ok := writer.(interface{ CallerBaggage() string }); ok {
+		caller = c.CallerBaggage()
+	} else if llmobsOn {
 		if reader, ok := writer.(TextMapReader); ok {
-			callerHeader = mergeCallerBaggage(&b, ctx, reader)
+			if header, err := callerBaggageHeader(reader); err == nil {
+				caller = header
+			}
 		}
 	}
+	if caller != "" {
+		mergeCallerBaggage(&b, ctx, caller, llmobsOn)
+	}
 	if b.Len() == 0 {
-		if callerHeader {
+		if caller != "" {
 			deleteBaggageHeader(writer)
 		}
 		return nil
@@ -2087,15 +2093,10 @@ func (b *baggageHeaderBuilder) addMember(member string) bool {
 	return true
 }
 
-// mergeCallerBaggage appends the members of a baggage header that the caller
-// already set on the carrier, and reports whether there was such a header. A
+// mergeCallerBaggage appends members of the caller's baggage header. A
 // member whose key was already written loses: the span context wins, as in
 // dd-trace-py. Members keep their raw text, so W3C properties survive.
-func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, reader TextMapReader) bool {
-	header, err := callerBaggageHeader(reader)
-	if err != nil || header == "" {
-		return false
-	}
+func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, header string, llmobsOn bool) {
 	for member := range strings.SplitSeq(header, ",") {
 		member = strings.TrimSpace(member)
 		k, _, ok := strings.Cut(member, "=")
@@ -2103,14 +2104,13 @@ func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, reader TextMa
 			continue
 		}
 		key := strings.TrimSpace(k)
-		if key == "" || isLLMObsBaggageKey(key) || ctx.baggageItem(key) != "" {
+		if key == "" || (llmobsOn && isLLMObsBaggageKey(key)) || ctx.baggageItem(key) != "" {
 			continue
 		}
 		if !b.addMember(member) {
 			break
 		}
 	}
-	return true
 }
 
 func (p *propagatorBaggage) Extract(carrier any) (*SpanContext, error) {

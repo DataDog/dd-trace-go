@@ -479,6 +479,17 @@ func (s *Span) SetTag(key string, value any) {
 	if s == nil {
 		return
 	}
+	// A service override on a running span bypasses the mapping applied
+	// after start options. Resolve it before taking the span lock.
+	if key == ext.KeyServiceSource {
+		if override, ok := value.(sharedinternal.ServiceOverride); ok {
+			if t, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok {
+				if mapped, ok := t.config.internalConfig.ServiceMapping(override.Name); ok {
+					value = sharedinternal.ServiceOverride{Name: mapped, Source: ext.ServiceSourceMapping}
+				}
+			}
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

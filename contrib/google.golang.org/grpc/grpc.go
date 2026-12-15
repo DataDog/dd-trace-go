@@ -131,11 +131,18 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if len(cfg.tags) > 0 {
 		_, keep := cfg.tags[ext.ManualKeep]
 		_, drop := cfg.tags[ext.ManualDrop]
+		var before metadata.MD
+		if kind == ext.SpanKindClient && (keep || drop) {
+			before = metadata.MD{}
+			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(before)); err != nil {
+				before = nil
+			}
+		}
 		for k, v := range cfg.tags {
 			span.SetTag(k, v)
 		}
 		if kind == ext.SpanKindClient && (keep || drop) {
-			ctx = refreshSampling(ctx, span)
+			ctx = refreshSampling(ctx, span, before)
 		}
 	}
 	if ok {
@@ -158,6 +165,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 type samplingCarrier struct {
 	grpcutil.MDCarrier
 	outgoing metadata.MD
+	before   metadata.MD
 }
 
 func (c samplingCarrier) SetDatadogSamplingPriority(key, value string) {
@@ -166,6 +174,8 @@ func (c samplingCarrier) SetDatadogSamplingPriority(key, value string) {
 
 func (c samplingCarrier) Set(key, value string) {
 	switch key {
+	case tracer.DefaultBaggageHeader:
+		return
 	case "x-b3-sampled", "x-datadog-tags":
 	case "traceparent", "b3":
 		// W3C and single-header B3 include the parent and sampling bit
@@ -197,17 +207,49 @@ func (c samplingCarrier) Set(key, value string) {
 			}
 		}
 	default:
-		return
+		// A custom propagator can encode the decision under any key.
+		// Only forward fields that changed when applying the manual tags.
+		if c.before == nil || slices.Contains(c.before.Get(key), value) {
+			return
+		}
 	}
 	c.MDCarrier.Set(key, value)
 }
 
+// Only _dd.p.dm belongs to the sampling decision. In particular, _dd.p.tid
+// encodes the high bits of the outgoing trace ID, not necessarily our own.
+func samplingTags(outgoing, fresh []string) []string {
+	var tags []string
+	for _, field := range outgoing {
+		for tag := range strings.SplitSeq(field, ",") {
+			if tag != "" && !strings.HasPrefix(tag, "_dd.p.dm=") {
+				tags = append(tags, tag)
+			}
+		}
+	}
+	for _, field := range fresh {
+		for tag := range strings.SplitSeq(field, ",") {
+			if strings.HasPrefix(tag, "_dd.p.dm=") {
+				tags = append(tags, tag)
+			}
+		}
+	}
+	if len(tags) == 0 {
+		return nil
+	}
+	return []string{strings.Join(tags, ",")}
+}
+
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span) context.Context {
+func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	if err := tracer.Inject(span.Context(), samplingCarrier{grpcutil.MDCarrier(fields), md}); err != nil {
+	if err := tracer.Inject(span.Context(), samplingCarrier{grpcutil.MDCarrier(fields), md, before}); err != nil {
 		return ctx
+	}
+	const tags = "x-datadog-tags"
+	if fields[tags] != nil || before[tags] != nil {
+		fields[tags] = samplingTags(md[tags], fields[tags])
 	}
 	if md == nil {
 		md = metadata.MD{}
@@ -217,7 +259,11 @@ func refreshSampling(ctx context.Context, span *tracer.Span) context.Context {
 		if slices.Equal(md[key], values) {
 			continue
 		}
-		md[key] = values
+		if len(values) == 0 {
+			delete(md, key)
+		} else {
+			md[key] = values
+		}
 		changed = true
 	}
 	if !changed {

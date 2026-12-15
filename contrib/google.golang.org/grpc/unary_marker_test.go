@@ -25,6 +25,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
@@ -157,6 +159,133 @@ func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
 				return nil
 			})
 			require.NoError(t, err)
+		})
+	}
+}
+
+func TestInjectSpanLLMObsCallerBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	_, _, err := tracertest.Bootstrap(t, tracer.WithLogStartup(false), llmobstest.New(t).TracerOption(),
+		tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("test-app"))
+	require.NoError(t, err)
+	parent, err := tracer.Extract(tracer.TextMapCarrier{
+		tracer.DefaultTraceIDHeader: "123", tracer.DefaultParentIDHeader: "456",
+		"baggage": "llmobs.parent_id=555,llmobs.trace_id=6928d1a700000000abcdef0123456789",
+	})
+	require.NoError(t, err)
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "client", tracer.ChildOf(parent))
+	defer span.Finish()
+	ctx = metadata.AppendToOutgoingContext(ctx, "baggage", "tenant=acme;p=1", "baggage", "region=west")
+	md, _ := metadata.FromOutgoingContext(injectSpanIntoContext(ctx))
+	require.Len(t, md.Get("baggage"), 1)
+	header := md.Get("baggage")[0]
+	assert.Contains(t, header, "llmobs.parent_id=555")
+	assert.Equal(t, 1, strings.Count(header, "tenant=acme;p=1"))
+	assert.Contains(t, header, "region=west")
+	extracted, err := tracer.Extract(grpcutil.MDCarrier(md))
+	require.NoError(t, err)
+	items := map[string]string{}
+	extracted.ForeachBaggageItem(func(k, v string) bool {
+		items[k] = v
+		return true
+	})
+	assert.Equal(t, "acme;p=1", items["tenant"])
+	assert.Equal(t, "west", items["region"])
+}
+
+func TestInjectSpanRetainsCallerBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "tracecontext,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "client")
+	defer span.Finish()
+	span.SetBaggageItem("span", "value")
+	ctx = metadata.AppendToOutgoingContext(ctx, "baggage", "caller=first", "baggage", "other=second", "traceparent", "old")
+	md, _ := metadata.FromOutgoingContext(injectSpanIntoContext(ctx))
+	assert.Equal(t, []string{"span=value,caller=first,other=second"}, md.Get("baggage"))
+	require.Len(t, md.Get("traceparent"), 1)
+	assert.NotEqual(t, "old", md.Get("traceparent")[0])
+}
+
+func TestUnaryMarkerTraceIdentity(t *testing.T) {
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ExtractStyle: "datadog", MaxTagsHeaderLen: 512})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, tag := range []string{ext.ManualKeep, ext.ManualDrop} {
+		t.Run(tag, func(t *testing.T) {
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			const method = "/example.Service/Call"
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			md := metadata.Pairs(tracer.DefaultTraceIDHeader, "123", tracer.DefaultParentIDHeader, "456",
+				tracer.DefaultPriorityHeader, "1", "x-datadog-tags", "_dd.p.tid=1111222233334444,_dd.p.dm=-0,_dd.p.test=keep")
+			ctx = metadata.NewOutgoingContext(ctx, md)
+			cfg := new(config)
+			WithCustomTag(tag, true).apply(cfg)
+			ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(ctx)
+			parent, err := tracer.Extract(grpcutil.MDCarrier(out))
+			require.NoError(t, err)
+			assert.Equal(t, "1111222233334444000000000000007b", parent.TraceID())
+			tags := strings.Join(out.Get("x-datadog-tags"), ",")
+			assert.Contains(t, tags, "_dd.p.test=keep")
+			if tag == ext.ManualKeep {
+				assert.Contains(t, tags, "_dd.p.dm=-4")
+			} else {
+				assert.NotContains(t, tags, "_dd.p.dm=")
+			}
+		})
+	}
+}
+
+type customSamplingPropagator struct{ tracer.Propagator }
+
+func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	w := carrier.(tracer.TextMapWriter)
+	priority, _ := sc.SamplingPriority()
+	w.Set("custom-decision", "sample="+strconv.FormatBool(priority > 0))
+	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
+	return nil
+}
+
+func TestUnaryMarkerCustomPropagator(t *testing.T) {
+	p := customSamplingPropagator{tracer.NewPropagator(nil)}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	const method = "/example.Service/Call"
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+	ctx = metadata.AppendToOutgoingContext(ctx, "custom-decision", "sample=false", "custom-parent", "456")
+	cfg := new(config)
+	WithCustomTag(ext.ManualKeep, true).apply(cfg)
+	ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
+	md, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, []string{"sample=true"}, md.Get("custom-decision"))
+	assert.Equal(t, []string{"456"}, md.Get("custom-parent"))
+}
+
+func TestUnaryMarkerServiceMapping(t *testing.T) {
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithServiceMapping("payments", "payments-mapped")))
+	defer tracer.Stop()
+	standalone := tracer.StartSpan("grpc.request", instrumentation.ServiceNameWithSource("payments", instrumentation.ServiceSourceWithServiceOption))
+	standalone.Finish()
+	want := standalone.AsMap()
+	require.Equal(t, "payments-mapped", want[ext.ServiceName])
+	require.Equal(t, ext.ServiceSourceMapping, want[ext.KeyServiceSource])
+	const method = "/example.Service/Call"
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		t.Run(kind, func(t *testing.T) {
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
+			cfg := new(config)
+			WithService("payments").apply(cfg)
+			_, owner := cfg.matchKratos(ctx, kind, method)
+			require.Same(t, span, owner)
+			span.Finish()
+			assert.Equal(t, want[ext.ServiceName], span.AsMap()[ext.ServiceName])
+			assert.Equal(t, want[ext.KeyServiceSource], span.AsMap()[ext.KeyServiceSource])
 		})
 	}
 }

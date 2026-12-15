@@ -9,6 +9,7 @@ import (
 	"context"
 	"maps"
 	"net"
+	"strings"
 	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -272,6 +273,17 @@ func setSpanTargetFromPeer(span *tracer.Span, p peer.Peer) {
 	}
 }
 
+// Keep caller baggage visible to the tracer without seeding the output
+// with trace headers from a previous span.
+type outgoingCarrier struct {
+	grpcutil.MDCarrier
+	baggage []string
+}
+
+func (c outgoingCarrier) CallerBaggage() string {
+	return strings.Join(c.baggage, ",")
+}
+
 // injectSpanIntoContext injects the span associated with a context as gRPC metadata
 // if no span is associated with the context, just return the original context.
 func injectSpanIntoContext(ctx context.Context) context.Context {
@@ -282,11 +294,16 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	// Inject separately so a distinct client span replaces pre-injected
 	// propagation fields instead of appending a second traceparent.
 	fields := metadata.MD{}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(fields)); err != nil {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	var carrier tracer.TextMapWriter = grpcutil.MDCarrier(fields)
+	if baggage := md.Get(tracer.DefaultBaggageHeader); len(baggage) > 0 {
+		carrier = outgoingCarrier{grpcutil.MDCarrier(fields), baggage}
+	}
+	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
 		return ctx
 	}
-	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+	if md != nil {
 		maps.Copy(md, fields)
 		return metadata.NewOutgoingContext(ctx, md)
 	}
