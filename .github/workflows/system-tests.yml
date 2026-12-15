@@ -403,8 +403,13 @@ jobs:
               exit 0
             fi
             if [ "$attempt" -eq 1 ] && grep -aqE "Container .* can't be started" "$log"; then
-              echo "::warning::Container startup failed on attempt 1. Removing leftover logs and retrying once."
-              rm -rf logs*/
+              echo "::warning::Container startup failed on attempt 1. Keeping its logs and retrying once."
+              # Move the logs out of the logs*/ glob. The Test Optimization upload reads
+              # logs*/reportJunit.xml, and the first attempt's JUnit report must not reach it.
+              if compgen -G "logs*/" > /dev/null; then
+                mkdir -p startup-failed-attempt-1
+                mv -- logs*/ startup-failed-attempt-1/
+              fi
               continue
             fi
             exit "$rc"
@@ -419,10 +424,12 @@ jobs:
       - name: Compress artifact
         if: ${{ always() }}
         run: |
-          if compgen -G "logs*/" > /dev/null; then
-            tar -czvf artifact.tar.gz logs*/
+          shopt -s nullglob
+          artifact_dirs=(logs*/ startup-failed-attempt-1/)
+          if [ "${#artifact_dirs[@]}" -gt 0 ]; then
+            tar -czvf artifact.tar.gz "${artifact_dirs[@]}"
           else
-            echo "No logs*/ found; skipping tar."
+            echo "No logs*/ or startup-failed-attempt-1/ found; skipping tar."
           fi
 
       - name: Upload artifact
