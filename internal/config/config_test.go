@@ -3300,6 +3300,25 @@ func TestOtelResourceAttributesGlobalTags(t *testing.T) {
 		assert.Equal(t, map[string]any{"a:b": "v", "k": "x"}, loadConfig().GlobalTags())
 	})
 
+	t.Run("percent-encoded separators are decoded", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+
+		assert.Equal(t, "comma,equals=value", loadConfig().GlobalTags()["resource.test"])
+	})
+
+	t.Run("percent-encoded spaces and colons are decoded", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "k=hello%20world,a%3Ab=v")
+
+		assert.Equal(t, map[string]any{"k": "hello world", "a:b": "v"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("an unencoded '%' discards the value and falls back to DD_SERVICE", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel,discount=50%")
+		t.Setenv("DD_SERVICE", "dd")
+
+		assert.Equal(t, "dd", loadConfig().ServiceName())
+	})
+
 	t.Run("DD_TAGS wins over OTEL_RESOURCE_ATTRIBUTES", func(t *testing.T) {
 		t.Setenv("DD_TAGS", "k:v")
 		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "other=x")

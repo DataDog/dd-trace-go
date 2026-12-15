@@ -310,6 +310,116 @@ func TestOtelEnvConfigSource(t *testing.T) {
 		assert.Equal(t, "", source.get("DD_TAGS"))
 	})
 
+	t.Run("decodes percent-encoded separators in a value", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"resource.test": "comma,equals=value"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("decodes a percent-encoded space", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "k=hello%20world")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"k": "hello world"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("decodes a percent-encoded ':' in a key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a%3Ab=v")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"a:b": "v"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("decodes a percent-encoded '=' in a key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a%3Db=v")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"a=b": "v"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("decodes UTF-8 sequences", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "k=caf%C3%A9")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"k": "café"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("keeps '+' as is", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "version=1.0+build")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"version": "1.0+build"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("does not trim after decoding", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "k=%20x%20")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"k": " x "}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("decodes a reserved key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service%2Ename=x")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"service": "x"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("splits on spaces when there is no comma, even with an encoded comma", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=x%2Cy b=z")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"a": "x,y", "b": "z"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("keeps the DD_TAGS string unchanged without percent sequences", func(t *testing.T) {
+		v, err := mapDDTags("service.name=svc,deployment.environment=prod,custom.key=value")
+
+		assert.NoError(t, err)
+		assert.Equal(t, "env:prod,service:svc,custom.key:value", v)
+	})
+
+	t.Run("rejects an invalid percent-encoding", func(t *testing.T) {
+		for _, attributes := range []string{"k=%ZZ", "k=%4", "k=50%", "discount=50%", "%ZZ=v"} {
+			_, err := mapDDTags(attributes)
+
+			if assert.Error(t, err, attributes) {
+				assert.Contains(t, err.Error(), "OTEL_RESOURCE_ATTRIBUTES", attributes)
+				assert.Contains(t, err.Error(), `"`+attributes+`"`, attributes)
+			}
+		}
+	})
+
+	t.Run("reports malformed and undecodable members in one error", func(t *testing.T) {
+		_, err := mapDDTags("a=b,first,k=%ZZ")
+
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), `"first"`)
+			assert.Contains(t, err.Error(), `"k=%ZZ"`)
+		}
+	})
+
+	t.Run("discards OTEL_RESOURCE_ATTRIBUTES with an unencoded '%'", func(t *testing.T) {
+		rl := new(log.RecordLogger)
+		defer log.UseLogger(rl)()
+		telemetryClient := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(telemetryClient)()
+
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=svc,discount=50%")
+		source := &otelEnvConfigSource{}
+		v := source.get("DD_TAGS")
+
+		assert.Equal(t, "", v)
+		logs := rl.Logs()
+		if assert.Len(t, logs, 1) {
+			assert.Contains(t, logs[0], "OTEL_RESOURCE_ATTRIBUTES")
+			assert.Contains(t, logs[0], `"discount=50%"`)
+		}
+		invalid := telemetryClient.Count(telemetry.NamespaceTracers, "otel.env.invalid", []string{"config_datadog:dd_tags", "config_opentelemetry:otel_resource_attributes"})
+		assert.EqualValues(t, 1, invalid.Get())
+	})
+
 	t.Run("tags returns the reserved keys and the other keys", func(t *testing.T) {
 		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=s,service.version=1,deployment.environment=e,custom.key=v")
 		source := &otelEnvConfigSource{}

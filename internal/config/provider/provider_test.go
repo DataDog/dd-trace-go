@@ -705,6 +705,15 @@ func TestGetTagsWithOrigin(t *testing.T) {
 		assert.Equal(t, want, got)
 	})
 
+	t.Run("returns the decoded OTEL_RESOURCE_ATTRIBUTES tags", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+
+		tags, origin := New().GetTagsWithOrigin("DD_TAGS")
+
+		assert.Equal(t, map[string]string{"resource.test": "comma,equals=value"}, tags)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+	})
+
 	t.Run("fires the OTel side effects once per lookup", func(t *testing.T) {
 		rl := new(log.RecordLogger)
 		defer log.UseLogger(rl)()

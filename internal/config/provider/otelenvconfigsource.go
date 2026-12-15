@@ -8,6 +8,7 @@ package provider
 import (
 	"cmp"
 	"fmt"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -231,16 +232,18 @@ func mapPropagationStyle(ot string) (string, error) {
 }
 
 // parseResourceAttributes returns the OTEL_RESOURCE_ATTRIBUTES members in order,
-// or an error naming every malformed member.
+// with percent-encoded keys and values decoded, or an error naming every bad member.
 // Members are separated by commas, or by spaces when the value has no comma.
-// Empty members are skipped. A member is malformed when it has no "=" or an empty key.
+// Empty members are skipped. A member is malformed when it has no "=" or an empty key,
+// and undecodable when its key or value has an invalid percent-encoding (for example "50%").
+// Decoded keys and values are not trimmed again, and "+" is kept as is.
 func parseResourceAttributes(ot string) ([][2]string, error) {
 	sep := " "
 	if strings.Contains(ot, ",") {
 		sep = ","
 	}
 	var attrs [][2]string
-	var malformed []string
+	var malformed, undecodable []string
 	for member := range strings.SplitSeq(ot, sep) {
 		member = strings.TrimSpace(member)
 		if member == "" {
@@ -252,17 +255,31 @@ func parseResourceAttributes(ot string) ([][2]string, error) {
 			malformed = append(malformed, member)
 			continue
 		}
-		attrs = append(attrs, [2]string{key, strings.TrimSpace(val)})
+		decodedKey, keyErr := url.PathUnescape(key)
+		decodedVal, valErr := url.PathUnescape(strings.TrimSpace(val))
+		if keyErr != nil || valErr != nil {
+			undecodable = append(undecodable, member)
+			continue
+		}
+		attrs = append(attrs, [2]string{decodedKey, decodedVal})
 	}
+	if len(malformed) == 0 && len(undecodable) == 0 {
+		return attrs, nil
+	}
+	var problems []string
 	if len(malformed) > 0 {
-		return nil, fmt.Errorf("invalid OTEL_RESOURCE_ATTRIBUTES, the entire value is discarded: malformed member(s) %q, expected key=value", malformed)
+		problems = append(problems, fmt.Sprintf("malformed member(s) %q, expected key=value", malformed))
 	}
-	return attrs, nil
+	if len(undecodable) > 0 {
+		problems = append(problems, fmt.Sprintf("member(s) %q with an invalid percent-encoding", undecodable))
+	}
+	return nil, fmt.Errorf("invalid OTEL_RESOURCE_ATTRIBUTES, the entire value is discarded: %s", strings.Join(problems, "; "))
 }
 
 // mapResourceAttributesToDDTags returns the OTEL_RESOURCE_ATTRIBUTES members as ordered
 // global tag pairs (env first, then service and version, then other keys in input order).
-// The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
+// Keys and values are percent-decoded, and the entire value is discarded when any member is
+// malformed or cannot be decoded, as the OpenTelemetry spec requires.
 func mapResourceAttributesToDDTags(ot string) ([][2]string, error) {
 	attrs, err := parseResourceAttributes(ot)
 	if err != nil {
@@ -294,7 +311,8 @@ func mapResourceAttributesToDDTags(ot string) ([][2]string, error) {
 }
 
 // mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
-// The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
+// Keys and values are percent-decoded, and the entire value is discarded when any member is
+// malformed or cannot be decoded, as the OpenTelemetry spec requires.
 func mapDDTags(ot string) (string, error) {
 	pairs, err := mapResourceAttributesToDDTags(ot)
 	if err != nil {
