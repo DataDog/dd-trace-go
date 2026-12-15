@@ -202,7 +202,8 @@ jobs:
         shell: bash
         run: |-
           source .github/workflows/apps/go-retry.sh
-          retry_on_corruption go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # GitHub runs this on a candidate merge commit, so dependency updates landed
       # on main since the branch was cut can leave go.mod/go.sum stale.
@@ -390,7 +391,8 @@ jobs:
         shell: bash
         run: |-
           source .github/workflows/apps/go-retry.sh
-          retry_on_corruption go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # Same reason as the integration-test lane: GitHub builds a candidate merge
       # commit, so dependency updates landed on main since the branch was cut can
