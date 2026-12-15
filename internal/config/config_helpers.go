@@ -494,14 +494,13 @@ func samplingRulesBlockedByPrecedence(field string, current, incoming telemetry.
 	return true
 }
 
-// parseGlobalTags parses a DD_TAGS-style string into a tag map, dropping
+// parseGlobalTags converts parsed global tags into the setting's value, dropping
 // git-metadata tags so they don't leak onto every span. Returns nil when no
 // usable tags remain.
-func parseGlobalTags(v string) map[string]any {
-	if v == "" {
+func parseGlobalTags(parsed map[string]string) map[string]any {
+	if len(parsed) == 0 {
 		return nil
 	}
-	parsed := internal.ParseTagString(v)
 	internal.CleanGitMetadataTags(parsed)
 	if len(parsed) == 0 {
 		return nil

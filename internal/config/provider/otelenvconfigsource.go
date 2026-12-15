@@ -8,6 +8,7 @@ package provider
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -259,14 +260,15 @@ func parseResourceAttributes(ot string) ([][2]string, error) {
 	return attrs, nil
 }
 
-// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
+// mapResourceAttributesToDDTags returns the OTEL_RESOURCE_ATTRIBUTES members as ordered
+// global tag pairs (env first, then service and version, then other keys in input order).
 // The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
-func mapDDTags(ot string) (string, error) {
+func mapResourceAttributesToDDTags(ot string) ([][2]string, error) {
 	attrs, err := parseResourceAttributes(ot)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	ddTags := make([]string, 0)
+	ddTags := make([][2]string, 0, len(attrs))
 	var stableEnv, legacyEnv string
 	for _, attr := range attrs {
 		key, val := attr[0], attr[1]
@@ -278,15 +280,30 @@ func mapDDTags(ot string) (string, error) {
 			legacyEnv = val
 			continue
 		}
-		// replace otel delimiter with dd delimiter and normalize tag names
+		// normalize tag names
 		if ddkey, ok := ddTagsMapping[key]; ok {
-			ddTags = append([]string{ddkey + internal.DDTagsDelimiter + val}, ddTags...)
+			ddTags = slices.Insert(ddTags, 0, [2]string{ddkey, val})
 		} else {
-			ddTags = append(ddTags, key+internal.DDTagsDelimiter+val)
+			ddTags = append(ddTags, [2]string{key, val})
 		}
 	}
 	if env := cmp.Or(stableEnv, legacyEnv); env != "" {
-		ddTags = append([]string{"env" + internal.DDTagsDelimiter + env}, ddTags...)
+		ddTags = slices.Insert(ddTags, 0, [2]string{"env", env})
+	}
+	return ddTags, nil
+}
+
+// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
+// The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
+func mapDDTags(ot string) (string, error) {
+	pairs, err := mapResourceAttributesToDDTags(ot)
+	if err != nil {
+		return "", err
+	}
+	ddTags := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		// replace otel delimiter with dd delimiter
+		ddTags = append(ddTags, pair[0]+internal.DDTagsDelimiter+pair[1])
 	}
 	// ForEachStringTag splits on spaces when DD_TAGS has no comma, which would break
 	// a lone tag whose value contains a space. A trailing comma forces comma splitting.
@@ -294,4 +311,22 @@ func mapDDTags(ot string) (string, error) {
 		return ddTags[0] + ",", nil
 	}
 	return strings.Join(ddTags, ","), nil
+}
+
+// tags returns the global tags behind get("DD_TAGS"), as pairs rather than as a
+// "k:v,k:v" string, so that ',' in a value and ':' in a key survive. Any other key returns nil.
+func (o *otelEnvConfigSource) tags(key string) map[string]string {
+	if normalizeKey(key) != "DD_TAGS" {
+		return nil
+	}
+	pairs, err := mapResourceAttributesToDDTags(env.Get("OTEL_RESOURCE_ATTRIBUTES"))
+	if err != nil {
+		return nil
+	}
+	tags := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		// The last duplicate wins, as in internal.ParseTagString.
+		tags[pair[0]] = pair[1]
+	}
+	return tags
 }

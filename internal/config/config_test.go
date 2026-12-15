@@ -3293,6 +3293,21 @@ func TestOtelResourceAttributesWithSpaces(t *testing.T) {
 	})
 }
 
+func TestOtelResourceAttributesGlobalTags(t *testing.T) {
+	t.Run("a ':' in a key is kept in the tag name", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a:b=v,k=x")
+
+		assert.Equal(t, map[string]any{"a:b": "v", "k": "x"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("DD_TAGS wins over OTEL_RESOURCE_ATTRIBUTES", func(t *testing.T) {
+		t.Setenv("DD_TAGS", "k:v")
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "other=x")
+
+		assert.Equal(t, map[string]any{"k": "v"}, loadConfig().GlobalTags())
+	})
+}
+
 func TestDiscardedOtelResourceAttributesFallBackToDDValues(t *testing.T) {
 	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel-service,service.version=9.9.9,deployment.environment=otel-env,invalid")
 	t.Setenv("DD_SERVICE", "dd-service")

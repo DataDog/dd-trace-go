@@ -310,6 +310,34 @@ func TestOtelEnvConfigSource(t *testing.T) {
 		assert.Equal(t, "", source.get("DD_TAGS"))
 	})
 
+	t.Run("tags returns the reserved keys and the other keys", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=s,service.version=1,deployment.environment=e,custom.key=v")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"service": "s", "version": "1", "env": "e", "custom.key": "v"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("tags keeps the last duplicate", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=a,service=b")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"service": "b"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("tags keeps a ':' in a key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a:b=v")
+		source := &otelEnvConfigSource{}
+
+		assert.Equal(t, map[string]string{"a:b": "v"}, source.tags("DD_TAGS"))
+	})
+
+	t.Run("tags returns nil for another key", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=b")
+		source := &otelEnvConfigSource{}
+
+		assert.Nil(t, source.tags("DD_SERVICE"))
+	})
+
 	t.Run("reports every malformed member in one error", func(t *testing.T) {
 		_, err := mapDDTags("a=b,first,=value,second")
 
