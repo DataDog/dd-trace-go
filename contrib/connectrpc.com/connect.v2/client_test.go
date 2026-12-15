@@ -2472,6 +2472,36 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 		assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
 	})
 
+	// connect.ClientStream documents that CloseSend may send the request header, as a custom
+	// transport may do even if it leaves the CallInfo's Protocol empty, as connectinprocess does.
+	t.Run("CloseSend first sends the request over a custom transport without a protocol", func(t *testing.T) {
+		mt := startMockTracer(t)
+		ctx, info := connectrpc.NewClientContext(context.Background())
+		var sentParent string
+		fake := &fakeClientStream{closeSend: func() error {
+			sentParent = info.RequestHeader().Get(tracer.DefaultParentIDHeader)
+			return nil
+		}}
+		stream, err := NewClientInterceptor(WithMetadataTags())(fakeClientFunc(fake, "", ""))(ctx, bidiSpec)
+		require.NoError(t, err)
+		info.RequestHeader().Set("X-Subscription", "example")
+		// A call sharing the CallInfo replaces the trace headers.
+		other, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)})
+		require.NoError(t, err)
+		require.NoError(t, other.Close())
+		require.NoError(t, stream.CloseSend())
+		require.NoError(t, stream.Close())
+		var clientSpan *mocktracer.Span
+		for _, span := range spansNamed(mt.FinishedSpans(), operationClient) {
+			if span.Tag(tagMethodKind) == methodKindBidiStream {
+				clientSpan = span
+			}
+		}
+		require.NotNil(t, clientSpan)
+		assert.Equal(t, strconv.FormatUint(clientSpan.SpanID(), 10), sentParent)
+		assert.Equal(t, "example", metadataTag(clientSpan, "x-subscription"))
+	})
+
 	// connect.ClientStream documents that the first Receive sends the request header, as a custom
 	// transport may do in any connect version.
 	t.Run("Receive first sends the request over a custom transport", func(t *testing.T) {

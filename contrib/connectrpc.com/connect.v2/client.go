@@ -158,6 +158,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 				traced.withoutTraceHeaders = true
 			}
 			traced.receiveAwaitsWrite = awaitsWrite(spec, info, stream)
+			traced.closeSendDefers = streamPackage(stream) == inProcessPackage
 			cfg.core.LinkPassThroughTarget(ctx, traced)
 			stream = traced
 		} else if _, ok := tracer.SpanFromContext(ctx); ok {
@@ -295,6 +296,9 @@ type clientStream struct {
 	// receiveAwaitsWrite is set on a stream whose first Receive may wait for a write-side operation
 	// to send the request header (see awaitsWrite).
 	receiveAwaitsWrite bool
+	// closeSendDefers is set on a stream of connectinprocess's own types, whose CloseSend doesn't
+	// send the request header (see prepare).
+	closeSendDefers bool
 	// prepareOnce runs prepare once, in the first operation that may send the request header.
 	prepareOnce sync.Once
 	// injectCtx holds the call span, if any, that the trace headers are injected from again, and
@@ -386,7 +390,7 @@ func (s *clientStream) CloseSend() (err error) {
 		s.endCloseSend(err, isPanic, s.exitEnds(&guard))
 	})
 	guard.Run(func() {
-		if s.protocol != connecttrace.InProcessProtocol() {
+		if !s.closeSendDefers {
 			s.prepare(nil, traced)
 		}
 		err = s.stream.CloseSend()
@@ -534,11 +538,17 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 	s.call.End(err, isPanic, true, false)
 }
 
-// prepare runs once per stream, in the first operation that may send the request header:
-// SendHeaders and Send, CloseSend on a transport with a wire protocol, and Receive unless
-// receiveAwaitsWrite is set. A transport without a wire protocol, like connectinprocess,
-// dispatches the request at the first SendHeaders, Send or Receive, but never at CloseSend, so
-// there CloseSend doesn't run prepare. It injects the trace headers again if a call sharing the
+// prepare runs once per stream, in the first operation that may send the request header, as
+// connect.ClientStream documents: SendHeaders, Send, CloseSend unless closeSendDefers is set, and
+// Receive unless receiveAwaitsWrite is set. connectinprocess dispatches the request at the first
+// SendHeaders, Send or Receive, but never at CloseSend, so the CloseSend of a stream of its own
+// types doesn't run prepare. A transport may leave the CallInfo's Protocol empty and send the
+// request header at CloseSend all the same, so a stream that the CallInfo takes for an in-process
+// one, of a custom transport or of an interceptor within this one that wraps connectinprocess's,
+// runs prepare there. A wrapped connectinprocess stream is then prepared before the Receive that
+// dispatches its request: the application may no longer set the request header then, as
+// connect.ClientStream documents, but the trace headers that a call sharing the CallInfo injects
+// in between are sent. It injects the trace headers again if a call sharing the
 // CallInfo replaced them since the stream opened, such as one that a stream wrapper made from
 // Send, or else drops the values that the application added to them (see dropAdded), and tags the
 // request metadata (see connecttrace.ClientCall.ClaimMetadata). On a stream that sends no trace
