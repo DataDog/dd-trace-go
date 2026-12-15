@@ -135,6 +135,31 @@ func TestHTTPResponseFilterMonitoredFlush(t *testing.T) {
 	}
 }
 
+func TestHTTPResponseFilterMonitoredEarlyHints(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	observed := make(chan int, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w, r, after, handled := httptrace.BeforeHandle(nil, w, r)
+		if handled {
+			observed <- 0
+			return
+		}
+		defer after()
+		HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			req.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.(http.Flusher).Flush()
+			rw.WriteHeader(http.StatusInternalServerError)
+		})).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, resp.StatusCode, <-observed)
+}
+
 func TestHTTPResponseFilterBufferedFlush(t *testing.T) {
 	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
 	var got int

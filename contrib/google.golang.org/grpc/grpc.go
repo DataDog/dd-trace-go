@@ -90,17 +90,47 @@ func startSpanWithResource(
 	return tracer.StartSpanFromContext(ctx, operation, opts...)
 }
 
-// finishWithError applies finish option and a tag with gRPC status code, disregarding OK, EOF and Canceled errors,
-// as well as any error that cfg.nonErrorCodes or cfg.errCheck classify as not being an error.
-func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
+// matchKratos supplies the generic error policy to the owner of the span.
+// Only match the current direction and method, not downstream RPCs.
+func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
+	marker := ctx.Value(instrumentation.PackageGoKratosV3)
+	if marker == nil {
+		return false
+	}
+	key := kind + ":" + method
+	call, ok := marker.(interface {
+		KratosGRPCMethod() string
+		SetGRPCErrorCheck(func(error) bool)
+	})
+	if !ok {
+		return marker == key
+	}
+	if call.KratosGRPCMethod() != key {
+		return false
+	}
+	if _, ignored := cfg.untracedMethods[method]; !ignored {
+		call.SetGRPCErrorCheck(func(err error) bool {
+			_, record := cfg.classifyError(method, err)
+			return record
+		})
+	}
+	return true
+}
+
+func (cfg *config) classifyError(method string, err error) (codes.Code, bool) {
 	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
-		err = nil
+		return codes.OK, false
 	}
 	errcode := status.Code(err)
 	if errcode == codes.OK || cfg.nonErrorCodes[errcode] {
-		err = nil
-	} else if cfg.errCheck != nil && !cfg.errCheck(method, err) {
-		// errCheck reports this is not an error, so it's not recorded on the span.
+		return errcode, false
+	}
+	return errcode, cfg.errCheck == nil || cfg.errCheck(method, err)
+}
+
+func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
+	errcode, record := cfg.classifyError(method, err)
+	if !record {
 		err = nil
 	}
 	span.SetTag(tagCode, errcode.String())

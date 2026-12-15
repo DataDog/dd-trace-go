@@ -207,7 +207,7 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		// Only suppress a duplicate when Kratos already started this call's
 		// server span, and do not leak the marker into downstream calls.
-		if ctx.Value(instrumentation.PackageGoKratosV3) == ext.SpanKindServer+":"+info.FullMethod {
+		if cfg.matchKratos(ctx, ext.SpanKindServer, info.FullMethod) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, false)
 			if span, ok := tracer.SpanFromContext(ctx); ok {
 				if _, ignored := cfg.untracedMethods[info.FullMethod]; !ignored && instr.AppSecEnabled() {

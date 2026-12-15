@@ -15,10 +15,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	clienttrace "net/http/httptrace"
 	"net/url"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/baggage"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -39,6 +41,21 @@ import (
 // The named package key also coordinates unary span deduplication with the
 // generic gRPC interceptors. They consume the direction/method marker once.
 const component = instrumentation.PackageGoKratosV3
+
+// callState belongs to one middleware invocation, never to the shared config.
+type callState struct {
+	grpcMethod     string
+	grpcErrorCheck atomic.Pointer[func(error) bool]
+	received       atomic.Bool
+}
+
+// The generic unary interceptor can supply its error policy without importing
+// the Kratos integration or finishing the span before the middleware returns.
+func (s *callState) KratosGRPCMethod() string { return s.grpcMethod }
+
+func (s *callState) SetGRPCErrorCheck(check func(error) bool) {
+	s.grpcErrorCheck.Store(&check)
+}
 
 // A structural interface avoids importing the HTTP transport, allowing
 // Orchestrion and otelc to inject this middleware into transport constructors.
@@ -115,8 +132,10 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 		spanOpts = append(spanOpts, cfg.spanOpts...)
 
 		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentServer), spanOpts...)
+		var call *callState
 		if tr.Kind() == transport.KindGRPC {
-			spanCtx = context.WithValue(spanCtx, component, ext.SpanKindServer+":"+tr.Operation())
+			call = &callState{grpcMethod: ext.SpanKindServer + ":" + tr.Operation()}
+			spanCtx = context.WithValue(spanCtx, component, call)
 		}
 		defer func() {
 			if tr.Kind() == transport.KindHTTP {
@@ -131,7 +150,7 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 					return
 				}
 			}
-			finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0, nil)
+			finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0, call)
 			if inferredSpan != nil {
 				finishInferredHTTPSpan(inferredSpan, err, cfg, 0)
 			}
@@ -160,14 +179,19 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 		spanOpts := startSpanOptions(cfg, startSpanTags(cfg, tr, ext.SpanKindClient))
 		spanOpts = append(spanOpts, cfg.spanOpts...)
 		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentClient), spanOpts...)
+		var call *callState
 		if tr.Kind() == transport.KindGRPC {
-			spanCtx = context.WithValue(spanCtx, component, ext.SpanKindClient+":"+tr.Operation())
+			call = &callState{grpcMethod: ext.SpanKindClient + ":" + tr.Operation()}
+			spanCtx = context.WithValue(spanCtx, component, call)
+		} else if tr.Kind() == transport.KindHTTP && isDiscoveryEndpoint(tr.Endpoint()) {
+			// A discovery failure and an actual 503 can have the same reason.
+			// Observe this attempt only; a retry can reuse the transport.
+			call = new(callState)
+			spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
+				GotFirstResponseByte: func() { call.received.Store(true) },
+			})
 		}
-		var previousReply transport.Header
-		if tr.Kind() == transport.KindHTTP {
-			previousReply = tr.ReplyHeader()
-		}
-		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, previousReply) }()
+		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, call) }()
 		for key, value := range baggage.All(ctx) {
 			span.SetBaggageItem(key, value)
 		}
@@ -175,7 +199,12 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 	}
 }
 
-// Kratos may return a typed nil header map before a request or response exists.
+func isDiscoveryEndpoint(endpoint string) bool {
+	scheme, _, ok := strings.Cut(endpoint, "://")
+	return ok && strings.EqualFold(scheme, "discovery")
+}
+
+// Kratos may return a typed nil header map before a request exists.
 func hasHeader(h transport.Header) bool {
 	v := reflect.ValueOf(h)
 	return h != nil && ((v.Kind() != reflect.Map && v.Kind() != reflect.Pointer) || !v.IsNil())
@@ -187,11 +216,8 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 	var md metadata.MD
 	// The Kratos HTTP transport snapshots RequestHeader at construction.
 	// A preceding middleware can replace the map on the request it sends.
-	httpTr, nativeHTTP := tr.(interface {
-		httpTransporter
-		Response() http.ResponseWriter
-	})
-	if nativeHTTP && tr.Kind() == transport.KindHTTP && httpTr.Request() != nil {
+	httpTr, isHTTP := tr.(httpTransporter)
+	if isHTTP && tr.Kind() == transport.KindHTTP && isKratosHTTPTransport(httpTr) && httpTr.Request() != nil {
 		carrier = requestCarrier(httpTr.Request())
 	} else if hasHeader(header) {
 		carrier = headerCarrier{Header: header}
@@ -202,7 +228,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 				carrier = grpcCarrier{Header: header, md: md}
 			}
 		}
-	} else if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
+	} else if isHTTP && tr.Kind() == transport.KindHTTP {
 		if req := httpTr.Request(); req != nil {
 			carrier = requestCarrier(req)
 		}
@@ -216,6 +242,14 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		return metadata.NewOutgoingContext(ctx, md)
 	}
 	return ctx
+}
+
+// Custom response transporters may send a separate RequestHeader carrier.
+// Importing the concrete HTTP package here would create an instrumentation cycle.
+func isKratosHTTPTransport(tr httpTransporter) bool {
+	t := reflect.TypeOf(tr)
+	return t.Kind() == reflect.Pointer && t.Elem().PkgPath() == "github.com/go-kratos/kratos/v3/transport/http" &&
+		t.Elem().Name() == "Transport"
 }
 
 func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
@@ -406,7 +440,7 @@ func prepareSpanConfig(cfg *config, spanKind string) {
 	cfg.spanConfig = tracer.NewStartSpanConfig(staticOpts...)
 }
 
-func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind string, cfg *config, httpStatus int, previousReply transport.Header) {
+func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind string, cfg *config, httpStatus int, call *callState) {
 	if tr.Kind() == transport.KindGRPC {
 		if errors.Is(err, io.EOF) {
 			err = nil
@@ -416,7 +450,13 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 			code = status.FromContextError(err).Code()
 		}
 		span.SetTag("grpc.code", code.String())
-		if errors.Is(err, context.Canceled) || code == codes.Canceled {
+		ignore := errors.Is(err, context.Canceled) || code == codes.Canceled
+		if call != nil && err != nil {
+			if check := call.grpcErrorCheck.Load(); check != nil {
+				ignore = !(*check)(err)
+			}
+		}
+		if ignore {
 			span.Finish()
 			return
 		}
@@ -440,12 +480,13 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		// must remain an error. Kratos HTTP response errors use *kratoserrors.Error.
 		var responseErr *kratoserrors.Error
 		if spanKind == ext.SpanKindClient {
-			// Kratos replaces the reply map on a response but retains it when
-			// discovery fails before the next exchange (also a typed 503).
-			reply := tr.ReplyHeader()
-			current, previous := reflect.ValueOf(reply), reflect.ValueOf(previousReply)
-			hasProtocolStatus = errors.As(err, &responseErr) && hasHeader(reply) &&
-				(current.Kind() != reflect.Map || previous.Kind() != reflect.Map || current.Pointer() != previous.Pointer())
+			// net/http wraps RoundTripper failures in url.Error. Kratos returns
+			// decoded errors directly, even for nil or reused response headers.
+			var requestErr *url.Error
+			hasProtocolStatus = errors.As(err, &responseErr) && !errors.As(err, &requestErr)
+			if hasProtocolStatus && responseErr.Code == http.StatusServiceUnavailable && responseErr.Reason == "NODE_NOT_FOUND" {
+				hasProtocolStatus = call == nil || call.received.Load()
+			}
 		}
 		if hasProtocolStatus {
 			statusCode := int(kratosErr.Code)

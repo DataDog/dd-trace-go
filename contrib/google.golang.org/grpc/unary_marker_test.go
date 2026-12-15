@@ -16,8 +16,58 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
+
+type testKratosCall struct {
+	key   string
+	check func(error) bool
+}
+
+func (c *testKratosCall) KratosGRPCMethod() string                 { return c.key }
+func (c *testKratosCall) SetGRPCErrorCheck(check func(error) bool) { c.check = check }
+
+func TestUnaryMarkerErrorPolicy(t *testing.T) {
+	const method = "/example.Service/Call"
+	want := status.Error(codes.NotFound, "missing")
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		for _, policy := range []string{"codes", "check"} {
+			t.Run(kind+"/"+policy, func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				span, ctx := tracer.StartSpanFromContext(context.Background(), "kratos.request")
+				call := &testKratosCall{key: kind + ":" + method}
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+				var opt Option = NonErrorCodes(codes.NotFound)
+				if policy == "check" {
+					opt = WithErrorCheck(func(m string, err error) bool {
+						assert.Equal(t, method, m)
+						return status.Code(err) != codes.NotFound
+					})
+				}
+				var err error
+				if kind == ext.SpanKindClient {
+					err = UnaryClientInterceptor(opt)(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+						return want
+					})
+				} else {
+					_, err = UnaryServerInterceptor(opt)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+						return nil, want
+					})
+				}
+				require.ErrorIs(t, err, want)
+				require.NotNil(t, call.check)
+				assert.False(t, call.check(err))
+				assert.True(t, call.check(status.Error(codes.Internal, "failed")))
+				assert.Empty(t, mt.FinishedSpans())
+				span.Finish()
+				assert.Len(t, mt.FinishedSpans(), 1)
+			})
+		}
+	}
+}
 
 // Exercise the generic interceptors' marker handling in isolation. The Kratos
 // integration suite covers the middleware that supplies the marker.
