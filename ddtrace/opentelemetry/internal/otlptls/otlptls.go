@@ -43,7 +43,6 @@ func LoadTLSConfig(signal string, specific, generic config.OTLPTLSFiles) *tls.Co
 		{keyPrefix: "OTEL_EXPORTER_OTLP_", files: generic},
 	}
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	loaded := false
 
 	for _, l := range levels {
 		if l.files.Certificate == "" {
@@ -51,11 +50,10 @@ func LoadTLSConfig(signal string, specific, generic config.OTLPTLSFiles) *tls.Co
 		}
 		pool, err := loadCertPool(l.files.Certificate)
 		if err != nil {
-			log.Warn("OTLP TLS: ignoring %sCERTIFICATE: %v", l.keyPrefix, err)
+			log.Warn("OTLP TLS: ignoring %sCERTIFICATE: %s", l.keyPrefix, err.Error()) //errtrack:ignore invalid user configuration
 			continue
 		}
 		tlsConfig.RootCAs = pool
-		loaded = true
 		break
 	}
 
@@ -67,20 +65,19 @@ func LoadTLSConfig(signal string, specific, generic config.OTLPTLSFiles) *tls.Co
 		// A certificate without its key (or the opposite) is useless, and mixing it with
 		// the other level could present an identity nobody configured.
 		if certFile == "" || keyFile == "" {
-			log.Warn("OTLP TLS: ignoring %sCLIENT_CERTIFICATE and %sCLIENT_KEY: both must be set", l.keyPrefix, l.keyPrefix)
+			log.Warn("OTLP TLS: ignoring %sCLIENT_CERTIFICATE and %sCLIENT_KEY: both must be set", l.keyPrefix, l.keyPrefix) //errtrack:ignore invalid user configuration
 			continue
 		}
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
-			log.Warn("OTLP TLS: ignoring %sCLIENT_CERTIFICATE and %sCLIENT_KEY: %v", l.keyPrefix, l.keyPrefix, err)
+			log.Warn("OTLP TLS: ignoring %sCLIENT_CERTIFICATE and %sCLIENT_KEY: %s", l.keyPrefix, l.keyPrefix, err.Error()) //errtrack:ignore invalid user configuration
 			continue
 		}
 		tlsConfig.Certificates = []tls.Certificate{cert}
-		loaded = true
 		break
 	}
 
-	if !loaded {
+	if tlsConfig.RootCAs == nil && len(tlsConfig.Certificates) == 0 {
 		return nil
 	}
 	return tlsConfig

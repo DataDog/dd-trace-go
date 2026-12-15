@@ -14,10 +14,14 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -131,4 +135,19 @@ func writePEM(t testing.TB, path, blockType string, der []byte) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+// NewCollector starts a test collector over https and returns its URL and the number of
+// exports it accepted. With mTLS, it rejects clients without a certificate signed by the CA.
+func NewCollector(t testing.TB, files *Files, mTLS bool) (url string, accepted *atomic.Int32) {
+	t.Helper()
+	accepted = new(atomic.Int32)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		accepted.Add(1)
+	}))
+	srv.TLS = files.ServerConfig(mTLS)
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv.URL, accepted
 }
