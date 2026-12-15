@@ -430,7 +430,12 @@ func (s *Span) debugInfo() (name string, spanID, traceID uint64, integration str
 func (s *Span) matchTagsForSampling(tagPatterns map[string]func(string) bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.matchTagsForSamplingLocked(tagPatterns)
+}
 
+// matchTagsForSamplingLocked is matchTagsForSampling for a caller that already
+// holds s.mu. It takes no lock itself.
+func (s *Span) matchTagsForSamplingLocked(tagPatterns map[string]func(string) bool) bool {
 	for k, matchFunc := range tagPatterns {
 		if v, ok := s.meta.Get(k); ok && matchFunc(v) {
 			continue

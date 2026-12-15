@@ -53,3 +53,30 @@ func TestRootSnapshotFlushedWithoutPool(t *testing.T) {
 	require.True(t, trc.isFlushed())
 	assert.Equal(t, "/res", rootSnapshotOf(root, trc).resource)
 }
+
+// TestRuleSamplingRacesWithFlush runs rule sampling on a root while the root finishes and flushes.
+// The race detector reports any unlocked read of root fields.
+func TestRuleSamplingRacesWithFlush(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1.0}]`)
+	// The default rate limit drops traces that arrive quickly. Lift it so every trace is sent.
+	t.Setenv("DD_TRACE_RATE_LIMIT", "1000000")
+	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	for range 100 {
+		root := tr.StartSpan("root", ServiceName("svc"), ResourceName("/res"))
+		trc := root.context.trace
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 50 {
+				tr.rulesSampling.sampleTraceOf(root, trc)
+			}
+		}()
+		root.Finish()
+		<-done
+		flush(1)
+		transport.Traces() // drain
+	}
+}

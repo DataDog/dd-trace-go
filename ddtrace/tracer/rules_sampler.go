@@ -50,6 +50,14 @@ func EqualsFalseNegative(a, b []SamplingRule) bool {
 // matchSamplingRule reports whether the span matches all criteria in the rule.
 // +checklocksignore — Called from Finish() before s.finish(); span fields read-only at this point.
 func matchSamplingRule(sr *SamplingRule, s *Span) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return matchSamplingRuleLocked(sr, s)
+}
+
+// matchSamplingRuleLocked is matchSamplingRule for a caller that already holds
+// s.mu for reading. It reads the span fields without taking any lock.
+func matchSamplingRuleLocked(sr *SamplingRule, s *Span) bool {
 	if sr.Service != nil && !sr.Service.MatchString(s.service) {
 		return false
 	}
@@ -68,7 +76,7 @@ func matchSamplingRule(sr *SamplingRule, s *Span) bool {
 			r := regex
 			tagMatchers[k] = func(v string) bool { return r.MatchString(v) }
 		}
-		if !s.matchTagsForSampling(tagMatchers) {
+		if !s.matchTagsForSamplingLocked(tagMatchers) {
 			return false
 		}
 	}
@@ -202,6 +210,9 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 // sampleRulesFor applies trace rules to span, which belongs to trace t. It returns
 // false when t is flushed, because the root of t may be reused by another trace.
 func (rs *traceRulesSampler) sampleRulesFor(span *Span, t *trace) bool {
+	if span == nil {
+		return false
+	}
 	rs.mu.RLock()
 	rules := rs.rules
 	rs.mu.RUnlock()
@@ -209,12 +220,21 @@ func (rs *traceRulesSampler) sampleRulesFor(span *Span, t *trace) bool {
 		return false
 	}
 	var matched *SamplingRule
+	// Match under span.mu for reading. The root cannot be released while the
+	// lock is held, because releasing a span needs span.mu. The flushed check
+	// under the same lock tells us whether the root fields are still valid.
+	span.mu.RLock()
+	if t.isFlushed() {
+		span.mu.RUnlock()
+		return false
+	}
 	for i := range rules {
-		if matchSamplingRule(&rules[i], span) {
+		if matchSamplingRuleLocked(&rules[i], span) {
 			matched = &rules[i]
 			break
 		}
 	}
+	span.mu.RUnlock()
 	if matched == nil {
 		return false
 	}
