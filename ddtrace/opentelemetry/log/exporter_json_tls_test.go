@@ -6,10 +6,8 @@
 package log
 
 import (
+	"context"
 	"crypto/tls"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -19,24 +17,6 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry/internal/otlptls/otlptlstest"
 	"github.com/DataDog/dd-trace-go/v2/internal/config"
 )
-
-// newTLSCollector starts a test collector over https and returns its URL and the number of
-// exports it accepted. With mTLS, it rejects clients without a certificate signed by the CA.
-func newTLSCollector(t *testing.T, files *otlptlstest.Files, mTLS bool) (url string, accepted *int) {
-	t.Helper()
-	var count int
-	var mu sync.Mutex
-	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		mu.Lock()
-		count++
-		mu.Unlock()
-	}))
-	srv.TLS = files.ServerConfig(mTLS)
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
-	return srv.URL, &count
-}
 
 // setJSONLogsEnv selects the http/json logs exporter with a short timeout, so failures end fast.
 func setJSONLogsEnv(t *testing.T, endpoint string) {
@@ -53,7 +33,7 @@ func TestJSONExporterTLS(t *testing.T) {
 
 	t.Run("exports to an https endpoint signed by the CA file", func(t *testing.T) {
 		files := otlptlstest.New(t)
-		url, accepted := newTLSCollector(t, files, false)
+		url, accepted := otlptlstest.NewCollector(t, files, false)
 		setJSONLogsEnv(t, url)
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", files.CA)
 		config.CreateNew()
@@ -63,12 +43,12 @@ func TestJSONExporterTLS(t *testing.T) {
 		defer exporter.Shutdown(t.Context())
 
 		require.NoError(t, exporter.Export(t.Context(), oneLogRecord(t)))
-		assert.Equal(t, 1, *accepted)
+		assert.EqualValues(t, 1, accepted.Load())
 	})
 
 	t.Run("rejects an unknown authority without the CA file", func(t *testing.T) {
 		files := otlptlstest.New(t)
-		url, accepted := newTLSCollector(t, files, false)
+		url, accepted := otlptlstest.NewCollector(t, files, false)
 		setJSONLogsEnv(t, url)
 		config.CreateNew()
 
@@ -80,12 +60,12 @@ func TestJSONExporterTLS(t *testing.T) {
 		// The concrete cause depends on the platform verifier, but it is always wrapped in this type.
 		var verifyErr *tls.CertificateVerificationError
 		assert.ErrorAs(t, err, &verifyErr)
-		assert.Zero(t, *accepted)
+		assert.Zero(t, accepted.Load())
 	})
 
 	t.Run("presents the client certificate to an mTLS endpoint", func(t *testing.T) {
 		files := otlptlstest.New(t)
-		url, accepted := newTLSCollector(t, files, true)
+		url, accepted := otlptlstest.NewCollector(t, files, true)
 		setJSONLogsEnv(t, url)
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", files.CA)
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE", files.ClientCertificate)
@@ -97,12 +77,12 @@ func TestJSONExporterTLS(t *testing.T) {
 		defer exporter.Shutdown(t.Context())
 
 		require.NoError(t, exporter.Export(t.Context(), oneLogRecord(t)))
-		assert.Equal(t, 1, *accepted)
+		assert.EqualValues(t, 1, accepted.Load())
 	})
 
 	t.Run("an mTLS endpoint rejects the export without the client certificate", func(t *testing.T) {
 		files := otlptlstest.New(t)
-		url, accepted := newTLSCollector(t, files, true)
+		url, accepted := otlptlstest.NewCollector(t, files, true)
 		setJSONLogsEnv(t, url)
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", files.CA)
 		config.CreateNew()
@@ -112,12 +92,12 @@ func TestJSONExporterTLS(t *testing.T) {
 		defer exporter.Shutdown(t.Context())
 
 		assert.Error(t, exporter.Export(t.Context(), oneLogRecord(t)))
-		assert.Zero(t, *accepted)
+		assert.Zero(t, accepted.Load())
 	})
 
 	t.Run("a bad logs CA falls back to the shared CA", func(t *testing.T) {
 		files := otlptlstest.New(t)
-		url, accepted := newTLSCollector(t, files, false)
+		url, accepted := otlptlstest.NewCollector(t, files, false)
 		setJSONLogsEnv(t, url)
 		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/does/not/exist.pem")
 		t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", files.CA)
@@ -128,7 +108,7 @@ func TestJSONExporterTLS(t *testing.T) {
 		defer exporter.Shutdown(t.Context())
 
 		require.NoError(t, exporter.Export(t.Context(), oneLogRecord(t)))
-		assert.Equal(t, 1, *accepted)
+		assert.EqualValues(t, 1, accepted.Load())
 	})
 
 	t.Run("an http endpoint with TLS files fails without leaking the URL", func(t *testing.T) {
@@ -151,7 +131,7 @@ func TestJSONExporterTLS(t *testing.T) {
 		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
 		config.CreateNew()
 		t.Cleanup(func() {
-			// A failed init leaves the once consumed, and there is no provider to shut down.
+			_ = ShutdownGlobalLoggerProvider(context.Background())
 			globalLoggerProviderMu.Lock()
 			defer globalLoggerProviderMu.Unlock()
 			globalLoggerProviderOnce = sync.Once{}
