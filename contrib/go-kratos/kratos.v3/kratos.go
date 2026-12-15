@@ -200,10 +200,11 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 			call = new(callState)
 			if ht, ok := tr.(httpTransporter); ok && isKratosHTTPTransport(ht) {
 				spanCtx = &discoveryContext{Context: spanCtx, tr: ht, call: call}
+			} else {
+				spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
+					GotFirstResponseByte: func() { call.received.Store(true) },
+				})
 			}
-			spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
-				GotFirstResponseByte: func() { call.received.Store(true) },
-			})
 		}
 		for key, value := range baggage.All(ctx) {
 			span.SetBaggageItem(key, value)
@@ -215,7 +216,8 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 // Kratos v3 looks up the client transport in Client.do only after
 // http.Client.Do succeeds, immediately before storing the response headers.
 // This also covers custom RoundTrippers that skip httptrace and return nil
-// or reused headers. A lookup by middleware alone is not response evidence.
+// or reused headers. Only count the Invoke handler, not auxiliary Client.Do
+// calls or HTTP trace callbacks that inherit the same context.
 type discoveryContext struct {
 	context.Context
 	tr   httpTransporter
@@ -225,13 +227,15 @@ type discoveryContext struct {
 func (c *discoveryContext) Value(key any) any {
 	v := c.Context.Value(key)
 	if v == c.tr && !c.call.received.Load() {
-		var pcs [12]uintptr
+		var pcs [16]uintptr
 		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
 		for {
 			frame, more := frames.Next()
 			if strings.HasSuffix(frame.Function, "github.com/go-kratos/kratos/v3/transport.FromClientContext") {
+				const client = "github.com/go-kratos/kratos/v3/transport/http.(*Client)."
 				caller, _ := frames.Next()
-				if strings.HasSuffix(caller.Function, "github.com/go-kratos/kratos/v3/transport/http.(*Client).do") {
+				parent, _ := frames.Next()
+				if strings.HasSuffix(caller.Function, client+"do") && strings.Contains(parent.Function, client+"invoke.func") {
 					c.call.received.Store(true)
 				}
 				break
@@ -279,24 +283,28 @@ func clientTransportError(err error) error {
 		// Respect application redaction. Only replace the URL error if the
 		// wrapper actually includes it (e.g. fmt.Errorf with %w).
 		outer, inner = err.Error(), requestErr.Error()
-		if !strings.Contains(outer, inner) {
+		if !strings.Contains(outer, inner) && (requestErr.URL == "" || !strings.Contains(outer, requestErr.URL)) {
 			return err
 		}
 	}
 	safe := *requestErr
 	// net/http includes the raw Location header in malformed redirect
-	// errors. Do not echo a second URL from the cause into the span.
-	if cause := safe.Err.Error(); strings.ContainsAny(cause, "?#@%") || strings.Contains(cause, "://") {
+	// errors. Format through url.Error so fmt also catches panicking causes.
+	safe.URL = ""
+	if cause := safe.Error(); strings.ContainsAny(cause, "?#@%") || strings.Contains(cause, "://") {
 		safe.Err = errors.New("HTTP transport error")
 	}
-	safe.URL = ""
 	if u, parseErr := url.Parse(requestErr.URL); parseErr == nil && u.Opaque == "" {
 		u.User = nil
 		u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
 		safe.URL = u.String()
 	}
 	if outer != "" {
-		return errors.New(strings.ReplaceAll(outer, inner, safe.Error()))
+		message := strings.ReplaceAll(outer, inner, safe.Error())
+		if requestErr.URL != "" {
+			message = strings.ReplaceAll(message, requestErr.URL, safe.URL)
+		}
+		return errors.New(message)
 	}
 	return &safe
 }

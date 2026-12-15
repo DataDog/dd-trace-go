@@ -77,6 +77,7 @@ type config struct {
 	withErrorDetailTags bool
 	spanOpts            []tracer.StartSpanOption
 	explicitSpanOpts    bool
+	analyticsRate       *float64
 	tags                map[string]interface{}
 }
 
@@ -85,7 +86,7 @@ func defaults(cfg *config) {
 	cfg.traceStreamMessages = true
 	cfg.nonErrorCodes = map[codes.Code]bool{codes.Canceled: true}
 	if rate := instr.AnalyticsRate(false); !math.IsNaN(rate) {
-		cfg.spanOpts = append(cfg.spanOpts, tracer.AnalyticsRate(rate))
+		cfg.setAnalyticsRate(rate)
 	}
 	cfg.ignoredMetadata = map[string]struct{}{
 		"x-datadog-trace-id":          {},
@@ -174,11 +175,16 @@ func WithErrorCheck(fn func(method string, err error) (isError bool)) OptionFn {
 	}
 }
 
+func (cfg *config) setAnalyticsRate(rate float64) {
+	cfg.analyticsRate = &rate
+	cfg.spanOpts = append(cfg.spanOpts, tracer.AnalyticsRate(rate))
+}
+
 // WithAnalytics enables Trace Analytics for all started spans.
 func WithAnalytics(on bool) OptionFn {
 	return func(cfg *config) {
 		if on {
-			WithSpanOptions(tracer.AnalyticsRate(1.0))(cfg)
+			cfg.setAnalyticsRate(1)
 		}
 	}
 }
@@ -188,7 +194,7 @@ func WithAnalytics(on bool) OptionFn {
 func WithAnalyticsRate(rate float64) OptionFn {
 	return func(cfg *config) {
 		if rate >= 0.0 && rate <= 1.0 {
-			WithSpanOptions(tracer.AnalyticsRate(rate))(cfg)
+			cfg.setAnalyticsRate(rate)
 		}
 	}
 }

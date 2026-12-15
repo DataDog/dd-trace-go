@@ -426,6 +426,26 @@ func TestHTTPClientTransportErrorPrivacy(t *testing.T) {
 	assert.Equal(t, `Get "http://example.com/items": dial failed`, span.Tag(ext.ErrorMsg))
 }
 
+type panickingCause struct{}
+
+func (panickingCause) Error() string { panic("unexpected formatting") }
+
+func TestHTTPClientPanickingCause(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	client, err := kratoshttp.NewClient(t.Context(),
+		kratoshttp.WithEndpoint("http://example.com"),
+		kratoshttp.WithTransport(failingTransport{err: panickingCause{}}),
+		kratoshttp.WithMiddleware(Client()),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+	err = client.Invoke(t.Context(), http.MethodGet, "/items?token=secret", nil, nil)
+	require.ErrorIs(t, err, panickingCause{})
+	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+	assert.Equal(t, `Get "http://example.com/items": HTTP transport error`, span.Tag(ext.ErrorMsg))
+}
+
 type redactedError struct{ cause error }
 
 func (e redactedError) Error() string { return "request rejected" }
@@ -443,6 +463,7 @@ func TestHTTPClientRedactedTransportError(t *testing.T) {
 	}{
 		{"redacted", redactedError{requestErr}, "request rejected"},
 		{"wrapped", fmt.Errorf("sending request: %w", requestErr), "sending request: Get"},
+		{"repeated URL", fmt.Errorf("sending %s: %w", requestErr.URL, requestErr), "sending http://example.com/items: Get"},
 		{"redirect", requestErr, "Get"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -634,6 +655,23 @@ func TestHTTPDiscoveryTransportRetries(t *testing.T) {
 func TestHTTPDiscoveryCustomTransport(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
+	aux, err := kratoshttp.NewClient(t.Context(),
+		kratoshttp.WithEndpoint("http://example.com"),
+		kratoshttp.WithTransport(unavailableTransport{}),
+		kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error { return nil }),
+	)
+	require.NoError(t, err)
+	defer aux.Close()
+	probe := func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			r, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com/health", nil)
+			require.NoError(t, err)
+			response, err := aux.Do(r)
+			require.NoError(t, err)
+			require.NoError(t, response.Body.Close())
+			return next(ctx, req)
+		}
+	}
 	var attempt int
 	var shared *selector.Peer
 	retry := func(next middleware.Handler) middleware.Handler {
@@ -666,7 +704,7 @@ func TestHTTPDiscoveryCustomTransport(t *testing.T) {
 		kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error {
 			return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")
 		}),
-		kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false }))),
+		kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false })), probe),
 	)
 	require.NoError(t, err)
 	defer client.Close()

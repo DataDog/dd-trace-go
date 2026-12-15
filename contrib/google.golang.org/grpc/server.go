@@ -206,14 +206,14 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		// Only suppress a duplicate when Kratos already started this call's
 		// server span, and do not leak the marker into downstream calls.
-		ctx, matched := cfg.matchKratos(ctx, ext.SpanKindServer, info.FullMethod)
-		if matched {
-			if span, ok := tracer.SpanFromContext(ctx); ok {
-				if _, ignored := cfg.untracedMethods[info.FullMethod]; !ignored && instr.AppSecEnabled() {
-					handler = appsecUnaryHandlerMiddleware(info.FullMethod, span, handler)
-				}
-				return handler(ctx, req)
+		ctx, owner := cfg.matchKratos(ctx, ext.SpanKindServer, info.FullMethod)
+		if owner != nil {
+			withMetadataTags(ctx, cfg, owner)
+			withRequestTags(cfg, req, owner)
+			if instr.AppSecEnabled() {
+				handler = appsecUnaryHandlerMiddleware(info.FullMethod, owner, handler)
 			}
+			return handler(ctx, req)
 		}
 		_, um := cfg.untracedMethods[info.FullMethod]
 		if um {

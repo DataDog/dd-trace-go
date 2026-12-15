@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -93,10 +92,10 @@ func startSpanWithResource(
 
 // matchKratos supplies the generic error policy to the owner of the span.
 // Only match the current direction and method, not downstream RPCs.
-func (cfg *config) matchKratos(ctx context.Context, kind, method string) (context.Context, bool) {
+func (cfg *config) matchKratos(ctx context.Context, kind, method string) (context.Context, *tracer.Span) {
 	marker := ctx.Value(instrumentation.PackageGoKratosV3)
 	if marker == nil {
-		return ctx, false
+		return ctx, nil
 	}
 	key := kind + ":" + method
 	call, ok := marker.(interface {
@@ -104,25 +103,28 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		SetGRPCErrorPolicy(func(error, codes.Code) bool, bool)
 	})
 	if (ok && call.KratosGRPCMethod() != key) || (!ok && marker != key) {
-		return ctx, false
+		return ctx, nil
 	}
 	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, false)
 	if _, ignored := cfg.untracedMethods[method]; ignored {
-		return ctx, true
+		return ctx, nil
 	}
 	// Arbitrary start options (parent, start time, links, etc.) cannot be
 	// replayed on a running span. Keep the configured interceptor in that case.
 	if cfg.explicitSpanOpts {
-		return ctx, false
+		return ctx, nil
+	}
+	span, _ := tracer.SpanFromContext(ctx)
+	if owner, ok := marker.(interface{ KratosGRPCSpan() *tracer.Span }); ok {
+		span = owner.KratosGRPCSpan()
+	}
+	if span == nil {
+		return ctx, nil
+	}
+	if cfg.analyticsRate != nil {
+		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
 	if len(cfg.tags) > 0 {
-		span, _ := tracer.SpanFromContext(ctx)
-		if owner, ok := marker.(interface{ KratosGRPCSpan() *tracer.Span }); ok {
-			span = owner.KratosGRPCSpan()
-		}
-		if span == nil {
-			return ctx, false
-		}
 		for k, v := range cfg.tags {
 			span.SetTag(k, v)
 		}
@@ -137,7 +139,14 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				if md == nil {
 					md = metadata.MD{}
 				}
-				maps.Copy(md, updates)
+				// Intervening interceptors may have added baggage. Refresh
+				// only fields carrying sampling decisions or decision tags.
+				for key, values := range updates {
+					switch key {
+					case tracer.DefaultPriorityHeader, "x-datadog-tags", "traceparent", "tracestate", "x-b3-sampled", "b3":
+						md[key] = values
+					}
+				}
 				ctx = metadata.NewOutgoingContext(ctx, md)
 			}
 		}
@@ -150,7 +159,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			return cfg.shouldRecordError(method, err, code)
 		}, cfg.noDebugStack)
 	}
-	return ctx, true
+	return ctx, span
 }
 
 func (cfg *config) classifyError(method string, err error) (codes.Code, bool) {

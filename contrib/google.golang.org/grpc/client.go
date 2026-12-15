@@ -204,8 +204,8 @@ func UnaryClientInterceptor(opts ...Option) grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		// Kratos marks only calls for which its middleware actually started a
 		// span. Consume the marker so downstream calls are traced normally.
-		ctx, matched := cfg.matchKratos(ctx, ext.SpanKindClient, method)
-		if matched {
+		ctx, owner := cfg.matchKratos(ctx, ext.SpanKindClient, method)
+		if owner != nil {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 		if _, ok := cfg.untracedMethods[method]; ok {
