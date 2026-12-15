@@ -394,7 +394,7 @@ jobs:
 
       - name: Upload test results to Test Optimization
         if: ${{ always() }}
-        uses: DataDog/system-tests/.github/actions/datadog_ci@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
+        uses: DataDog/system-tests/.github/actions/datadog_ci@f8ff172df346591391839ce1c752a021f01c228f # Automated: Updated by .github/workflows/update-system-tests.yml.
         with:
           push_to_test_optimization: true
 
@@ -512,7 +512,7 @@ jobs:
       - build-service-extensions-callout
       - build-haproxy
       - build-apim-callout
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
+    uses: DataDog/system-tests/.github/workflows/system-tests.yml@f8ff172df346591391839ce1c752a021f01c228f # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
       id-token: write
