@@ -47,11 +47,12 @@ const component = instrumentation.PackageGoKratosV3
 
 // callState belongs to one middleware invocation, never to the shared config.
 type callState struct {
-	grpcMethod string
-	grpcSpan   *tracer.Span
-	grpcPolicy atomic.Pointer[grpcErrorPolicy]
-	received   atomic.Bool
-	checkReply bool
+	grpcMethod   string
+	grpcSpan     *tracer.Span
+	grpcPolicy   atomic.Pointer[grpcErrorPolicy]
+	received     atomic.Bool
+	checkReply   bool
+	initialReply http.Header
 }
 
 type grpcErrorPolicy struct {
@@ -205,7 +206,13 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 			} else {
 				// A custom transport may expose only a reply header. Do not
 				// count headers left over from a previous attempt.
-				call.checkReply = !hasHeader(tr.ReplyHeader())
+				call.checkReply = true
+				if h := tr.ReplyHeader(); hasHeader(h) {
+					call.initialReply = make(http.Header)
+					for _, key := range h.Keys() {
+						call.initialReply[key] = slices.Clone(h.Values(key))
+					}
+				}
 				spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
 					GotFirstResponseByte: func() { call.received.Store(true) },
 				})
@@ -236,25 +243,38 @@ type responseContext struct {
 func (c *responseContext) Value(key any) any {
 	v := c.Context.Value(key)
 	if v == c.tr && !c.call.received.Load() {
-		var pcs [16]uintptr
-		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+		if fromHTTPInvoke() {
+			c.call.received.Store(true)
+		}
+	}
+	return v
+}
+
+func fromHTTPInvoke() bool {
+	// Context.Value can be forwarded through arbitrarily many middleware
+	// wrappers. Grow only if the lookup or its callers were truncated.
+	for pcs := make([]uintptr, 16); ; pcs = make([]uintptr, len(pcs)*2) {
+		n := runtime.Callers(3, pcs)
+		frames := runtime.CallersFrames(pcs[:n])
 		for {
 			frame, more := frames.Next()
 			if strings.HasSuffix(frame.Function, "github.com/go-kratos/kratos/v3/transport.FromClientContext") {
 				const client = "github.com/go-kratos/kratos/v3/transport/http.(*Client)."
-				caller, _ := frames.Next()
-				parent, _ := frames.Next()
-				if strings.HasSuffix(caller.Function, client+"do") && strings.Contains(parent.Function, client+"invoke.func") {
-					c.call.received.Store(true)
+				caller, hasParent := frames.Next()
+				if !hasParent {
+					break
 				}
-				break
+				parent, _ := frames.Next()
+				return strings.HasSuffix(caller.Function, client+"do") && strings.Contains(parent.Function, client+"invoke.func")
 			}
 			if !more {
 				break
 			}
 		}
+		if n < len(pcs) {
+			return false
+		}
 	}
-	return v
 }
 
 // net/http wraps request failures in url.Error, but a decoded Kratos error
@@ -271,7 +291,22 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 			return false
 		}
 	}
-	return call != nil && (call.received.Load() || (call.checkReply && hasHeader(tr.ReplyHeader())))
+	return call != nil && (call.received.Load() || (call.checkReply && call.replyChanged(tr.ReplyHeader())))
+}
+
+func (c *callState) replyChanged(h transport.Header) bool {
+	if !hasHeader(h) {
+		return false
+	}
+	if c.initialReply == nil {
+		return true
+	}
+	for _, key := range h.Keys() {
+		if before, ok := c.initialReply[key]; !ok || !slices.Equal(before, h.Values(key)) {
+			return true
+		}
+	}
+	return false
 }
 
 // net/http embeds the full URL in transport errors. Only report a copy:
@@ -367,9 +402,24 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			carrier = requestCarrier(req)
 		}
 	}
+	var attempt httpAttempt
+	if tr.Kind() == transport.KindHTTP && carrier != nil {
+		if h, ok := carrier.(tracer.HTTPHeadersCarrier); ok {
+			attempt.raw = http.Header(h)
+		} else {
+			attempt.header = header
+		}
+		attempt.before = attempt.baggage()
+	}
 	if carrier != nil {
 		if err := tracer.Inject(span.Context(), carrier); err != nil {
 			instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", err.Error())
+		}
+	}
+	if attempt.raw != nil || attempt.header != nil {
+		attempt.after = attempt.baggage()
+		if len(attempt.before)+len(attempt.after) > 0 {
+			return ctx, attempt.restore
 		}
 	}
 	if grpc != nil {
@@ -381,6 +431,95 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	}
 	return ctx, nil
+}
+
+// Keep the original carrier for injection: the tracer handles repeated
+// HTTP baggage fields and removes alternate spellings on that carrier.
+type httpAttempt struct {
+	raw           http.Header
+	header        transport.Header
+	before, after http.Header
+}
+
+func (a *httpAttempt) baggage() http.Header {
+	var out http.Header
+	save := func(key string, values []string) {
+		keyLower := strings.ToLower(key)
+		if keyLower == tracer.DefaultBaggageHeader || strings.HasPrefix(keyLower, tracer.DefaultBaggageHeaderPrefix) {
+			if out == nil {
+				out = make(http.Header)
+			}
+			out[key] = slices.Clone(values)
+		}
+	}
+	if a.raw != nil {
+		for key, values := range a.raw {
+			save(key, values)
+		}
+	} else {
+		for _, key := range a.header.Keys() {
+			save(key, a.header.Values(key))
+		}
+	}
+	return out
+}
+
+func (a *httpAttempt) restore() {
+	for key, injected := range a.after {
+		if slices.Equal(injected, a.before[key]) {
+			continue
+		}
+		var sent []string
+		if a.raw != nil {
+			sent = a.raw[key]
+		} else {
+			sent = a.header.Values(key)
+		}
+		if len(sent) < len(injected) || !slices.Equal(sent[:len(injected)], injected) {
+			continue // downstream replacement
+		}
+		a.set(key, append(a.before[key], sent[len(injected):]...))
+	}
+	for key, values := range a.before {
+		if _, ok := a.after[key]; !ok && a.raw != nil {
+			if _, replaced := a.raw[key]; !replaced {
+				a.raw[key] = values
+			}
+		}
+	}
+}
+
+func (a *httpAttempt) set(key string, values []string) {
+	if a.raw != nil {
+		if _, existed := a.before[key]; existed || len(values) > 0 {
+			a.raw[key] = values
+		} else {
+			delete(a.raw, key)
+		}
+		return
+	}
+	if len(values) > 0 {
+		a.header.Set(key, values[0])
+		for _, value := range values[1:] {
+			a.header.Add(key, value)
+		}
+		return
+	}
+	// transport.Header has no Delete. Prefer a transport's own method
+	// and support named header maps without assuming key casing.
+	switch h := a.header.(type) {
+	case interface{ Del(string) }:
+		h.Del(key)
+	case interface{ Delete(string) }:
+		h.Delete(key)
+	default:
+		v := reflect.ValueOf(h)
+		if v.Kind() == reflect.Map && v.Type().Key() == reflect.TypeFor[string]() {
+			v.SetMapIndex(reflect.ValueOf(key), reflect.Value{})
+		} else {
+			h.Set(key, "")
+		}
+	}
 }
 
 // Custom response transporters may send a separate RequestHeader carrier.

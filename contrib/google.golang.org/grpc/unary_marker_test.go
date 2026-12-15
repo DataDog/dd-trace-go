@@ -751,18 +751,26 @@ func TestUnaryMarkerServiceMapping(t *testing.T) {
 	require.Equal(t, "payments-mapped", want[ext.ServiceName])
 	require.Equal(t, ext.ServiceSourceMapping, want[ext.KeyServiceSource])
 	const method = "/example.Service/Call"
-	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
-		t.Run(kind, func(t *testing.T) {
-			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
-			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
-			cfg := new(config)
-			WithService("payments").apply(cfg)
-			_, owner := cfg.matchKratos(ctx, kind, method)
-			require.Same(t, span, owner)
-			span.Finish()
-			assert.Equal(t, want[ext.ServiceName], span.AsMap()[ext.ServiceName])
-			assert.Equal(t, want[ext.KeyServiceSource], span.AsMap()[ext.KeyServiceSource])
-		})
+	for _, tc := range []struct {
+		name string
+		opt  Option
+	}{
+		{"option", WithService("payments")},
+		{"tag", WithCustomTag(ext.ServiceName, "payments")},
+	} {
+		for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+			t.Run(tc.name+"/"+kind, func(t *testing.T) {
+				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
+				cfg := new(config)
+				tc.opt.apply(cfg)
+				_, owner := cfg.matchKratos(ctx, kind, method)
+				require.Same(t, span, owner)
+				span.Finish()
+				assert.Equal(t, want[ext.ServiceName], span.AsMap()[ext.ServiceName])
+				assert.Equal(t, want[ext.KeyServiceSource], span.AsMap()[ext.KeyServiceSource])
+			})
+		}
 	}
 }
 

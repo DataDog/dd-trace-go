@@ -212,13 +212,22 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		// before the final injection (even for carriers without trace tags).
 		priority, _ = span.Context().SamplingPriority()
 	}
-	if override {
+	// An explicit service.name wins over the integration service at span
+	// start. Use the same mapping and version handling on the shared span.
+	service, tagged := cfg.tags[ext.ServiceName].(string)
+	if tagged {
+		const manualSource = "m" // tracer.serviceSourceManual
+		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: service, Source: manualSource})
+	} else if override {
 		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: cfg.serviceName.String(), Source: cfg.serviceSource})
 	}
 	if cfg.analyticsRate != nil {
 		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
 	for k, v := range cfg.tags {
+		if tagged && k == ext.ServiceName {
+			continue
+		}
 		span.SetTag(k, v)
 	}
 	if refresh {

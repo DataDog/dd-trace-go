@@ -9,6 +9,7 @@
 package samplingrules
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -497,19 +498,17 @@ type RateLimiter struct {
 	Limiter *rate.Limiter
 
 	mu          locking.Mutex
-	PrevTime    time.Time // +checklocks:mu
-	Allowed     float64   // +checklocks:mu
-	Seen        float64   // +checklocks:mu
-	PrevAllowed float64   // +checklocks:mu
-	PrevSeen    float64   // +checklocks:mu
-	refunds     int       // +checklocks:mu
-	// Keep at most one ID per outstanding token. Refill retires the
-	// oldest debits first, independently of the statistics windows.
-	debits      []uint64  // +checklocks:mu
-	lastDebit   time.Time // +checklocks:mu
-	sequence    uint64    // +checklocks:mu
-	currentFrom uint64    // +checklocks:mu
-	prevFrom    uint64    // +checklocks:mu
+	PrevTime    time.Time    // +checklocks:mu
+	Allowed     float64      // +checklocks:mu
+	Seen        float64      // +checklocks:mu
+	PrevAllowed float64      // +checklocks:mu
+	PrevSeen    float64      // +checklocks:mu
+	tokens      float64      // +checklocks:mu
+	peaks       []bucketPeak // +checklocks:mu
+	lastDebit   time.Time    // +checklocks:mu
+	sequence    uint64       // +checklocks:mu
+	currentFrom uint64       // +checklocks:mu
+	prevFrom    uint64       // +checklocks:mu
 }
 
 // AllowOne returns whether a single event is allowed and the effective rate.
@@ -575,18 +574,7 @@ func (d *Decision) Cancel() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if d.Allowed {
-		if i, ok := slices.BinarySearch(r.debits, d.id); ok {
-			r.debits = slices.Delete(r.debits, i, i+1)
-			if i == 0 {
-				// Natural refill may have already paid part of this debit.
-				// Only the later, whole debits remain at the last draw.
-				r.Limiter = rate.NewLimiter(r.Limiter.Limit(), r.Limiter.Burst())
-				r.Limiter.AllowN(r.lastDebit, len(r.debits))
-				r.refunds = 0
-			} else {
-				r.refunds++
-			}
-		}
+		r.refundLocked(d.id)
 	}
 	switch {
 	case d.id >= r.currentFrom:
@@ -602,29 +590,67 @@ func (d *Decision) Cancel() {
 	}
 }
 
+// A peak is the balance just before a draw. A later, higher balance
+// supersedes all lower ones for the purpose of capping a refund.
+type bucketPeak struct {
+	id     uint64
+	tokens float64
+}
+
+// +checklocks:r.mu
+func (r *RateLimiter) refundLocked(id uint64) {
+	// Without this draw, every subsequent balance would be one token
+	// higher, until clipped by the burst. The highest later balance
+	// determines how much of that token survives, including fractions.
+	i, _ := slices.BinarySearchFunc(r.peaks, id+1, func(p bucketPeak, target uint64) int {
+		return cmp.Compare(p.id, target)
+	})
+	if i == len(r.peaks) {
+		r.tokens++
+		return
+	}
+	refund := min(1, float64(r.Limiter.Burst())-r.peaks[i].tokens)
+	if refund == 0 {
+		return
+	}
+	r.tokens += refund
+	for j := i; j < len(r.peaks); j++ {
+		r.peaks[j].tokens += refund
+	}
+	// An earlier cancellation must see the new high-water mark too.
+	start := i
+	for start > 0 && r.peaks[start-1].tokens <= r.peaks[i].tokens {
+		start--
+	}
+	r.peaks = slices.Delete(r.peaks, start, i)
+}
+
 // +checklocks:r.mu
 func (r *RateLimiter) allowLocked(now time.Time, reversible bool) bool {
 	// Ordinary single-span limiters never need cancellation bookkeeping.
-	if !reversible && len(r.debits) == 0 {
+	if !reversible && len(r.peaks) == 0 {
 		return r.Limiter.AllowN(now, 1)
 	}
-	burst := r.Limiter.Burst()
-	remaining := burst - int(r.Limiter.TokensAt(now)) - r.refunds
-	if remaining <= 0 {
-		r.debits = r.debits[:0]
-		if r.refunds > 0 {
-			r.refunds = 0
-			r.Limiter = rate.NewLimiter(r.Limiter.Limit(), burst)
-		}
-	} else if remaining < len(r.debits) {
-		r.debits = r.debits[len(r.debits)-remaining:]
+	limit := r.Limiter.Limit()
+	if limit == rate.Inf {
+		return true
 	}
-	if r.refunds > 0 {
-		r.refunds--
-	} else if !r.Limiter.AllowN(now, 1) {
+	burst := float64(r.Limiter.Burst())
+	tokens := burst
+	if len(r.peaks) > 0 {
+		elapsed := max(0, now.Sub(r.lastDebit).Seconds())
+		tokens = min(burst, r.tokens+elapsed*float64(limit))
+	}
+	if tokens < 1 {
 		return false
 	}
-	r.debits = append(r.debits, r.sequence)
+	// Keep only decreasing peaks. A full refill supersedes all history;
+	// a partial refill does not by itself retire any particular decision.
+	for n := len(r.peaks); n > 0 && r.peaks[n-1].tokens <= tokens; n-- {
+		r.peaks = r.peaks[:n-1]
+	}
+	r.peaks = append(r.peaks, bucketPeak{r.sequence, tokens})
+	r.tokens = tokens - 1
 	r.lastDebit = now
 	return true
 }

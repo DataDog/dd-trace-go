@@ -80,6 +80,30 @@ func TestSamplingLimiterPartialRefill(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestSamplingLimiterCancelAfterPartialRefill(t *testing.T) {
+	for _, delay := range []time.Duration{500 * time.Millisecond, 750 * time.Millisecond, time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			limiter, control := NewRateLimiter(2), NewRateLimiter(2)
+			start := limiter.PrevTime
+			first, _ := limiter.Decide(start)
+			assert.True(t, first.Allowed)
+			now := start.Add(delay)
+			for _, at := range []time.Time{start, now} {
+				for _, l := range []*RateLimiter{limiter, control} {
+					ok, _ := l.AllowOne(at)
+					assert.True(t, ok)
+				}
+			}
+			first.Cancel()
+			for _, at := range []time.Time{now, now.Add(250 * time.Millisecond), now.Add(500 * time.Millisecond)} {
+				want, _ := control.AllowOne(at)
+				got, _ := limiter.AllowOne(at)
+				assert.Equal(t, want, got)
+			}
+		})
+	}
+}
+
 func TestSamplingLimiterInterleavedRefund(t *testing.T) {
 	limiter := NewRateLimiter(2)
 	start := limiter.PrevTime

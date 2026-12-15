@@ -568,6 +568,51 @@ func TestClientGRPC(t *testing.T) {
 	assert.Equal(t, "8443", span.Tag(ext.TargetPort))
 }
 
+func TestClientHTTPRetryBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	for _, separate := range []bool{false, true} {
+		t.Run("separate="+strconv.FormatBool(separate), func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+			tr := &testTransport{kind: transport.KindHTTP, request: req}
+			var wire interface {
+				Set(string, string)
+				Add(string, string)
+				Values(string) []string
+				Get(string) string
+			} = req.Header
+			if separate {
+				tr.header = testHeader{}
+				wire = tr.header
+			}
+			wire.Set("ot-baggage-region", "west")
+			wire.Add("ot-baggage-region", "north")
+			wire.Set("baggage", "other=keep")
+			ctx := transport.NewClientContext(t.Context(), tr)
+			handler := Client()(func(_ context.Context, first any) (any, error) {
+				if first == true {
+					assert.Equal(t, "first", wire.Get("ot-baggage-tenant"))
+					assert.Equal(t, "east", wire.Get("ot-baggage-region"))
+					assert.Contains(t, wire.Get("baggage"), "tenant=first")
+					wire.Add("ot-baggage-region", "south")
+				} else {
+					assert.Empty(t, wire.Values("ot-baggage-tenant"))
+					assert.NotContains(t, wire.Get("baggage"), "tenant=")
+				}
+				return nil, nil
+			})
+			first := baggage.Set(baggage.Set(ctx, "tenant", "first"), "region", "east")
+			_, err := handler(first, true)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"west", "north", "south"}, wire.Values("ot-baggage-region"))
+			assert.Equal(t, "other=keep", wire.Get("baggage"))
+			_, err = handler(ctx, false)
+			require.NoError(t, err)
+		})
+	}
+}
+
 type customResponseTransport struct{ *testTransport }
 
 func (*customResponseTransport) Response() http.ResponseWriter { return nil }
@@ -589,13 +634,16 @@ func TestClientHTTPMetadataAndBaggageWithSeparateCarrier(t *testing.T) {
 	var custom kratoshttp.ResponseTransporter = &customResponseTransport{tr}
 	ctx = transport.NewClientContext(ctx, custom)
 
-	_, err = Client()(func(context.Context, any) (any, error) { return nil, nil })(ctx, nil)
+	_, err = Client()(func(context.Context, any) (any, error) {
+		assert.Equal(t, "user.id=1234", header.Get("baggage"))
+		return nil, nil
+	})(ctx, nil)
 	require.NoError(t, err)
 
 	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 	assert.Equal(t, "payments.internal", span.Tag(ext.NetworkDestinationName))
 	assert.Equal(t, float64(8443), span.Tag(ext.NetworkDestinationPort))
-	assert.Equal(t, "user.id=1234", header.Get("baggage"))
+	assert.Empty(t, header.Values("baggage"))
 	assert.NotEmpty(t, header.Get(tracer.DefaultTraceIDHeader))
 	assert.Empty(t, req.Header)
 }
@@ -772,6 +820,36 @@ func TestHTTPClientLocalKratosError(t *testing.T) {
 	}
 }
 
+func TestHTTPClientPreallocatedReply(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}, reply: testHeader{}}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	want := kratoserrors.ServiceUnavailable("BUSY", "retry later")
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(_ context.Context, send any) (any, error) {
+		if send == true {
+			tr.reply.Set("Retry-After", "1")
+		}
+		return nil, want
+	})
+	for _, send := range []bool{false, true, false} {
+		_, err := handler(ctx, send)
+		require.Same(t, want, err)
+	}
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	assert.Equal(t, "503", spans[1].Tag(ext.HTTPCode))
+	assert.Nil(t, spans[1].Tag(ext.ErrorMsg))
+	for _, i := range []int{0, 2} {
+		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
+		assert.Equal(t, want.Error(), spans[i].Tag(ext.ErrorMsg))
+	}
+}
+
+type wrappedContext struct{ context.Context }
+
+func (c wrappedContext) Value(key any) any { return c.Context.Value(key) }
+
 func TestHTTPClientErrorSource(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -779,6 +857,7 @@ func TestHTTPClientErrorSource(t *testing.T) {
 		decoded *kratoserrors.Error
 	}{
 		{name: "open_breaker", local: true},
+		{name: "wrapped_context", decoded: kratoserrors.ServiceUnavailable("BUSY", "retry later")},
 		{name: "remote_breaker", decoded: kratoserrors.Clone(circuitbreaker.ErrNotAllowed)},
 		{name: "custom_discovery", decoded: kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")},
 		{name: "decoder_url_cause", decoded: kratoserrors.ServiceUnavailable("INVALID_URL", "bad location").WithCause(&url.Error{Op: "parse", Err: errors.New("invalid")})},
@@ -787,6 +866,16 @@ func TestHTTPClientErrorSource(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
 			mw := []middleware.Middleware{Client(WithStatusCheck(func(int) bool { return false }))}
+			if tc.name == "wrapped_context" {
+				mw = append(mw, func(next middleware.Handler) middleware.Handler {
+					return func(ctx context.Context, req any) (any, error) {
+						for range 24 {
+							ctx = wrappedContext{ctx}
+						}
+						return next(ctx, req)
+					}
+				})
+			}
 			if tc.local {
 				mw = append(mw, circuitbreaker.Client(circuitbreaker.WithBreakerFactory(func() circuitbreaker.CircuitBreaker { return openBreaker{} })))
 			}
