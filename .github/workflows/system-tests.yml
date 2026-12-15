@@ -425,7 +425,7 @@ jobs:
         if: ${{ always() }}
         run: |
           shopt -s nullglob
-          artifact_dirs=(logs*/ startup-failed-attempt-1/)
+          artifact_dirs=(logs*/ startup-failed-attempt-*/)
           if [ "${#artifact_dirs[@]}" -gt 0 ]; then
             tar -czvf artifact.tar.gz "${artifact_dirs[@]}"
           else
