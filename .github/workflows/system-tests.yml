@@ -58,6 +58,66 @@ jobs:
         id: detect
         uses: ./.github/actions/changed-components
 
+  # Pushing an image tagged with "dev" only on commit to main,
+  # otherwise build and use the image from the artifact.
+  build-service-extensions-callout:
+    needs:
+      - changes
+    if: >-
+      (github.event_name != 'pull_request'
+        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+            && needs.changes.outputs.system-tests == 'true'))
+    uses: ./.github/workflows/docker-build-and-push.yml
+    with:
+      image: ghcr.io/datadog/dd-trace-go/service-extensions-callout
+      dockerfile: ./contrib/envoyproxy/go-control-plane/cmd/serviceextensions/Dockerfile
+      artifact_prefix: service-extensions-image
+      commit_sha: ${{ github.sha }}
+      tags: >-
+        dev
+      push: ${{ github.ref == 'refs/heads/main' }}
+      platforms: '["linux/amd64"]'
+
+  # Pushing an image tagged with "dev" only on commit to main,
+  # otherwise build and use the image from the artifact.
+  build-haproxy:
+    needs:
+      - changes
+    if: >-
+      (github.event_name != 'pull_request'
+        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+            && needs.changes.outputs.system-tests == 'true'))
+    uses: ./.github/workflows/docker-build-and-push.yml
+    with:
+      image: ghcr.io/datadog/dd-trace-go/haproxy-spoa
+      dockerfile: ./contrib/haproxy/stream-processing-offload/cmd/spoa/Dockerfile
+      artifact_prefix: haproxy-spoa-image
+      commit_sha: ${{ github.sha }}
+      tags: >-
+        dev
+      push: ${{ github.ref == 'refs/heads/main' }}
+      platforms: '["linux/amd64"]'
+
+  # Pushing an image tagged with "dev" only on commit to main,
+  # otherwise build and use the image from the artifact.
+  build-apim-callout:
+    needs:
+      - changes
+    if: >-
+      (github.event_name != 'pull_request'
+        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+            && needs.changes.outputs.system-tests == 'true'))
+    uses: ./.github/workflows/docker-build-and-push.yml
+    with:
+      image: ghcr.io/datadog/dd-trace-go/apim-callout
+      dockerfile: ./contrib/azure/apim-callout/cmd/apim-callout/Dockerfile
+      artifact_prefix: apim-callout-image
+      commit_sha: ${{ github.sha }}
+      tags: >-
+        dev
+      push: ${{ github.ref == 'refs/heads/main' }}
+      platforms: '["linux/amd64"]'
+
   # The binaries artifact the official DataDog/system-tests workflow tests:
   # binaries/dd-trace-go is the tracer source the weblogs are built from, and
   # binaries/golang-*-image provides the callout images of the envoy, haproxy
@@ -162,66 +222,6 @@ jobs:
       push_to_test_optimization: true
       desired_execution_time: 600
 
-  # Pushing an image tagged with "dev" only on commit to main,
-  # otherwise build and use the image from the artifact.
-  build-service-extensions-callout:
-    needs:
-      - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
-    uses: ./.github/workflows/docker-build-and-push.yml
-    with:
-      image: ghcr.io/datadog/dd-trace-go/service-extensions-callout
-      dockerfile: ./contrib/envoyproxy/go-control-plane/cmd/serviceextensions/Dockerfile
-      artifact_prefix: service-extensions-image
-      commit_sha: ${{ github.sha }}
-      tags: >-
-        dev
-      push: ${{ github.ref == 'refs/heads/main' }}
-      platforms: '["linux/amd64"]'
-
-  # Pushing an image tagged with "dev" only on commit to main,
-  # otherwise build and use the image from the artifact.
-  build-haproxy:
-    needs:
-      - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
-    uses: ./.github/workflows/docker-build-and-push.yml
-    with:
-      image: ghcr.io/datadog/dd-trace-go/haproxy-spoa
-      dockerfile: ./contrib/haproxy/stream-processing-offload/cmd/spoa/Dockerfile
-      artifact_prefix: haproxy-spoa-image
-      commit_sha: ${{ github.sha }}
-      tags: >-
-        dev
-      push: ${{ github.ref == 'refs/heads/main' }}
-      platforms: '["linux/amd64"]'
-
-  # Pushing an image tagged with "dev" only on commit to main,
-  # otherwise build and use the image from the artifact.
-  build-apim-callout:
-    needs:
-      - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
-    uses: ./.github/workflows/docker-build-and-push.yml
-    with:
-      image: ghcr.io/datadog/dd-trace-go/apim-callout
-      dockerfile: ./contrib/azure/apim-callout/cmd/apim-callout/Dockerfile
-      artifact_prefix: apim-callout-image
-      commit_sha: ${{ github.sha }}
-      tags: >-
-        dev
-      push: ${{ github.ref == 'refs/heads/main' }}
-      platforms: '["linux/amd64"]'
-
   # main (the nightly and pushes): the official tracer-release set.
   tracer-release:
     if: github.ref == 'refs/heads/main'
@@ -239,6 +239,7 @@ jobs:
       desired_execution_time: 300
       ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
 
+  # The pull request and merge queue gate: main runs tracer-release instead.
   system-tests-done:
     name: System Tests
     needs:
@@ -248,17 +249,15 @@ jobs:
       - build-haproxy
       - build-apim-callout
       - system-tests
-      - tracer-release
     runs-on: ubuntu-latest
-    if: '!cancelled()'
+    if: "!cancelled() && github.ref != 'refs/heads/main'"
     steps:
       # 'skipped' is only a pass when the classifier actually turned the suite
       # off. GitHub applies an implicit success() to every `needs:`, so a job
       # whose prerequisite failed also reports 'skipped': a failing
       # build-haproxy would skip system-tests, and accepting that skip would
       # carry this gate green. Every prerequisite is therefore a dependency
-      # here, and when the gate is on the job of the event must have really
-      # succeeded: tracer-release on main, system-tests otherwise.
+      # here, and when the gate is on system-tests must have really succeeded.
       - name: Failure
         if: >-
           needs.changes.result != 'success'
@@ -267,14 +266,11 @@ jobs:
           || contains(fromJSON('["failure", "cancelled"]'), needs.build-haproxy.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.build-apim-callout.result)
           || contains(fromJSON('["failure", "cancelled"]'), needs.system-tests.result)
-          || contains(fromJSON('["failure", "cancelled"]'), needs.tracer-release.result)
           || (needs.changes.outputs.system-tests == 'true'
-              && github.ref != 'refs/heads/main'
               && needs.system-tests.result != 'success')
-          || (github.ref == 'refs/heads/main' && needs.tracer-release.result != 'success')
         run: echo "Failure!" && exit 1
       - name: Skipped
-        if: needs.system-tests.result == 'skipped' && github.ref != 'refs/heads/main'
+        if: needs.system-tests.result == 'skipped'
         run: echo "No changed path requires system tests (see .github/ci-components.yml)."
       - name: Success
         run: echo "Success!"
