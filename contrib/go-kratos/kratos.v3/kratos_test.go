@@ -396,7 +396,11 @@ func TestClientGRPCRetryBaggage(t *testing.T) {
 	ctx := transport.NewClientContext(t.Context(), tr)
 	var sent testHeader
 	client := Client()(func(context.Context, any) (any, error) {
+		first := sent == nil
 		sent = maps.Clone(header)
+		if first {
+			header.Add("baggage", "downstream=keep")
+		}
 		return nil, nil
 	})
 	for _, tenant := range []string{"first", "second", "third"} {
@@ -404,6 +408,10 @@ func TestClientGRPCRetryBaggage(t *testing.T) {
 		_, err := client(attempt, nil)
 		require.NoError(t, err)
 		wire := sent.Get("baggage")
+		assert.Equal(t, []string{"other=keep", "downstream=keep"}, header.Values("baggage"))
+		if tenant != "first" {
+			assert.Contains(t, wire, "downstream=keep")
+		}
 		assert.Equal(t, 1, strings.Count(wire, "tenant="))
 		assert.Contains(t, wire, "other=keep")
 		received, err := tracer.Extract(headerCarrier{Header: sent})
@@ -417,7 +425,7 @@ func TestClientGRPCRetryBaggage(t *testing.T) {
 	}
 	_, err := client(ctx, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "other=keep", sent.Get("baggage"))
+	assert.Equal(t, "other=keep,downstream=keep", sent.Get("baggage"))
 }
 
 func TestClientGRPCBaggageScope(t *testing.T) {
@@ -444,6 +452,44 @@ func TestClientGRPCBaggageScope(t *testing.T) {
 	assert.Equal(t, "tenant=downstream", header.Get("baggage"))
 }
 
+func TestClientGRPCLegacyBaggageRetry(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	header := testHeader{
+		"ot-baggage-region": {"west", "north"},
+		"ot-baggage-plan":   {"basic"},
+		"baggage":           {"other=keep"},
+	}
+	ctx := transport.NewClientContext(t.Context(), &testTransport{kind: transport.KindGRPC, header: header})
+	for _, tenant := range []string{"first", "second", ""} {
+		attempt := ctx
+		if tenant != "" {
+			attempt = baggage.Set(attempt, "tenant", tenant)
+			attempt = baggage.Set(attempt, "region", "east")
+			attempt = baggage.Set(attempt, "plan", "pro")
+		}
+		_, err := Client()(func(out context.Context, _ any) (any, error) {
+			md, _ := metadata.FromOutgoingContext(out)
+			assert.Empty(t, header.Values("ot-baggage-tenant"))
+			if tenant == "" {
+				assert.Empty(t, md.Get("ot-baggage-tenant"))
+				assert.NotContains(t, header.Get("baggage"), "tenant=")
+			} else {
+				assert.Equal(t, []string{tenant}, md.Get("ot-baggage-tenant"))
+				assert.Equal(t, "east", header.Get("ot-baggage-region"))
+				assert.Equal(t, "pro", header.Get("ot-baggage-plan"))
+			}
+			return nil, nil
+		})(attempt, nil)
+		require.NoError(t, err)
+		assert.Empty(t, header.Values("ot-baggage-tenant"))
+		assert.Equal(t, []string{"west", "north"}, header.Values("ot-baggage-region"))
+		assert.Equal(t, "basic", header.Get("ot-baggage-plan"))
+		assert.Equal(t, "other=keep", header.Get("baggage"))
+	}
+}
+
 func TestClientGRPCOpaqueBaggage(t *testing.T) {
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
 	mt := mocktracer.Start()
@@ -462,11 +508,13 @@ func TestClientGRPCOpaqueBaggage(t *testing.T) {
 				md, _ := metadata.FromOutgoingContext(out)
 				require.Len(t, md.Get("baggage"), 1)
 				assert.Contains(t, md.Get("baggage")[0], "tenant%41=v")
+				assert.Empty(t, md.Get("ot-baggage-tenant%2541"))
+				assert.Equal(t, []string{"ok"}, md.Get("ot-baggage-normal_key"))
 				return nil, nil
 			})(ctx, nil)
 			require.NoError(t, err)
 			assert.NotContains(t, header, "ot-baggage-tenant%2541")
-			assert.Equal(t, "ok", header.Get("ot-baggage-normal_key"))
+			assert.Empty(t, header.Values("ot-baggage-normal_key"))
 			assert.Empty(t, header.Values("baggage"))
 		})
 	}

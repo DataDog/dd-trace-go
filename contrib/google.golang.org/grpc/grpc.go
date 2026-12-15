@@ -204,7 +204,7 @@ func (c *samplingCarrier) Set(key, value string) {
 		}
 	case "tracestate":
 		if len(c.outgoing.Get(key)) != 0 || len(c.outgoing.Get("traceparent")) != 0 {
-			value = samplingTracestate(c.outgoing, value)
+			value = samplingTracestate(c.outgoing, c.before, value)
 		}
 	default:
 		// A custom propagator can encode the decision under any key.
@@ -216,9 +216,8 @@ func (c *samplingCarrier) Set(key, value string) {
 	c.MDCarrier.Set(key, value)
 }
 
-// Only s: and t.dm: follow the owner's sampling decision. The outgoing
-// traceparent and tracestate may belong to an intervening interceptor.
-func samplingTracestate(out metadata.MD, fresh string) string {
+// The outgoing traceparent and tracestate may belong to an intervening interceptor.
+func samplingTracestate(out, before metadata.MD, fresh string) string {
 	dd, _, _ := strings.Cut(fresh, ",")
 	priority, _, _ := strings.Cut(dd, ";")
 	var state strings.Builder
@@ -234,6 +233,12 @@ func samplingTracestate(out metadata.MD, fresh string) string {
 			state.WriteString(field)
 		}
 	}
+	// Reserve the refreshed decision before fitting optional fields.
+	for field := range strings.SplitSeq(dd, ";") {
+		if strings.HasPrefix(field, "t.dm:") {
+			add(field)
+		}
+	}
 	var vendors []string
 	for _, line := range out.Get("tracestate") {
 		for member := range strings.SplitSeq(line, ",") {
@@ -245,14 +250,17 @@ func samplingTracestate(out metadata.MD, fresh string) string {
 						add(field)
 					}
 				}
-			} else if member != "" && len(member) <= 512 && len(vendors) < 31 {
+				continue
+			}
+			if len(member) > 512 || len(vendors) >= 31 {
+				continue
+			}
+			if fields, ok := strings.CutPrefix(member, "ot="); ok && (priority == "dd=s:2" || priority == "dd=s:-1") {
+				member = manualOtelState(fields, before.Get("tracestate"), fresh)
+			}
+			if member != "" {
 				vendors = append(vendors, member)
 			}
-		}
-	}
-	for field := range strings.SplitSeq(dd, ";") {
-		if strings.HasPrefix(field, "t.dm:") {
-			add(field)
 		}
 	}
 	for _, member := range vendors {
@@ -263,6 +271,42 @@ func samplingTracestate(out metadata.MD, fresh string) string {
 		state.WriteString(member)
 	}
 	return state.String()
+}
+
+// A forced decision has no probability threshold. Drop locally generated
+// randomness only when the tracer removed it; retain upstream or independently
+// supplied randomness and unknown subfields.
+func manualOtelState(fields string, before []string, fresh string) string {
+	removed := otelRandomness(before)
+	if removed != "" && removed == otelRandomness([]string{fresh}) {
+		removed = ""
+	}
+	var kept []string
+	for field := range strings.SplitSeq(fields, ";") {
+		if field == "" || field == removed || strings.HasPrefix(field, "th:") {
+			continue
+		}
+		kept = append(kept, field)
+	}
+	if len(kept) == 0 {
+		return ""
+	}
+	return "ot=" + strings.Join(kept, ";")
+}
+
+func otelRandomness(lines []string) string {
+	for _, line := range lines {
+		for member := range strings.SplitSeq(line, ",") {
+			if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "ot="); ok {
+				for field := range strings.SplitSeq(fields, ";") {
+					if strings.HasPrefix(field, "rv:") {
+						return field
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // Only _dd.p.dm belongs to the sampling decision. In particular, _dd.p.tid

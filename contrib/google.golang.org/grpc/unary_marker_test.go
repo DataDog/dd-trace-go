@@ -141,7 +141,7 @@ func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
 			out := metadata.MD{}
 			require.NoError(t, tracer.Inject(child.Context(), grpcutil.MDCarrier(out)))
 			out.Set("custom-tenant", "later")
-			out.Set("tracestate", "vendor=current-value, dd=s:0;p:0000000000000001;o:current;t.dm:-0;t.other:keep", "ot=rv:123456789abcde,other=ok")
+			out.Set("tracestate", "vendor=current-value, dd=s:0;p:0000000000000001;o:current;t.dm:-0;t.other:keep", "ot=rv:123456789abcde;th:0;future:keep,other=ok")
 			ctx = metadata.NewOutgoingContext(ctx, out)
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
 			intercept := UnaryClientInterceptor(WithCustomTag(tc.tag, true))
@@ -159,7 +159,8 @@ func TestUnaryMarkerSamplingPreservesOutgoingContext(t *testing.T) {
 				assert.Contains(t, md.Get("tracestate")[0], "dd=s:"+tc.want+";p:"+strings.Split(out.Get("traceparent")[0], "-")[2])
 				state := strings.Join(md.Get("tracestate"), ",")
 				assert.Contains(t, state, ";o:current;t.other:keep")
-				assert.Contains(t, state, ",vendor=current-value,ot=rv:123456789abcde,other=ok")
+				assert.Contains(t, state, ",vendor=current-value,ot=rv:123456789abcde;future:keep,other=ok")
+				assert.NotContains(t, state, "th:0")
 				assert.NotContains(t, state, "t.dm:-0")
 				assert.Equal(t, tc.tag == ext.ManualKeep, strings.Contains(state, "t.dm:-4"))
 				return nil
@@ -246,15 +247,37 @@ func TestUnaryMarkerSamplingBudget(t *testing.T) {
 	}
 }
 
+func TestSamplingTracestateThresholdOnly(t *testing.T) {
+	out := metadata.Pairs("tracestate", "vendor=keep, ot=th:8")
+	assert.Equal(t, "dd=s:-1,vendor=keep", samplingTracestate(out, nil, "dd=s:-1"))
+}
+
+func TestSamplingTracestateRandomness(t *testing.T) {
+	const rv = "rv:123456789abcde"
+	before := metadata.Pairs("tracestate", "dd=s:1,ot="+rv+";th:8")
+	out := metadata.Pairs("tracestate", "vendor=keep,ot="+rv+";th:8;future:keep")
+	assert.Equal(t, "dd=s:2,vendor=keep,ot=future:keep", samplingTracestate(out, before, "dd=s:2"))
+	assert.Equal(t, "dd=s:2,vendor=keep,ot="+rv+";future:keep", samplingTracestate(out, before, "dd=s:2,ot="+rv))
+	assert.Equal(t, "dd=s:1,vendor=keep,ot="+rv+";th:8;future:keep", samplingTracestate(out, before, "dd=s:1,ot="+rv+";th:8"))
+}
+
 func TestSamplingTracestateLimits(t *testing.T) {
 	const fresh = "dd=s:2;p:1111222233334444;t.dm:-4,vendor=original"
 	out := metadata.Pairs("traceparent", "00-11111111111111111111111111111111-2222222222222222-00")
+	const prefix = "dd=s:1;p:2222222222222222;t.large:"
+	for _, size := range []int{248, 250} {
+		out.Set("tracestate", prefix+strings.Repeat("x", size-len(prefix)))
+		state := samplingTracestate(out, nil, fresh)
+		assert.Contains(t, state, ";t.dm:-4")
+		assert.Equal(t, size == 248, strings.Contains(state, ";t.large:"))
+		assert.LessOrEqual(t, len(state), 256)
+	}
 	for _, size := range []int{1, 490} {
 		out.Set("tracestate", "dd=s:0;t.large:"+strings.Repeat("x", 240)+",vendor=current")
 		for i := range 32 {
 			out.Append("tracestate", "v"+strconv.Itoa(i)+"="+strings.Repeat("x", size))
 		}
-		state := samplingTracestate(out, fresh)
+		state := samplingTracestate(out, nil, fresh)
 		assert.True(t, strings.HasPrefix(state, "dd=s:2;p:2222222222222222;t.dm:-4,vendor=current,v0="))
 		assert.NotContains(t, state, "vendor=original")
 		assert.LessOrEqual(t, len(state), 4096)

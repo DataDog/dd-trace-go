@@ -380,7 +380,9 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		if grpc.md != nil {
 			ctx = metadata.NewOutgoingContext(ctx, grpc.md)
 		}
-		return ctx, grpc.restore
+		if len(grpc.saved) > 0 {
+			return ctx, grpc.restoreBaggage
+		}
 	}
 	return ctx, nil
 }
@@ -402,8 +404,28 @@ func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
 
 type grpcCarrier struct {
 	transport.Header
-	md      metadata.MD
-	restore func()
+	md    metadata.MD
+	saved []savedBaggage
+}
+
+type savedBaggage struct {
+	key, injected string
+	original      []string
+}
+
+func (c *grpcCarrier) restoreBaggage() {
+	for _, h := range slices.Backward(c.saved) {
+		// Keep downstream replacements and values appended after injection.
+		sent := c.Header.Values(h.key)
+		if len(sent) == 0 || sent[0] != h.injected {
+			continue
+		}
+		values := append(h.original, sent[1:]...)
+		c.Header.Set(h.key, values[0])
+		for _, v := range values[1:] {
+			c.Header.Add(h.key, v)
+		}
+	}
 }
 
 // Kratos appends its request headers to outgoing metadata. Merge baggage
@@ -455,7 +477,7 @@ func (c *grpcCarrier) Set(key, value string) {
 			return
 		}
 	}
-	if key == tracer.DefaultBaggageHeader {
+	if key == tracer.DefaultBaggageHeader || strings.HasPrefix(key, tracer.DefaultBaggageHeaderPrefix) {
 		// Kratos reuses the transport across retries. Header has no Delete,
 		// so keep new baggage in the attempt-local metadata when possible.
 		original := c.Header.Values(key)
@@ -466,15 +488,7 @@ func (c *grpcCarrier) Set(key, value string) {
 			c.md.Set(key, value)
 			return
 		}
-		original = slices.Clone(original)
-		c.restore = func() {
-			if sent := c.Header.Values(key); len(sent) == 1 && sent[0] == value {
-				c.Header.Set(key, original[0])
-				for _, v := range original[1:] {
-					c.Header.Add(key, v)
-				}
-			}
-		}
+		c.saved = append(c.saved, savedBaggage{key: key, injected: value, original: slices.Clone(original)})
 	}
 	c.Header.Set(key, value)
 	c.md.Delete(key)
