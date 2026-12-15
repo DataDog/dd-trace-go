@@ -724,10 +724,14 @@ type trace struct {
 	// +checklocks:mu
 	rootFlushed bool
 
-	// flushed is set when the trace is fully flushed. The root is released for
-	// reuse at that point, so late writers must stop before they touch the root.
+	// flushed is set by the worker, right before it releases the root for reuse.
+	// Late writers must stop before they touch the root.
 	// +checklocks:mu
 	flushed bool
+	// rootCopy holds the root values that late readers use after flushed is set.
+	// It is written with flushed under mu.
+	// +checklocks:mu
+	rootCopy rootSnapshot
 
 	// filterReject is set when the local root finishes and is consumed when a
 	// chunk containing that root is assembled.
@@ -1214,24 +1218,30 @@ func (t *trace) finishedOneLocked(s *Span) {
 	if len(t.spans) == t.finished {
 		spans := t.spans
 		spansToRelease := spans
+		// The root is released by this chunk when partial flushing already sent it,
+		// or when it is still in spans.
+		releasesRoot := t.rootFlushed || containsSpan(spans, t.root)
 		if t.rootFlushed {
 			spansToRelease = append(append([]*Span(nil), spans...), t.root)
 			t.rootFlushed = false
+		}
+		var publishRoot *trace
+		if releasesRoot {
+			publishRoot = t
 		}
 		willSend := decisionKeep == samplingDecision(atomic.LoadUint32((*uint32)(&t.samplingDecision)))
 		// t.filterReject is guarded by t.mu, so capture it before unlocking below.
 		// The root has finished by full flush, so its decision is set.
 		filterRejected := t.filterReject
 		t.spans = nil
-		t.flushed = true
 		t.finished = 0 // important, because a buffer can be used for several flushes
 		var ch *chunk
 		if !t.finalChunkUsed {
 			t.finalChunkUsed = true
-			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, publishRoot: publishRoot}
 			ch = &t.finalChunk
 		} else {
-			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, publishRoot: publishRoot}
 		}
 		t.mu.Unlock()
 		submitChunkWithTracer(tr, ch)

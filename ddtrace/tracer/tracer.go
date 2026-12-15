@@ -957,6 +957,9 @@ type chunk struct {
 	willSend       bool // willSend indicates whether the trace will be sent to the agent.
 	spansToRelease []*Span
 	filterRejected bool
+	// publishRoot is the trace whose root this chunk releases. Its root values
+	// are copied before the release.
+	publishRoot *trace
 }
 
 func (c *chunk) releasableSpans() []*Span {
@@ -973,11 +976,16 @@ func (c *chunk) clear() {
 	clear(c.spansToRelease)
 	c.spans = nil
 	c.spansToRelease = nil
+	c.publishRoot = nil
 }
 
 func (t *tracer) processOutChunk(trace *chunk) {
 	origSpans := trace.spans
 	spansToRelease := trace.releasableSpans()
+	if trace.publishRoot != nil {
+		// Copy the root values before the root can be released and reused.
+		trace.publishRoot.publishRootSnapshot()
+	}
 	if trace.filterRejected {
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
 		clear(origSpans)
@@ -1338,14 +1346,14 @@ func (t *tracer) applyPPROFLabels(ctx gocontext.Context, span *Span, snap intern
 		labels = append(labels, traceprof.SpanID, strconv.FormatUint(span.spanID, 10))
 	}
 	if root := span.Root(); snap.ProfilerEndpoints && root != nil {
-		resource, piiSafe := root.getResourceWithPIISafe()
-		if piiSafe {
-			labels = append(labels, traceprof.TraceEndpoint, resource)
-			if span == root {
+		rs := rootSnapshotOf(root, span.context.trace)
+		if rs.piiSafe {
+			labels = append(labels, traceprof.TraceEndpoint, rs.resource)
+			if span.isTraceRoot {
 				// Inform the profiler of endpoint hits. This is used for the unit of
 				// work feature. We can't use APM stats for this since the stats don't
 				// have enough cardinality (e.g. runtime-id tags are missing).
-				traceprof.GlobalEndpointCounter().Inc(resource)
+				traceprof.GlobalEndpointCounter().Inc(rs.resource)
 			}
 		}
 	}
@@ -1380,15 +1388,6 @@ func hasEndpointLabel(ctx gocontext.Context) bool {
 // +checklocksignore — Reads spanType, expected immutable after initialization.
 func spanResourcePIISafe(s *Span) bool {
 	return s.spanType == ext.SpanTypeWeb || s.spanType == ext.AppTypeRPC || s.spanType == ""
-}
-
-// getResourceWithPIISafe returns the span's resource and whether it's PII-safe
-// under a single read lock. This avoids a TOCTOU race on the span type field
-// when the span may be concurrently recycled by the pool.
-func (s *Span) getResourceWithPIISafe() (resource string, safe bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.resource, spanResourcePIISafe(s)
 }
 
 // Stop stops the tracer.

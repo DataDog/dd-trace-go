@@ -1246,7 +1246,7 @@ func (s *Span) Finish(opts ...FinishOption) {
 		s.SetTag("go_execution_traced", "partial")
 	}
 
-	if s.Root() == s {
+	if s.isTraceRoot {
 		if tr, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok && tr.rulesSampling.traces.enabled() {
 			if !s.context.trace.isLocked() && s.context.trace.propagatingTag(keyDecisionMaker) != "-4" {
 				tr.rulesSampling.SampleTrace(s)

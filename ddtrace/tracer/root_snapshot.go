@@ -1,0 +1,79 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2016 Datadog, Inc.
+
+package tracer
+
+// rootSnapshot holds the root span values that late readers need. The trace
+// copies them before the root is released for reuse. Late readers then never
+// read a struct that another span may have reused.
+type rootSnapshot struct {
+	service  string
+	resource string
+	spanType string
+	piiSafe  bool
+}
+
+// snapshotLocked reads the root values. The caller must hold s.mu.
+func (s *Span) snapshotLocked() rootSnapshot {
+	return rootSnapshot{
+		service:  s.service,
+		resource: s.resource,
+		spanType: s.spanType,
+		piiSafe:  spanResourcePIISafe(s),
+	}
+}
+
+// rootSnapshotOf returns the values of root, the root of trace t. A late reader
+// must use it instead of reading root directly, because root may be released
+// at any time. While t is not flushed, root is alive and is read under root.mu.
+// After t is flushed, the copy taken before the release is returned.
+func rootSnapshotOf(root *Span, t *trace) rootSnapshot {
+	if root == nil {
+		return rootSnapshot{}
+	}
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if snap, flushed := t.flushedRootSnapshot(); flushed {
+		return snap
+	}
+	return root.snapshotLocked()
+}
+
+// flushedRootSnapshot returns the root copy and whether t is flushed.
+func (t *trace) flushedRootSnapshot() (rootSnapshot, bool) {
+	if t == nil {
+		return rootSnapshot{}, false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.rootCopy, t.flushed
+}
+
+// publishRootSnapshot copies the root values into t and marks t flushed. The
+// copy and the flag are set under the same lock, so a reader never sees the
+// flag without the copy. Call it before the root is released for reuse.
+func (t *trace) publishRootSnapshot() {
+	root := t.root
+	root.mu.RLock()
+	snap := root.snapshotLocked()
+	root.mu.RUnlock()
+	t.mu.Lock()
+	t.rootCopy = snap
+	t.flushed = true
+	t.mu.Unlock()
+}
+
+// containsSpan reports whether spans contains s.
+func containsSpan(spans []*Span, s *Span) bool {
+	if s == nil {
+		return false
+	}
+	for _, sp := range spans {
+		if sp == s {
+			return true
+		}
+	}
+	return false
+}
