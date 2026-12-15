@@ -190,7 +190,7 @@ func (cfg *config) injectSpanContext(spanContext *tracer.SpanContext, header *co
 	if spanContext == nil {
 		return
 	}
-	carrier, merging := injectionCarrier(header)
+	carrier, merging := injectionCarrier(header, spanContext)
 	cfg.core.InjectSpanContext(spanContext, carrier)
 	merging.finish()
 }

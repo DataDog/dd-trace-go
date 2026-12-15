@@ -601,20 +601,21 @@ func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
 // inject replaces the trace headers that an earlier call injected into header with those of the
 // span of ctx, if any.
 func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) {
-	clearInjected(header)
-	carrier, merging := injectionCarrier(header)
-	cfg.core.Inject(ctx, carrier)
-	merging.finish()
+	var spanContext *tracer.SpanContext
+	if span, ok := tracer.SpanFromContext(ctx); ok {
+		spanContext = span.Context()
+	}
+	cfg.injectSpanContext(spanContext, header)
 }
 
-// injectionCarrier returns the carrier to inject into header, from which clearInjected removed an
-// earlier injection: a mergingCarrier, also returned, if header holds the application's W3C
-// baggage, or a headerCarrier, which costs no allocation.
-func injectionCarrier(header *connectrpc.Header) (tracer.TextMapWriter, *mergingCarrier) {
+// injectionCarrier returns the carrier to inject spanContext into header, from which clearInjected
+// removed an earlier injection: a mergingCarrier, also returned, if header holds the application's
+// W3C baggage, or a headerCarrier, which costs no allocation.
+func injectionCarrier(header *connectrpc.Header, spanContext *tracer.SpanContext) (tracer.TextMapWriter, *mergingCarrier) {
 	if len(header.Values(baggageKey)) == 0 {
 		return headerCarrier{header: header}, nil
 	}
-	merging := &mergingCarrier{headerCarrier: headerCarrier{header: header}}
+	merging := &mergingCarrier{headerCarrier: headerCarrier{header: header}, spanContext: spanContext}
 	return merging, merging
 }
 
@@ -629,6 +630,9 @@ func injectionCarrier(header *connectrpc.Header) (tracer.TextMapWriter, *merging
 // carriers.
 type mergingCarrier struct {
 	headerCarrier
+	// spanContext is the span context that the tracer injects, whose baggage items win over the
+	// application's members of their keys.
+	spanContext *tracer.SpanContext
 	// read is the application's baggage that the tracer read, if it did.
 	read string
 	// set is whether the tracer set the baggage header.
@@ -651,7 +655,7 @@ func (c *mergingCarrier) Set(key, value string) {
 	}
 	c.set = true
 	merged := ""
-	if c.read != "" && mergedInto(c.read, value) {
+	if c.read != "" && mergedInto(c.read, value, c.spanContext.ForeachBaggageItem) {
 		merged = c.read
 	}
 	setInjected(c.header, key, value, merged)
@@ -679,20 +683,28 @@ func (c *mergingCarrier) finish() {
 // mergedInto reports whether the baggage value that the tracer injected after it read the
 // application's baggage read merged it. The tracer's value starts with the llmobs.* and the span's
 // baggage items, and goes on with read's members in order, except those that it skips (see
-// mergeableKey) and those of the keys of the span's baggage items, which win, up to one that would
-// exceed its limits on baggage. value merged read if, after some of its first members, taken for
-// the tracer's own, it has the members that the tracer would have merged then, and no other: as
-// they keep their text, a repeated member is matched once for each time read has it. Otherwise
-// the tracer replaced read, as it does without LLM Observability. The tracer doesn't tell which: a
+// mergeableKey) and those of the keys of the span's baggage items with a value, which win, up to
+// one that would exceed its limits on baggage. Those keys are those of spanBaggage, the span's
+// baggage items: the tracer injects the items up to one past its limits, but skips the members of
+// all of their keys. value merged read if, after some of its first members, taken for the
+// tracer's own, it has the members that the tracer would have merged then, and no other: as they
+// keep their text, a repeated member is matched once for each time read has it. Otherwise the
+// tracer replaced read, as it does without LLM Observability. The tracer doesn't tell which: a
 // value that replaced read with the span's baggage items of all of its keys is taken for a merge,
 // as the package documentation says.
-func mergedInto(read, value string) bool {
+func mergedInto(read, value string, spanBaggage func(handler func(key, value string) bool)) bool {
 	members := strings.Split(value, ",")
 	for i, member := range members {
 		members[i] = strings.TrimSpace(member)
 	}
-	// The tracer's value has at most baggageMaxMembers members, so this tries as many splits.
 	ownKeys := make(map[string]struct{}, len(members))
+	spanBaggage(func(key, value string) bool {
+		if value != "" {
+			ownKeys[key] = struct{}{}
+		}
+		return true
+	})
+	// The tracer's value has at most baggageMaxMembers members, so this tries as many splits.
 	for own := 0; ; own++ {
 		if mergedAfter(read, value, members[own:], ownKeys) {
 			return true

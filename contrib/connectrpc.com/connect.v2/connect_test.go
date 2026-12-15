@@ -3363,7 +3363,9 @@ func TestMergedInto(t *testing.T) {
 	for _, test := range []struct {
 		name        string
 		read, value string
-		merged      bool
+		// span is the span's baggage, which the tracer injects before it merges read.
+		span   map[string]string
+		merged bool
 	}{
 		{name: "merged", read: "a=1,b=2", value: "user=alice,a=1,b=2", merged: true},
 		{name: "replaced", read: "a=1,b=2", value: "user=alice"},
@@ -3382,9 +3384,21 @@ func TestMergedInto(t *testing.T) {
 			value: long("a", 4000) + "," + long("c", 4000),
 		},
 		{name: "stopped at the member limit", read: baggageOf(70), value: baggageOf(baggageMaxMembers), merged: true},
+		{
+			name: "span's key of an item past the byte limit wins", read: "large=small,tenant=acme", value: "tenant=acme",
+			span: map[string]string{"large": strings.Repeat("x", 8192)}, merged: true,
+		},
+		{name: "span's key of an empty item doesn't win", read: "a=1,b=2", value: "b=2", span: map[string]string{"a": ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.merged, mergedInto(test.read, test.value))
+			spanBaggage := func(handler func(key, value string) bool) {
+				for key, value := range test.span {
+					if !handler(key, value) {
+						return
+					}
+				}
+			}
+			assert.Equal(t, test.merged, mergedInto(test.read, test.value, spanBaggage))
 		})
 	}
 }
@@ -3404,6 +3418,9 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 		caller string
 		// spanBaggage is whether the application's span has a baggage item, user=alice.
 		spanBaggage bool
+		// largeSpanItem is whether the application's span has a baggage item, large, past the
+		// tracer's byte limit, which the tracer doesn't inject.
+		largeSpanItem bool
 		// interceptors is the number of tracing interceptors that the client stacks.
 		interceptors int
 		// calls is the number of calls through the CallInfo.
@@ -3444,6 +3461,10 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 			want: []string{"a=" + longValue, "a=" + longValue},
 		},
 		{name: "first member past the tracer's byte limit", caller: "a=" + strings.Repeat("x", 8192) + ",b=1", interceptors: 2, calls: 2},
+		{
+			name: "span's item past the tracer's byte limit", caller: "large=small,tenant=acme", largeSpanItem: true, interceptors: 2, calls: 2,
+			want: []string{"tenant=acme"},
+		},
 		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
 		{name: "only stale llmobs members, stacked interceptors", caller: "llmobs.parent_id=stale", interceptors: 2, calls: 2},
 	} {
@@ -3453,6 +3474,9 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 			defer parent.Finish()
 			if test.spanBaggage {
 				parent.SetBaggageItem("user", "alice")
+			}
+			if test.largeSpanItem {
+				parent.SetBaggageItem("large", strings.Repeat("x", 8192))
 			}
 			var sent [][]string
 			client := connectrpc.ClientFunc(func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
