@@ -519,6 +519,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Name the repository: in a workflow_call run, the default is the caller's repository,
+          # which may not contain go-retry.sh.
+          repository: DataDog/dd-trace-go
+          ref: ${{ inputs.ref || github.ref }}
           sparse-checkout: |-
             .github/workflows/apps/go-retry.sh
           sparse-checkout-cone-mode: false
