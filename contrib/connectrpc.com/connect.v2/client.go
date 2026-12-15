@@ -104,12 +104,14 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		}
 	}()
 	guard.Run(func() {
-		// The application's W3C baggage, which the tracer replaces unless it merges it, for a
-		// stream that sends no trace headers (see sendsTraceHeaders).
 		callerBaggage := appBaggage(header)
 		// The interceptors and transport that next wraps may send the request header while they
 		// open the stream: inject first, replacing the trace headers of an earlier call.
 		cfg.inject(ctx, header)
+		// A stream that sends no trace headers (see sendsTraceHeaders) gives back the application's
+		// W3C baggage that the injection replaced. It is told now: an interceptor within this one
+		// may remove the injected baggage, as a tracing one does for such a stream.
+		replaced := replacedBaggage(header, callerBaggage)
 		injected = injectedSlices(header)
 		stream, err = next(ctx, spec)
 		if err != nil {
@@ -133,7 +135,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		sendsTraceHeaders := cfg.sendsTraceHeaders(stream)
 		switch {
 		case !sendsTraceHeaders:
-			dropTraceHeaders(header, callerBaggage)
+			dropTraceHeaders(header, replaced)
 			injected = nil
 		case injectionChanged(header, injected):
 			keepAddedBaggage(header, func() {
@@ -657,21 +659,34 @@ func appBaggage(header *connectrpc.Header) []string {
 	return append(baggage, values[1:]...)
 }
 
+// replacedBaggage returns callerBaggage, the application's W3C baggage values that appBaggage
+// returned before an injection into header, if the injection replaced or deleted them rather than
+// merged them or left them, or nil.
+func replacedBaggage(header *connectrpc.Header, callerBaggage []string) []string {
+	if len(callerBaggage) == 0 {
+		return nil
+	}
+	if values := header.Values(baggageKey); len(values) > 0 && (!isInjected(values) || mergedBaggage(values) != "") {
+		return nil
+	}
+	return callerBaggage
+}
+
 // dropTraceHeaders removes the trace headers injected into header, for a stream that sends none
-// (see sendsTraceHeaders). If the injected W3C baggage replaced callerBaggage, the application's
-// that appBaggage returned before the call injected into header, rather than merged it, it gives
-// it back, followed by the values added since that it doesn't hold: a re-injection keeps those of
-// the application (see keepAddedBaggage).
-func dropTraceHeaders(header *connectrpc.Header, callerBaggage []string) {
-	values := header.Values(baggageKey)
-	replaced := len(callerBaggage) > 0 && isInjected(values) && mergedBaggage(values) == ""
+// (see sendsTraceHeaders), and gives back replaced, the application's W3C baggage that the call's
+// injection replaced (see replacedBaggage), followed by the baggage values that header holds since
+// and replaced doesn't: a re-injection keeps those of the application (see keepAddedBaggage). It
+// gives replaced back even if an interceptor within this one removed the injected baggage, as a
+// tracing one does for such a stream: that can't be told from a removal that the application
+// meant, which removed the injected baggage, not replaced.
+func dropTraceHeaders(header *connectrpc.Header, replaced []string) {
 	clearInjected(header)
-	if !replaced {
+	if len(replaced) == 0 {
 		return
 	}
-	baggage := slices.Clone(callerBaggage)
+	baggage := slices.Clone(replaced)
 	for _, value := range header.Values(baggageKey) {
-		if !slices.Contains(callerBaggage, value) {
+		if !slices.Contains(replaced, value) {
 			baggage = append(baggage, value)
 		}
 	}

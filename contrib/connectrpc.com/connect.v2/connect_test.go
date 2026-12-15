@@ -3060,7 +3060,8 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 // injected while it opened, and those that another call sharing the CallInfo injected once it was
 // open, unless it has no spans and isn't wrapped. The application's W3C baggage, which it set
 // before the call, or added after an earlier call injected its own, is sent as it was, whether the
-// tracer replaced it or, with LLM Observability, merged it, unless a call to another procedure
+// tracer replaced it or, with LLM Observability, merged it, and whether the client stacks tracing
+// interceptors, as manual and automatic instrumentation do, unless a call to another procedure
 // replaced it, as any injection does.
 func TestWebSocketStreamTraceHeaders(t *testing.T) {
 	for _, tracerMode := range []struct {
@@ -3105,14 +3106,15 @@ func TestWebSocketStreamTraceHeaders(t *testing.T) {
 					},
 				},
 			} {
-				for _, earlierCall := range []bool{false, true} {
+				for _, setup := range []struct{ earlierCall, stacked bool }{{}, {earlierCall: true}, {stacked: true}, {earlierCall: true, stacked: true}} {
+					earlierCall, stacked := setup.earlierCall, setup.stacked
 					for _, sendTraceHeaders := range []bool{false, true} {
 						if !mode.traced && other.replacesBaggage && !sendTraceHeaders {
 							// Documented: the stream isn't wrapped, so nothing removes the trace
 							// headers that the other call injected.
 							continue
 						}
-						name := fmt.Sprintf("%s/%s/%s/earlier call %t/WithWebSocketTraceHeaders %t", tracerMode.name, mode.name, other.name, earlierCall, sendTraceHeaders)
+						name := fmt.Sprintf("%s/%s/%s/earlier call %t/stacked %t/WithWebSocketTraceHeaders %t", tracerMode.name, mode.name, other.name, earlierCall, stacked, sendTraceHeaders)
 						t.Run(name, func(t *testing.T) {
 							if tracerMode.llmobs {
 								bootstrapLLMObs(t)
@@ -3153,6 +3155,9 @@ func TestWebSocketStreamTraceHeaders(t *testing.T) {
 							next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
 								nextCtx = ctx
 								return fakeClientFunc(webSocket, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+							}
+							if stacked {
+								next = NewClientInterceptor(opts...)(next)
 							}
 							stream, err := NewClientInterceptor(opts...)(next)(ctx, bidiSpec)
 							require.NoError(t, err)
@@ -3234,6 +3239,39 @@ func TestWebSocketStreamPassedThrough(t *testing.T) {
 				} else {
 					assert.Empty(t, injected)
 				}
+			})
+		}
+	}
+}
+
+// TestWebSocketStreamBaggageThatTheTracerDeletes checks that a stream that connecthttp carries over a
+// WebSocket, which sends no trace headers, sends the application's W3C baggage as it set it when
+// the tracer, with LLM Observability, deleted it, as it does when it would merge none of its
+// members, whether the client stacks tracing interceptors or not.
+func TestWebSocketStreamBaggageThatTheTracerDeletes(t *testing.T) {
+	for _, caller := range []string{"llmobs.parent_id=stale", "a=" + strings.Repeat("x", 8192) + ",b=1"} {
+		for _, interceptors := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%.20s/%d interceptors", caller, interceptors), func(t *testing.T) {
+				bootstrapLLMObs(t)
+				useFakeWebSocketStream(t)
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				defer parent.Finish()
+				ctx, info := connectrpc.NewClientContext(ctx)
+				header := info.RequestHeader()
+				header.Set("baggage", caller)
+				var sent []string
+				next := fakeClientFunc(&fakeWebSocketStream{fakeClientStream{send: func() error {
+					sent = slices.Clone(header.Values("baggage"))
+					return nil
+				}}}, connectrpc.ProtocolNameConnect, fakePeerAddr)
+				for range interceptors {
+					next = NewClientInterceptor()(next)
+				}
+				stream, err := next(ctx, bidiSpec)
+				require.NoError(t, err)
+				defer func() { _ = stream.Close() }()
+				require.NoError(t, stream.Send(wrapperspb.String("hello")))
+				assert.Equal(t, []string{caller}, sent)
 			})
 		}
 	}
