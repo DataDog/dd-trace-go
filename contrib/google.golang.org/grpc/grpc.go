@@ -194,13 +194,20 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if hasDrop {
 		ruleTags--
 	}
-	refresh := kind == ext.SpanKindClient && (manual || ((override || ruleTags > 0) && span.Root() == span))
+	// Middleware can force a decision after Kratos prepared the headers,
+	// even when this interceptor has no options of its own.
+	var changed bool
+	if injected, ok := marker.(interface{ KratosGRPCPriority() int }); ok && kind == ext.SpanKindClient {
+		current, _ := span.Context().SamplingPriority()
+		changed = current != injected.KratosGRPCPriority()
+	}
+	refresh := kind == ext.SpanKindClient && (manual || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
 	var priority int
 	if refresh {
 		before = metadata.MD{}
 		if manual {
-			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(before)); err != nil {
+			if err := tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}); err != nil {
 				before = nil
 			}
 		} else {
@@ -215,6 +222,13 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	// An explicit service.name wins over the integration service at span
 	// start. Use the same mapping and version handling on the shared span.
 	service, tagged := cfg.tags[ext.ServiceName].(string)
+	if ptr, ok := cfg.tags[ext.ServiceName].(*string); ok {
+		// Match Span.SetTag's dereference, including nil as the zero value.
+		tagged = true
+		if ptr != nil {
+			service = *ptr
+		}
+	}
 	if tagged {
 		const manualSource = "m" // tracer.serviceSourceManual
 		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: service, Source: manualSource})
@@ -231,7 +245,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, priority, manual)
+		ctx = refreshSampling(ctx, span, before, priority, manual || changed)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {

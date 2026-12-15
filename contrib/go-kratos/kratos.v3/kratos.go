@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	clienttrace "net/http/httptrace"
@@ -49,6 +50,7 @@ const component = instrumentation.PackageGoKratosV3
 type callState struct {
 	grpcMethod   string
 	grpcSpan     *tracer.Span
+	grpcPriority int
 	grpcPolicy   atomic.Pointer[grpcErrorPolicy]
 	received     atomic.Bool
 	checkReply   bool
@@ -66,6 +68,8 @@ func (s *callState) KratosGRPCMethod() string { return s.grpcMethod }
 
 func (s *callState) KratosGRPCSpan() *tracer.Span { return s.grpcSpan }
 
+func (s *callState) KratosGRPCPriority() int { return s.grpcPriority }
+
 func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
 	s.grpcPolicy.Store(&grpcErrorPolicy{check: check, noDebugStack: noDebugStack})
 }
@@ -74,6 +78,10 @@ func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDeb
 // Orchestrion and otelc to inject this middleware into transport constructors.
 type httpTransporter interface {
 	transport.Transporter
+	httpRequest
+}
+
+type httpRequest interface {
 	Request() *http.Request
 	PathTemplate() string
 }
@@ -222,6 +230,9 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 			span.SetBaggageItem(key, value)
 		}
 		out, restore := injectContext(spanCtx, span, tr)
+		if call != nil && call.grpcSpan != nil {
+			call.grpcPriority, _ = span.Context().SamplingPriority()
+		}
 		if restore != nil {
 			defer restore()
 		}
@@ -301,7 +312,11 @@ func (c *callState) replyChanged(h transport.Header) bool {
 	if c.initialReply == nil {
 		return true
 	}
-	for _, key := range h.Keys() {
+	keys := h.Keys()
+	if len(keys) != len(c.initialReply) {
+		return true
+	}
+	for _, key := range keys {
 		if before, ok := c.initialReply[key]; !ok || !slices.Equal(before, h.Values(key)) {
 			return true
 		}
@@ -406,10 +421,23 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 	if tr.Kind() == transport.KindHTTP && carrier != nil {
 		if h, ok := carrier.(tracer.HTTPHeadersCarrier); ok {
 			attempt.raw = http.Header(h)
+		} else if !canDeleteHeader(header) {
+			// No way to undo Set on this carrier. Give the next handler
+			// an attempt-local header rather than leaking an empty value.
+			local := attemptHeader{make(http.Header)}
+			for _, key := range header.Keys() {
+				for _, value := range header.Values(key) {
+					local.Add(key, value)
+				}
+			}
+			ctx = transport.NewClientContext(ctx, withRequestHeader(tr, local))
+			carrier = tracer.HTTPHeadersCarrier(local.Header)
 		} else {
 			attempt.header = header
 		}
-		attempt.before = attempt.baggage()
+		if attempt.raw != nil || attempt.header != nil {
+			attempt.before = attempt.baggage()
+		}
 	}
 	if carrier != nil {
 		if err := tracer.Inject(span.Context(), carrier); err != nil {
@@ -431,6 +459,46 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	}
 	return ctx, nil
+}
+
+type attemptHeader struct{ http.Header }
+
+func (h attemptHeader) Keys() []string { return slices.Collect(maps.Keys(h.Header)) }
+
+type attemptTransport struct {
+	transport.Transporter
+	header transport.Header
+}
+
+func (t attemptTransport) RequestHeader() transport.Header { return t.header }
+
+func withRequestHeader(tr transport.Transporter, header transport.Header) transport.Transporter {
+	base := attemptTransport{tr, header}
+	req, ok := tr.(httpRequest)
+	if !ok {
+		return base
+	}
+	type response interface{ Response() http.ResponseWriter }
+	if resp, ok := tr.(response); ok {
+		return struct {
+			attemptTransport
+			httpRequest
+			response
+		}{base, req, resp}
+	}
+	return struct {
+		attemptTransport
+		httpRequest
+	}{base, req}
+}
+
+func canDeleteHeader(h transport.Header) bool {
+	switch h.(type) {
+	case interface{ Del(string) }, interface{ Delete(string) }:
+		return true
+	}
+	t := reflect.TypeOf(h)
+	return t.Kind() == reflect.Map && t.Key() == reflect.TypeFor[string]()
 }
 
 // Keep the original carrier for injection: the tracer handles repeated
@@ -465,6 +533,7 @@ func (a *httpAttempt) baggage() http.Header {
 }
 
 func (a *httpAttempt) restore() {
+	var replacedBaggage bool
 	for key, injected := range a.after {
 		if slices.Equal(injected, a.before[key]) {
 			continue
@@ -476,15 +545,21 @@ func (a *httpAttempt) restore() {
 			sent = a.header.Values(key)
 		}
 		if len(sent) < len(injected) || !slices.Equal(sent[:len(injected)], injected) {
+			if strings.EqualFold(key, tracer.DefaultBaggageHeader) {
+				replacedBaggage = true
+			}
 			continue // downstream replacement
 		}
 		a.set(key, append(a.before[key], sent[len(injected):]...))
 	}
+	// Injection can canonicalize "baggage" to "Baggage". Restore a
+	// removed spelling only when the injected header was not replaced.
 	for key, values := range a.before {
-		if _, ok := a.after[key]; !ok && a.raw != nil {
-			if _, replaced := a.raw[key]; !replaced {
-				a.raw[key] = values
-			}
+		if _, ok := a.after[key]; ok || a.raw == nil {
+			continue
+		}
+		if _, replaced := a.raw[key]; !replaced && !replacedBaggage {
+			a.raw[key] = values
 		}
 	}
 }
@@ -513,12 +588,7 @@ func (a *httpAttempt) set(key string, values []string) {
 	case interface{ Delete(string) }:
 		h.Delete(key)
 	default:
-		v := reflect.ValueOf(h)
-		if v.Kind() == reflect.Map && v.Type().Key() == reflect.TypeFor[string]() {
-			v.SetMapIndex(reflect.ValueOf(key), reflect.Value{})
-		} else {
-			h.Set(key, "")
-		}
+		reflect.ValueOf(h).SetMapIndex(reflect.ValueOf(key), reflect.Value{})
 	}
 }
 

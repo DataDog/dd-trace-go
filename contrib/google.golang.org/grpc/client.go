@@ -278,6 +278,12 @@ func setSpanTargetFromPeer(span *tracer.Span, p peer.Peer) {
 type outgoingCarrier struct {
 	grpcutil.MDCarrier
 	baggage []string
+	datadog bool
+}
+
+func (c *outgoingCarrier) SetDatadogTraceID(key, value string) {
+	c.datadog = true
+	c.Set(key, value)
 }
 
 func (c outgoingCarrier) CallerBaggage() string {
@@ -295,15 +301,27 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	// propagation fields instead of appending a second traceparent.
 	fields := metadata.MD{}
 	md, _ := metadata.FromOutgoingContext(ctx)
-	var carrier tracer.TextMapWriter = grpcutil.MDCarrier(fields)
-	if baggage := md.Get(tracer.DefaultBaggageHeader); len(baggage) > 0 {
-		carrier = outgoingCarrier{grpcutil.MDCarrier(fields), baggage}
-	}
+	carrier := &outgoingCarrier{MDCarrier: grpcutil.MDCarrier(fields), baggage: md.Get(tracer.DefaultBaggageHeader)}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
 		return ctx
 	}
 	if md != nil {
+		// Replace optional fields together with their trace ID. In particular,
+		// a 64-bit parent must not inherit a previous 128-bit ID's upper half.
+		if carrier.datadog {
+			md.Delete("x-datadog-tags")
+			md.Delete("x-datadog-origin")
+			md.Delete(tracer.DefaultPriorityHeader)
+		}
+		if fields.Get("traceparent") != nil {
+			md.Delete("tracestate")
+		}
+		if fields.Get("x-b3-traceid") != nil {
+			md.Delete("x-b3-sampled")
+			md.Delete("x-b3-flags")
+			md.Delete("x-b3-parentspanid")
+		}
 		maps.Copy(md, fields)
 		return metadata.NewOutgoingContext(ctx, md)
 	}

@@ -14,6 +14,35 @@ import (
 
 const testDefaultRateLimit = 100.0
 
+func TestSamplingLimiterHistory(t *testing.T) {
+	limiter := NewRateLimiter(100)
+	now := limiter.PrevTime
+	for range 50000 {
+		ok, _ := limiter.AllowOne(now)
+		if !assert.True(t, ok) {
+			break
+		}
+		now = now.Add(10*time.Millisecond - time.Microsecond)
+	}
+	assert.Nil(t, limiter.tail)
+
+	// A single outstanding decision must not retain a history of
+	// already committed spans, even when the bucket never fills.
+	pending, _ := limiter.Decide(now)
+	assert.True(t, pending.Allowed)
+	for range 50000 {
+		now = now.Add(10*time.Millisecond - time.Microsecond)
+		d, _ := limiter.Decide(now)
+		d.Commit()
+	}
+	assert.Same(t, pending.debit, limiter.tail)
+	assert.Nil(t, pending.debit.next)
+	before := limiter.tokens
+	pending.Cancel()
+	assert.Equal(t, before+1, limiter.tokens)
+	assert.Nil(t, limiter.tail)
+}
+
 func TestSamplingLimiterRefund(t *testing.T) {
 	for _, tc := range []struct {
 		name string

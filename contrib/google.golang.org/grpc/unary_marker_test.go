@@ -707,6 +707,7 @@ func TestUnaryMarkerServiceVersion(t *testing.T) {
 	}{
 		{"leaving", "app", "payments", "", tracer.WithServiceVersion(version)},
 		{"entering", "payments", "app", "", tracer.WithServiceVersion(version)},
+		{"pointer", "app", "app", "", tracer.WithServiceVersion(version)},
 		{"universal", "app", "payments", "", tracer.WithUniversalVersion(version)},
 		{"global-same", "app", "payments", version, tracer.WithServiceVersion(version)},
 		{"global-different", "app", "payments", "other", tracer.WithServiceVersion(version)},
@@ -729,6 +730,10 @@ func TestUnaryMarkerServiceVersion(t *testing.T) {
 				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
 				cfg := new(config)
 				WithService(tc.to).apply(cfg)
+				if tc.name == "pointer" {
+					WithService("payments").apply(cfg)
+					WithCustomTag(ext.ServiceName, &tc.to).apply(cfg)
+				}
 				_, owner := cfg.matchKratos(ctx, kind, method)
 				require.Same(t, span, owner)
 				span.Finish()
@@ -757,6 +762,7 @@ func TestUnaryMarkerServiceMapping(t *testing.T) {
 	}{
 		{"option", WithService("payments")},
 		{"tag", WithCustomTag(ext.ServiceName, "payments")},
+		{"pointer", WithCustomTag(ext.ServiceName, new("payments"))},
 	} {
 		for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
 			t.Run(tc.name+"/"+kind, func(t *testing.T) {
@@ -810,6 +816,99 @@ func TestUnaryMarkerTags(t *testing.T) {
 			}
 		})
 	}
+}
+
+type injectedCall struct {
+	*testKratosCall
+	priority int
+}
+
+func (c injectedCall) KratosGRPCPriority() int { return c.priority }
+
+func TestUnaryMarkerMiddlewareSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, keep := range []bool{false, true} {
+		span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
+		if keep {
+			span.SetTag(ext.ManualDrop, true)
+		}
+		md := metadata.MD{}
+		require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+		initial, _ := span.Context().SamplingPriority()
+		call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, initial}
+		ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+		tag, want, flags := ext.ManualDrop, "-1", "-00"
+		if keep {
+			tag, want, flags = ext.ManualKeep, "2", "-01"
+		}
+		span.SetTag(tag, true)
+		err := UnaryClientInterceptor()(metadata.NewOutgoingContext(ctx, md), method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			out, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{want}, out.Get(tracer.DefaultPriorityHeader))
+			assert.Contains(t, strings.Join(out.Get("tracestate"), ","), "dd=s:"+want)
+			assert.True(t, strings.HasSuffix(strings.Join(out.Get("traceparent"), ""), flags))
+			return nil
+		})
+		require.NoError(t, err)
+		span.Finish()
+	}
+}
+
+func TestUnaryMarkerManualDropRefund(t *testing.T) {
+	t.Setenv("DD_TRACE_RATE_LIMIT", "2")
+	const method = "/example.Service/Call"
+	rules := tracer.TraceSamplingRules(tracer.Rule{Rate: 1})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules)))
+	defer tracer.Stop()
+	cfg := new(config)
+	WithCustomTag(ext.ManualDrop, true).apply(cfg)
+	for i := range 3 {
+		span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
+		md := metadata.MD{}
+		require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+		assert.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
+		if i < 2 {
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))
+		}
+		span.Finish()
+	}
+}
+
+func TestUnaryMarkerExplicitParent(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ExtractStyle: "datadog", MaxTagsHeaderLen: 512})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	parent, err := tracer.Extract(grpcutil.MDCarrier(metadata.Pairs(tracer.DefaultTraceIDHeader, "789", tracer.DefaultParentIDHeader, "123", tracer.DefaultPriorityHeader, "1")))
+	require.NoError(t, err)
+	// Keep only the outgoing metadata and marker: an active context
+	// span would take precedence over the explicit ChildOf option.
+	span := tracer.StartSpan("kratos.client.request")
+	defer span.Finish()
+	ctx := context.WithValue(t.Context(), instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+	md := metadata.Pairs("custom", "value", "baggage", "foo=bar")
+	require.NoError(t, tracer.Inject(span.Context(), grpcutil.MDCarrier(md)))
+	md.Set("x-datadog-tags", "_dd.p.tid=6928d1a700000000")
+	md.Set("x-datadog-origin", "synthetics")
+	interceptor := UnaryClientInterceptor(WithSpanOptions(tracer.ChildOf(parent)))
+	err = interceptor(metadata.NewOutgoingContext(ctx, md), method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		out, _ := metadata.FromOutgoingContext(ctx)
+		peer, err := tracer.Extract(grpcutil.MDCarrier(out))
+		require.NoError(t, err)
+		assert.Equal(t, parent.TraceID(), peer.TraceID())
+		assert.Empty(t, out.Get("x-datadog-origin"))
+		assert.Equal(t, []string{"value"}, out.Get("custom"))
+		assert.Equal(t, []string{"foo=bar"}, out.Get("baggage"))
+		return nil
+	})
+	require.NoError(t, err)
+	assert.NotEmpty(t, md.Get("x-datadog-tags"))
 }
 
 func TestUnaryMarkerExplicitStartOptions(t *testing.T) {

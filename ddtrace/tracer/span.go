@@ -217,7 +217,7 @@ func (s *Span) clear() {
 	s.spanLinks = nil
 	s.spanEvents = nil
 	s.statSpan = nil
-	s.ruleDecision = samplingrules.Decision{}
+	s.ruleDecision.Commit()
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
@@ -314,6 +314,9 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 	// Span start, preparatory propagation and final injection share a
 	// single allowance. Only refund an actual debit, never a user tag.
 	reuse := staged && s.ruleDecision.From(limiter)
+	if !reuse {
+		s.ruleDecision.Commit()
+	}
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
@@ -845,6 +848,14 @@ func (s *Span) forceSetSamplingPriorityLocked(priority int, sampler samplernames
 	if s.finished {
 		return
 	}
+	// A manual drop during a staged root handoff supersedes the provisional
+	// draw. Never refund a decision already propagated by another RPC.
+	if priority == ext.PriorityUserReject && s.Root() == s {
+		if _, staged := s.context.trace.samplingLockedForInjection(false, false); staged {
+			s.ruleDecision.Cancel()
+			delete(s.metrics, keyRulesSamplerLimiterRate)
+		}
+	}
 	s.setMetricLocked(keySamplingPriority, float64(priority))
 	s.context.forceSetSamplingPriority(priority, sampler)
 }
@@ -1277,6 +1288,7 @@ func (s *Span) finish(finishTime int64) {
 		return
 	}
 
+	s.ruleDecision.Commit()
 	s.serializeSpanLinksInMeta()
 	s.serializeSpanEvents()
 	s.serializeFFEEvaluations()

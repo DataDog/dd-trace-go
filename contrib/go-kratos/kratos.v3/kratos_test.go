@@ -568,6 +568,54 @@ func TestClientGRPC(t *testing.T) {
 	assert.Equal(t, "8443", span.Tag(ext.TargetPort))
 }
 
+type opaqueHeader struct{ transport.Header }
+
+type opaqueTransport struct{ *testTransport }
+
+func (tr opaqueTransport) RequestHeader() transport.Header { return opaqueHeader{tr.header} }
+
+func TestClientHTTPRetryOpaqueHeader(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := opaqueTransport{&testTransport{kind: transport.KindHTTP, header: testHeader{}}}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	handler := Client()(func(ctx context.Context, first any) (any, error) {
+		current, ok := transport.FromClientContext(ctx)
+		require.True(t, ok)
+		h := current.RequestHeader()
+		if first == true {
+			assert.Equal(t, "first", h.Get("ot-baggage-tenant"))
+		} else {
+			assert.Empty(t, h.Values("ot-baggage-tenant"))
+			assert.Empty(t, h.Values("baggage"))
+		}
+		return nil, nil
+	})
+	_, err := handler(baggage.Set(ctx, "tenant", "first"), true)
+	require.NoError(t, err)
+	_, err = handler(ctx, false)
+	require.NoError(t, err)
+}
+
+func TestClientHTTPBaggageReplacement(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	req.Header["baggage"] = []string{"caller=original"}
+	tr := &testTransport{kind: transport.KindHTTP, request: req}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	_, err := Client()(func(context.Context, any) (any, error) {
+		require.Contains(t, req.Header.Get("Baggage"), "tenant=first")
+		req.Header.Set("Baggage", "tenant=downstream")
+		return nil, nil
+	})(baggage.Set(ctx, "tenant", "first"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "tenant=downstream", req.Header.Get("Baggage"))
+	assert.NotContains(t, req.Header, "baggage")
+}
+
 func TestClientHTTPRetryBaggage(t *testing.T) {
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
 	mt := mocktracer.Start()
@@ -826,20 +874,26 @@ func TestHTTPClientPreallocatedReply(t *testing.T) {
 	tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}, reply: testHeader{}}
 	ctx := transport.NewClientContext(t.Context(), tr)
 	want := kratoserrors.ServiceUnavailable("BUSY", "retry later")
-	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(_ context.Context, send any) (any, error) {
-		if send == true {
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(_ context.Context, change any) (any, error) {
+		switch change {
+		case "add":
+			tr.reply.Set("Content-Type", "application/json")
 			tr.reply.Set("Retry-After", "1")
+		case "remove":
+			delete(tr.reply, "Retry-After")
 		}
 		return nil, want
 	})
-	for _, send := range []bool{false, true, false} {
-		_, err := handler(ctx, send)
+	for _, change := range []string{"none", "add", "none", "remove"} {
+		_, err := handler(ctx, change)
 		require.Same(t, want, err)
 	}
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 3)
-	assert.Equal(t, "503", spans[1].Tag(ext.HTTPCode))
-	assert.Nil(t, spans[1].Tag(ext.ErrorMsg))
+	require.Len(t, spans, 4)
+	for _, i := range []int{1, 3} {
+		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
+	}
 	for _, i := range []int{0, 2} {
 		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
 		assert.Equal(t, want.Error(), spans[i].Tag(ext.ErrorMsg))

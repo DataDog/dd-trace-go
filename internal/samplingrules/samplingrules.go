@@ -9,15 +9,14 @@
 package samplingrules
 
 import (
-	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"weak"
 
 	"golang.org/x/time/rate"
 
@@ -498,22 +497,24 @@ type RateLimiter struct {
 	Limiter *rate.Limiter
 
 	mu          locking.Mutex
-	PrevTime    time.Time    // +checklocks:mu
-	Allowed     float64      // +checklocks:mu
-	Seen        float64      // +checklocks:mu
-	PrevAllowed float64      // +checklocks:mu
-	PrevSeen    float64      // +checklocks:mu
-	tokens      float64      // +checklocks:mu
-	peaks       []bucketPeak // +checklocks:mu
-	lastDebit   time.Time    // +checklocks:mu
-	sequence    uint64       // +checklocks:mu
-	currentFrom uint64       // +checklocks:mu
-	prevFrom    uint64       // +checklocks:mu
+	PrevTime    time.Time // +checklocks:mu
+	Allowed     float64   // +checklocks:mu
+	Seen        float64   // +checklocks:mu
+	PrevAllowed float64   // +checklocks:mu
+	PrevSeen    float64   // +checklocks:mu
+	tokens      float64   // +checklocks:mu
+	tail        *debit    // +checklocks:mu
+	refilledAt  uint64    // +checklocks:mu
+	tracking    bool      // +checklocks:mu
+	lastDebit   time.Time // +checklocks:mu
+	sequence    uint64    // +checklocks:mu
+	currentFrom uint64    // +checklocks:mu
+	prevFrom    uint64    // +checklocks:mu
 }
 
 // AllowOne returns whether a single event is allowed and the effective rate.
 func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
-	decision, effective := r.Decide(now)
+	decision, effective := r.decide(now, false)
 	return decision.Allowed, effective
 }
 
@@ -521,6 +522,7 @@ func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
 // sampling rule is finalized; do not copy it after handing it to the span.
 type Decision struct {
 	limiter *RateLimiter
+	debit   *debit
 	id      uint64
 	Allowed bool
 }
@@ -555,12 +557,24 @@ func (r *RateLimiter) decide(now time.Time, reversible bool) (Decision, float64)
 	}
 	r.Seen++
 	r.sequence++
-	sampled := r.allowLocked(now, reversible)
-	if sampled {
+	d := Decision{limiter: r, id: r.sequence}
+	d.Allowed = r.allowLocked(now, reversible, &d)
+	if d.Allowed {
 		r.Allowed++
 	}
 	er := (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
-	return Decision{limiter: r, id: r.sequence, Allowed: sampled}, er
+	return d, er
+}
+
+// Commit releases the refund checkpoint when a span's decision is final.
+func (d *Decision) Commit() {
+	if d.debit != nil {
+		r := d.limiter
+		r.mu.Lock()
+		r.releaseLocked(d, false)
+		r.mu.Unlock()
+	}
+	*d = Decision{}
 }
 
 // Cancel removes a discarded attempt from its original statistics window.
@@ -573,9 +587,7 @@ func (d *Decision) Cancel() {
 	d.limiter = nil
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if d.Allowed {
-		r.refundLocked(d.id)
-	}
+	r.releaseLocked(d, true)
 	switch {
 	case d.id >= r.currentFrom:
 		r.Seen--
@@ -590,45 +602,52 @@ func (d *Decision) Cancel() {
 	}
 }
 
-// A peak is the balance just before a draw. A later, higher balance
-// supersedes all lower ones for the purpose of capping a refund.
-type bucketPeak struct {
-	id     uint64
-	tokens float64
+// Each live decision needs just the largest pre-draw balance until the
+// next reversible decision. Earlier decisions own the forward chain; a
+// limiter's tail must not keep abandoned decisions alive.
+type debit struct {
+	prev weak.Pointer[debit]
+	next *debit
+	peak float64
 }
 
 // +checklocks:r.mu
-func (r *RateLimiter) refundLocked(id uint64) {
-	// Without this draw, every subsequent balance would be one token
-	// higher, until clipped by the burst. The highest later balance
-	// determines how much of that token survives, including fractions.
-	i, _ := slices.BinarySearchFunc(r.peaks, id+1, func(p bucketPeak, target uint64) int {
-		return cmp.Compare(p.id, target)
-	})
-	if i == len(r.peaks) {
-		r.tokens++
+func (r *RateLimiter) releaseLocked(d *Decision, cancel bool) {
+	node := d.debit
+	d.debit = nil
+	if node == nil || d.id < r.refilledAt {
 		return
 	}
-	refund := min(1, float64(r.Limiter.Burst())-r.peaks[i].tokens)
-	if refund == 0 {
-		return
+	if cancel {
+		// The highest later balance limits how much of this token
+		// survives intervening refills, including fractional refunds.
+		var peak float64
+		for p := node; p != nil; p = p.next {
+			peak = max(peak, p.peak)
+		}
+		refund := min(1, float64(r.Limiter.Burst())-peak)
+		r.tokens += refund
+		for p := node; p != nil; p = p.next {
+			p.peak += refund
+		}
 	}
-	r.tokens += refund
-	for j := i; j < len(r.peaks); j++ {
-		r.peaks[j].tokens += refund
+	// Merge this interval into its predecessor without losing a peak
+	// needed for an older, still reversible decision.
+	prev := node.prev.Value()
+	if prev != nil {
+		prev.peak = max(prev.peak, node.peak)
+		prev.next = node.next
 	}
-	// An earlier cancellation must see the new high-water mark too.
-	start := i
-	for start > 0 && r.peaks[start-1].tokens <= r.peaks[i].tokens {
-		start--
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		r.tail = prev
 	}
-	r.peaks = slices.Delete(r.peaks, start, i)
 }
 
 // +checklocks:r.mu
-func (r *RateLimiter) allowLocked(now time.Time, reversible bool) bool {
-	// Ordinary single-span limiters never need cancellation bookkeeping.
-	if !reversible && len(r.peaks) == 0 {
+func (r *RateLimiter) allowLocked(now time.Time, reversible bool, d *Decision) bool {
+	if !reversible && !r.tracking {
 		return r.Limiter.AllowN(now, 1)
 	}
 	limit := r.Limiter.Limit()
@@ -636,20 +655,30 @@ func (r *RateLimiter) allowLocked(now time.Time, reversible bool) bool {
 		return true
 	}
 	burst := float64(r.Limiter.Burst())
-	tokens := burst
-	if len(r.peaks) > 0 {
+	var tokens float64
+	if r.tracking {
 		elapsed := max(0, now.Sub(r.lastDebit).Seconds())
 		tokens = min(burst, r.tokens+elapsed*float64(limit))
+	} else {
+		tokens = r.Limiter.TokensAt(now)
 	}
 	if tokens < 1 {
 		return false
 	}
-	// Keep only decreasing peaks. A full refill supersedes all history;
-	// a partial refill does not by itself retire any particular decision.
-	for n := len(r.peaks); n > 0 && r.peaks[n-1].tokens <= tokens; n-- {
-		r.peaks = r.peaks[:n-1]
+	if tokens == burst {
+		r.refilledAt = r.sequence
+		r.tail = nil
+	} else if r.tail != nil {
+		r.tail.peak = max(r.tail.peak, tokens)
 	}
-	r.peaks = append(r.peaks, bucketPeak{r.sequence, tokens})
+	if reversible {
+		d.debit = &debit{prev: weak.Make(r.tail)}
+		if r.tail != nil {
+			r.tail.next = d.debit
+		}
+		r.tail = d.debit
+	}
+	r.tracking = true
 	r.tokens = tokens - 1
 	r.lastDebit = now
 	return true
