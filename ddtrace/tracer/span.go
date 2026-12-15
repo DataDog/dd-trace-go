@@ -175,6 +175,9 @@ type Span struct {
 
 	// +checklocks:mu
 	finished bool `msg:"-"` // true if the span has been submitted to a tracer. Can only be read/modified if the trace is locked.
+	// isTraceRoot is true while this span is the root of its trace. It is set in
+	// initSpanContext and cleared in clear(), so a reused span gets it only for its new trace.
+	isTraceRoot bool `msg:"-"`
 	// +checklocks:mu
 	integration string `msg:"-"` // where the span was started from, such as a specific contrib or "manual"
 	// +checklocks:mu
@@ -219,6 +222,7 @@ func (s *Span) clear() {
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
+	s.isTraceRoot = false
 	s.integration = ""
 	s.supportsEvents = false
 	s.pprofCtxActive = nil
@@ -542,8 +546,9 @@ func (s *Span) SetTag(key string, value any) {
 
 // SetMetaStruct adds a tag with the given key and value to the `meta_struct`
 // field of the span if meta_struct export is available and returns true. If
-// meta_struct is unavailable (unsupported by the agent or in OTLP export mode)
-// or the receiver is nil, nothing is stored in the span and false is returned.
+// meta_struct is unavailable (unsupported by the agent or in OTLP export mode),
+// the receiver is nil, or the span is already finished, nothing is stored in
+// the span and false is returned.
 func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	if s == nil {
 		return false
@@ -556,6 +561,12 @@ func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Spans are marked finished before they are flushed. Writes after that point
+	// could race with the flush or with a span that reuses this struct.
+	if s.finished {
+		return false
+	}
 
 	s.setMetaStructLocked(key, value)
 	return true

@@ -1175,3 +1175,33 @@ func TestSpanPoolEndToEndCorrectness(t *testing.T) {
 		require.True(t, ok, "missing iter value %d", i)
 	}
 }
+
+// TestSpanPoolRootFlagClearedOnClear checks that a span loses its root flag when it is
+// cleared for reuse, so a reused struct never looks like the root of its new trace.
+func TestSpanPoolRootFlagClearedOnClear(t *testing.T) {
+	_, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	span := newBasicSpan("root")
+	span.isTraceRoot = true
+	span.clear()
+	assert.False(t, span.isTraceRoot)
+}
+
+// TestSpanPoolRootFlagOnlyOnRoot checks that only the first span of a trace has the root flag.
+func TestSpanPoolRootFlagOnlyOnRoot(t *testing.T) {
+	_, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := StartSpan("root")
+	defer root.Finish()
+	ctx := ContextWithSpan(context.Background(), root)
+	child, _ := StartSpanFromContext(ctx, "child")
+	defer child.Finish()
+
+	assert.True(t, root.isTraceRoot)
+	assert.False(t, child.isTraceRoot)
+	assert.Same(t, root, root.context.trace.root)
+}

@@ -649,6 +649,21 @@ func TestSpanSetMetaStruct(t *testing.T) {
 		assert.NotContains(t, span.metaStruct, "key")
 	})
 
+	t.Run("finished span", func(t *testing.T) {
+		tracer, _, _, stop, err := startTestTracer(t)
+		require.NoError(t, err)
+		defer stop()
+
+		agentFeatures := tracer.config.agent.load()
+		agentFeatures.metaStructAvailable = true
+		tracer.config.agent.store(agentFeatures)
+
+		span := newBasicSpan("web.request")
+		span.Finish()
+		assert.False(t, span.SetMetaStruct("key", &testMsgpStruct{A: "late"}))
+		assert.NotContains(t, span.metaStruct, "key")
+	})
+
 	t.Run("concurrent", func(t *testing.T) {
 		tracer, _, _, stop, err := startTestTracer(t)
 		require.NoError(t, err)

@@ -383,6 +383,7 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 	if context.trace.root == nil {
 		// first span in the trace can safely be assumed to be the root
 		context.trace.root = span
+		span.isTraceRoot = true
 	}
 	// put span in context's trace
 	context.trace.push(span)
@@ -1167,7 +1168,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 		s.setMetaLocked(keyBaseService, tc.ServiceTag)
 	}
 	priority := t.priority.Load()
-	if s == t.root && priority != nil {
+	if s.isTraceRoot && priority != nil {
 		// after the root has finished we lock down the priority;
 		// we won't be able to make changes to a span after finishing
 		// without causing a race condition.
@@ -1260,7 +1261,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 	spansToRelease := finishedSpans
 	if t.root != nil {
 		for i, s2 := range finishedSpans {
-			if s2 == t.root {
+			if s2.isTraceRoot {
 				t.rootFlushed = true
 				spansToRelease = append(append([]*Span(nil), finishedSpans[:i]...), finishedSpans[i+1:]...)
 				break

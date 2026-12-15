@@ -1559,13 +1559,13 @@ func (t *tracer) computeSpanStats(trace *trace, span *Span) {
 	// computation: don't let the agent-capability check gate out OTLP-only mode.
 	if !t.config.internalConfig.TracingEnabled() ||
 		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
-		if span == trace.root {
+		if span.isTraceRoot {
 			trace.filterReject = false
 		}
 		return
 	}
 	span.statSpan, _ = t.stats.newTracerStatSpan(span, t.obfuscator)
-	if span == trace.root {
+	if span.isTraceRoot {
 		trace.filterReject = agentFeatures.traceFilters != nil && agentFeatures.traceFilters.reject(span)
 	}
 }
