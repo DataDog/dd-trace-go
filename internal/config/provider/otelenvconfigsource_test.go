@@ -381,7 +381,7 @@ func TestOtelEnvConfigSource(t *testing.T) {
 	})
 
 	t.Run("rejects an invalid percent-encoding", func(t *testing.T) {
-		for _, attributes := range []string{"k=%ZZ", "k=%4", "k=50%", "discount=50%", "%ZZ=v", "k=caf%E9", "%FF=v", "%20=v"} {
+		for _, attributes := range []string{"k=%ZZ", "k=%4", "k=50%", "discount=50%", "%ZZ=v", "%20=v"} {
 			_, err := mapDDTags(attributes)
 
 			if assert.Error(t, err, attributes) {

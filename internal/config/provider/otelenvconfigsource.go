@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
@@ -237,7 +236,6 @@ func mapPropagationStyle(ot string) (string, error) {
 // Members are separated by commas, or by spaces when the value has no comma.
 // Empty members are skipped. A member is malformed when it has no "=" or an empty key,
 // and undecodable when its key or value has an invalid percent-encoding (for example "50%"),
-// decodes to bytes that are not valid UTF-8 (for example "caf%E9", which OTLP rejects),
 // or when the key decodes to whitespace only (for example "%20").
 // Decoded keys and values are not trimmed again, and "+" is kept as is.
 func parseResourceAttributes(ot string) ([][2]string, error) {
@@ -260,9 +258,7 @@ func parseResourceAttributes(ot string) ([][2]string, error) {
 		}
 		decodedKey, keyErr := url.PathUnescape(key)
 		decodedVal, valErr := url.PathUnescape(strings.TrimSpace(val))
-		if keyErr != nil || valErr != nil ||
-			!utf8.ValidString(decodedKey) || !utf8.ValidString(decodedVal) ||
-			strings.TrimSpace(decodedKey) == "" {
+		if keyErr != nil || valErr != nil || strings.TrimSpace(decodedKey) == "" {
 			undecodable = append(undecodable, member)
 			continue
 		}

@@ -123,7 +123,7 @@ func TestValidateSendRetries(t *testing.T) {
 	}
 }
 
-func TestParseGlobalTags(t *testing.T) {
+func TestCleanGlobalTags(t *testing.T) {
 	tests := []struct {
 		name string
 		in   map[string]string
