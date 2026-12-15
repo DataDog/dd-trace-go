@@ -201,7 +201,9 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		current, _ := span.Context().SamplingPriority()
 		changed = current != injected.KratosGRPCPriority()
 	}
-	refresh := kind == ext.SpanKindClient && (manual || changed || ((override || ruleTags > 0) && span.Root() == span))
+	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
+	// manual tag path. Snapshot before applying it even without other tags.
+	refresh := kind == ext.SpanKindClient && (manual || hasKeep || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
 	var priority int
 	if refresh {
@@ -215,8 +217,13 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			md, _ := metadata.FromOutgoingContext(ctx)
 			refresh = tracer.Inject(span.Context(), snapshot) == nil && !snapshot.replaced(md)
 		}
-		// A numeric AppSec keep can change priority while applying tags,
-		// before the final injection (even for carriers without trace tags).
+		// A fresh snapshot already contains a middleware's decision. For
+		// custom fields compare against what Kratos actually injected.
+		if changed {
+			if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); ok && original.KratosGRPCHeaders() != nil {
+				before = original.KratosGRPCHeaders()
+			}
+		}
 		priority, _ = span.Context().SamplingPriority()
 	}
 	// An explicit service.name wins over the integration service at span

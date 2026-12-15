@@ -821,16 +821,39 @@ func TestUnaryMarkerTags(t *testing.T) {
 type injectedCall struct {
 	*testKratosCall
 	priority int
+	headers  metadata.MD
 }
 
-func (c injectedCall) KratosGRPCPriority() int { return c.priority }
+func (c injectedCall) KratosGRPCPriority() int        { return c.priority }
+func (c injectedCall) KratosGRPCHeaders() metadata.MD { return c.headers }
+
+func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := customSamplingPropagator{tracer.NewPropagator(nil)}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	md := metadata.MD{}
+	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, md.Copy()}
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+	md.Set("custom-parent", "456")
+	span.SetTag(ext.ManualKeep, true)
+	ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+	out, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, []string{"sample=true"}, out.Get("custom-decision"))
+	assert.Equal(t, []string{"456"}, out.Get("custom-parent"))
+}
 
 func TestUnaryMarkerMiddlewareSampling(t *testing.T) {
 	const method = "/example.Service/Call"
 	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512})
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
-	for _, keep := range []bool{false, true} {
+	for _, mode := range []string{"drop", "keep", "appsec"} {
+		keep := mode != "drop"
 		span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
 		if keep {
 			span.SetTag(ext.ManualDrop, true)
@@ -838,14 +861,19 @@ func TestUnaryMarkerMiddlewareSampling(t *testing.T) {
 		md := metadata.MD{}
 		require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 		initial, _ := span.Context().SamplingPriority()
-		call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, initial}
+		call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, initial, md.Copy()}
 		ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 		tag, want, flags := ext.ManualDrop, "-1", "-00"
 		if keep {
 			tag, want, flags = ext.ManualKeep, "2", "-01"
 		}
-		span.SetTag(tag, true)
-		err := UnaryClientInterceptor()(metadata.NewOutgoingContext(ctx, md), method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		var opts []Option
+		if mode == "appsec" {
+			opts = append(opts, WithCustomTag(ext.ManualKeep, 5))
+		} else {
+			span.SetTag(tag, true)
+		}
+		err := UnaryClientInterceptor(opts...)(metadata.NewOutgoingContext(ctx, md), method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
 			out, _ := metadata.FromOutgoingContext(ctx)
 			assert.Equal(t, []string{want}, out.Get(tracer.DefaultPriorityHeader))
 			assert.Contains(t, strings.Join(out.Get("tracestate"), ","), "dd=s:"+want)
@@ -865,13 +893,20 @@ func TestUnaryMarkerManualDropRefund(t *testing.T) {
 	defer tracer.Stop()
 	cfg := new(config)
 	WithCustomTag(ext.ManualDrop, true).apply(cfg)
-	for i := range 3 {
+	for i := range 5 {
 		span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
 		md := metadata.MD{}
 		require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 		assert.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
-		if i < 2 {
-			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+		if i < 4 {
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			if i >= 2 {
+				child, _ := tracer.StartSpanFromContext(ctx, "middleware")
+				child.SetTag(ext.ManualDrop, true)
+				child.Finish()
+				cfg = new(config)
+			}
 			ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(ctx)
 			assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))

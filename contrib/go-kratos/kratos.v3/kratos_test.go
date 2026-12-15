@@ -574,6 +574,26 @@ type opaqueTransport struct{ *testTransport }
 
 func (tr opaqueTransport) RequestHeader() transport.Header { return opaqueHeader{tr.header} }
 
+func TestClientHTTPOpaqueRequest(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	tr := opaqueTransport{&testTransport{kind: transport.KindHTTP, request: req, header: testHeader(req.Header)}}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	_, err := Client()(func(ctx context.Context, _ any) (any, error) {
+		current, ok := transport.FromClientContext(ctx)
+		require.True(t, ok)
+		traceID := current.RequestHeader().Get(tracer.DefaultTraceIDHeader)
+		require.NotEmpty(t, traceID)
+		assert.Equal(t, traceID, req.Header.Get(tracer.DefaultTraceIDHeader))
+		assert.Equal(t, "first", req.Header.Get("ot-baggage-tenant"))
+		return nil, nil
+	})(baggage.Set(ctx, "tenant", "first"), nil)
+	require.NoError(t, err)
+	assert.Empty(t, req.Header.Values("ot-baggage-tenant"))
+}
+
 func TestClientHTTPRetryOpaqueHeader(t *testing.T) {
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
 	mt := mocktracer.Start()
@@ -613,6 +633,19 @@ func TestClientHTTPBaggageReplacement(t *testing.T) {
 	})(baggage.Set(ctx, "tenant", "first"), nil)
 	require.NoError(t, err)
 	assert.Equal(t, "tenant=downstream", req.Header.Get("Baggage"))
+	assert.NotContains(t, req.Header, "baggage")
+	// The canonical value can already match the injection, with only
+	// an alternate spelling removed. A replacement must still win.
+	req.Header["Baggage"] = []string{"tenant=first"}
+	req.Header["baggage"] = []string{"tenant=stale"}
+	_, err = Client()(func(context.Context, any) (any, error) {
+		require.Equal(t, "tenant=first", req.Header.Get("Baggage"))
+		require.NotContains(t, req.Header, "baggage")
+		req.Header.Set("Baggage", "tenant=second")
+		return nil, nil
+	})(baggage.Set(ctx, "tenant", "first"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, "tenant=second", req.Header.Get("Baggage"))
 	assert.NotContains(t, req.Header, "baggage")
 }
 
@@ -881,20 +914,22 @@ func TestHTTPClientPreallocatedReply(t *testing.T) {
 			tr.reply.Set("Retry-After", "1")
 		case "remove":
 			delete(tr.reply, "Retry-After")
+		case "clear":
+			clear(tr.reply)
 		}
 		return nil, want
 	})
-	for _, change := range []string{"none", "add", "none", "remove"} {
+	for _, change := range []string{"none", "add", "none", "remove", "clear"} {
 		_, err := handler(ctx, change)
 		require.Same(t, want, err)
 	}
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 4)
+	require.Len(t, spans, 5)
 	for _, i := range []int{1, 3} {
 		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
 		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
 	}
-	for _, i := range []int{0, 2} {
+	for _, i := range []int{0, 2, 4} {
 		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
 		assert.Equal(t, want.Error(), spans[i].Tag(ext.ErrorMsg))
 	}

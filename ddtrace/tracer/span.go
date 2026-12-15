@@ -850,14 +850,29 @@ func (s *Span) forceSetSamplingPriorityLocked(priority int, sampler samplernames
 	}
 	// A manual drop during a staged root handoff supersedes the provisional
 	// draw. Never refund a decision already propagated by another RPC.
-	if priority == ext.PriorityUserReject && s.Root() == s {
+	if root := s.Root(); priority == ext.PriorityUserReject && root != nil {
 		if _, staged := s.context.trace.samplingLockedForInjection(false, false); staged {
-			s.ruleDecision.Cancel()
-			delete(s.metrics, keyRulesSamplerLimiterRate)
+			// A descendant can force the trace-wide drop. The provisional
+			// draw belongs to the root, even when the tag does not.
+			if root == s {
+				s.cancelRuleDecisionLocked()
+			} else {
+				root.mu.Lock()
+				root.cancelRuleDecisionLocked()
+				root.mu.Unlock()
+			}
 		}
 	}
 	s.setMetricLocked(keySamplingPriority, float64(priority))
 	s.context.forceSetSamplingPriority(priority, sampler)
+}
+
+// +checklocks:s.mu
+func (s *Span) cancelRuleDecisionLocked() {
+	if !s.finished {
+		s.ruleDecision.Cancel()
+		delete(s.metrics, keyRulesSamplerLimiterRate)
+	}
 }
 
 // setErrorFlagLocked sets the error flag on the span and adjusts the trace error count.

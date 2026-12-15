@@ -51,6 +51,7 @@ type callState struct {
 	grpcMethod   string
 	grpcSpan     *tracer.Span
 	grpcPriority int
+	grpcHeaders  metadata.MD
 	grpcPolicy   atomic.Pointer[grpcErrorPolicy]
 	received     atomic.Bool
 	checkReply   bool
@@ -69,6 +70,8 @@ func (s *callState) KratosGRPCMethod() string { return s.grpcMethod }
 func (s *callState) KratosGRPCSpan() *tracer.Span { return s.grpcSpan }
 
 func (s *callState) KratosGRPCPriority() int { return s.grpcPriority }
+
+func (s *callState) KratosGRPCHeaders() metadata.MD { return s.grpcHeaders }
 
 func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
 	s.grpcPolicy.Store(&grpcErrorPolicy{check: check, noDebugStack: noDebugStack})
@@ -229,7 +232,7 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 		for key, value := range baggage.All(ctx) {
 			span.SetBaggageItem(key, value)
 		}
-		out, restore := injectContext(spanCtx, span, tr)
+		out, restore := injectContext(spanCtx, span, tr, call)
 		if call != nil && call.grpcSpan != nil {
 			call.grpcPriority, _ = span.Context().SamplingPriority()
 		}
@@ -313,6 +316,11 @@ func (c *callState) replyChanged(h transport.Header) bool {
 		return true
 	}
 	keys := h.Keys()
+	// Clearing stale headers before a retry is not a response. A
+	// response with no headers needs independent evidence from HTTP.
+	if len(keys) == 0 {
+		return false
+	}
 	if len(keys) != len(c.initialReply) {
 		return true
 	}
@@ -394,7 +402,7 @@ func hasHeader(h transport.Header) bool {
 	return h != nil && ((v.Kind() != reflect.Map && v.Kind() != reflect.Pointer) || !v.IsNil())
 }
 
-func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transporter) (context.Context, func()) {
+func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transporter, call *callState) (context.Context, func()) {
 	header := tr.RequestHeader()
 	var carrier tracer.TextMapWriter
 	var grpc *grpcCarrier
@@ -421,6 +429,13 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 	if tr.Kind() == transport.KindHTTP && carrier != nil {
 		if h, ok := carrier.(tracer.HTTPHeadersCarrier); ok {
 			attempt.raw = http.Header(h)
+		} else if !canDeleteHeader(header) && isHTTP && httpTr.Request() != nil {
+			// An opaque wrapper may be backed by the request actually sent.
+			// Use its deletable map so both accessors see this attempt.
+			raw := requestCarrier(httpTr.Request())
+			attempt.raw = http.Header(raw)
+			ctx = transport.NewClientContext(ctx, withRequestHeader(tr, attemptHeader{attempt.raw}))
+			carrier = raw
 		} else if !canDeleteHeader(header) {
 			// No way to undo Set on this carrier. Give the next handler
 			// an attempt-local header rather than leaking an empty value.
@@ -451,6 +466,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	}
 	if grpc != nil {
+		call.grpcHeaders = grpc.injected
 		if grpc.md != nil {
 			ctx = metadata.NewOutgoingContext(ctx, grpc.md)
 		}
@@ -535,9 +551,6 @@ func (a *httpAttempt) baggage() http.Header {
 func (a *httpAttempt) restore() {
 	var replacedBaggage bool
 	for key, injected := range a.after {
-		if slices.Equal(injected, a.before[key]) {
-			continue
-		}
 		var sent []string
 		if a.raw != nil {
 			sent = a.raw[key]
@@ -550,7 +563,9 @@ func (a *httpAttempt) restore() {
 			}
 			continue // downstream replacement
 		}
-		a.set(key, append(a.before[key], sent[len(injected):]...))
+		if !slices.Equal(injected, a.before[key]) {
+			a.set(key, append(a.before[key], sent[len(injected):]...))
+		}
 	}
 	// Injection can canonicalize "baggage" to "Baggage". Restore a
 	// removed spelling only when the injected header was not replaced.
@@ -609,8 +624,9 @@ func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
 
 type grpcCarrier struct {
 	transport.Header
-	md    metadata.MD
-	saved []savedBaggage
+	injected metadata.MD
+	md       metadata.MD
+	saved    []savedBaggage
 }
 
 // DatadogStagedHeaders marks the preparatory injection: a unary gRPC
@@ -698,6 +714,12 @@ func (c *grpcCarrier) Set(key, value string) {
 			return
 		}
 		c.saved = append(c.saved, savedBaggage{key: key, injected: value, original: slices.Clone(original)})
+	} else {
+		// Keep original fields separate from later middleware changes.
+		if c.injected == nil {
+			c.injected = metadata.MD{}
+		}
+		c.injected.Set(key, value)
 	}
 	c.Header.Set(key, value)
 	c.md.Delete(key)
