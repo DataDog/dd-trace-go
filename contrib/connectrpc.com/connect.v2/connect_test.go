@@ -3277,6 +3277,48 @@ func TestWebSocketStreamBaggageThatTheTracerDeletes(t *testing.T) {
 	}
 }
 
+// TestCloseDuringRejectedWebSocketUpgrade checks that the call span records connecthttp's error for
+// a WebSocket upgrade that the server rejects with an HTTP status, which the first Receive returns
+// while Close runs. connect v2.2.0 marks it remote, but with a cause, so it isn't taken for a
+// server's verdict: its message tells it from the teardown, local or remote.
+func TestCloseDuringRejectedWebSocketUpgrade(t *testing.T) {
+	for _, remote := range []bool{true, false} {
+		t.Run(fmt.Sprintf("remote %t", remote), func(t *testing.T) {
+			mt := startMockTracer(t)
+			// As connecthttp's dialError builds it, before Receive marks it remote.
+			rejection := connectrpc.Errorf(connectrpc.CodeUnavailable, "dial WebSocket: HTTP status %d", http.StatusServiceUnavailable).
+				WithCause(errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 503"))
+			if remote {
+				rejection = rejection.WithRemote()
+			}
+			receiving, closing := make(chan struct{}), make(chan struct{})
+			stream, err := traceFakeClient(context.Background(), bidiSpec, &fakeClientStream{
+				receive: func() error {
+					close(receiving)
+					<-closing
+					return rejection
+				},
+				close: func() error {
+					close(closing)
+					return nil
+				},
+			})
+			require.NoError(t, err)
+			received := make(chan error, 1)
+			go func() { received <- stream.Receive(&wrapperspb.StringValue{}) }()
+			<-receiving
+			require.NoError(t, stream.Close())
+			var receiveErr error
+			requireReturns(t, "Receive", func() { receiveErr = <-received })
+			require.ErrorIs(t, receiveErr, rejection)
+
+			clients := spansNamed(mt.FinishedSpans(), operationClient)
+			require.Len(t, clients, 1)
+			assertStatus(t, connectTransport, clients[0], connectrpc.CodeUnavailable)
+		})
+	}
+}
+
 // TestDropTraceHeadersKeepsCallerBaggageOnce checks that dropTraceHeaders gives back the
 // application's W3C baggage that the injected baggage replaced once, even if a re-injection added
 // it back (see keepAddedBaggage), followed by the other values added since.

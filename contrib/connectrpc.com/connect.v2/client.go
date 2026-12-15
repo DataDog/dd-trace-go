@@ -419,11 +419,11 @@ func (s *clientStream) Receive(message any) (err error) {
 		// canceling the context, abandoning a stream with Close is not an error. A server's verdict
 		// comes from the response, which Close only discards, so a Receive that was running before
 		// Close keeps it, even wrapped in or joined with an interceptor's error (see
-		// isServerVerdict), and so does connecthttp's error for a rejecting HTTP status (see
-		// isHTTPStatusError). Other errors are dropped: telling them from the teardown would mean
-		// reading connecthttp's ClientInfo, which in connect v2.0.1 and earlier races the transport
-		// unless the transport's own Receive has returned, and an interceptor within this one may
-		// fail the Receive without calling it.
+		// isServerVerdict), and so does connecthttp's error for a rejecting HTTP status, of a
+		// response or a WebSocket upgrade (see isHTTPStatusError). Other errors are dropped: telling
+		// them from the teardown would mean reading connecthttp's ClientInfo, which in connect
+		// v2.0.1 and earlier races the transport unless the transport's own Receive has returned,
+		// and an interceptor within this one may fail the Receive without calling it.
 		if !s.closing.Load() || (!closedBefore && (isServerVerdict(err) || isHTTPStatusError(err))) {
 			outcome = err
 		} else if response && err != nil {
@@ -442,15 +442,22 @@ func isServerVerdict(err error) (verdict bool) {
 }
 
 // isHTTPStatusError reports whether err is connecthttp's error for a response whose HTTP status
-// rejects the call, as a proxy's or a load balancer's may. connect v2.0.2 and earlier report it as
-// a local error, recognizable only by its message; later versions mark it remote. A panic while
-// unwrapping err reports false.
+// rejects the call, as a proxy's or a load balancer's may, or for a WebSocket upgrade that such a
+// status rejects (connect v2.2.0 and later). connect v2.0.2 and earlier report the former as a
+// local error, and connect marks the latter remote but with a cause, so isServerVerdict doesn't
+// take either for a verdict: they are recognizable only by their message. A panic while unwrapping
+// err reports false.
 //
-// TODO: remove once the go.mod minimum of connect marks it remote (connectrpc/connect-go#1055).
+// TODO: drop the former once the go.mod minimum of connect marks it remote
+// (connectrpc/connect-go#1055).
 func isHTTPStatusError(err error) (rejected bool) {
 	defer func() { _ = recover() }()
 	connectErr, ok := errors.AsType[*connectrpc.Error](err)
-	return ok && connectErr != nil && strings.HasPrefix(connectErr.Message(), "HTTP status ")
+	if !ok || connectErr == nil {
+		return false
+	}
+	message := connectErr.Message()
+	return strings.HasPrefix(message, "HTTP status ") || strings.HasPrefix(message, "dial WebSocket: HTTP status ")
 }
 
 func (s *clientStream) Close() (err error) {
