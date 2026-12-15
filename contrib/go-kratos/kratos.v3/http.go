@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"syscall"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/felixge/httpsnoop"
@@ -119,7 +120,16 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 						before = limited.N
 					} else if w.Header().Get("Content-Length") != "" {
 						source = &responseSource{Reader: r}
-						r = source
+						// net/http can switch to sendfile after sniffing the first
+						// bytes, even for io.Copy without a LimitedReader.
+						if conn, ok := r.(syscall.Conn); ok {
+							r = struct {
+								io.Reader
+								syscall.Conn
+							}{source, conn}
+						} else {
+							r = source
+						}
 					}
 					n, err := next(r)
 					// net/http commits 200 before rejecting an oversized first write.
@@ -136,6 +146,11 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 					next()
 					if httptrace.KnownServerWriter(w) {
 						state.record(http.StatusOK)
+					} else if monitor, ok := w.(interface {
+						Committed() bool
+						Status() int
+					}); ok && monitor.Committed() {
+						state.record(monitor.Status())
 					}
 				}
 			},

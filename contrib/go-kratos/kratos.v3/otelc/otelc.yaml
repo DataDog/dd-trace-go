@@ -43,7 +43,7 @@ kratos_http_client:
         raw: |-
           {{- $opts := .FuncArgument 1 -}}
           {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(o *clientOptions) {
-            o.middleware = append(__dd_slices.Clip(o.middleware), __dd_kratos.Client())
+            o.middleware = __dd_kratos.WrapClientMiddleware(o.middleware)
           })
   imports:
     __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
@@ -58,7 +58,7 @@ kratos_grpc_client:
         raw: |-
           {{- $opts := .FuncArgument 1 -}}
           {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(o *clientOptions) {
-            o.middleware = append(__dd_slices.Clip(o.middleware), __dd_kratos.Client())
+            o.middleware = __dd_kratos.WrapClientMiddleware(o.middleware)
           })
   imports:
     __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2

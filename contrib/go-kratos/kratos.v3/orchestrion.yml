@@ -59,7 +59,7 @@ aspects:
           template: |
             {{- $opts := .Function.Argument 1 -}}
             {{ $opts }} = append(slices.Clip({{ $opts }}), func(o *clientOptions) {
-              o.middleware = append(slices.Clip(o.middleware), kratostrace.Client())
+              o.middleware = kratostrace.WrapClientMiddleware(o.middleware)
             })
   - id: GRPCClient
     join-point:
@@ -76,5 +76,5 @@ aspects:
           template: |
             {{- $opts := .Function.Argument 1 -}}
             {{ $opts }} = append(slices.Clip({{ $opts }}), func(o *clientOptions) {
-              o.middleware = append(slices.Clip(o.middleware), kratostrace.Client())
+              o.middleware = kratostrace.WrapClientMiddleware(o.middleware)
             })

@@ -62,80 +62,81 @@ func Server(opts ...Option) middleware.Middleware {
 	serverDefaults(cfg)
 	applyOptions(cfg, opts)
 	prepareSpanConfig(cfg, ext.SpanKindServer)
+	return cfg.server
+}
 
-	return func(handler middleware.Handler) middleware.Handler {
-		return func(ctx context.Context, req any) (reply any, err error) {
-			tr, ok := transport.FromServerContext(ctx)
-			if !ok {
-				return handler(ctx, req)
+func (cfg *config) server(handler middleware.Handler) middleware.Handler {
+	return func(ctx context.Context, req any) (reply any, err error) {
+		tr, ok := transport.FromServerContext(ctx)
+		if !ok {
+			return handler(ctx, req)
+		}
+
+		var inferredSpan *tracer.Span
+		if tr.Kind() == transport.KindHTTP {
+			if httpTr, ok := tr.(httpTransporter); ok && httpTr.Request() != nil {
+				inferredSpan, ctx = httptrace.StartInferredSpanFromRequest(ctx, httpTr.Request())
 			}
+		}
 
-			var inferredSpan *tracer.Span
-			if tr.Kind() == transport.KindHTTP {
-				if httpTr, ok := tr.(httpTransporter); ok && httpTr.Request() != nil {
-					inferredSpan, ctx = httptrace.StartInferredSpanFromRequest(ctx, httpTr.Request())
-				}
-			}
-
-			tags := startSpanTags(cfg, tr, ext.SpanKindServer)
-			var parentCtx *tracer.SpanContext
-			if header := tr.RequestHeader(); header != nil {
-				if spanctx, extractErr := tracer.Extract(headerCarrier{Header: header}); extractErr == nil {
-					parentCtx = spanctx
-					if spanctx != nil {
-						var items map[string]string
-						spanctx.ForeachBaggageItem(func(key, value string) bool {
-							if items == nil {
-								items = make(map[string]string)
-							}
-							items[key] = value
-							return true
-						})
-						if len(items) > 0 {
-							ctx = baggage.SetAll(ctx, items)
-							if tr.Kind() == transport.KindHTTP {
-								httptrace.SetBaggageTags(tags, items)
-							}
+		tags := startSpanTags(cfg, tr, ext.SpanKindServer)
+		var parentCtx *tracer.SpanContext
+		if header := tr.RequestHeader(); header != nil {
+			if spanctx, extractErr := tracer.Extract(headerCarrier{Header: header}); extractErr == nil {
+				parentCtx = spanctx
+				if spanctx != nil {
+					var items map[string]string
+					spanctx.ForeachBaggageItem(func(key, value string) bool {
+						if items == nil {
+							items = make(map[string]string)
+						}
+						items[key] = value
+						return true
+					})
+					if len(items) > 0 {
+						ctx = baggage.SetAll(ctx, items)
+						if tr.Kind() == transport.KindHTTP {
+							httptrace.SetBaggageTags(tags, items)
 						}
 					}
 				}
 			}
-
-			spanOpts := startSpanOptions(cfg, tags)
-			if inferredSpan != nil {
-				spanOpts = append(spanOpts, tracer.ChildOf(inferredSpan.Context()))
-			} else if parentCtx != nil {
-				if links := parentCtx.SpanLinks(); links != nil {
-					spanOpts = append(spanOpts, tracer.WithSpanLinks(links))
-				}
-				spanOpts = append(spanOpts, tracer.ChildOf(parentCtx))
-			}
-			spanOpts = append(spanOpts, cfg.spanOpts...)
-
-			span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentServer), spanOpts...)
-			if tr.Kind() == transport.KindGRPC {
-				spanCtx = context.WithValue(spanCtx, component, ext.SpanKindServer+":"+tr.Operation())
-			}
-			defer func() {
-				if tr.Kind() == transport.KindHTTP {
-					if state, ok := ctx.Value(httpResponseKey{}).(*httpResponseState); ok {
-						requestErr, inferred := err, inferredSpan
-						state.register(func(code int) {
-							finishSpan(span, tr, requestErr, ext.SpanKindServer, cfg, code)
-							if inferred != nil {
-								finishInferredHTTPSpan(inferred, requestErr, cfg, code)
-							}
-						})
-						return
-					}
-				}
-				finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0)
-				if inferredSpan != nil {
-					finishInferredHTTPSpan(inferredSpan, err, cfg, 0)
-				}
-			}()
-			return handler(spanCtx, req)
 		}
+
+		spanOpts := startSpanOptions(cfg, tags)
+		if inferredSpan != nil {
+			spanOpts = append(spanOpts, tracer.ChildOf(inferredSpan.Context()))
+		} else if parentCtx != nil {
+			if links := parentCtx.SpanLinks(); links != nil {
+				spanOpts = append(spanOpts, tracer.WithSpanLinks(links))
+			}
+			spanOpts = append(spanOpts, tracer.ChildOf(parentCtx))
+		}
+		spanOpts = append(spanOpts, cfg.spanOpts...)
+
+		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentServer), spanOpts...)
+		if tr.Kind() == transport.KindGRPC {
+			spanCtx = context.WithValue(spanCtx, component, ext.SpanKindServer+":"+tr.Operation())
+		}
+		defer func() {
+			if tr.Kind() == transport.KindHTTP {
+				if state, ok := ctx.Value(httpResponseKey{}).(*httpResponseState); ok {
+					requestErr, inferred := err, inferredSpan
+					state.register(func(code int) {
+						finishSpan(span, tr, requestErr, ext.SpanKindServer, cfg, code, nil)
+						if inferred != nil {
+							finishInferredHTTPSpan(inferred, requestErr, cfg, code)
+						}
+					})
+					return
+				}
+			}
+			finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0, nil)
+			if inferredSpan != nil {
+				finishInferredHTTPSpan(inferredSpan, err, cfg, 0)
+			}
+		}()
+		return handler(spanCtx, req)
 	}
 }
 
@@ -146,26 +147,31 @@ func Client(opts ...Option) middleware.Middleware {
 	clientDefaults(cfg)
 	applyOptions(cfg, opts)
 	prepareSpanConfig(cfg, ext.SpanKindClient)
+	return cfg.client
+}
 
-	return func(handler middleware.Handler) middleware.Handler {
-		return func(ctx context.Context, req any) (reply any, err error) {
-			tr, ok := transport.FromClientContext(ctx)
-			if !ok {
-				return handler(ctx, req)
-			}
-
-			spanOpts := startSpanOptions(cfg, startSpanTags(cfg, tr, ext.SpanKindClient))
-			spanOpts = append(spanOpts, cfg.spanOpts...)
-			span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentClient), spanOpts...)
-			if tr.Kind() == transport.KindGRPC {
-				spanCtx = context.WithValue(spanCtx, component, ext.SpanKindClient+":"+tr.Operation())
-			}
-			defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0) }()
-			for key, value := range baggage.All(ctx) {
-				span.SetBaggageItem(key, value)
-			}
-			return handler(injectContext(spanCtx, span, tr), req)
+func (cfg *config) client(handler middleware.Handler) middleware.Handler {
+	return func(ctx context.Context, req any) (reply any, err error) {
+		tr, ok := transport.FromClientContext(ctx)
+		if !ok {
+			return handler(ctx, req)
 		}
+
+		spanOpts := startSpanOptions(cfg, startSpanTags(cfg, tr, ext.SpanKindClient))
+		spanOpts = append(spanOpts, cfg.spanOpts...)
+		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentClient), spanOpts...)
+		if tr.Kind() == transport.KindGRPC {
+			spanCtx = context.WithValue(spanCtx, component, ext.SpanKindClient+":"+tr.Operation())
+		}
+		var previousReply transport.Header
+		if tr.Kind() == transport.KindHTTP {
+			previousReply = tr.ReplyHeader()
+		}
+		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, previousReply) }()
+		for key, value := range baggage.All(ctx) {
+			span.SetBaggageItem(key, value)
+		}
+		return handler(injectContext(spanCtx, span, tr), req)
 	}
 }
 
@@ -179,7 +185,15 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 	header := tr.RequestHeader()
 	var carrier tracer.TextMapWriter
 	var md metadata.MD
-	if hasHeader(header) {
+	// The Kratos HTTP transport snapshots RequestHeader at construction.
+	// A preceding middleware can replace the map on the request it sends.
+	httpTr, nativeHTTP := tr.(interface {
+		httpTransporter
+		Response() http.ResponseWriter
+	})
+	if nativeHTTP && tr.Kind() == transport.KindHTTP && httpTr.Request() != nil {
+		carrier = requestCarrier(httpTr.Request())
+	} else if hasHeader(header) {
 		carrier = headerCarrier{Header: header}
 		if tr.Kind() == transport.KindGRPC {
 			// Kratos appends its headers to outgoing metadata. Remove only the
@@ -190,10 +204,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	} else if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
 		if req := httpTr.Request(); req != nil {
-			if req.Header == nil {
-				req.Header = make(http.Header)
-			}
-			carrier = tracer.HTTPHeadersCarrier(req.Header)
+			carrier = requestCarrier(req)
 		}
 	}
 	if carrier != nil {
@@ -205,6 +216,13 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		return metadata.NewOutgoingContext(ctx, md)
 	}
 	return ctx
+}
+
+func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
+	if req.Header == nil {
+		req.Header = make(http.Header)
+	}
+	return tracer.HTTPHeadersCarrier(req.Header)
 }
 
 type grpcCarrier struct {
@@ -388,7 +406,7 @@ func prepareSpanConfig(cfg *config, spanKind string) {
 	cfg.spanConfig = tracer.NewStartSpanConfig(staticOpts...)
 }
 
-func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind string, cfg *config, httpStatus int) {
+func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind string, cfg *config, httpStatus int, previousReply transport.Header) {
 	if tr.Kind() == transport.KindGRPC {
 		if errors.Is(err, io.EOF) {
 			err = nil
@@ -422,8 +440,12 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		// must remain an error. Kratos HTTP response errors use *kratoserrors.Error.
 		var responseErr *kratoserrors.Error
 		if spanKind == ext.SpanKindClient {
-			// Discovery can also return a typed 503 before any HTTP exchange.
-			hasProtocolStatus = errors.As(err, &responseErr) && hasHeader(tr.ReplyHeader())
+			// Kratos replaces the reply map on a response but retains it when
+			// discovery fails before the next exchange (also a typed 503).
+			reply := tr.ReplyHeader()
+			current, previous := reflect.ValueOf(reply), reflect.ValueOf(previousReply)
+			hasProtocolStatus = errors.As(err, &responseErr) && hasHeader(reply) &&
+				(current.Kind() != reflect.Map || previous.Kind() != reflect.Map || current.Pointer() != previous.Pointer())
 		}
 		if hasProtocolStatus {
 			statusCode := int(kratosErr.Code)

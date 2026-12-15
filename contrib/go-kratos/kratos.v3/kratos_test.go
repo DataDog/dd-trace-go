@@ -38,6 +38,38 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type manualMatcher struct {
+	MiddlewareMatcher
+	selected []middleware.Middleware
+}
+
+func (m manualMatcher) Match(string) []middleware.Middleware { return m.selected }
+
+func TestAutomaticMiddlewareKeepsManualOptions(t *testing.T) {
+	for _, kind := range []transport.Kind{transport.KindHTTP, transport.KindGRPC} {
+		t.Run(string(kind), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			tr := &testTransport{kind: kind, operation: "/svc/Method", header: testHeader{}}
+			ctx := context.Background()
+			next := func(context.Context, any) (any, error) { return nil, nil }
+			client := WrapClientMiddleware([]middleware.Middleware{Client(WithService("manual-client"))})
+			_, err := middleware.Chain(client...)(next)(transport.NewClientContext(ctx, tr), nil)
+			require.NoError(t, err)
+			server := WrapServerMatcher(manualMatcher{selected: []middleware.Middleware{Server(WithService("manual-server"))}})
+			_, err = middleware.Chain(server.Match(tr.Operation())...)(next)(transport.NewServerContext(ctx, tr), nil)
+			require.NoError(t, err)
+
+			require.Len(t, mt.FinishedSpans(), 2)
+			clientSpan := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+			serverSpan := findSpan(t, mt, "kratos.server.request", ext.SpanKindServer)
+			assert.Equal(t, "manual-client", clientSpan.Tag(ext.ServiceName))
+			assert.Equal(t, "manual-server", serverSpan.Tag(ext.ServiceName))
+			assert.Equal(t, clientSpan.SpanID(), serverSpan.ParentID())
+		})
+	}
+}
+
 func TestServerHTTP(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
@@ -119,7 +151,7 @@ func TestOTelHTTP(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
 			req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
-			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.Service/Test", header: testHeader{}, reply: testHeader{}, request: req, pathTemplate: "/test"}
+			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.Service/Test", header: testHeader{}, request: req, pathTemplate: "/test"}
 			ctx := context.Background()
 			mw := Client()
 			if kind == ext.SpanKindServer {
@@ -129,6 +161,7 @@ func TestOTelHTTP(t *testing.T) {
 				ctx = transport.NewClientContext(ctx, tr)
 			}
 			_, err := mw(func(context.Context, any) (any, error) {
+				tr.reply = testHeader{}
 				return nil, kratoserrors.New(500, "INTERNAL", "failure")
 			})(ctx, nil)
 			require.Error(t, err)
@@ -328,7 +361,7 @@ func TestClientGRPC(t *testing.T) {
 	assert.Equal(t, "8443", span.Tag(ext.TargetPort))
 }
 
-func TestClientHTTPMetadataAndBaggage(t *testing.T) {
+func TestClientHTTPMetadataAndBaggageWithSeparateCarrier(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
@@ -366,6 +399,33 @@ func TestHTTPDiscoveryFailure(t *testing.T) {
 	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 	assert.Equal(t, want.Error(), span.Tag(ext.ErrorMsg))
 	assert.Nil(t, span.Tag(ext.HTTPCode))
+}
+
+func TestHTTPRetryResponseHeaders(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}}
+	ctx := transport.NewClientContext(context.Background(), tr)
+	discovery := kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(_ context.Context, received any) (any, error) {
+		if received == true {
+			tr.reply = testHeader{}
+			return nil, kratoserrors.ServiceUnavailable("UNAVAILABLE", "busy")
+		}
+		return nil, discovery
+	})
+	for _, received := range []bool{true, false, true} {
+		_, err := handler(ctx, received)
+		require.Error(t, err)
+	}
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	for _, i := range []int{0, 2} {
+		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
+	}
+	assert.Nil(t, spans[1].Tag(ext.HTTPCode))
+	assert.Equal(t, discovery.Error(), spans[1].Tag(ext.ErrorMsg))
 }
 
 func TestServerPropagatesExtractedBaggage(t *testing.T) {
@@ -435,6 +495,9 @@ func TestHTTPTransportEndToEnd(t *testing.T) {
 			if _, ok := tracer.SpanFromContext(ctx); !ok {
 				return nil, errors.New("active span missing from handler context")
 			}
+			if user, _ := baggage.Get(ctx, "user.id"); user != "1234" {
+				return nil, errors.New("missing propagated baggage")
+			}
 			return map[string]string{"message": "hello"}, nil
 		})
 		reply, err := handler(ctx, nil)
@@ -449,14 +512,22 @@ func TestHTTPTransportEndToEnd(t *testing.T) {
 	client, err := kratoshttp.NewClient(
 		context.Background(),
 		kratoshttp.WithEndpoint(httpServer.URL),
-		kratoshttp.WithMiddleware(Client(WithService("kratos-client"))),
+		kratoshttp.WithMiddleware(func(next middleware.Handler) middleware.Handler {
+			return func(ctx context.Context, req any) (any, error) {
+				tr, ok := transport.FromClientContext(ctx)
+				require.True(t, ok)
+				request := tr.(kratoshttp.Transporter).Request()
+				request.Header = request.Header.Clone()
+				return next(ctx, req)
+			}
+		}, Client(WithService("kratos-client"))),
 	)
 	require.NoError(t, err)
 	defer client.Close()
 
 	var reply map[string]string
 	err = client.Invoke(
-		context.Background(),
+		baggage.Set(context.Background(), "user.id", "1234"),
 		http.MethodGet,
 		"/hello/alice",
 		nil,
@@ -594,12 +665,12 @@ func TestErrorAndOptions(t *testing.T) {
 		kind:      transport.KindHTTP,
 		operation: "/example.v1.Service/Fail",
 		header:    testHeader{},
-		reply:     testHeader{},
 		request:   req,
 	}
 	ctx := transport.NewClientContext(context.Background(), tr)
 	wantErr := kratoserrors.BadRequest("INVALID_REQUEST", "invalid request")
 	next := func(context.Context, any) (any, error) {
+		tr.reply = testHeader{}
 		return nil, wantErr
 	}
 	_, err = Client(
@@ -780,7 +851,6 @@ func TestHTTPConfiguredErrorStatuses(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, "http://example.com/test", nil)
 			require.NoError(t, err)
 			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.v1.Service/Test", header: testHeader{}, request: req}
-			tr.reply = testHeader{}
 			ctx := context.Background()
 			mw := Client(tc.opts...)
 			if tc.spanKind == ext.SpanKindServer {
@@ -791,7 +861,10 @@ func TestHTTPConfiguredErrorStatuses(t *testing.T) {
 			}
 			wantErr := kratoserrors.New(tc.statusCode, "TEST_ERROR", "test error")
 
-			_, err = mw(func(context.Context, any) (any, error) { return nil, wantErr })(ctx, nil)
+			_, err = mw(func(context.Context, any) (any, error) {
+				tr.reply = testHeader{}
+				return nil, wantErr
+			})(ctx, nil)
 			require.ErrorIs(t, err, wantErr)
 
 			span := findSpan(t, mt, operationNameForSpanKind(tc.spanKind), tc.spanKind)

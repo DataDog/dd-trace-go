@@ -12,13 +12,16 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/go-kratos/kratos/v3/transport"
 	kratoshttp "github.com/go-kratos/kratos/v3/transport/http"
 	"github.com/stretchr/testify/assert"
@@ -91,6 +94,47 @@ func TestHTTPResponseFilterPreservesReader(t *testing.T) {
 	}
 }
 
+func TestHTTPResponseFilterFileReader(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "file")
+	require.NoError(t, err)
+	defer f.Close()
+	_, err = f.WriteString("file")
+	require.NoError(t, err)
+	_, err = f.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+	HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Length", "4")
+		_, err := io.Copy(rw, f)
+		assert.NoError(t, err)
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Implements(t, (*syscall.Conn)(nil), w.source)
+	assert.Equal(t, "file", w.Body.String())
+}
+
+func TestHTTPResponseFilterMonitoredFlush(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	for _, buffered := range []bool{false, true} {
+		t.Run(strconv.FormatBool(buffered), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			var w http.ResponseWriter = rec
+			if buffered {
+				w = &bufferedWriter{ResponseRecorder: rec}
+			}
+			w, req, after, handled := httptrace.BeforeHandle(nil, w, httptest.NewRequest(http.MethodGet, "/", nil))
+			require.False(t, handled)
+			defer after()
+			var got int
+			HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+				rw.(http.Flusher).Flush()
+				rw.WriteHeader(http.StatusInternalServerError)
+			})).ServeHTTP(w, req)
+			assert.Equal(t, rec.Code, got)
+		})
+	}
+}
+
 func TestHTTPResponseFilterBufferedFlush(t *testing.T) {
 	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
 	var got int
@@ -115,7 +159,7 @@ func TestOTelNoDebugStackRealTracer(t *testing.T) {
 			if inferred {
 				finishInferredHTTPSpan(span, errors.New("failed"), cfg, 500)
 			} else {
-				finishSpan(span, &testTransport{kind: transport.KindHTTP}, errors.New("failed"), ext.SpanKindServer, cfg, 500)
+				finishSpan(span, &testTransport{kind: transport.KindHTTP}, errors.New("failed"), ext.SpanKindServer, cfg, 500, nil)
 			}
 			tags := span.AsMap()
 			if noStack {
