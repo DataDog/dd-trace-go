@@ -3312,11 +3312,10 @@ func TestOtelResourceAttributesGlobalTags(t *testing.T) {
 		assert.Equal(t, map[string]any{"k": "hello world", "a:b": "v"}, loadConfig().GlobalTags())
 	})
 
-	t.Run("an unencoded '%' discards the value and falls back to DD_SERVICE", func(t *testing.T) {
+	t.Run("an unencoded '%' discards the whole value", func(t *testing.T) {
 		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel,discount=50%")
-		t.Setenv("DD_SERVICE", "dd")
 
-		assert.Equal(t, "dd", loadConfig().ServiceName())
+		assert.Nil(t, loadConfig().GlobalTags())
 	})
 
 	t.Run("DD_TAGS wins over OTEL_RESOURCE_ATTRIBUTES", func(t *testing.T) {
