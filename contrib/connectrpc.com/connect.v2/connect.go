@@ -14,7 +14,11 @@
 // are set after it starts. A call that no transport carried, because opening its stream failed or
 // panicked before one did or because an interceptor returned a stream of its own, has none of the
 // rpc.system, rpc.grpc.full_method, rpc.connect_rpc.error_code and rpc.grpc.status_code tags, so
-// the tracer derives no peer.service from its rpc.service; its error is still recorded.
+// the tracer derives no peer.service from its rpc.service; its error is still recorded. The same
+// goes for a stream of connecthttp's that an interceptor returns after making a call to the same
+// procedure through another transport with the context that it is given: that call shares the
+// CallInfo, whose transport fields connect.Client resets, so the stream's protocol and peer are
+// unknown.
 //
 // A client interceptor injects the trace headers into the CallInfo's request header before the
 // interceptors and transport that it wraps open the stream, as they may send it while opening it,

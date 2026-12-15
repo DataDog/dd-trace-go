@@ -2852,6 +2852,84 @@ func TestAddedTraceHeaderValues(t *testing.T) {
 	}
 }
 
+// TestStreamTransportAfterNestedCall checks that a stream that the transport opened, which an
+// interceptor within the tracing one returns after a call to the same procedure that it made
+// sharing the CallInfo through another transport, which leaves the CallInfo's transport fields
+// describing that call, has none of that call's tags, and that its request header is prepared
+// before a CloseSend that sends it. connect.Client reset the fields of the stream for that call:
+// connecthttp's stream has an unknown protocol, and connectinprocess's is still in-process.
+func TestStreamTransportAfterNestedCall(t *testing.T) {
+	for _, test := range []struct {
+		stream, nested testTransport
+		// system is the rpc.system tag of the stream, if any.
+		system string
+	}{
+		{stream: grpcTransport, nested: inProcessTransport},
+		{stream: connectTransport, nested: inProcessTransport},
+		{stream: inProcessTransport, nested: grpcTransport, system: ext.RPCSystemConnectRPC},
+	} {
+		t.Run(test.stream.name+" stream after a nested "+test.nested.name+" call", func(t *testing.T) {
+			mt := startMockTracer(t)
+			var (
+				mu       sync.Mutex
+				received []string
+			)
+			record := func(next connectrpc.ServerFunc) connectrpc.ServerFunc {
+				return func(ctx context.Context, spec connectrpc.Spec, stream connectrpc.ServerStream) error {
+					info, _ := connectrpc.CallInfoForServerContext(ctx)
+					mu.Lock()
+					received = slices.Clone(info.RequestHeader().Values(tracer.DefaultTraceIDHeader))
+					mu.Unlock()
+					return next(ctx, spec, stream)
+				}
+			}
+			rig := newTestRig(t, test.stream, rigOptions{serverInterceptors: []connectrpc.ServerInterceptor{record}})
+			nested := newTestRig(t, test.nested, rigOptions{}).client()
+			nestedCall := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+				return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					stream, err := next(ctx, spec)
+					if err != nil {
+						return nil, err
+					}
+					var other connectrpc.ClientStream
+					if other, err = nested.CallClientStream(ctx, spec); err == nil {
+						err = other.Close()
+					}
+					if err != nil {
+						_ = stream.Close()
+						return nil, err
+					}
+					return stream, nil
+				}
+			}
+			client := rig.client(NewClientInterceptor(WithStreamMessages(false)), nestedCall)
+			ctx, info := connectrpc.NewClientContext(context.Background())
+			stream, err := client.CallClientStream(ctx, clientStreamSpec)
+			require.NoError(t, err)
+			info.RequestHeader().Add(tracer.DefaultTraceIDHeader, "1")
+			require.NoError(t, stream.CloseSend())
+			require.NoError(t, stream.Receive(&wrapperspb.StringValue{}))
+			require.ErrorIs(t, stream.Receive(&wrapperspb.StringValue{}), io.EOF)
+			require.NoError(t, stream.Close())
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			if test.system == "" {
+				assert.Nil(t, spans[0].Tag(ext.RPCSystem))
+			} else {
+				assert.Equal(t, test.system, spans[0].Tag(ext.RPCSystem))
+			}
+			assert.Nil(t, spans[0].Tag(ext.GRPCFullMethod))
+			for _, key := range peerTagKeys {
+				assert.Nil(t, spans[0].Tag(key), key)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Len(t, received, 1, "the trace ID that the application added is dropped")
+		})
+	}
+}
+
 // TestAddedBaggageKeptOnReinjection checks that the members that the application added to the W3C
 // baggage of a stream are still sent, once, when the stream injects its trace headers again, after
 // another call sharing the CallInfo, while the stream opened or once it was open: an untraced call,

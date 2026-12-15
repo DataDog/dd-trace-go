@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"path"
 	"reflect"
 	"strings"
 	"sync"
@@ -83,7 +84,8 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	var guard connecttrace.Guard
 	defer cfg.core.FinishOnOpenAbort(&guard, &span, func() *connecttrace.Protocol {
 		if protocol == nil {
-			protocol = openedProtocol(span, spec, info)
+			// next didn't return a stream.
+			protocol = openedProtocol(span, spec, info, nil)
 		}
 		return protocol
 	}, spec.Procedure)
@@ -102,14 +104,16 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		cfg.inject(ctx, header)
 		injected = injectedSlices(header)
 		stream, err = next(ctx, spec)
-		protocol = openedProtocol(span, spec, info)
 		if err != nil {
 			// No stream, so no Close: connect.Client returns the error as is.
 			stream = nil
+		}
+		protocol = openedProtocol(span, spec, info, stream)
+		if err != nil {
 			return
 		}
 		var peer connecttrace.PeerTags
-		if carried(spec, info) {
+		if describes(spec, info, stream) {
 			peer = connecttrace.NewPeerTags(info.PeerAddr)
 		}
 		peer.Set(span)
@@ -185,15 +189,20 @@ func (t *injectedTarget) InjectPassedThrough() {
 	keepAddedBaggage(t.header, func() { restoreInjected(t.header, t.injected) })
 }
 
-// openedProtocol returns the protocol of the call that next opened a stream for, or failed or
-// panicked opening one, and sets its tags on span. It is read once, by the goroutine that opens the
-// stream: a later call that reuses the CallInfo resets it. A call that failed to open has a
-// protocol only if a transport carried it: an interceptor within this one may fail it before the
-// transport runs, or after it opened the stream.
-func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo) *connecttrace.Protocol {
+// openedProtocol returns the protocol of the call that next opened stream for, or failed or
+// panicked opening one if stream is nil, and sets its tags on span. It is read once, by the
+// goroutine that opens the stream: a later call that reuses the CallInfo resets it. A call that
+// failed to open has a protocol only if a transport carried it: an interceptor within this one may
+// fail it before the transport runs, or after it opened the stream. A stream of connectinprocess's
+// own types has its protocol whatever the CallInfo describes (see describes); a stream of
+// connecthttp's that the CallInfo doesn't describe has an unknown one.
+func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) *connecttrace.Protocol {
 	protocol := connecttrace.ProtocolFor("")
-	if carried(spec, info) {
+	switch {
+	case describes(spec, info, stream):
 		protocol = transportProtocol(info)
+	case streamPackage(stream) == inProcessPackage:
+		protocol = connecttrace.InProcessProtocol()
 	}
 	connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
 	return protocol
@@ -205,6 +214,29 @@ func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.Ca
 // this one or returned its own stream without calling the transport.
 func carried(spec connectrpc.Spec, info *connectrpc.CallInfo) bool {
 	return info.Spec.Procedure == spec.Procedure
+}
+
+// describes reports whether the transport fields of info describe stream, which next opened for
+// the call to spec, or the call's failed opening if stream is nil. connect.Client resets them for
+// each call sharing the CallInfo: once the transport has opened stream, an interceptor within this
+// one may make a call to the same procedure through another transport, whose Spec matches (see
+// carried), and return stream. A stream of connecthttp's own types is then told by the CallInfo's
+// TransportInfo, which connecthttp sets to its ClientInfo, though not from a call through another
+// connecthttp transport, and one of connectinprocess's by its Protocol, which connectinprocess
+// leaves empty. Another stream, such as the wrapper of an interceptor within this one, which may
+// hide either, is taken for the call that the CallInfo describes.
+func describes(spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) bool {
+	if !carried(spec, info) {
+		return false
+	}
+	switch streamPackage(stream) {
+	case httpPackage:
+		_, overHTTP := info.TransportInfo.(*connecthttp.ClientInfo)
+		return overHTTP
+	case inProcessPackage:
+		return info.Protocol == ""
+	}
+	return true
 }
 
 // clientStream traces the operations of a client stream. Its call finishes the call span once the
@@ -507,14 +539,14 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 // and as connectinprocess and custom transports may do, but connecthttp only does so in connect
 // v2.1.0 and later (connectrpc/connect-go#1109, #1123). Before, its Receive doesn't run prepare,
 // as it may run concurrently with the application setting the request header, which connect
-// v2.1.0 and later no longer allow (connectrpc/connect-go#1128). A stream of connecthttp's own
-// types is known to be connecthttp's. Another stream, a custom transport's or the stream wrapper
-// of an interceptor within this one, which may hide connecthttp's, is known by the CallInfo:
-// connecthttp sets its ClientInfo as the TransportInfo when it opens the stream. If the CallInfo's
-// transport fields describe another call (see carried), such as one that an interceptor within
-// this one made sharing the CallInfo after the transport opened the stream, the stream may still
-// be connecthttp's, so its Receive doesn't run prepare either: a custom transport's stream then
-// misses it, as it does if the transport doesn't fill in the CallInfo's Spec. A wrapped
+// v2.1.0 and later no longer allow (connectrpc/connect-go#1128). A stream of connecthttp's or
+// connectinprocess's own types is known by its type. Another stream, a custom transport's or the
+// stream wrapper of an interceptor within this one, which may hide connecthttp's, is known by the
+// CallInfo: connecthttp sets its ClientInfo as the TransportInfo when it opens the stream. If the
+// CallInfo's transport fields describe another call (see carried), such as one that an interceptor
+// within this one made sharing the CallInfo after the transport opened the stream, the stream may
+// still be connecthttp's, so its Receive doesn't run prepare either: a custom transport's stream
+// then misses it, as it does if the transport doesn't fill in the CallInfo's Spec. A wrapped
 // connecthttp stream after such a call to the same procedure, whose Spec matches, is taken for a
 // custom transport's, whose Receive runs prepare: running it at the first write instead would race
 // with a custom transport's first Receive that sends the request header concurrently.
@@ -524,26 +556,37 @@ func awaitsWrite(spec connectrpc.Spec, info *connectrpc.CallInfo, stream connect
 	if connectV21OrLater {
 		return false
 	}
-	if isHTTPStream(stream) || !carried(spec, info) {
+	switch streamPackage(stream) {
+	case httpPackage:
+		return true
+	case inProcessPackage:
+		return false
+	}
+	if !carried(spec, info) {
 		return true
 	}
 	_, overHTTP := info.TransportInfo.(*connecthttp.ClientInfo)
 	return overHTTP
 }
 
-// httpPackage is the import path of connecthttp.
-var httpPackage = reflect.TypeFor[connecthttp.ClientInfo]().PkgPath()
+var (
+	// httpPackage is the import path of connecthttp.
+	httpPackage = reflect.TypeFor[connecthttp.ClientInfo]().PkgPath()
+	// inProcessPackage is the import path of connectinprocess, which is not imported for it.
+	inProcessPackage = path.Join(path.Dir(httpPackage), "connectinprocess")
+)
 
-// isHTTPStream reports whether stream is of a type that connecthttp declares, or points to one.
-func isHTTPStream(stream connectrpc.ClientStream) bool {
+// streamPackage returns the import path of the package that declares the type of stream, or that
+// its pointer type points to, such as connecthttp or connectinprocess for their own streams.
+func streamPackage(stream connectrpc.ClientStream) string {
 	t := reflect.TypeOf(stream)
 	if t == nil {
-		return false
+		return ""
 	}
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t.PkgPath() == httpPackage
+	return t.PkgPath()
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call
