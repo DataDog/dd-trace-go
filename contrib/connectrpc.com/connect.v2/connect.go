@@ -85,7 +85,11 @@
 // type of its WebSocket streams: the client interceptor injects the trace headers into a WebSocket
 // stream that an interceptor within it wraps, as into any other, and the RPC fails unless the
 // server lists them. A WebSocket stream without spans isn't wrapped either: it sends those that
-// another call sharing the CallInfo injects once it is open.
+// another call sharing the CallInfo injects once it is open. And the client interceptor injects the
+// trace headers before the transport opens the stream, as the interceptors within it may send the
+// request header while they open it: one that sends a WebSocket stream's sends them, before the
+// client interceptor can tell the stream. Add an interceptor that wraps streams or sends their
+// request header while it opens them outside the client interceptor instead.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the

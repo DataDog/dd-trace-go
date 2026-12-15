@@ -579,10 +579,13 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 // CallInfo's transport fields describe another call (see carried), such as one that an interceptor
 // within this one made sharing the CallInfo after the transport opened the stream, the stream may
 // still be connecthttp's, so its Receive doesn't run prepare either: a custom transport's stream
-// then misses it, as it does if the transport doesn't fill in the CallInfo's Spec. A wrapped
-// connecthttp stream after such a call to the same procedure, whose Spec matches, is taken for a
-// custom transport's, whose Receive runs prepare: running it at the first write instead would race
-// with a custom transport's first Receive that sends the request header concurrently.
+// then misses it, as it does if the transport fills in the CallInfo's Spec only when it sends the
+// request, such as at its first Receive, which connect.CallInfo allows: as connect.Client resets
+// the fields for each call, their being empty can't tell its stream from a wrapped connecthttp one
+// after such a call through such a transport that hasn't sent its request. A wrapped connecthttp
+// stream after such a call to the same procedure, whose Spec matches, is taken for a custom
+// transport's, whose Receive runs prepare: running it at the first write instead would race with a
+// custom transport's first Receive that sends the request header concurrently.
 //
 // TODO: remove once the go.mod minimum of connect is v2.1.0 or later.
 func awaitsWrite(spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) bool {
