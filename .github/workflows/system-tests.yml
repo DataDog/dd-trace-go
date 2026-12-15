@@ -48,6 +48,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       system-tests: ${{ steps.detect.outputs.system-tests }}
+      system-tests-scenarios: ${{ steps.system-tests-parameters.outputs.scenarios }}
+      system-tests-scenarios-groups: ${{ steps.system-tests-parameters.outputs.scenarios-groups }}
+      system-tests-desired-execution-time: ${{ steps.system-tests-parameters.outputs.desired-execution-time }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,6 +60,45 @@ jobs:
       - name: Detect
         id: detect
         uses: ./.github/actions/changed-components
+
+      # What the system-tests job runs. On main (the nightly and pushes): the
+      # official tracer-release set. On every other ref (pull requests, merge
+      # queue, release branches): these scenarios on every weblog, the official
+      # workflow running each scenario only on the weblogs that support it.
+      - name: Compute system-tests parameters
+        id: system-tests-parameters
+        env:
+          IS_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          if [ "$IS_MAIN" = "true" ]; then
+            scenarios=()
+            scenarios_groups=tracer-release
+            desired_execution_time=300
+          else
+            scenarios=(
+              DEFAULT INTEGRATIONS CROSSED_TRACING_LIBRARIES EVERYTHING_DISABLED
+              APPSEC_BLOCKING APPSEC_BLOCKING_FULL_DENYLIST APPSEC_API_SECURITY
+              APPSEC_RASP APPSEC_RASP_NON_BLOCKING APPSEC_RUNTIME_ACTIVATION
+              APPSEC_RATE_LIMITER APPSEC_CUSTOM_RULES APPSEC_MISSING_RULES APPSEC_CORRUPTED_RULES
+              APPSEC_LOW_WAF_TIMEOUT APPSEC_STANDALONE APPSEC_META_STRUCT_DISABLED
+              APPSEC_CUSTOM_OBFUSCATION APPSEC_WAF_TELEMETRY GRAPHQL_APPSEC
+              REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING
+              REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD
+              APM_TRACING_E2E_SINGLE_SPAN APM_TRACING_E2E_OTEL APM_TRACING_EFFICIENT_PAYLOAD
+              TRACING_CONFIG_NONDEFAULT TRACING_CONFIG_NONDEFAULT_2 TRACING_CONFIG_NONDEFAULT_3
+              TRACE_STATS_COMPUTATION TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE
+              TELEMETRY_APP_STARTED_PRODUCTS_DISABLED TELEMETRY_LOG_GENERATION_DISABLED
+              TELEMETRY_METRIC_GENERATION_DISABLED AGENT_SUPPORTING_SPAN_EVENTS
+              FEATURE_FLAGGING_AND_EXPERIMENTATION
+            )
+            scenarios_groups=
+            desired_execution_time=600
+          fi
+          {
+            echo "scenarios=$(IFS=,; echo "${scenarios[*]}")"
+            echo "scenarios-groups=$scenarios_groups"
+            echo "desired-execution-time=$desired_execution_time"
+          } >> "$GITHUB_OUTPUT"
 
   # Pushing an image tagged with "dev" only on commit to main,
   # otherwise build and use the image from the artifact.
@@ -187,15 +229,12 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Every ref but main (pull requests, merge queue, release branches): these
-  # scenarios on every weblog, including the envoy, haproxy and apim callouts.
-  # The official workflow runs each scenario only on the weblogs that support
-  # it.
+  # Runs the parameters computed by the changes job.
   system-tests:
     needs:
+      - changes
       - build-system-tests-binaries
-    if: github.ref != 'refs/heads/main'
-    name: System Tests (pull request set)
+    name: Run System Tests
     uses: DataDog/system-tests/.github/workflows/system-tests.yml@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
     permissions:
       contents: read
@@ -203,43 +242,13 @@ jobs:
     with:
       library: golang
       ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
-      scenarios: >-
-        DEFAULT,INTEGRATIONS,CROSSED_TRACING_LIBRARIES,EVERYTHING_DISABLED,
-        APPSEC_BLOCKING,APPSEC_BLOCKING_FULL_DENYLIST,APPSEC_API_SECURITY,
-        APPSEC_RASP,APPSEC_RASP_NON_BLOCKING,APPSEC_RUNTIME_ACTIVATION,
-        APPSEC_RATE_LIMITER,APPSEC_CUSTOM_RULES,APPSEC_MISSING_RULES,APPSEC_CORRUPTED_RULES,
-        APPSEC_LOW_WAF_TIMEOUT,APPSEC_STANDALONE,APPSEC_META_STRUCT_DISABLED,
-        APPSEC_CUSTOM_OBFUSCATION,APPSEC_WAF_TELEMETRY,GRAPHQL_APPSEC,
-        REMOTE_CONFIG_MOCKED_BACKEND_ASM_FEATURES,REMOTE_CONFIG_MOCKED_BACKEND_LIVE_DEBUGGING,
-        REMOTE_CONFIG_MOCKED_BACKEND_ASM_DD,
-        APM_TRACING_E2E_SINGLE_SPAN,APM_TRACING_E2E_OTEL,APM_TRACING_EFFICIENT_PAYLOAD,
-        TRACING_CONFIG_NONDEFAULT,TRACING_CONFIG_NONDEFAULT_2,TRACING_CONFIG_NONDEFAULT_3,
-        TRACE_STATS_COMPUTATION,TRACE_STATS_COMPUTATION_CLIENT_DROP_P0S_FALSE,
-        TELEMETRY_APP_STARTED_PRODUCTS_DISABLED,TELEMETRY_LOG_GENERATION_DISABLED,
-        TELEMETRY_METRIC_GENERATION_DISABLED,AGENT_SUPPORTING_SPAN_EVENTS,
-        FEATURE_FLAGGING_AND_EXPERIMENTATION
+      scenarios: ${{ needs.changes.outputs.system-tests-scenarios }}
+      scenarios_groups: ${{ needs.changes.outputs.system-tests-scenarios-groups }}
+      desired_execution_time: ${{ needs.changes.outputs.system-tests-desired-execution-time }}
       binaries_artifact: system_tests_binaries
       push_to_test_optimization: true
-      desired_execution_time: 600
 
-  # main (the nightly and pushes): the official tracer-release set.
-  tracer-release:
-    if: github.ref == 'refs/heads/main'
-    needs:
-      - build-system-tests-binaries
-    uses: DataDog/system-tests/.github/workflows/system-tests.yml@8cbf9158327399212694797749b2d885264bd111 # Automated: Updated by .github/workflows/update-system-tests.yml.
-    permissions:
-      contents: read
-      id-token: write
-    with:
-      library: golang
-      scenarios_groups: tracer-release
-      binaries_artifact: system_tests_binaries
-      push_to_test_optimization: true
-      desired_execution_time: 300
-      ref: ${{ needs.build-system-tests-binaries.outputs.system-tests-ref }}
-
-  # The pull request and merge queue gate: main runs tracer-release instead.
+  # The pull request and merge queue gate.
   system-tests-done:
     name: System Tests
     needs:
