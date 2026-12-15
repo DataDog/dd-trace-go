@@ -724,6 +724,11 @@ type trace struct {
 	// +checklocks:mu
 	rootFlushed bool
 
+	// flushed is set when the trace is fully flushed. The root is released for
+	// reuse at that point, so late writers must stop before they touch the root.
+	// +checklocks:mu
+	flushed bool
+
 	// filterReject is set when the local root finishes and is consumed when a
 	// chunk containing that root is assembled.
 	// +checklocks:mu
@@ -1043,6 +1048,16 @@ func (t *trace) setLocked(locked bool) {
 	t.locked = locked
 }
 
+// isFlushed reports whether the trace was fully flushed. A nil trace is never flushed.
+func (t *trace) isFlushed() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.flushed
+}
+
 // push pushes a new span into the trace. If the buffer is full, it returns
 // a errBufferFull error.
 // +checklocksignore — Reads sp.metrics during initialization; span not yet shared.
@@ -1208,6 +1223,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 		// The root has finished by full flush, so its decision is set.
 		filterRejected := t.filterReject
 		t.spans = nil
+		t.flushed = true
 		t.finished = 0 // important, because a buffer can be used for several flushes
 		var ch *chunk
 		if !t.finalChunkUsed {

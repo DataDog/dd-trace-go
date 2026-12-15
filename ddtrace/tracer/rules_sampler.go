@@ -96,6 +96,24 @@ func (r *rulesSampler) SampleTrace(s *Span) bool {
 	return r.traces.sampleRules(s)
 }
 
+// sampleTraceOf applies trace rules to span s, which belongs to trace t.
+// Use it when s came from t, because s may be a root that another trace reuses.
+// It returns false when t is flushed.
+func (r *rulesSampler) sampleTraceOf(s *Span, t *trace) bool {
+	if s == nil || t == nil {
+		return false
+	}
+	return r.traces.sampleRulesFor(s, t)
+}
+
+// spanTrace returns the trace of s, or nil when s has no context.
+func spanTrace(s *Span) *trace {
+	if s == nil || s.context == nil {
+		return nil
+	}
+	return s.context.trace
+}
+
 func (r *rulesSampler) SampleTraceGlobalRate(s *Span) bool {
 	if s == nil {
 		return false
@@ -173,15 +191,21 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	if math.IsNaN(rate) {
 		return false
 	}
-	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
+	span.applyTraceRuleSampling(spanTrace(span), nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
 	return true
 }
 
 func (rs *traceRulesSampler) sampleRules(span *Span) bool {
+	return rs.sampleRulesFor(span, spanTrace(span))
+}
+
+// sampleRulesFor applies trace rules to span, which belongs to trace t. It returns
+// false when t is flushed, because the root of t may be reused by another trace.
+func (rs *traceRulesSampler) sampleRulesFor(span *Span, t *trace) bool {
 	rs.mu.RLock()
 	rules := rs.rules
 	rs.mu.RUnlock()
-	if len(rules) == 0 {
+	if len(rules) == 0 || t.isFlushed() {
 		return false
 	}
 	var matched *SamplingRule
@@ -203,7 +227,7 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	case Dynamic:
 		sampler = samplernames.RemoteDynamicRule
 	}
-	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now())
+	span.applyTraceRuleSampling(t, matched, matched.Rate, sampler, rs.limiter, time.Now())
 	return true
 }
 

@@ -306,12 +306,13 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applies rate limiting, and sets the appropriate sampling priority.
 // If trace sampling is already decided, it reuses the existing decision and limiter rate.
 // A nil rule uses the global rate path.
-// Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+// Returns false if span is already finished or t is flushed, true otherwise.
+// t is the trace that s belongs to. A flushed t means s may be a root that another trace reuses.
+func (s *Span) applyTraceRuleSampling(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.finished {
+	if s.finished || t.isFlushed() {
 		return false
 	}
 
@@ -765,15 +766,22 @@ func (s *Span) SetUser(id string, opts ...UserMonitoringOption) {
 	for _, fn := range opts {
 		fn(&cfg)
 	}
+	// A late call can reach a root that a flush already released for reuse.
+	// Stop before the root is touched in that case.
+	trace := s.context.trace
+	if trace.isFlushed() {
+		return
+	}
 	root := s.Root()
-	trace := root.context.trace
 	root.mu.Lock()
 	defer root.mu.Unlock()
 
+	// Check again under root.mu. Releasing a span needs root.mu, so the root
+	// cannot be reused while this check runs.
 	// We don't lock spans when flushing, so we could have a data race when
 	// modifying a span as it's being flushed. This protects us against that
 	// race, since spans are marked `finished` before we flush them.
-	if root.finished {
+	if trace.isFlushed() || root.finished {
 		return
 	}
 	if cfg.PropagateID {

@@ -1205,3 +1205,44 @@ func TestSpanPoolRootFlagOnlyOnRoot(t *testing.T) {
 	assert.False(t, child.isTraceRoot)
 	assert.Same(t, root, root.context.trace.root)
 }
+
+// TestSpanPoolLateWritesAfterFlushAreNoOps checks that late calls on a context whose trace
+// is flushed do not write to the root. The root is released and can be reused after a flush.
+func TestSpanPoolLateWritesAfterFlushAreNoOps(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1.0}]`)
+	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := tr.StartSpan("root")
+	trc := root.context.trace
+	child := root.StartChild("child")
+	child.Finish()
+	root.Finish()
+	flush(1)
+	transport.Traces() // drain
+
+	require.True(t, trc.isFlushed())
+
+	// SetUser after the flush must not write to the released root.
+	child.SetUser("late-user")
+	_, hasUser := root.meta.Get(keyUserID)
+	assert.False(t, hasUser)
+
+	// Rule sampling after the flush must not write to the released root.
+	assert.False(t, tr.rulesSampling.sampleTraceOf(root, trc))
+	_, hasRate := root.metrics[keyRulesSamplerAppliedRate]
+	assert.False(t, hasRate)
+}
+
+// TestSpanPoolRuleSamplingBeforeFlush checks that rule sampling still applies before a flush.
+func TestSpanPoolRuleSamplingBeforeFlush(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1.0}]`)
+	tr, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := tr.StartSpan("root")
+	defer root.Finish()
+	assert.True(t, tr.rulesSampling.sampleTraceOf(root, root.context.trace))
+}

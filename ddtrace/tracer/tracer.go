@@ -1499,7 +1499,7 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 		return
 	}
 	// if sampling was successful, need to lock the trace to prevent further re-sampling
-	if t.rulesSampling.SampleTrace(ctx.trace.root) {
+	if t.rulesSampling.sampleTraceOf(ctx.trace.root, ctx.trace) {
 		ctx.trace.setLocked(true)
 	}
 }
