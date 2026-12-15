@@ -122,6 +122,13 @@ type responseWriter struct {
 	// apply a second block (for example, from a response rule that matches
 	// the first block response). That block must not append a second body.
 	wroteBody bool
+	// detach tells that a block stopped a pending hijack handler. The block
+	// response must then go out through TimeoutErrorWithResponse, so that
+	// fasthttp does not reuse the context. See stopHijack.
+	detach bool
+	// committed tells that response is the copy of a detached block. fasthttp
+	// sends that copy, so AppSec can read it but must not change it.
+	committed bool
 }
 
 func (w *responseWriter) Header() http.Header {
@@ -132,7 +139,7 @@ func (w *responseWriter) Header() http.Header {
 }
 
 func (w *responseWriter) WriteHeader(status int) {
-	if w.wroteHeader {
+	if w.wroteHeader || w.committed {
 		return
 	}
 	w.wroteHeader = true
@@ -146,7 +153,7 @@ func (w *responseWriter) WriteHeader(status int) {
 
 func (w *responseWriter) Write(b []byte) (int, error) {
 	w.WriteHeader(http.StatusOK)
-	if w.wroteBody {
+	if w.wroteBody || w.committed {
 		// A block response was already written. Do not append a second body.
 		return len(b), nil
 	}
@@ -178,7 +185,13 @@ func (w *responseWriter) Status() int {
 // the context for it: the worker can still call TimeoutError* at that time.
 // For the live response, the worker is paused or has returned when AppSec
 // finishes.
+//
+// After a detached block, AppSec reads the copy that fasthttp sends. That copy
+// is always committed.
 func (w *responseWriter) Committed() bool {
+	if w.committed {
+		return true
+	}
 	if w.response != &w.ctx.Response {
 		return false
 	}
@@ -213,24 +226,65 @@ func (w *responseWriter) discardHandlerResponse() {
 	// response of the timeout layer, the worker can still use the context,
 	// and fasthttp sends that response from a new context.
 	if w.response == &w.ctx.Response {
-		stopHijack(w.ctx)
+		w.stopHijack()
 	}
 }
 
-// stopHijack makes fasthttp send the blocking response before it can call a
-// hijack handler. With HijackSetNoResponse(true), fasthttp would not send the
-// blocking response at all. If the application set a hijack handler, the
-// blocking response closes the connection, so fasthttp does not call the
-// handler (see RequestCtx.Hijack). The handler stays set: fasthttpadaptor can
-// have given the live connection to a net/http handler, and fasthttp must not
-// read that connection again or reuse the context. fasthttp skips per-request
-// cleanup when it keeps the context out of the pool. This limitation can be
-// removed when fasthttp can distinguish a pending hijack callback from a
-// transferred connection and cancel only a pending callback through a public API.
-func stopHijack(ctx *fasthttp.RequestCtx) {
+// stopHijack makes sure that the blocking response reaches the client and that
+// a pending hijack handler does not run.
+//
+// fasthttp has no API to cancel a hijack handler, and since v1.82.0 it resets
+// and reuses the context when it skips one. Because a hijacked handler (such
+// as fasthttpadaptor) can still read the context, stopHijack closes the
+// connection and marks the block for TimeoutErrorWithResponse (see
+// detachBlock) so fasthttp sends a copy from a new context and does not reuse
+// this one.
+func (w *responseWriter) stopHijack() {
+	ctx := w.ctx
 	ctx.HijackSetNoResponse(false)
-	if ctx.Hijacked() && !ctx.Response.ConnectionClose() {
-		instr.Logger().Debug("contrib/valyala/fasthttp.v1: AppSec blocked the request: the connection closes after the block response and the application hijack handler does not run")
-		ctx.Response.SetConnectionClose()
+	if !ctx.Hijacked() {
+		return
 	}
+	instr.Logger().Debug("contrib/valyala/fasthttp.v1: AppSec blocked the request: the connection closes after the block response and the application hijack handler does not run")
+	ctx.Response.SetConnectionClose()
+	w.detach = true
+}
+
+// detachBlock sends the live response through TimeoutErrorWithResponse when a
+// block stopped a hijack handler. Call it after AppSec finishes, so that the
+// copy holds the final block response. If panicked is true, AppSec did not
+// finish writing the block, so detachBlock sends a 500 response instead. When
+// response is not the live response (the timeout layer sends it at the
+// deadline), detachBlock does not touch the context and returns (true, nil) so
+// the caller still marks the scope chain detached.
+func (w *responseWriter) detachBlock(panicked bool) (bool, *fasthttp.Response) {
+	if !w.detach {
+		return false, nil
+	}
+	if w.response != &w.ctx.Response {
+		return true, nil
+	}
+	if existing := w.ctx.LastTimeoutErrorResponse(); existing != nil {
+		// Another scope already detached the response. The block is
+		// committed, so this scope wrote nothing new.
+		return true, existing
+	}
+	resp := w.response
+	if panicked {
+		// AppSec panicked before finishing the block response. Send a safe
+		// error response so fasthttp does not reuse the context or send a
+		// partial block.
+		var errResp fasthttp.Response
+		errResp.SetStatusCode(fasthttp.StatusInternalServerError)
+		errResp.SetBodyString(fasthttp.StatusMessage(fasthttp.StatusInternalServerError))
+		errResp.SetConnectionClose()
+		resp = &errResp
+	}
+	// fasthttp sends the copy from a new context, which has no request. So it
+	// cannot see that this is a HEAD request, and it sends the body.
+	if w.ctx.IsHead() {
+		resp.SkipBody = true
+	}
+	w.ctx.TimeoutErrorWithResponse(resp)
+	return true, w.ctx.LastTimeoutErrorResponse()
 }
