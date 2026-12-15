@@ -516,6 +516,12 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.26" # lowest supported version, so this checks the floor
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |-
+            .github/workflows/apps/go-retry.sh
+          sparse-checkout-cone-mode: false
       - name: Resolve orchestrion/all as an external consumer would
         id: resolve
         run: |-
@@ -525,6 +531,7 @@ jobs:
 
           # Build the throwaway consumer outside the workspace, so no go.work or replace
           # directive above it can influence resolution.
+          source "${GITHUB_WORKSPACE}/.github/workflows/apps/go-retry.sh"
           work=$(mktemp -d)
           cd "$work"
           go mod init ci.local/orchestrion-all-resolve-check
@@ -559,11 +566,11 @@ jobs:
           want=$(go list -m -f '{{.Version}}' "$module@$REF")
 
           echo "::group::go get $module@$REF"
-          go get "$module@$REF"
+          retry_on_corruption go get "$module@$REF"
           echo "::endgroup::"
 
           echo "::group::go mod tidy"
-          go mod tidy
+          retry_on_corruption go mod tidy
           echo "::endgroup::"
 
           # Without the pin, `go mod tidy` silently settles on an older published

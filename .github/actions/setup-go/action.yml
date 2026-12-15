@@ -238,6 +238,12 @@ runs:
         if [[ -z "${GOPROXY:-}" ]]; then
           echo 'GOPROXY=https://proxy.golang.org|direct' >> "$GITHUB_ENV"
         fi
+    # Turn off the HTTP/2 client so module fetches avoid stream resets
+    # (INTERNAL_ERROR). Keep a GODEBUG value the job already set. Go reads
+    # the GODEBUG list from the end, so a later setting for the same name wins.
+    - name: Configure GODEBUG for module fetches
+      shell: bash
+      run: echo "GODEBUG=http2client=0${GODEBUG:+,$GODEBUG}" >> "$GITHUB_ENV"
 
     - name: Select Go toolchain
       id: select-go

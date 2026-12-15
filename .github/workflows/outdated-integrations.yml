@@ -34,10 +34,11 @@ jobs:
       
       - name: Add dependencies
         run: |
-          go get github.com/go-git/go-billy/v5/memfs
-          go get github.com/go-git/go-git/v5
-          go get github.com/go-git/go-git/v5/plumbing
-          go get github.com/go-git/go-git/v5/storage/memory
+          source .github/workflows/apps/go-retry.sh
+          retry_on_corruption go get github.com/go-git/go-billy/v5/memfs
+          retry_on_corruption go get github.com/go-git/go-git/v5
+          retry_on_corruption go get github.com/go-git/go-git/v5/plumbing
+          retry_on_corruption go get github.com/go-git/go-git/v5/storage/memory
 
       - run: go run .github/workflows/apps/latest_major_versions.go
         env:

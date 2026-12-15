@@ -76,7 +76,8 @@ jobs:
             TEST_RESULTS=${{ env.TEST_RESULTS }}
           run: |-
             mkdir -p "${GITHUB_WORKSPACE}/bin"
-            GOBIN="${GITHUB_WORKSPACE}/bin" go install golang.org/dl/gotip@latest
+            source .github/workflows/apps/go-retry.sh
+            retry_on_corruption env GOBIN="${GITHUB_WORKSPACE}/bin" go install golang.org/dl/gotip@latest
             export PATH="${GITHUB_WORKSPACE}/bin:${PATH}"
             ./scripts/install_tools.sh --bin-dir "${GITHUB_WORKSPACE}/bin"
             gotip download
