@@ -91,6 +91,19 @@ func startSpanWithResource(
 	return tracer.StartSpanFromContext(ctx, operation, opts...)
 }
 
+// Match Span.SetTag's single pointer dereference, including a nil *bool.
+func manualSamplingEnabled(tag any) bool {
+	if v, ok := tag.(*bool); ok {
+		return v != nil && *v
+	}
+	return tag == true
+}
+
+// A snapshot for comparing propagation fields must not lock rule sampling.
+type stagedCarrier struct{ grpcutil.MDCarrier }
+
+func (stagedCarrier) DatadogStagedHeaders() {}
+
 // matchKratos supplies the generic error policy to the owner of the span.
 // Only match the current direction and method, not downstream RPCs.
 func (cfg *config) matchKratos(ctx context.Context, kind, method string) (context.Context, *tracer.Span) {
@@ -128,23 +141,33 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if cfg.analyticsRate != nil {
 		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
-	if len(cfg.tags) > 0 {
-		keep, _ := cfg.tags[ext.ManualKeep].(bool)
-		drop, _ := cfg.tags[ext.ManualDrop].(bool)
-		refresh := kind == ext.SpanKindClient && (keep || drop)
-		var before metadata.MD
-		if refresh {
-			before = metadata.MD{}
-			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(before)); err != nil {
-				before = nil
-			}
+	keep, hasKeep := cfg.tags[ext.ManualKeep]
+	drop, hasDrop := cfg.tags[ext.ManualDrop]
+	manual := manualSamplingEnabled(keep) || manualSamplingEnabled(drop)
+	ruleTags := len(cfg.tags)
+	if hasKeep {
+		ruleTags--
+	}
+	if hasDrop {
+		ruleTags--
+	}
+	refresh := kind == ext.SpanKindClient && (manual || (ruleTags > 0 && span.Root() == span))
+	var before metadata.MD
+	if refresh {
+		before = metadata.MD{}
+		var snapshot tracer.TextMapWriter = grpcutil.MDCarrier(before)
+		if !manual {
+			snapshot = stagedCarrier{grpcutil.MDCarrier(before)}
 		}
-		for k, v := range cfg.tags {
-			span.SetTag(k, v)
+		if err := tracer.Inject(span.Context(), snapshot); err != nil {
+			before = nil
 		}
-		if refresh {
-			ctx = refreshSampling(ctx, span, before)
-		}
+	}
+	for k, v := range cfg.tags {
+		span.SetTag(k, v)
+	}
+	if refresh {
+		ctx = refreshSampling(ctx, span, before, manual)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -165,10 +188,13 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 // the configured priority key, which can look like a baggage header.
 type samplingCarrier struct {
 	grpcutil.MDCarrier
-	outgoing   metadata.MD
-	before     metadata.MD
-	maxTagsLen int
+	outgoing     metadata.MD
+	before       metadata.MD
+	maxTagsLen   int
+	stateChanged bool
 }
+
+func (*samplingCarrier) DatadogFinalizeHeaders() {}
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
 	c.maxTagsLen = limit
@@ -204,6 +230,9 @@ func (c *samplingCarrier) Set(key, value string) {
 			value = strings.Join(old, "-")
 		}
 	case "tracestate":
+		// Propagating tags can be emitted in a different order. Compare the
+		// probability member, not the serialized Datadog tag map.
+		c.stateChanged = otelFields(c.before.Get(key)) != otelFields([]string{value})
 		if len(c.outgoing.Get(key)) != 0 || len(c.outgoing.Get("traceparent")) != 0 {
 			value = samplingTracestate(c.outgoing, c.before, value)
 		}
@@ -241,6 +270,13 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 		}
 	}
 	var vendors []string
+	// A rule, unlike a manual decision, can supply a new probability
+	// threshold even if the staged decision was a drop with no ot member.
+	probability := otelFields([]string{fresh})
+	hasThreshold := strings.HasPrefix(probability, "th:") || strings.Contains(probability, ";th:")
+	if hasThreshold && priority == "dd=s:2" {
+		vendors = append(vendors, "ot="+probability)
+	}
 	for _, line := range out.Get("tracestate") {
 		for member := range strings.SplitSeq(line, ",") {
 			member = strings.TrimSpace(member)
@@ -264,6 +300,9 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 				continue
 			}
 			if fields, ok := strings.CutPrefix(member, "ot="); ok && (priority == "dd=s:2" || priority == "dd=s:-1") {
+				if hasThreshold && priority == "dd=s:2" {
+					continue
+				}
 				member = manualOtelState(fields, before.Get("tracestate"), fresh)
 			}
 			if member != "" {
@@ -303,14 +342,19 @@ func manualOtelState(fields string, before []string, fresh string) string {
 }
 
 func otelRandomness(lines []string) string {
+	for field := range strings.SplitSeq(otelFields(lines), ";") {
+		if strings.HasPrefix(field, "rv:") {
+			return field
+		}
+	}
+	return ""
+}
+
+func otelFields(lines []string) string {
 	for _, line := range lines {
 		for member := range strings.SplitSeq(line, ",") {
 			if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "ot="); ok {
-				for field := range strings.SplitSeq(fields, ";") {
-					if strings.HasPrefix(field, "rv:") {
-						return field
-					}
-				}
+				return fields
 			}
 		}
 	}
@@ -378,11 +422,15 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD) context.Context {
+func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, manual bool) context.Context {
+	priority, _ := span.Context().SamplingPriority()
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
 	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
+		return ctx
+	}
+	if current, _ := span.Context().SamplingPriority(); !manual && current == priority && !carrier.stateChanged {
 		return ctx
 	}
 	const tags = "x-datadog-tags"

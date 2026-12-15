@@ -408,6 +408,10 @@ type grpcCarrier struct {
 	saved []savedBaggage
 }
 
+// DatadogStagedHeaders marks the preparatory injection: a unary gRPC
+// interceptor can still supply tags before sending the client request.
+func (*grpcCarrier) DatadogStagedHeaders() {}
+
 type savedBaggage struct {
 	key, injected string
 	original      []string

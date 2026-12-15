@@ -691,6 +691,10 @@ type trace struct {
 	// specifies if the sampling priority can be altered
 	// +checklocks:mu
 	locked bool
+	// A staged decision is final unless the same root completes its
+	// interceptor handoff before any other propagation.
+	// +checklocks:mu
+	staged bool
 	// dm is the numeric form of _dd.p.dm for v1 protocol encoding.
 	// It is the absolute value of the parsed integer (e.g., "-4" → 4).
 	// +checklocks:mu
@@ -1014,6 +1018,26 @@ func (t *trace) setSamplingPriorityLocked(p int, sampler samplernames.SamplerNam
 func (t *trace) isLocked() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.locked || t.staged
+}
+
+// Only a staged local decision can be finalized by an interceptor.
+// Never reopen a priority locked by extraction or an earlier RPC.
+func (t *trace) samplingLockedForInjection(staging, finalizing bool) bool {
+	t.mu.RLock()
+	locked, staged := t.locked, t.staged
+	t.mu.RUnlock()
+	if locked || !staged || staging {
+		return locked || staged
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.staged {
+		t.staged = false
+		if !finalizing {
+			t.locked = true
+		}
+	}
 	return t.locked
 }
 

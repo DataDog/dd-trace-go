@@ -482,6 +482,8 @@ func (s *Span) SetTag(key string, value any) {
 	// Resolve the same mapping and service-specific version as at span
 	// start before taking the span lock.
 	var mainService, version string
+	var globalVersion any
+	var hasGlobalVersion bool
 	if key == ext.KeyServiceSource {
 		if override, ok := value.(sharedinternal.ServiceOverride); ok {
 			if t, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok {
@@ -490,6 +492,7 @@ func (s *Span) SetTag(key string, value any) {
 				}
 				if cfg := t.config.internalConfig.SpanStartSnapshot(); !cfg.UniversalVersion {
 					mainService, version = cfg.ServiceName, cfg.Version
+					globalVersion, hasGlobalVersion = cfg.GlobalTags[ext.Version]
 				}
 			}
 		}
@@ -509,8 +512,13 @@ func (s *Span) SetTag(key string, value any) {
 				if override.Name == mainService {
 					s.setMetaLocked(ext.Version, version)
 				} else if current, _ := s.meta.Get(ext.Version); s.service == mainService && current == version {
-					s.meta.Delete(ext.Version)
-					s.context.setSpanSnapshotMeta(ext.Version, "")
+					// The service version masked any global tag applied at start.
+					if hasGlobalVersion {
+						s.setTagLocked(ext.Version, globalVersion)
+					} else {
+						s.meta.Delete(ext.Version)
+						s.context.setSpanSnapshotMeta(ext.Version, "")
+					}
 				}
 			}
 		}

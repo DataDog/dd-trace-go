@@ -252,6 +252,87 @@ func TestSamplingTracestateThresholdOnly(t *testing.T) {
 	assert.Equal(t, "dd=s:-1,vendor=keep", samplingTracestate(out, nil, "dd=s:-1"))
 }
 
+func TestUnaryMarkerRuleSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, tc := range []struct {
+		name string
+		rate float64
+		want int
+	}{
+		{"drop", 0, ext.PriorityUserReject},
+		{"keep", 1, ext.PriorityUserKeep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rules := tracer.TraceSamplingRules(
+				tracer.Rule{Tags: map[string]string{"tenant": "special"}, Rate: tc.rate},
+				tracer.Rule{Rate: 1 - tc.rate},
+			)
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			for _, mode := range []string{"handoff", "locked", "intervening", "standalone"} {
+				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+				md := metadata.MD{}
+				if mode == "locked" {
+					require.NoError(t, tracer.Inject(span.Context(), grpcutil.MDCarrier{}))
+				}
+				require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{grpcutil.MDCarrier(md)}))
+				initial, _ := span.Context().SamplingPriority()
+				require.NotEqual(t, tc.want, initial)
+				if mode == "standalone" {
+					span.SetTag("tenant", "special")
+					span.Finish()
+					assert.Equal(t, float64(initial), span.AsMap()["_sampling_priority_v1"])
+					continue
+				}
+				if mode == "intervening" {
+					require.NoError(t, tracer.Inject(span.Context(), grpcutil.MDCarrier{}))
+				}
+				want := tc.want
+				if mode != "handoff" {
+					want = initial
+				}
+				cfg := new(config)
+				WithCustomTag("tenant", "special").apply(cfg)
+				ctx, owner := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+				require.Same(t, span, owner)
+				got, _ := metadata.FromOutgoingContext(ctx)
+				assert.Equal(t, []string{strconv.Itoa(want)}, got.Get(tracer.DefaultPriorityHeader))
+				assert.Contains(t, strings.Join(got.Get("tracestate"), ","), "dd=s:"+strconv.Itoa(want))
+				assert.Equal(t, want > 0, strings.Contains(strings.Join(got.Get("tracestate"), ","), "th:0"), mode)
+				priority, _ := span.Context().SamplingPriority()
+				assert.Equal(t, want, priority)
+				span.Finish()
+				assert.Equal(t, float64(want), span.AsMap()["_sampling_priority_v1"])
+			}
+		})
+	}
+}
+
+func TestUnaryMarkerPointerSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, tc := range []struct{ tag, want string }{
+		{ext.ManualKeep, "2"}, {ext.ManualDrop, "-1"},
+	} {
+		t.Run(tc.tag, func(t *testing.T) {
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			ctx = metadata.AppendToOutgoingContext(ctx, tracer.DefaultPriorityHeader, "1")
+			enabled := true
+			cfg := new(config)
+			WithCustomTag(tc.tag, &enabled).apply(cfg)
+			ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
+			got, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{tc.want}, got.Get(tracer.DefaultPriorityHeader))
+		})
+	}
+}
+
 func TestUnaryMarkerDisabledSampling(t *testing.T) {
 	const method = "/example.Service/Call"
 	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext", ExtractStyle: "tracecontext"})
@@ -455,15 +536,21 @@ func TestUnaryMarkerServiceVersion(t *testing.T) {
 	const method = "/example.Service/Call"
 	const version = "1.2.3"
 	for _, tc := range []struct {
-		name, from, to string
-		option         tracer.StartOption
+		name, from, to, global string
+		option                 tracer.StartOption
 	}{
-		{"leaving", "app", "payments", tracer.WithServiceVersion(version)},
-		{"entering", "payments", "app", tracer.WithServiceVersion(version)},
-		{"universal", "app", "payments", tracer.WithUniversalVersion(version)},
+		{"leaving", "app", "payments", "", tracer.WithServiceVersion(version)},
+		{"entering", "payments", "app", "", tracer.WithServiceVersion(version)},
+		{"universal", "app", "payments", "", tracer.WithUniversalVersion(version)},
+		{"global-same", "app", "payments", version, tracer.WithServiceVersion(version)},
+		{"global-different", "app", "payments", "other", tracer.WithServiceVersion(version)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tc.option))
+			opts := []tracer.StartOption{tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tc.option}
+			if tc.global != "" {
+				opts = append(opts, tracer.WithGlobalTag(ext.Version, tc.global))
+			}
+			require.NoError(t, tracer.Start(opts...))
 			defer tracer.Stop()
 			standalone := tracer.StartSpan("grpc.request", instrumentation.ServiceNameWithSource(tc.to, instrumentation.ServiceSourceWithServiceOption))
 			standalone.Finish()

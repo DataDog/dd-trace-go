@@ -1471,13 +1471,13 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 		}
 	}
 
-	t.updateSampling(ctx)
+	t.updateSampling(ctx, carrier)
 	return t.config.propagator.Inject(ctx, carrier)
 }
 
 // updateSampling runs trace sampling rules on the context, since properties like resource / tags
 // could change and impact the result of sampling. This must be done once before context is propagated.
-func (t *tracer) updateSampling(ctx *SpanContext) {
+func (t *tracer) updateSampling(ctx *SpanContext, carrier any) {
 	if ctx == nil {
 		return
 	}
@@ -1489,7 +1489,10 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 	// if SampleTrace successfully samples the trace,
 	// it will lock the span and the trace mutexes in span.setSamplingPriorityLocked
 	// and trace.setSamplingPriority respectively, so we can't rely on those mutexes.
-	if ctx.trace.isLocked() {
+	_, staging := carrier.(interface{ DatadogStagedHeaders() })
+	_, finalizing := carrier.(interface{ DatadogFinalizeHeaders() })
+	root := ctx.trace.root.Context() == ctx
+	if ctx.trace.samplingLockedForInjection(staging && root, finalizing && root) {
 		// trace sampling decision already taken and locked, no re-sampling shall occur
 		return
 	}
@@ -1500,7 +1503,13 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 	}
 	// if sampling was successful, need to lock the trace to prevent further re-sampling
 	if t.rulesSampling.SampleTrace(ctx.trace.root) {
-		ctx.trace.setLocked(true)
+		ctx.trace.mu.Lock()
+		if staging && root {
+			ctx.trace.staged = true
+		} else {
+			ctx.trace.locked = true
+		}
+		ctx.trace.mu.Unlock()
 	}
 }
 
