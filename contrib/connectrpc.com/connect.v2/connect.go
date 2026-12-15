@@ -677,22 +677,53 @@ func (c *mergingCarrier) finish() {
 }
 
 // mergedInto reports whether the baggage value that the tracer injected after it read the
-// application's baggage read merged it. The tracer merges read's members in order, except those
-// that it skips (see mergeableKey) and those of the keys of the span's baggage items, which win,
-// until one would exceed its limits on baggage: value merged read if it has a member of the key of
-// each of them, up to one that wouldn't have fit. Otherwise the tracer replaced read, as it does
-// without LLM Observability. The tracer doesn't tell which: a value that replaced read with the
-// span's baggage items of all of its keys is taken for a merge, as the package documentation says.
+// application's baggage read merged it. The tracer's value starts with the llmobs.* and the span's
+// baggage items, and goes on with read's members in order, except those that it skips (see
+// mergeableKey) and those of the keys of the span's baggage items, which win, up to one that would
+// exceed its limits on baggage. value merged read if, after some of its first members, taken for
+// the tracer's own, it has the members that the tracer would have merged then, and no other: as
+// they keep their text, a repeated member is matched once for each time read has it. Otherwise
+// the tracer replaced read, as it does without LLM Observability. The tracer doesn't tell which: a
+// value that replaced read with the span's baggage items of all of its keys is taken for a merge,
+// as the package documentation says.
 func mergedInto(read, value string) bool {
+	members := strings.Split(value, ",")
+	for i, member := range members {
+		members[i] = strings.TrimSpace(member)
+	}
+	// The tracer's value has at most baggageMaxMembers members, so this tries as many splits.
+	ownKeys := make(map[string]struct{}, len(members))
+	for own := 0; ; own++ {
+		if mergedAfter(read, value, members[own:], ownKeys) {
+			return true
+		}
+		if own == len(members) {
+			return false
+		}
+		if key, _, ok := strings.Cut(members[own], "="); ok {
+			ownKeys[strings.TrimSpace(key)] = struct{}{}
+		}
+	}
+}
+
+// mergedAfter reports whether merged, the members of the baggage value after the tracer's own,
+// whose keys are ownKeys, are those that the tracer would have merged from read (see mergedInto).
+func mergedAfter(read, value string, merged []string, ownKeys map[string]struct{}) bool {
 	for member := range strings.SplitSeq(read, ",") {
 		member = strings.TrimSpace(member)
 		key, ok := mergeableKey(member)
-		if !ok || hasKey(value, key) {
+		if _, own := ownKeys[key]; !ok || own {
 			continue
 		}
-		return strings.Count(value, ",")+1 >= baggageMaxMembers || len(value)+len(",")+len(member) > baggageMaxBytes
+		if len(merged) == 0 {
+			return strings.Count(value, ",")+1 >= baggageMaxMembers || len(value)+len(",")+len(member) > baggageMaxBytes
+		}
+		if merged[0] != member {
+			return false
+		}
+		merged = merged[1:]
 	}
-	return true
+	return len(merged) == 0
 }
 
 // baggageMaxMembers and baggageMaxBytes are the tracer's limits on the W3C baggage that it injects.
@@ -715,14 +746,4 @@ func mergeableKey(member string) (key string, ok bool) {
 var llmobsBaggageKeys = []string{
 	"llmobs.parent_id", "llmobs.trace_id", "llmobs.ml_app", "llmobs.session_id", "llmobs.sample_rate",
 	"llmobs.sampling_decision", "llmobs.parent_agent_span_id", "llmobs.parent_agent_name",
-}
-
-// hasKey reports whether the W3C baggage value has a member of key.
-func hasKey(value, key string) bool {
-	for member := range strings.SplitSeq(value, ",") {
-		if k, _, ok := strings.Cut(member, "="); ok && strings.TrimSpace(k) == key {
-			return true
-		}
-	}
-	return false
 }

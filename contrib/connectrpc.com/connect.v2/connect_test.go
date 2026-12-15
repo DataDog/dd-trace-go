@@ -3356,6 +3356,39 @@ func TestDropTraceHeadersKeepsCallerBaggageOnce(t *testing.T) {
 	assert.Equal(t, []string{"tenant=acme", "added=1"}, header.Values(baggageKey))
 }
 
+// TestMergedInto checks how the carrier tells the tracer's merge of the application's W3C baggage
+// from a replacement by the value that the tracer injects.
+func TestMergedInto(t *testing.T) {
+	long := func(key string, size int) string { return key + "=" + strings.Repeat("x", size) }
+	for _, test := range []struct {
+		name        string
+		read, value string
+		merged      bool
+	}{
+		{name: "merged", read: "a=1,b=2", value: "user=alice,a=1,b=2", merged: true},
+		{name: "replaced", read: "a=1,b=2", value: "user=alice"},
+		{name: "span's key wins", read: "user=bob,b=2", value: "user=alice,b=2", merged: true},
+		{name: "span's repeated key wins", read: "user=alice,user=bob,b=2", value: "user=alice,b=2", merged: true},
+		{name: "stopped at the byte limit", read: "a=1," + long("b", 8190), value: "user=alice,a=1", merged: true},
+		{name: "stopped at a repeated key past the byte limit", read: "a=1," + long("a", 8190) + ",b=1", value: "a=1", merged: true},
+		{
+			name: "stopped at a repeated member past the byte limit", read: strings.Repeat(long("a", 3000)+",", 3) + "b=1",
+			value: long("a", 3000) + "," + long("a", 3000), merged: true,
+		},
+		{name: "replaced with the application's member", read: "a=1,b=2", value: "a=1"},
+		{name: "replaced with members of other keys", read: "a=1,b=2", value: "user=alice,c=3"},
+		{
+			name: "replaced by a span's key past the byte limit", read: long("a", 300) + ",b=1",
+			value: long("a", 4000) + "," + long("c", 4000),
+		},
+		{name: "stopped at the member limit", read: baggageOf(70), value: baggageOf(baggageMaxMembers), merged: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.merged, mergedInto(test.read, test.value))
+		})
+	}
+}
+
 // TestCallerBaggageWithLLMObs checks the W3C baggage header that the application sets before a
 // call with LLM Observability, which makes the tracer merge it with the span's, dropping its
 // llmobs.* members and deleting it if none is left: the call sends the merged members, whether the
@@ -3405,6 +3438,10 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 		{
 			name: "members past the tracer's byte limit", caller: "a=" + longValue + ",b=" + longValue + ",c=" + longValue, interceptors: 2, calls: 2,
 			want: []string{"a=" + longValue, "b=" + longValue},
+		},
+		{
+			name: "repeated key past the tracer's byte limit", caller: "a=" + longValue + ",a=" + longValue + ",a=" + longValue + ",b=1", interceptors: 2, calls: 2,
+			want: []string{"a=" + longValue, "a=" + longValue},
 		},
 		{name: "first member past the tracer's byte limit", caller: "a=" + strings.Repeat("x", 8192) + ",b=1", interceptors: 2, calls: 2},
 		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
