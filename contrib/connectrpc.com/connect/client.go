@@ -11,7 +11,6 @@ import (
 	"io"
 	"maps"
 	"net/http"
-	"net/textproto"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -57,19 +56,12 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 		// its protocol.
 		return connecttrace.ProtocolFor(peer.Protocol)
 	}, spec.Procedure)
-	opened := false
 	// The span of ctx as the stream opens: without a call span, the application's, which an
 	// interceptor within this one may finish, and the span pool recycle, while the stream opens.
 	var opening *tracer.SpanContext
 	if span, ok := tracer.SpanFromContext(ctx); ok {
 		opening = span.Context()
 	}
-	// Before FinishOnOpenAbort finishes span.
-	defer func() {
-		if !opened {
-			cfg.linkAbortedOpen(ctx, spec.Procedure, opening)
-		}
-	}()
 	guard.Run(func() {
 		conn = next(ctx, spec)
 		// The protocol is only known once the connection exists.
@@ -85,47 +77,22 @@ func (cfg *config) traceStreamingClient(ctx context.Context, spec connectrpc.Spe
 			// Without spans, the stream has the trace headers of the application's span.
 			stream := &injectingClientConn{StreamingClientConn: conn}
 			stream.headers.injectSpanContext(opening, cfg, conn.RequestHeader())
-			cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
 			if len(stream.headers.injected) > 0 {
 				conn = stream
 			}
 		}
-		opened = true
 	})
 	return conn
 }
 
-// linkAbortedOpen links the trace headers of opening, the context of the span of ctx as the stream
-// began to open, to the call to procedure that ctx is marked as handling, whose stream failed to
-// open, unless the stream linked its own. The streams passed through to the call then don't read
-// the span of ctx: FinishOnOpenAbort is about to finish a call span, and the application may
-// finish its own before a stream is passed through, or before the opening failed.
-//
-// The opening panicked or called runtime.Goexit: a panic of the propagator would replace that
-// failure, so it is dropped, and the call is left without a target.
-func (cfg *config) linkAbortedOpen(ctx context.Context, procedure string, opening *tracer.SpanContext) {
-	if cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil) != nil {
-		return
-	}
-	defer func() { _ = recover() }()
-	headers := new(traceHeaders)
-	headers.injectSpanContext(opening, cfg, make(http.Header))
-	cfg.core.LinkPassThroughHeaderTarget(ctx, headers)
-}
-
 // passThrough returns conn, a stream that ClaimCall passes through to the traced stream that ctx
-// is marked as handling, with the traced stream's trace headers.
+// is marked as handling, with the trace headers of the span that the traced stream's opening
+// started with, injected into conn's own request header: that span may have finished, and the span
+// pool recycled it, but its context stays valid. With LLM Observability, the tracer then merges
+// conn's W3C baggage, not the traced stream's.
 func (cfg *config) passThrough(ctx context.Context, procedure string, conn connectrpc.StreamingClientConn) connectrpc.StreamingClientConn {
 	stream := &injectingClientConn{StreamingClientConn: conn}
-	if target := cfg.core.PassedThroughHeaderTarget(ctx, procedure, nil); target != nil {
-		stream.headers.init(conn.RequestHeader())
-		target.InjectPassedThroughInto(&stream.headers)
-	} else {
-		// The traced stream is still opening, and an interceptor within its tracing one may have
-		// finished the application's span: inject the span that the opening started with. An
-		// opening that fails links the trace headers first.
-		stream.headers.injectSpanContext(cfg.core.PassedThroughSpanContext(ctx, procedure, nil), cfg, conn.RequestHeader())
-	}
+	stream.headers.injectSpanContext(cfg.core.PassedThroughSpanContext(ctx, procedure, nil), cfg, conn.RequestHeader())
 	if len(stream.headers.injected) == 0 {
 		return conn
 	}
@@ -137,8 +104,6 @@ func (cfg *config) passThrough(ctx context.Context, procedure string, conn conne
 // of a CallInfo, into the stream's afterwards, and the application may add some before the first
 // Send: dedupe drops the values thus added to a trace header other than W3C baggage, a list that
 // the application may extend, so that the server receives it once.
-// The trace headers are recorded so that the streams passed through to this one get them without
-// reading the span, which the span pool may recycle once its finish has been claimed.
 type traceHeaders struct {
 	header http.Header
 	// injected holds the canonical keys and the values of the trace headers, in pairs: a key with
@@ -148,12 +113,6 @@ type traceHeaders struct {
 	injected   []string
 	buf        [12]string
 	dedupeOnce sync.Once
-}
-
-// init prepares h to record the trace headers written into header.
-func (h *traceHeaders) init(header http.Header) {
-	h.header = header
-	h.injected = h.buf[:0]
 }
 
 // headerValues identifies the values that header key holds by their first element and their
@@ -176,7 +135,8 @@ func firstValue(values []string) *string {
 // records them. It injects through a tracer.HTTPHeadersCarrier, as for unary calls, which
 // propagators may require.
 func (h *traceHeaders) injectSpanContext(spanContext *tracer.SpanContext, cfg *config, header http.Header) {
-	h.init(header)
+	h.header = header
+	h.injected = h.buf[:0]
 	if spanContext == nil {
 		return
 	}
@@ -193,26 +153,6 @@ func (h *traceHeaders) injectSpanContext(spanContext *tracer.SpanContext, cfg *c
 				h.injected = append(h.injected, key, value)
 			}
 		}
-	}
-}
-
-// Set implements tracer.TextMapWriter, which InjectPassedThroughInto writes the trace headers of
-// the traced stream into: it replaces the values of key, and adds the later values of a key that
-// has several, which follow one another.
-func (h *traceHeaders) Set(key, value string) {
-	key = textproto.CanonicalMIMEHeaderKey(key)
-	if n := len(h.injected); n > 0 && h.injected[n-2] == key {
-		h.header[key] = append(h.header[key], value)
-	} else {
-		h.header[key] = []string{value}
-	}
-	h.injected = append(h.injected, key, value)
-}
-
-// InjectPassedThroughInto implements connecttrace.PassThroughHeaderTarget.
-func (h *traceHeaders) InjectPassedThroughInto(carrier tracer.TextMapWriter) {
-	for i := 0; i < len(h.injected); i += 2 {
-		carrier.Set(h.injected[i], h.injected[i+1])
 	}
 }
 
@@ -295,10 +235,8 @@ func newStreamingClientConn(ctx context.Context, cfg *config, conn connectrpc.St
 		protocol:            protocol,
 		messageFinish:       connecttrace.SpanFinish{Procedure: spec.Procedure, Protocol: protocol, Mode: messageFinishMode, CallContext: ctx},
 	}
-	// Before Init starts the context watcher, which may finish span: the streams passed through to
-	// this one then no longer read it.
+	// Before Init starts the context watcher, which may finish span.
 	stream.headers.injectSpanContext(opening, cfg, conn.RequestHeader())
-	cfg.core.LinkPassThroughHeaderTarget(ctx, &stream.headers)
 	if cfg.core.StreamMessages() {
 		stream.messages.Init(ctx, cfg.core, sharedSpec(spec), protocol, peer)
 	}

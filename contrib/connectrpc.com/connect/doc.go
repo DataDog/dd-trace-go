@@ -44,7 +44,7 @@
 // forwards the trace headers of another call with http.Header's methods, which canonicalize their
 // keys. Trace headers that the application replaces or deletes are sent as it leaves them. Streams
 // to the same procedure that other clients open with the context that the interceptor passes on
-// send the traced stream's trace headers.
+// send the trace headers of the traced stream's span, injected into their own request header.
 //
 // Finished message spans are held in memory until their call span finishes, and the tracer drops
 // traces of more than 100,000 spans. For streams with many messages, use WithStreamMessages(false)

@@ -34,6 +34,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/agenttest"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 
@@ -2368,11 +2369,9 @@ func TestStreamingClientBaggage(t *testing.T) {
 // TestTraceHeadersDedupeBaggage checks that dedupe drops the values added to the trace headers
 // recorded after W3C baggage: the injection records them in the random order of the header map.
 func TestTraceHeadersDedupeBaggage(t *testing.T) {
-	header := make(http.Header)
-	var headers traceHeaders
-	headers.init(header)
-	headers.Set("baggage", "dd.item=1")
-	headers.Set(tracer.DefaultTraceIDHeader, "1")
+	traceID := http.CanonicalHeaderKey(tracer.DefaultTraceIDHeader)
+	header := http.Header{"Baggage": {"dd.item=1"}, traceID: {"1"}}
+	headers := traceHeaders{header: header, injected: []string{"Baggage", "dd.item=1", traceID, "1"}}
 	header.Add("Baggage", "app.user=42")
 	header.Add(tracer.DefaultTraceIDHeader, "2")
 	headers.dedupe()
@@ -2477,6 +2476,61 @@ func TestPassedThroughStreamTraceHeaders(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// TestPassedThroughStreamCallerBaggage checks that, with LLM Observability enabled, whose tracer
+// merges the W3C baggage of the request header into the one it injects, a stream passed through to
+// a traced one gets the span's baggage merged with its own, not the traced stream's: the streams
+// may go to different servers.
+func TestPassedThroughStreamCallerBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+	collector := llmobstest.New(t)
+	_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
+		tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+	require.NoError(t, err)
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "no call span", opts: []Option{WithStreamCalls(false)}},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, when := range []string{"while the traced stream opens", "once it is open", "once it has ended"} {
+			t.Run(mode.name+"/"+when, func(t *testing.T) {
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				defer parent.Finish()
+				parent.SetBaggageItem("user", "alice")
+				// Each stream's request header holds baggage as the tracing interceptor injects into
+				// it, as if an interceptor within that one forwarded the baggage of a request.
+				passed := newFakeClientConn()
+				passed.header.Set("Baggage", "passed=2")
+				passThrough := func(ctx context.Context) {
+					require.NoError(t, traceFakeClient(ctx, passed, mode.opts...).Send(nil))
+				}
+				conn := newFakeClientConn()
+				conn.header.Set("Baggage", "traced=1")
+				var callCtx context.Context
+				stream := NewClientInterceptor(mode.opts...).WrapStreamingClient(func(ctx context.Context, _ connectrpc.Spec) connectrpc.StreamingClientConn {
+					callCtx = ctx
+					if when == "while the traced stream opens" {
+						passThrough(ctx)
+					}
+					return conn
+				})(ctx, bidiClientSpec)
+				if when == "once it is open" {
+					passThrough(callCtx)
+				}
+				require.NoError(t, stream.Send(nil))
+				require.NoError(t, stream.CloseResponse())
+				if when == "once it has ended" {
+					passThrough(callCtx)
+				}
+				assert.Equal(t, []string{"user=alice,traced=1"}, conn.header.Values("Baggage"), "traced stream")
+				assert.Equal(t, []string{"user=alice,passed=2"}, passed.header.Values("Baggage"), "stream passed through")
+			})
 		}
 	}
 }
@@ -2610,8 +2664,9 @@ func (appendingPropagator) Extract(any) (*tracer.SpanContext, error) {
 }
 
 // TestStreamingClientAppendingPropagator checks that a stream, and a stream passed through to it
-// once it is open, send the value that a propagator adds to a key that the request header already
-// holds, whether or not the key's values have room for it.
+// once it is open, send the value that a propagator adds to a key that their request header already
+// holds, whether or not the key's values have room for it: the stream passed through keeps its own
+// values, not the traced stream's.
 func TestStreamingClientAppendingPropagator(t *testing.T) {
 	_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(appendingPropagator{}), tracer.WithLogger(testutils.DiscardLogger()))
 	require.NoError(t, err)
@@ -2644,9 +2699,14 @@ func TestStreamingClientAppendingPropagator(t *testing.T) {
 				assert.Equal(t, injected, conn.header.Values(appendingPropagatorKey), "traced stream")
 
 				passed := newFakeClientConn()
+				passedHops := make([]string, 0, len(hops))
+				for _, hop := range hops {
+					passedHops = append(passedHops, "passed "+hop)
+					passed.header.Add(appendingPropagatorKey, "passed "+hop)
+				}
 				passedStream := traceFakeClient(callCtx, passed, mode.opts...)
 				require.NoError(t, passedStream.Send(nil))
-				assert.Equal(t, injected, passed.header.Values(appendingPropagatorKey), "stream passed through")
+				assert.Equal(t, append(passedHops, injected[len(hops)]), passed.header.Values(appendingPropagatorKey), "stream passed through")
 				require.NoError(t, stream.CloseResponse())
 			})
 		}

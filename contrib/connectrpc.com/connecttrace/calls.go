@@ -44,8 +44,7 @@ type callMarker struct {
 	spanContext *tracer.SpanContext
 	// traced is false for untraced procedures.
 	traced bool
-	// target holds the PassThroughTarget or PassThroughHeaderTarget linked to a client call, if
-	// any.
+	// target holds the PassThroughTarget linked to a client call, if any.
 	target atomic.Value
 }
 
@@ -112,45 +111,17 @@ func (c *Config) PassedThroughTarget(ctx context.Context, procedure string, id a
 
 // PassedThroughSpanContext returns the context of the span of the traced client call that ClaimCall
 // passes the call to procedure that id identifies through to (see PassedThroughTraced), as the call
-// was marked: its call span or, without one, the application's span. The application may finish its
-// span while the call opens its stream, before a target is linked, and the span pool then recycle
-// it: the context stays valid. It returns nil if the call has no span.
+// was marked: its call span or, without one, the application's span. The context stays valid once
+// the span has finished, which the span pool may then recycle: the calls passed through before a
+// target is linked, such as while the traced call opens its stream, inject it, and so do those with
+// a request header of their own, such as connect v1's streams, so that the tracer merges the W3C
+// baggage of each. It returns nil if the call has no span.
 func (c *Config) PassedThroughSpanContext(ctx context.Context, procedure string, id any) *tracer.SpanContext {
 	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
 	if marker == nil || !marker.traced {
 		return nil
 	}
 	return marker.spanContext
-}
-
-// A PassThroughHeaderTarget injects a traced client call's trace headers into the request headers
-// of the calls passed through to it, which have their own, as connect v1's streams do, whether or
-// not the call's stream opened (see PassedThroughHeaderTarget).
-type PassThroughHeaderTarget interface {
-	// InjectPassedThroughInto injects the call's trace headers into carrier, the request header of a
-	// call passed through to it. It must not read the call span once the span's finish has been
-	// claimed (see ClientCall.Begin), nor the application's span of a call without one.
-	InjectPassedThroughInto(carrier tracer.TextMapWriter)
-}
-
-// LinkPassThroughHeaderTarget links target to the client call that ctx is marked as handling, like
-// LinkPassThroughTarget. A call is linked to at most one target.
-func (c *Config) LinkPassThroughHeaderTarget(ctx context.Context, target PassThroughHeaderTarget) {
-	if marker, ok := ctx.Value(c.callKey(instrumentation.ComponentClient)).(*callMarker); ok && target != nil {
-		marker.target.Store(target)
-	}
-}
-
-// PassedThroughHeaderTarget returns the PassThroughHeaderTarget linked to the traced client call
-// that ClaimCall passes the call to procedure that id identifies through to, like
-// PassedThroughTarget.
-func (c *Config) PassedThroughHeaderTarget(ctx context.Context, procedure string, id any) PassThroughHeaderTarget {
-	marker := c.handledCall(ctx, instrumentation.ComponentClient, procedure, id)
-	if marker == nil || !marker.traced {
-		return nil
-	}
-	target, _ := marker.target.Load().(PassThroughHeaderTarget)
-	return target
 }
 
 // markHandled marks ctx as handling the call described by marker on side. A nil marker.span is
