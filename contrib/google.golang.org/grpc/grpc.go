@@ -128,15 +128,11 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if len(cfg.tags) > 0 {
 		_, keep := cfg.tags[ext.ManualKeep]
 		_, drop := cfg.tags[ext.ManualDrop]
-		var before metadata.MD
-		if kind == ext.SpanKindClient && (keep || drop) {
-			before = propagationFields(span)
-		}
 		for k, v := range cfg.tags {
 			span.SetTag(k, v)
 		}
-		if before != nil {
-			ctx = refreshSampling(ctx, before, propagationFields(span))
+		if kind == ext.SpanKindClient && (keep || drop) {
+			ctx = refreshSampling(ctx, span)
 		}
 	}
 	if ok {
@@ -154,32 +150,27 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	return ctx, span
 }
 
-func propagationFields(span *tracer.Span) metadata.MD {
-	md := metadata.MD{}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
-		return nil
+// Another interceptor may have changed the span since Kratos injected it.
+// Compare the configured propagator's output with the actual outgoing headers,
+// preserving baggage and unrelated metadata added by other interceptors.
+func refreshSampling(ctx context.Context, span *tracer.Span) context.Context {
+	fields := metadata.MD{}
+	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(fields)); err != nil {
+		return ctx
 	}
-	return md
-}
-
-// Kratos injected before the manual decision. Compare the configured
-// propagator's own output so custom priority headers work without replacing
-// unrelated metadata added by other interceptors. Baggage order can vary.
-func refreshSampling(ctx context.Context, before, after metadata.MD) context.Context {
-	var md metadata.MD
-	for key, values := range after {
-		if key == tracer.DefaultBaggageHeader || slices.Equal(before[key], values) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	if md == nil {
+		md = metadata.MD{}
+	}
+	changed := false
+	for key, values := range fields {
+		if key == tracer.DefaultBaggageHeader || strings.HasPrefix(key, tracer.DefaultBaggageHeaderPrefix) || slices.Equal(md[key], values) {
 			continue
 		}
-		if md == nil {
-			md, _ = metadata.FromOutgoingContext(ctx)
-			if md == nil {
-				md = metadata.MD{}
-			}
-		}
 		md[key] = values
+		changed = true
 	}
-	if md == nil {
+	if !changed {
 		return ctx
 	}
 	return metadata.NewOutgoingContext(ctx, md)

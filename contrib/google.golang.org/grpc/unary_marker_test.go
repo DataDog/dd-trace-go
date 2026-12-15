@@ -90,20 +90,26 @@ func TestUnaryMarkerCustomPriorityHeader(t *testing.T) {
 	p := tracer.NewPropagator(&tracer.PropagatorConfig{PriorityHeader: header})
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
-	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
-	defer span.Finish()
-	span.SetBaggageItem("tenant", "original")
-	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
-	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(header, "1", "baggage", "tenant=original,extra=later", "user-key", "value"))
-	intercept := UnaryClientInterceptor(WithCustomTag(ext.ManualDrop, true))
-	err := intercept(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
-		md, _ := metadata.FromOutgoingContext(ctx)
-		assert.Equal(t, []string{"-1"}, md.Get(header))
-		assert.Equal(t, []string{"tenant=original,extra=later"}, md.Get("baggage"))
-		assert.Equal(t, []string{"value"}, md.Get("user-key"))
-		return nil
-	})
-	require.NoError(t, err)
+	for _, alreadyDropped := range []bool{false, true} {
+		span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+		defer span.Finish()
+		span.SetBaggageItem("tenant", "original")
+		ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+		ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(header, "1", "baggage", "tenant=original,extra=later", "user-key", "value"))
+		if alreadyDropped {
+			// Another interceptor changed the span after Kratos injected its headers.
+			span.SetTag(ext.ManualDrop, true)
+		}
+		intercept := UnaryClientInterceptor(WithCustomTag(ext.ManualDrop, true))
+		err := intercept(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+			md, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{"-1"}, md.Get(header))
+			assert.Equal(t, []string{"tenant=original,extra=later"}, md.Get("baggage"))
+			assert.Equal(t, []string{"value"}, md.Get("user-key"))
+			return nil
+		})
+		require.NoError(t, err)
+	}
 }
 
 func TestUnaryMarkerTags(t *testing.T) {

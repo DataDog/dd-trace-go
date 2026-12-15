@@ -465,16 +465,19 @@ func TestHTTPClientRedactedTransportError(t *testing.T) {
 		{"wrapped", fmt.Errorf("sending request: %w", requestErr), "sending request: Get"},
 		{"repeated URL", fmt.Errorf("sending %s: %w", requestErr.URL, requestErr), "sending http://example.com/items: Get"},
 		{"request URI", fmt.Errorf("sending /items?token=secret: %w", requestErr), "sending /items: Get"},
+		{"original URI after redirect", fmt.Errorf("sending /start?token=original-secret: %w", requestErr), "sending /start: Get"},
 		{"redirect", requestErr, "Get"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
-			tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}}
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/start?token=original-secret", nil)
+			tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}, request: req}
 			_, err := Client()(func(context.Context, any) (any, error) {
 				return nil, tc.err
 			})(transport.NewClientContext(t.Context(), tr), nil)
 			require.ErrorIs(t, err, requestErr)
+			assert.Equal(t, "token=original-secret", req.URL.RawQuery)
 			assert.Contains(t, requestErr.Err.Error(), "password")
 			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 			msg := span.Tag(ext.ErrorMsg)

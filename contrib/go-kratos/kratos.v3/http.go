@@ -15,8 +15,9 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/felixge/httpsnoop"
+
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 )
 
 type httpResponseKey struct{}

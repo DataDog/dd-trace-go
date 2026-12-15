@@ -270,7 +270,7 @@ func hasHTTPResponse(err error, call *callState) bool {
 
 // net/http embeds the full URL in transport errors. Only report a copy:
 // query parameters, fragments and credentials do not belong in error.message.
-func clientTransportError(err error) error {
+func clientTransportError(err error, tr transport.Transporter) error {
 	requestErr, ok := errors.AsType[*url.Error](err)
 	if !ok {
 		return err
@@ -285,13 +285,10 @@ func clientTransportError(err error) error {
 	if cause := safe.Error(); strings.ContainsAny(cause, "?#@%") || strings.Contains(cause, "://") {
 		safe.Err = errors.New("HTTP transport error")
 	}
-	var uri, safeURI string
-	if u, parseErr := url.Parse(requestErr.URL); parseErr == nil && u.Opaque == "" {
-		uri = u.RequestURI()
-		u.User = nil
-		u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
-		safe.URL = u.String()
-		safeURI = u.RequestURI()
+	failed, parseErr := url.Parse(requestErr.URL)
+	if parseErr == nil && failed.Opaque == "" {
+		clean := sanitizedURL(*failed)
+		safe.URL = clean.String()
 	}
 	if err == requestErr {
 		return &safe
@@ -303,13 +300,36 @@ func clientTransportError(err error) error {
 	if requestErr.URL != "" {
 		message = strings.ReplaceAll(message, requestErr.URL, safe.URL)
 	}
-	if uri != safeURI {
-		message = strings.ReplaceAll(message, uri, safeURI)
+	// A redirect can fail on a different URL from the one in the wrapper.
+	if ht, ok := tr.(httpTransporter); ok {
+		if req := ht.Request(); req != nil && req.URL != nil {
+			message = redactRequestURL(message, req.URL)
+		}
+	}
+	if failed != nil {
+		message = redactRequestURL(message, failed)
 	}
 	if message == outer {
 		return err
 	}
 	return errors.New(message)
+}
+
+func sanitizedURL(u url.URL) url.URL {
+	u.User = nil
+	u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
+	return u
+}
+
+func redactRequestURL(message string, u *url.URL) string {
+	clean := sanitizedURL(*u)
+	if raw := u.String(); raw != "" && raw != clean.String() {
+		message = strings.ReplaceAll(message, raw, clean.String())
+	}
+	if uri := u.RequestURI(); uri != clean.RequestURI() {
+		message = strings.ReplaceAll(message, uri, clean.RequestURI())
+	}
+	return message
 }
 
 func isDiscoveryEndpoint(endpoint string) bool {
@@ -598,7 +618,7 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		if spanKind == ext.SpanKindClient {
 			hasProtocolStatus = hasHTTPResponse(err, call)
 			if !hasProtocolStatus {
-				err = clientTransportError(err)
+				err = clientTransportError(err, tr)
 			}
 		}
 		if hasProtocolStatus {
