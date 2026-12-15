@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	internallog "github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
@@ -267,6 +268,7 @@ type panickyError struct{}
 func (panickyError) Error() string { panic("boom") }
 
 func TestLogAndReportError_TypedNilError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	var captured telemetry.Record
 
 	origSend := sendLog
@@ -313,6 +315,7 @@ func TestLogAndReportError_PanickyError(t *testing.T) {
 }
 
 func TestLogAndReportPanic_TypedNilError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	var captured telemetry.Record
 
 	origSend := sendLog
