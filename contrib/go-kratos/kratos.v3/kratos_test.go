@@ -8,6 +8,7 @@ package kratos
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -425,6 +426,44 @@ func TestHTTPClientTransportErrorPrivacy(t *testing.T) {
 	assert.Equal(t, `Get "http://example.com/items": dial failed`, span.Tag(ext.ErrorMsg))
 }
 
+type redactedError struct{ cause error }
+
+func (e redactedError) Error() string { return "request rejected" }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func TestHTTPClientRedactedTransportError(t *testing.T) {
+	requestErr := &url.Error{
+		Op: "Get", URL: "http://example.com/items?token=secret",
+		Err: errors.New("failed to parse Location header https://user:password@example.com/?key=private"),
+	}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		prefix string
+	}{
+		{"redacted", redactedError{requestErr}, "request rejected"},
+		{"wrapped", fmt.Errorf("sending request: %w", requestErr), "sending request: Get"},
+		{"redirect", requestErr, "Get"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}}
+			_, err := Client()(func(context.Context, any) (any, error) {
+				return nil, tc.err
+			})(transport.NewClientContext(t.Context(), tr), nil)
+			require.ErrorIs(t, err, requestErr)
+			assert.Contains(t, requestErr.Err.Error(), "password")
+			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+			msg := span.Tag(ext.ErrorMsg)
+			assert.Contains(t, msg, tc.prefix)
+			for _, secret := range []string{"secret", "password", "private"} {
+				assert.NotContains(t, msg, secret)
+			}
+		})
+	}
+}
+
 type unavailableTransport struct{ headers http.Header }
 
 func (rt unavailableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -548,10 +587,24 @@ func TestHTTPDiscoveryTransportRetries(t *testing.T) {
 		t.Run("headers="+strconv.FormatBool(headers != nil), func(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
+			var attempt int
 			retry := func(next middleware.Handler) middleware.Handler {
 				return func(ctx context.Context, req any) (any, error) {
-					_, err := next(ctx, req)
-					require.Error(t, err)
+					for attempt = 1; attempt <= 3; attempt++ {
+						_, err := next(ctx, req)
+						require.Error(t, err)
+					}
+					return nil, nil
+				}
+			}
+			rejectSecond := func(next middleware.Handler) middleware.Handler {
+				return func(ctx context.Context, req any) (any, error) {
+					if attempt == 2 {
+						// A middleware can inspect the client transport without sending.
+						_, ok := transport.FromClientContext(ctx)
+						require.True(t, ok)
+						return nil, kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "wrapped lookup failure")
+					}
 					return next(ctx, req)
 				}
 			}
@@ -559,24 +612,21 @@ func TestHTTPDiscoveryTransportRetries(t *testing.T) {
 				kratoshttp.WithEndpoint("discovery:///svc"),
 				kratoshttp.WithTransport(unavailableTransport{headers: headers}),
 				kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error {
-					if headers != nil {
-						// Even an identical payload is remote when the custom
-						// transport returns a response with shared headers.
-						return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", selector.ErrNoAvailable.Error())
-					}
-					return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "remote failure")
+					return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", selector.ErrNoAvailable.Error())
 				}),
-				kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false }))),
+				kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false })), rejectSecond),
 			)
 			require.NoError(t, err)
 			defer client.Close()
-			require.Error(t, client.Invoke(t.Context(), http.MethodGet, "/test", nil, nil))
+			require.NoError(t, client.Invoke(t.Context(), http.MethodGet, "/test", nil, nil))
 			spans := mt.FinishedSpans()
-			require.Len(t, spans, 2)
-			for _, span := range spans {
-				assert.Equal(t, "503", span.Tag(ext.HTTPCode))
-				assert.Nil(t, span.Tag(ext.ErrorMsg))
+			require.Len(t, spans, 3)
+			for _, i := range []int{0, 2} {
+				assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
+				assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
 			}
+			assert.Nil(t, spans[1].Tag(ext.HTTPCode))
+			assert.Contains(t, spans[1].Tag(ext.ErrorMsg), "wrapped lookup failure")
 		})
 	}
 }

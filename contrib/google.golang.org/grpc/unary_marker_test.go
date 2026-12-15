@@ -34,6 +34,78 @@ func (c *testKratosCall) SetGRPCErrorPolicy(check func(error, codes.Code) bool, 
 	c.check, c.noDebugStack = check, noDebugStack
 }
 
+func TestUnaryMarkerSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		for _, tc := range []struct {
+			tag      string
+			priority int
+		}{
+			{ext.ManualDrop, ext.PriorityUserReject},
+			{ext.ManualKeep, ext.PriorityUserKeep},
+		} {
+			t.Run(kind+"/"+tc.tag, func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+				call := &testKratosCall{key: kind + ":" + method}
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+				opts := []Option{WithCustomTag(tc.tag, true), WithCustomTag("source", "interceptor")}
+				if kind == ext.SpanKindClient {
+					err := UnaryClientInterceptor(opts...)(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+						return nil
+					})
+					require.NoError(t, err)
+				} else {
+					_, err := UnaryServerInterceptor(opts...)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+						return nil, nil
+					})
+					require.NoError(t, err)
+				}
+				priority, ok := span.Context().SamplingPriority()
+				assert.True(t, ok)
+				assert.Equal(t, tc.priority, priority)
+				span.Finish()
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				assert.Equal(t, "interceptor", spans[0].Tag("source"))
+			})
+		}
+	}
+}
+
+func TestUnaryMarkerExplicitStartOptions(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		t.Run(kind, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
+			opt := WithSpanOptions(tracer.Tag("explicit", "configured"))
+			var downstream context.Context
+			if kind == ext.SpanKindClient {
+				err := UnaryClientInterceptor(opt)(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+					downstream = ctx
+					return nil
+				})
+				require.NoError(t, err)
+			} else {
+				_, err := UnaryServerInterceptor(opt)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(ctx context.Context, _ any) (any, error) {
+					downstream = ctx
+					return nil, nil
+				})
+				require.NoError(t, err)
+			}
+			assert.Equal(t, false, downstream.Value(instrumentation.PackageGoKratosV3))
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "configured", spans[0].Tag("explicit"))
+		})
+	}
+}
+
 func TestUnaryMarkerErrorPolicy(t *testing.T) {
 	const method = "/example.Service/Call"
 	want := status.Error(codes.NotFound, "missing")

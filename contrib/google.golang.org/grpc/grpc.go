@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -92,23 +93,56 @@ func startSpanWithResource(
 
 // matchKratos supplies the generic error policy to the owner of the span.
 // Only match the current direction and method, not downstream RPCs.
-func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
+func (cfg *config) matchKratos(ctx context.Context, kind, method string) (context.Context, bool) {
 	marker := ctx.Value(instrumentation.PackageGoKratosV3)
 	if marker == nil {
-		return false
+		return ctx, false
 	}
 	key := kind + ":" + method
 	call, ok := marker.(interface {
 		KratosGRPCMethod() string
 		SetGRPCErrorPolicy(func(error, codes.Code) bool, bool)
 	})
-	if !ok {
-		return marker == key
+	if (ok && call.KratosGRPCMethod() != key) || (!ok && marker != key) {
+		return ctx, false
 	}
-	if call.KratosGRPCMethod() != key {
-		return false
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, false)
+	if _, ignored := cfg.untracedMethods[method]; ignored {
+		return ctx, true
 	}
-	if _, ignored := cfg.untracedMethods[method]; !ignored {
+	// Arbitrary start options (parent, start time, links, etc.) cannot be
+	// replayed on a running span. Keep the configured interceptor in that case.
+	if cfg.explicitSpanOpts {
+		return ctx, false
+	}
+	if len(cfg.tags) > 0 {
+		span, _ := tracer.SpanFromContext(ctx)
+		if owner, ok := marker.(interface{ KratosGRPCSpan() *tracer.Span }); ok {
+			span = owner.KratosGRPCSpan()
+		}
+		if span == nil {
+			return ctx, false
+		}
+		for k, v := range cfg.tags {
+			span.SetTag(k, v)
+		}
+		_, keep := cfg.tags[ext.ManualKeep]
+		_, drop := cfg.tags[ext.ManualDrop]
+		if kind == ext.SpanKindClient && (keep || drop) {
+			// Kratos injected before the interceptor applied manual sampling.
+			// Replace propagation fields rather than appending a second decision.
+			updates := metadata.MD{}
+			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(updates)); err == nil {
+				md, _ := metadata.FromOutgoingContext(ctx)
+				if md == nil {
+					md = metadata.MD{}
+				}
+				maps.Copy(md, updates)
+				ctx = metadata.NewOutgoingContext(ctx, md)
+			}
+		}
+	}
+	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
 			if code == codes.Canceled && errors.Is(err, context.Canceled) {
 				return false
@@ -116,7 +150,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
 			return cfg.shouldRecordError(method, err, code)
 		}, cfg.noDebugStack)
 	}
-	return true
+	return ctx, true
 }
 
 func (cfg *config) classifyError(method string, err error) (codes.Code, bool) {

@@ -18,6 +18,7 @@ import (
 	clienttrace "net/http/httptrace"
 	"net/url"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -32,7 +33,6 @@ import (
 	kratoserrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/middleware/circuitbreaker"
-	"github.com/go-kratos/kratos/v3/selector"
 	"github.com/go-kratos/kratos/v3/transport"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -46,10 +46,10 @@ const component = instrumentation.PackageGoKratosV3
 
 // callState belongs to one middleware invocation, never to the shared config.
 type callState struct {
-	grpcMethod    string
-	grpcPolicy    atomic.Pointer[grpcErrorPolicy]
-	received      atomic.Bool
-	previousReply reflect.Value
+	grpcMethod string
+	grpcSpan   *tracer.Span
+	grpcPolicy atomic.Pointer[grpcErrorPolicy]
+	received   atomic.Bool
 }
 
 type grpcErrorPolicy struct {
@@ -60,6 +60,8 @@ type grpcErrorPolicy struct {
 // The generic unary interceptor can supply its error policy without importing
 // the Kratos integration or finishing the span before the middleware returns.
 func (s *callState) KratosGRPCMethod() string { return s.grpcMethod }
+
+func (s *callState) KratosGRPCSpan() *tracer.Span { return s.grpcSpan }
 
 func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
 	s.grpcPolicy.Store(&grpcErrorPolicy{check: check, noDebugStack: noDebugStack})
@@ -142,7 +144,7 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentServer), spanOpts...)
 		var call *callState
 		if tr.Kind() == transport.KindGRPC {
-			call = &callState{grpcMethod: ext.SpanKindServer + ":" + tr.Operation()}
+			call = &callState{grpcMethod: ext.SpanKindServer + ":" + tr.Operation(), grpcSpan: span}
 			spanCtx = context.WithValue(spanCtx, component, call)
 		}
 		defer func() {
@@ -190,12 +192,15 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 		var call *callState
 		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, call) }()
 		if tr.Kind() == transport.KindGRPC {
-			call = &callState{grpcMethod: ext.SpanKindClient + ":" + tr.Operation()}
+			call = &callState{grpcMethod: ext.SpanKindClient + ":" + tr.Operation(), grpcSpan: span}
 			spanCtx = context.WithValue(spanCtx, component, call)
 		} else if tr.Kind() == transport.KindHTTP && isDiscoveryEndpoint(tr.Endpoint()) {
 			// A discovery failure and a decoded 503 can have the same reason.
 			// A custom RoundTripper need not fire net/http trace hooks.
-			call = &callState{previousReply: reflect.ValueOf(tr.ReplyHeader())}
+			call = new(callState)
+			if ht, ok := tr.(httpTransporter); ok && isKratosHTTPTransport(ht) {
+				spanCtx = &discoveryContext{Context: spanCtx, tr: ht, call: call}
+			}
 			spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
 				GotFirstResponseByte: func() { call.received.Store(true) },
 			})
@@ -207,9 +212,41 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 	}
 }
 
+// Kratos v3 looks up the client transport in Client.do only after
+// http.Client.Do succeeds, immediately before storing the response headers.
+// This also covers custom RoundTrippers that skip httptrace and return nil
+// or reused headers. A lookup by middleware alone is not response evidence.
+type discoveryContext struct {
+	context.Context
+	tr   httpTransporter
+	call *callState
+}
+
+func (c *discoveryContext) Value(key any) any {
+	v := c.Context.Value(key)
+	if v == c.tr && !c.call.received.Load() {
+		var pcs [12]uintptr
+		frames := runtime.CallersFrames(pcs[:runtime.Callers(2, pcs[:])])
+		for {
+			frame, more := frames.Next()
+			if strings.HasSuffix(frame.Function, "github.com/go-kratos/kratos/v3/transport.FromClientContext") {
+				caller, _ := frames.Next()
+				if strings.HasSuffix(caller.Function, "github.com/go-kratos/kratos/v3/transport/http.(*Client).do") {
+					c.call.received.Store(true)
+				}
+				break
+			}
+			if !more {
+				break
+			}
+		}
+	}
+	return v
+}
+
 // net/http wraps request failures in url.Error, but a decoded Kratos error
 // can itself wrap a URL parsing error. The outermost of the two wins.
-func hasHTTPResponse(tr transport.Transporter, err error, call *callState) bool {
+func hasHTTPResponse(err error, call *callState) bool {
 	e, ok := errors.AsType[*kratoserrors.Error](err)
 	// Compare the actual sentinel, not errors.Is: Kratos considers
 	// a remote error with the same code and reason equal to it.
@@ -221,27 +258,8 @@ func hasHTTPResponse(tr transport.Transporter, err error, call *callState) bool 
 			return false
 		}
 	}
-	if call != nil && !call.received.Load() && e.Code == http.StatusServiceUnavailable && e.Reason == "NODE_NOT_FOUND" {
-		// A fresh reply map proves this attempt got a response. The peer
-		// and old headers survive retries; leave both intact for filters.
-		reply := tr.ReplyHeader()
-		if v := reflect.ValueOf(reply); v.Kind() == reflect.Map && !v.IsNil() &&
-			(call.previousReply.Kind() != reflect.Map || v.Pointer() != call.previousReply.Pointer()) {
-			return true
-		}
-		ht, ok := tr.(httpTransporter)
-		if !ok || !isKratosHTTPTransport(ht) {
-			return false
-		}
-		// Kratos rewrites the scheme after selecting a node. A reply on
-		// an unchanged discovery URL came from a self-resolving transport,
-		// which may reuse the same header map across attempts.
-		if req := ht.Request(); req != nil && req.URL != nil && req.URL.Scheme == "discovery" && hasHeader(reply) {
-			return true
-		}
-		// With nil or reused headers and no trace hook, only the selector
-		// failure text survives Kratos wrapping ErrNoAvailable.
-		return e.Message != selector.ErrNoAvailable.Error()
+	if call != nil && e.Code == http.StatusServiceUnavailable && e.Reason == "NODE_NOT_FOUND" {
+		return call.received.Load()
 	}
 	return true
 }
@@ -253,12 +271,32 @@ func clientTransportError(err error) error {
 	if !ok {
 		return err
 	}
+	if requestErr == nil || requestErr.Err == nil {
+		return errors.New("HTTP transport error")
+	}
+	var outer, inner string
+	if err != requestErr {
+		// Respect application redaction. Only replace the URL error if the
+		// wrapper actually includes it (e.g. fmt.Errorf with %w).
+		outer, inner = err.Error(), requestErr.Error()
+		if !strings.Contains(outer, inner) {
+			return err
+		}
+	}
 	safe := *requestErr
+	// net/http includes the raw Location header in malformed redirect
+	// errors. Do not echo a second URL from the cause into the span.
+	if cause := safe.Err.Error(); strings.ContainsAny(cause, "?#@%") || strings.Contains(cause, "://") {
+		safe.Err = errors.New("HTTP transport error")
+	}
 	safe.URL = ""
 	if u, parseErr := url.Parse(requestErr.URL); parseErr == nil && u.Opaque == "" {
 		u.User = nil
 		u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
 		safe.URL = u.String()
+	}
+	if outer != "" {
+		return errors.New(strings.ReplaceAll(outer, inner, safe.Error()))
 	}
 	return &safe
 }
@@ -547,7 +585,7 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		// A client-side transport failure has no response status to classify and
 		// must remain an error. Kratos HTTP response errors use *kratoserrors.Error.
 		if spanKind == ext.SpanKindClient {
-			hasProtocolStatus = hasHTTPResponse(tr, err, call)
+			hasProtocolStatus = hasHTTPResponse(err, call)
 			if !hasProtocolStatus {
 				err = clientTransportError(err)
 			}

@@ -76,6 +76,7 @@ type config struct {
 	withRequestTags     bool
 	withErrorDetailTags bool
 	spanOpts            []tracer.StartSpanOption
+	explicitSpanOpts    bool
 	tags                map[string]interface{}
 }
 
@@ -284,6 +285,7 @@ func WithCustomTag(key string, value interface{}) OptionFn {
 // to spans started by the integration.
 func WithSpanOptions(opts ...tracer.StartSpanOption) OptionFn {
 	return func(cfg *config) {
+		cfg.explicitSpanOpts = cfg.explicitSpanOpts || len(opts) > 0
 		cfg.spanOpts = append(cfg.spanOpts, opts...)
 	}
 }
