@@ -3054,6 +3054,205 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 	}
 }
 
+// TestWebSocketStreamTraceHeaders checks that a stream that connecthttp carries over a WebSocket,
+// which sends the request header at its first operation, sends no trace headers, unless the client
+// interceptor is configured with WithWebSocketTraceHeaders: the stream removes those that the call
+// injected while it opened, and those that another call sharing the CallInfo injected once it was
+// open, unless it has no spans and isn't wrapped. The application's W3C baggage, which it set
+// before the call, or added after an earlier call injected its own, is sent as it was, whether the
+// tracer replaced it or, with LLM Observability, merged it, unless a call to another procedure
+// replaced it, as any injection does.
+func TestWebSocketStreamTraceHeaders(t *testing.T) {
+	for _, tracerMode := range []struct {
+		name string
+		// llmobs is whether LLM Observability is enabled: the tracer then merges the application's
+		// baggage into the baggage that it injects.
+		llmobs bool
+	}{
+		{name: "replacing"},
+		{name: "merging", llmobs: true},
+	} {
+		for _, mode := range []struct {
+			name string
+			opts []Option
+			// traced is whether the stream is wrapped, so that it removes the trace headers that a
+			// call sharing the CallInfo injected once it was open.
+			traced bool
+		}{
+			{name: "call span", traced: true},
+			{name: "message spans", opts: []Option{WithStreamCalls(false)}, traced: true},
+			{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+		} {
+			for _, other := range []struct {
+				name string
+				// call makes the other call, if any, once the stream is open.
+				call func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error)
+				// replacesBaggage is whether the call replaces the application's baggage.
+				replacesBaggage bool
+			}{
+				{name: "no other call"},
+				{
+					name: "a call to another procedure",
+					call: func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error) {
+						return traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)}, opts...)
+					},
+					replacesBaggage: true,
+				},
+				{
+					name: "a call passed through",
+					call: func(ctx context.Context, opts []Option) (connectrpc.ClientStream, error) {
+						return traceFakeClient(ctx, bidiSpec, &fakeClientStream{}, opts...)
+					},
+				},
+			} {
+				for _, earlierCall := range []bool{false, true} {
+					for _, sendTraceHeaders := range []bool{false, true} {
+						if !mode.traced && other.replacesBaggage && !sendTraceHeaders {
+							// Documented: the stream isn't wrapped, so nothing removes the trace
+							// headers that the other call injected.
+							continue
+						}
+						name := fmt.Sprintf("%s/%s/%s/earlier call %t/WithWebSocketTraceHeaders %t", tracerMode.name, mode.name, other.name, earlierCall, sendTraceHeaders)
+						t.Run(name, func(t *testing.T) {
+							if tracerMode.llmobs {
+								bootstrapLLMObs(t)
+							} else {
+								startMockTracer(t)
+							}
+							useFakeWebSocketStream(t)
+							opts := mode.opts
+							if sendTraceHeaders {
+								opts = append(slices.Clone(opts), WithWebSocketTraceHeaders())
+							}
+							parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+							defer parent.Finish()
+							parent.SetBaggageItem("user", "alice")
+							ctx, info := connectrpc.NewClientContext(ctx)
+							header := info.RequestHeader()
+							if earlierCall {
+								stream, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)}, opts...)
+								require.NoError(t, err)
+								require.NoError(t, stream.Close())
+								require.NotEmpty(t, injectedSlices(header))
+							}
+							header.Add("baggage", "tenant=acme")
+							header.Add("baggage", "plan=pro")
+							// The stream records the request header when it sends it.
+							var (
+								sent     *connectrpc.Header
+								injected []injectedSlice
+							)
+							webSocket := &fakeWebSocketStream{fakeClientStream{send: func() error {
+								sent, injected = cloneHeader(header), injectedSlices(header)
+								return nil
+							}}}
+							// The other call is made with the context that the tracing interceptor
+							// gave the interceptors and transport that it wraps, as their stream
+							// wrappers would.
+							var nextCtx context.Context
+							next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+								nextCtx = ctx
+								return fakeClientFunc(webSocket, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+							}
+							stream, err := NewClientInterceptor(opts...)(next)(ctx, bidiSpec)
+							require.NoError(t, err)
+							defer func() { _ = stream.Close() }()
+							if other.call != nil {
+								otherStream, err := other.call(nextCtx, opts)
+								require.NoError(t, err)
+								require.NoError(t, otherStream.Close())
+							}
+							require.NoError(t, stream.Send(wrapperspb.String("hello")))
+							require.NotNil(t, sent)
+
+							if sendTraceHeaders {
+								assert.NotEmpty(t, injected)
+								assert.NotEmpty(t, sent.Values(tracer.DefaultTraceIDHeader))
+								return
+							}
+							assert.Empty(t, injected)
+							assert.Empty(t, sent.Values(tracer.DefaultTraceIDHeader))
+							// Merged, the application's baggage is given back as the tracer read it, in
+							// one value.
+							wantBaggage := "tenant=acme,plan=pro"
+							if other.replacesBaggage && !tracerMode.llmobs {
+								wantBaggage = ""
+							}
+							assert.Equal(t, wantBaggage, strings.Join(sent.Values("baggage"), ","), sent.Values("baggage"))
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestWebSocketStreamPassedThrough checks that a stream that connecthttp carries over a WebSocket,
+// opened for a call passed through to a traced call, sends no trace headers, unless the client
+// interceptor is configured with WithWebSocketTraceHeaders.
+func TestWebSocketStreamPassedThrough(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "call span"},
+		{name: "message spans", opts: []Option{WithStreamCalls(false)}},
+		{name: "no spans", opts: []Option{WithStreamCalls(false), WithStreamMessages(false)}},
+	} {
+		for _, sendTraceHeaders := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/WithWebSocketTraceHeaders %t", mode.name, sendTraceHeaders), func(t *testing.T) {
+				startMockTracer(t)
+				useFakeWebSocketStream(t)
+				opts := mode.opts
+				if sendTraceHeaders {
+					opts = append(slices.Clone(opts), WithWebSocketTraceHeaders())
+				}
+				parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+				defer parent.Finish()
+				ctx, info := connectrpc.NewClientContext(ctx)
+				header := info.RequestHeader()
+				var nextCtx context.Context
+				next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+					nextCtx = ctx
+					return fakeClientFunc(&fakeClientStream{}, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+				}
+				stream, err := NewClientInterceptor(opts...)(next)(ctx, bidiSpec)
+				require.NoError(t, err)
+				defer func() { _ = stream.Close() }()
+
+				var injected []injectedSlice
+				webSocket := &fakeWebSocketStream{fakeClientStream{send: func() error {
+					injected = injectedSlices(header)
+					return nil
+				}}}
+				passedThrough, err := traceFakeClient(nextCtx, bidiSpec, webSocket, opts...)
+				require.NoError(t, err)
+				defer func() { _ = passedThrough.Close() }()
+				require.NoError(t, passedThrough.Send(wrapperspb.String("hello")))
+				if sendTraceHeaders {
+					assert.NotEmpty(t, injected)
+				} else {
+					assert.Empty(t, injected)
+				}
+			})
+		}
+	}
+}
+
+// TestDropTraceHeadersKeepsCallerBaggageOnce checks that dropTraceHeaders gives back the
+// application's W3C baggage that the injected baggage replaced once, even if a re-injection added
+// it back (see keepAddedBaggage), followed by the other values added since.
+func TestDropTraceHeadersKeepsCallerBaggageOnce(t *testing.T) {
+	header := new(connectrpc.Header)
+	setInjected(header, tracer.DefaultTraceIDHeader, "1", "")
+	setInjected(header, baggageKey, "user=alice", "")
+	header.Add(baggageKey, "tenant=acme")
+	header.Add(baggageKey, "added=1")
+	dropTraceHeaders(header, []string{"tenant=acme"})
+	assert.Empty(t, header.Values(tracer.DefaultTraceIDHeader))
+	assert.Equal(t, []string{"tenant=acme", "added=1"}, header.Values(baggageKey))
+}
+
 // TestCallerBaggageWithLLMObs checks the W3C baggage header that the application sets before a
 // call with LLM Observability, which makes the tracer merge it with the span's, dropping its
 // llmobs.* members and deleting it if none is left: the call sends the merged members, whether the

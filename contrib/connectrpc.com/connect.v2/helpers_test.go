@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -554,6 +555,20 @@ func (s *fakeClientStream) Send(any) error     { return callOr(s.send, nil) }
 func (s *fakeClientStream) CloseSend() error   { return callOr(s.closeSend, nil) }
 func (s *fakeClientStream) Receive(any) error  { return callOr(s.receive, io.EOF) }
 func (s *fakeClientStream) Close() error       { return callOr(s.close, nil) }
+
+// fakeWebSocketStream stands for connecthttp's WebSocket stream, which connect v2.0.0, that the
+// module requires, doesn't have (see useFakeWebSocketStream).
+type fakeWebSocketStream struct{ fakeClientStream }
+
+// useFakeWebSocketStream makes the client interceptor take fakeWebSocketStream for connecthttp's
+// WebSocket stream until the test ends.
+func useFakeWebSocketStream(t *testing.T) {
+	t.Helper()
+	saved := webSocketStream
+	streamType := reflect.TypeFor[fakeWebSocketStream]()
+	webSocketStream.pkg, webSocketStream.name = streamType.PkgPath(), streamType.Name()
+	t.Cleanup(func() { webSocketStream = saved })
+}
 
 // fakeClientFunc returns a ClientFunc that opens stream like a transport: it fills in the
 // CallInfo's spec, protocol and peer address.

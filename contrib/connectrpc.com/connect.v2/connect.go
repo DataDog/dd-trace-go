@@ -67,15 +67,25 @@
 // of a client-streaming or bidi RPC in the first WebSocket message, and the server fails the RPC
 // with CodeInternal if it holds a header that the server didn't list with
 // connecthttp.WithWebSocketAllowedHeaders; the list is empty by default. The client interceptor
-// can't tell such a call before connect sends the request header, so it injects the trace headers
-// as for any other call: list those that the client's tracer injects on the server, or the RPC
-// fails. With the default propagation styles, they are x-datadog-trace-id, x-datadog-parent-id,
+// tells connecthttp's WebSocket streams by their type, and by default sends no trace headers on
+// them, so that their RPCs succeed. Their spans are recorded, and the server spans of their RPCs,
+// and of the calls passed through to them, continue the client's trace if the HTTP client and
+// server are traced too, as Orchestrion and otelc trace them: the HTTP client injects the trace
+// headers into the WebSocket handshake, whose headers the server accepts. Otherwise, the server
+// spans start traces of their own. The application's W3C baggage is sent as it set it, unless a
+// call sharing the CallInfo replaced it. For a server that lists the trace headers that the
+// client's tracer injects, configure the client interceptor with WithWebSocketTraceHeaders. With
+// the default propagation styles, they are x-datadog-trace-id, x-datadog-parent-id,
 // x-datadog-sampling-priority, x-datadog-tags, traceparent and tracestate, plus x-datadog-origin
 // for a trace with an origin, such as a Synthetic test's, baggage for W3C baggage, and
 // ot-baggage-<key> for each baggage item of the span: the list has no wildcards. Orchestrion and
-// otelc add the client interceptor to every call to connect.NewClient: for a server that can't list
-// them, opt out the call that creates its client, with an //orchestrion:ignore or //otelc:ignore
-// comment.
+// otelc add the client interceptor without it to every call to connect.NewClient: opt out the call
+// that creates such a client, with an //orchestrion:ignore or //otelc:ignore comment, and pass it
+// a client interceptor configured with WithWebSocketTraceHeaders. connecthttp doesn't export the
+// type of its WebSocket streams: the client interceptor injects the trace headers into a WebSocket
+// stream that an interceptor within it wraps, as into any other, and the RPC fails unless the
+// server lists them. A WebSocket stream without spans isn't wrapped either: it sends those that
+// another call sharing the CallInfo injects once it is open.
 //
 // A server interceptor passed to connect.NewServer traces the calls routed to the unknown handler
 // (see connect.Server.SetUnknownHandler) as bidi_streaming RPCs of an unrecognized method: the

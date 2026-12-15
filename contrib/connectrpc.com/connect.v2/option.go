@@ -27,6 +27,8 @@ func (fn OptionFn) apply(cfg *config) {
 
 type config struct {
 	core *connecttrace.Config
+	// webSocketTraceHeaders is set by WithWebSocketTraceHeaders.
+	webSocketTraceHeaders bool
 }
 
 func newConfig(opts ...Option) *config {
@@ -137,6 +139,18 @@ func WithMetadataTags() OptionFn {
 func WithIgnoredMetadata(keys ...string) OptionFn {
 	return func(cfg *config) {
 		cfg.core.IgnoreMetadata(keys...)
+	}
+}
+
+// WithWebSocketTraceHeaders makes a client interceptor send the trace headers of calls that
+// connecthttp carries over WebSockets (connecthttp.WithWebSocket, connect v2.2.0 and later), so
+// that their server spans continue the client's trace even if the WebSocket handshake isn't traced.
+// By default, it sends none: the server fails such a call with CodeInternal if it holds a request
+// header that the server doesn't list with connecthttp.WithWebSocketAllowedHeaders (see the
+// package documentation). Use it for clients of servers that list the trace headers.
+func WithWebSocketTraceHeaders() OptionFn {
+	return func(cfg *config) {
+		cfg.webSocketTraceHeaders = true
 	}
 }
 

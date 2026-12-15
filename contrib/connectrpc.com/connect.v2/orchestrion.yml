@@ -24,9 +24,11 @@ meta:
       content type or compression, or an invalid timeout) produce no server span.
     - Calls through function values, such as `f := connect.NewClient`, are not matched.
     - Over WebSockets (`connecthttp.WithWebSocket`, connect v2.2.0 and later), a client-streaming
-      or bidi RPC fails unless the server lists the trace headers that the client injects with
-      `connecthttp.WithWebSocketAllowedHeaders` (see the package documentation): opt out the
-      `connect.NewClient` call of a client for a server that can't.
+      or bidi RPC sends no trace headers, which the server rejects unless it lists them with
+      `connecthttp.WithWebSocketAllowedHeaders`: its server span continues the client's trace
+      through the WebSocket handshake, which the woven HTTP client and server trace (see the
+      package documentation). For a server that lists them, opt out the `connect.NewClient` call
+      and pass it a client interceptor configured with `WithWebSocketTraceHeaders`.
     - Opt a call out with an `//orchestrion:ignore` comment.
 
 aspects:

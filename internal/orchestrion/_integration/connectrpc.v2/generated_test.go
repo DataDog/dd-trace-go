@@ -84,3 +84,7 @@ func TestUnknownHandler(t *testing.T) {
 func TestUntracedClient(t *testing.T) {
 	harness.Run(t, new(TestCaseUntracedClient))
 }
+
+func TestWebSocket(t *testing.T) {
+	harness.Run(t, new(TestCaseWebSocket))
+}

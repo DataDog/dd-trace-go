@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,8 +47,12 @@ func (cfg *config) traceClient(ctx context.Context, spec connectrpc.Spec, next c
 			cfg.injectPassedThrough(ctx, spec.Procedure, info)
 		}
 		stream, err := next(ctx, spec)
-		if err == nil && passedThrough {
+		switch {
+		case err != nil || !passedThrough:
+		case cfg.sendsTraceHeaders(stream):
 			cfg.injectPassedThrough(ctx, spec.Procedure, info)
+		default:
+			clearInjected(info.RequestHeader())
 		}
 		return stream, err
 	}
@@ -99,6 +104,9 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		}
 	}()
 	guard.Run(func() {
+		// The application's W3C baggage, which the tracer replaces unless it merges it, for a
+		// stream that sends no trace headers (see sendsTraceHeaders).
+		callerBaggage := appBaggage(header)
 		// The interceptors and transport that next wraps may send the request header while they
 		// open the stream: inject first, replacing the trace headers of an earlier call.
 		cfg.inject(ctx, header)
@@ -122,7 +130,12 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		// SendHeaders, Send, CloseSend or Receive (see prepare). Without a call span, they are the
 		// application's span's, which the application may have finished while next opened the
 		// stream: they are written back without reading it again.
-		if injectionChanged(header, injected) {
+		sendsTraceHeaders := cfg.sendsTraceHeaders(stream)
+		switch {
+		case !sendsTraceHeaders:
+			dropTraceHeaders(header, callerBaggage)
+			injected = nil
+		case injectionChanged(header, injected):
 			keepAddedBaggage(header, func() {
 				if span == nil {
 					restoreInjected(header, injected)
@@ -137,7 +150,11 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		// may finish while the stream is open.
 		if span != nil || cfg.core.StreamMessages() {
 			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
-			traced.injectCtx, traced.injected = ctx, injected
+			if sendsTraceHeaders {
+				traced.injectCtx, traced.injected = ctx, injected
+			} else {
+				traced.withoutTraceHeaders = true
+			}
 			traced.receiveAwaitsWrite = awaitsWrite(spec, info, stream)
 			cfg.core.LinkPassThroughTarget(ctx, traced)
 			stream = traced
@@ -284,6 +301,9 @@ type clientStream struct {
 	injectCtx context.Context
 	injected  []injectedSlice
 	call      connecttrace.ClientCall
+	// withoutTraceHeaders is set on a stream that sends no trace headers (see sendsTraceHeaders):
+	// prepare removes those that a call sharing the CallInfo injected since the stream opened.
+	withoutTraceHeaders bool
 }
 
 func newClientStream(ctx context.Context, cfg *config, stream connectrpc.ClientStream, span *tracer.Span, spec connectrpc.Spec, header *connectrpc.Header, protocol *connecttrace.Protocol, peer connecttrace.PeerTags) *clientStream {
@@ -513,10 +533,14 @@ func (s *clientStream) endAlways(err error, isPanic bool) {
 // there CloseSend doesn't run prepare. It injects the trace headers again if a call sharing the
 // CallInfo replaced them since the stream opened, such as one that a stream wrapper made from
 // Send, or else drops the values that the application added to them (see dropAdded), and tags the
-// request metadata (see connecttrace.ClientCall.ClaimMetadata).
+// request metadata (see connecttrace.ClientCall.ClaimMetadata). On a stream that sends no trace
+// headers, it removes those that such a call injected instead.
 func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 	s.prepareOnce.Do(func() {
-		if s.injectCtx != nil {
+		switch {
+		case s.withoutTraceHeaders:
+			clearInjected(s.header)
+		case s.injectCtx != nil:
 			if injectionReplaced(s.header, s.injected) {
 				s.injectAgain(traced)
 			} else {
@@ -579,14 +603,79 @@ var (
 // streamPackage returns the import path of the package that declares the type of stream, or that
 // its pointer type points to, such as connecthttp or connectinprocess for their own streams.
 func streamPackage(stream connectrpc.ClientStream) string {
-	t := reflect.TypeOf(stream)
-	if t == nil {
-		return ""
+	if t := streamType(stream); t != nil {
+		return t.PkgPath()
 	}
-	if t.Kind() == reflect.Pointer {
+	return ""
+}
+
+// streamType returns the type of stream, or the type that its pointer type points to.
+func streamType(stream connectrpc.ClientStream) reflect.Type {
+	t := reflect.TypeOf(stream)
+	if t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
-	return t.PkgPath()
+	return t
+}
+
+// sendsTraceHeaders reports whether stream, which next opened, sends the trace headers: all streams
+// do, except connecthttp's WebSocket streams without WithWebSocketTraceHeaders. connecthttp sends
+// the request header of such a stream at its first operation, to a server that fails the call if
+// the header holds a key that it didn't allow-list, which by default it doesn't: such a stream gets
+// no trace headers, so that the call succeeds. Its server span continues the trace only through the
+// WebSocket handshake, if the HTTP client and server are traced (see the package documentation).
+func (cfg *config) sendsTraceHeaders(stream connectrpc.ClientStream) bool {
+	return cfg.webSocketTraceHeaders || !isWebSocketStream(stream)
+}
+
+// webSocketStream names the type of connecthttp's WebSocket streams (see isWebSocketStream).
+var webSocketStream = struct{ pkg, name string }{httpPackage, "websocketClientStream"}
+
+// isWebSocketStream reports whether stream is one of connecthttp's WebSocket streams. connecthttp
+// exports no way to tell them before they send the request header (connectrpc/connect-go#1137), so
+// they are told by the name of their type, which connecthttp doesn't export: a stream that an
+// interceptor within this one wraps isn't told, and its call fails on a server that doesn't list
+// the trace headers.
+//
+// TODO: use connecthttp's API once connectrpc/connect-go#1137 adds one.
+func isWebSocketStream(stream connectrpc.ClientStream) bool {
+	t := streamType(stream)
+	return t != nil && t.PkgPath() == webSocketStream.pkg && t.Name() == webSocketStream.name
+}
+
+// appBaggage returns the application's W3C baggage values in header, as clearInjected leaves them.
+// They may alias header: the tracer replaces the slice if it injects baggage.
+func appBaggage(header *connectrpc.Header) []string {
+	values := header.Values(baggageKey)
+	if !isInjected(values) {
+		return values
+	}
+	var baggage []string
+	if merged := mergedBaggage(values); merged != "" {
+		baggage = append(baggage, merged)
+	}
+	return append(baggage, values[1:]...)
+}
+
+// dropTraceHeaders removes the trace headers injected into header, for a stream that sends none
+// (see sendsTraceHeaders). If the injected W3C baggage replaced callerBaggage, the application's
+// that appBaggage returned before the call injected into header, rather than merged it, it gives
+// it back, followed by the values added since that it doesn't hold: a re-injection keeps those of
+// the application (see keepAddedBaggage).
+func dropTraceHeaders(header *connectrpc.Header, callerBaggage []string) {
+	values := header.Values(baggageKey)
+	replaced := len(callerBaggage) > 0 && isInjected(values) && mergedBaggage(values) == ""
+	clearInjected(header)
+	if !replaced {
+		return
+	}
+	baggage := slices.Clone(callerBaggage)
+	for _, value := range header.Values(baggageKey) {
+		if !slices.Contains(callerBaggage, value) {
+			baggage = append(baggage, value)
+		}
+	}
+	header.SetValues(baggageKey, baggage)
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call
@@ -609,8 +698,13 @@ func (s *clientStream) injectAgain(traced bool) {
 // that shares the CallInfo. It holds the call span like an operation, so that the span can't finish
 // while the trace headers are injected from it (see injectAgain), and releases it even if the
 // injection panics. The panic belongs to the call passed through: the call span records it only if
-// it escapes through an operation of this stream.
+// it escapes through an operation of this stream. A stream that sends no trace headers removes them
+// instead.
 func (s *clientStream) InjectPassedThrough() {
+	if s.withoutTraceHeaders {
+		clearInjected(s.header)
+		return
+	}
 	traced := s.call.Begin()
 	defer s.call.End(nil, false, false, false)
 	s.injectAgain(traced)
