@@ -83,6 +83,29 @@ func TestUnaryMarkerSampling(t *testing.T) {
 	}
 }
 
+func TestUnaryMarkerCustomPriorityHeader(t *testing.T) {
+	const method = "/example.Service/Call"
+	const header = "x-custom-priority"
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog,baggage")
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{PriorityHeader: header})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetBaggageItem("tenant", "original")
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+	ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(header, "1", "baggage", "tenant=original,extra=later", "user-key", "value"))
+	intercept := UnaryClientInterceptor(WithCustomTag(ext.ManualDrop, true))
+	err := intercept(ctx, method, nil, nil, nil, func(ctx context.Context, _ string, _, _ any, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		md, _ := metadata.FromOutgoingContext(ctx)
+		assert.Equal(t, []string{"-1"}, md.Get(header))
+		assert.Equal(t, []string{"tenant=original,extra=later"}, md.Get("baggage"))
+		assert.Equal(t, []string{"value"}, md.Get("user-key"))
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 func TestUnaryMarkerTags(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
@@ -148,6 +171,49 @@ func TestUnaryMarkerExplicitStartOptions(t *testing.T) {
 			require.Len(t, spans, 1)
 			assert.Equal(t, "configured", spans[0].Tag("explicit"))
 		})
+	}
+}
+
+func TestUnaryMarkerErrorDetails(t *testing.T) {
+	const method = "/example.Service/Call"
+	st, err := status.New(codes.Internal, "failed").WithDetails(wrapperspb.String("info"))
+	require.NoError(t, err)
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		for _, record := range []bool{true, false} {
+			t.Run(kind+"/record="+strconv.FormatBool(record), func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+				call := &testKratosCall{key: kind + ":" + method}
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+				opts := []Option{WithErrorDetailTags(), WithAnalytics(true)}
+				if !record {
+					opts = append(opts, NonErrorCodes(codes.Internal))
+				}
+				var rpcErr error
+				if kind == ext.SpanKindClient {
+					rpcErr = UnaryClientInterceptor(opts...)(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+						return st.Err()
+					})
+				} else {
+					_, rpcErr = UnaryServerInterceptor(opts...)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+						return nil, st.Err()
+					})
+				}
+				require.ErrorIs(t, rpcErr, st.Err())
+				require.NotNil(t, call.check)
+				assert.Equal(t, record, call.check(rpcErr, st.Code()))
+				span.Finish()
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				detail := spans[0].Tag(tagStatusDetailsPrefix + "_0")
+				if record {
+					assert.Equal(t, `value:"info"`, detail)
+				} else {
+					assert.Nil(t, detail)
+				}
+			})
+		}
 	}
 }
 

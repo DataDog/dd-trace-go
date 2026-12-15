@@ -464,6 +464,7 @@ func TestHTTPClientRedactedTransportError(t *testing.T) {
 		{"redacted", redactedError{requestErr}, "request rejected"},
 		{"wrapped", fmt.Errorf("sending request: %w", requestErr), "sending request: Get"},
 		{"repeated URL", fmt.Errorf("sending %s: %w", requestErr.URL, requestErr), "sending http://example.com/items: Get"},
+		{"request URI", fmt.Errorf("sending /items?token=secret: %w", requestErr), "sending /items: Get"},
 		{"redirect", requestErr, "Get"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

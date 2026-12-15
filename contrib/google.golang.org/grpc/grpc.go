@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -125,30 +126,17 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
 	if len(cfg.tags) > 0 {
+		_, keep := cfg.tags[ext.ManualKeep]
+		_, drop := cfg.tags[ext.ManualDrop]
+		var before metadata.MD
+		if kind == ext.SpanKindClient && (keep || drop) {
+			before = propagationFields(span)
+		}
 		for k, v := range cfg.tags {
 			span.SetTag(k, v)
 		}
-		_, keep := cfg.tags[ext.ManualKeep]
-		_, drop := cfg.tags[ext.ManualDrop]
-		if kind == ext.SpanKindClient && (keep || drop) {
-			// Kratos injected before the interceptor applied manual sampling.
-			// Replace propagation fields rather than appending a second decision.
-			updates := metadata.MD{}
-			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(updates)); err == nil {
-				md, _ := metadata.FromOutgoingContext(ctx)
-				if md == nil {
-					md = metadata.MD{}
-				}
-				// Intervening interceptors may have added baggage. Refresh
-				// only fields carrying sampling decisions or decision tags.
-				for key, values := range updates {
-					switch key {
-					case tracer.DefaultPriorityHeader, "x-datadog-tags", "traceparent", "tracestate", "x-b3-sampled", "b3":
-						md[key] = values
-					}
-				}
-				ctx = metadata.NewOutgoingContext(ctx, md)
-			}
+		if before != nil {
+			ctx = refreshSampling(ctx, before, propagationFields(span))
 		}
 	}
 	if ok {
@@ -156,10 +144,45 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			if code == codes.Canceled && errors.Is(err, context.Canceled) {
 				return false
 			}
-			return cfg.shouldRecordError(method, err, code)
+			if !cfg.shouldRecordError(method, err, code) {
+				return false
+			}
+			cfg.tagErrorDetails(span, err)
+			return true
 		}, cfg.noDebugStack)
 	}
 	return ctx, span
+}
+
+func propagationFields(span *tracer.Span) metadata.MD {
+	md := metadata.MD{}
+	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
+		return nil
+	}
+	return md
+}
+
+// Kratos injected before the manual decision. Compare the configured
+// propagator's own output so custom priority headers work without replacing
+// unrelated metadata added by other interceptors. Baggage order can vary.
+func refreshSampling(ctx context.Context, before, after metadata.MD) context.Context {
+	var md metadata.MD
+	for key, values := range after {
+		if key == tracer.DefaultBaggageHeader || slices.Equal(before[key], values) {
+			continue
+		}
+		if md == nil {
+			md, _ = metadata.FromOutgoingContext(ctx)
+			if md == nil {
+				md = metadata.MD{}
+			}
+		}
+		md[key] = values
+	}
+	if md == nil {
+		return ctx
+	}
+	return metadata.NewOutgoingContext(ctx, md)
 }
 
 func (cfg *config) classifyError(method string, err error) (codes.Code, bool) {
@@ -174,13 +197,11 @@ func (cfg *config) shouldRecordError(method string, err error, code codes.Code) 
 	return code != codes.OK && !cfg.nonErrorCodes[code] && (cfg.errCheck == nil || cfg.errCheck(method, err))
 }
 
-func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
-	errcode, record := cfg.classifyError(method, err)
-	if !record {
-		err = nil
+func (cfg *config) tagErrorDetails(span *tracer.Span, err error) {
+	if !cfg.withErrorDetailTags || err == nil {
+		return
 	}
-	span.SetTag(tagCode, errcode.String())
-	if e, ok := status.FromError(err); ok && cfg.withErrorDetailTags {
+	if e, ok := status.FromError(err); ok {
 		for i, d := range e.Details() {
 			if d, ok := d.(proto.Message); ok {
 				s := protoimpl.X.MessageStringOf(d)
@@ -188,6 +209,15 @@ func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
 			}
 		}
 	}
+}
+
+func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
+	errcode, record := cfg.classifyError(method, err)
+	if !record {
+		err = nil
+	}
+	span.SetTag(tagCode, errcode.String())
+	cfg.tagErrorDetails(span, err)
 
 	// only allocate finishOptions if needed, and allocate the exact right size
 	var finishOptions []tracer.FinishOption

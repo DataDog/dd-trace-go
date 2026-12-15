@@ -278,15 +278,6 @@ func clientTransportError(err error) error {
 	if requestErr == nil || requestErr.Err == nil {
 		return errors.New("HTTP transport error")
 	}
-	var outer, inner string
-	if err != requestErr {
-		// Respect application redaction. Only replace the URL error if the
-		// wrapper actually includes it (e.g. fmt.Errorf with %w).
-		outer, inner = err.Error(), requestErr.Error()
-		if !strings.Contains(outer, inner) && (requestErr.URL == "" || !strings.Contains(outer, requestErr.URL)) {
-			return err
-		}
-	}
 	safe := *requestErr
 	// net/http includes the raw Location header in malformed redirect
 	// errors. Format through url.Error so fmt also catches panicking causes.
@@ -294,19 +285,31 @@ func clientTransportError(err error) error {
 	if cause := safe.Error(); strings.ContainsAny(cause, "?#@%") || strings.Contains(cause, "://") {
 		safe.Err = errors.New("HTTP transport error")
 	}
+	var uri, safeURI string
 	if u, parseErr := url.Parse(requestErr.URL); parseErr == nil && u.Opaque == "" {
+		uri = u.RequestURI()
 		u.User = nil
 		u.RawQuery, u.ForceQuery, u.Fragment = "", false, ""
 		safe.URL = u.String()
+		safeURI = u.RequestURI()
 	}
-	if outer != "" {
-		message := strings.ReplaceAll(outer, inner, safe.Error())
-		if requestErr.URL != "" {
-			message = strings.ReplaceAll(message, requestErr.URL, safe.URL)
-		}
-		return errors.New(message)
+	if err == requestErr {
+		return &safe
 	}
-	return &safe
+	// Preserve application redaction while removing URL copies in wrapper
+	// text, including a relative RequestURI without the scheme or host.
+	outer := err.Error()
+	message := strings.ReplaceAll(outer, requestErr.Error(), safe.Error())
+	if requestErr.URL != "" {
+		message = strings.ReplaceAll(message, requestErr.URL, safe.URL)
+	}
+	if uri != safeURI {
+		message = strings.ReplaceAll(message, uri, safeURI)
+	}
+	if message == outer {
+		return err
+	}
+	return errors.New(message)
 }
 
 func isDiscoveryEndpoint(endpoint string) bool {
