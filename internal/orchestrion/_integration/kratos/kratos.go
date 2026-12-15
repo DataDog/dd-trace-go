@@ -30,6 +30,7 @@ type TestCase struct {
 	reject bool
 	status int
 	otel   bool
+	client bool
 }
 
 func (tc *TestCase) responseStatus() int {
@@ -82,6 +83,16 @@ func (tc *TestCase) Setup(ctx context.Context, t *testing.T) {
 }
 
 func (tc *TestCase) Run(ctx context.Context, t *testing.T) {
+	if tc.client {
+		client, err := kratoshttp.NewClient(ctx, kratoshttp.WithEndpoint("http://"+tc.addr))
+		require.NoError(t, err)
+		defer client.Close()
+		var reply string
+		require.NoError(t, client.Invoke(ctx, http.MethodGet, "/hello", nil, &reply, kratoshttp.Operation("GET /hello")))
+		require.Equal(t, "ok", reply)
+		require.True(t, tc.called.Load())
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+tc.addr+"/hello", nil)
 	require.NoError(t, err)
 	resp, err := http.DefaultClient.Do(req)
@@ -96,5 +107,9 @@ func (tc *TestCase) ExpectedTraces() trace.Traces {
 	if tc.otel {
 		statusTag = "http.response.status_code"
 	}
-	return trace.Traces{{Tags: map[string]any{"name": "kratos.server.request", "resource": "GET /hello", "type": "web", statusTag: strconv.Itoa(tc.responseStatus())}}}
+	expected := trace.Traces{{Tags: map[string]any{"name": "kratos.server.request", "resource": "GET /hello", "type": "web", statusTag: strconv.Itoa(tc.responseStatus())}}}
+	if tc.client {
+		expected = append(expected, &trace.Trace{Tags: map[string]any{"name": "kratos.client.request", "resource": "GET /hello"}})
+	}
+	return expected
 }

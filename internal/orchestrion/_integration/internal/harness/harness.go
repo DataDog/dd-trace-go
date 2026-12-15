@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/orchestrion/runtime/built"
 	"github.com/stretchr/testify/require"
@@ -63,6 +64,11 @@ type TestCaseExpectedSpanCount interface {
 	ExpectedSpanCount() int
 }
 
+// TestCaseAsyncSpan identifies a span finished asynchronously after Run returns.
+type TestCaseAsyncSpan interface {
+	WaitForSpan() *agenttest.SpanMatch
+}
+
 func Run(t *testing.T, tc TestCase) {
 	t.Helper()
 	// Both tools weave the same instrumentation, so either one satisfies these
@@ -104,6 +110,13 @@ func Run(t *testing.T, tc TestCase) {
 	t.Log("Running test")
 	tc.Run(ctx, t)
 
+	if async, ok := tc.(TestCaseAsyncSpan); ok {
+		match := async.WaitForSpan()
+		require.Eventually(t, func() bool {
+			tr.Flush()
+			return agent.FindSpan(match) != nil
+		}, 5*time.Second, 10*time.Millisecond, "asynchronous span did not reach the agent")
+	}
 	tr.Stop()
 
 	spanCount := agent.CountSpans()

@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -30,6 +31,7 @@ import (
 	"github.com/go-kratos/kratos/v3/middleware"
 	"github.com/go-kratos/kratos/v3/transport"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
 )
@@ -39,7 +41,7 @@ import (
 const component = instrumentation.PackageGoKratosV3
 
 // A structural interface avoids importing the HTTP transport, allowing
-// Orchestrion to inject this middleware into transport constructors.
+// Orchestrion and otelc to inject this middleware into transport constructors.
 type httpTransporter interface {
 	transport.Transporter
 	Request() *http.Request
@@ -162,23 +164,57 @@ func Client(opts ...Option) middleware.Middleware {
 			for key, value := range baggage.All(ctx) {
 				span.SetBaggageItem(key, value)
 			}
-			if header := tr.RequestHeader(); header != nil {
-				var carrier any = headerCarrier{Header: header}
-				if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
-					if request := httpTr.Request(); request != nil {
-						if request.Header == nil {
-							request.Header = make(http.Header)
-						}
-						carrier = tracer.HTTPHeadersCarrier(request.Header)
-					}
-				}
-				if injectErr := tracer.Inject(span.Context(), carrier); injectErr != nil {
-					instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", injectErr.Error())
-				}
-			}
-			return handler(spanCtx, req)
+			return handler(injectContext(spanCtx, span, tr), req)
 		}
 	}
+}
+
+// Kratos may return a typed nil header map before a request or response exists.
+func hasHeader(h transport.Header) bool {
+	v := reflect.ValueOf(h)
+	return h != nil && ((v.Kind() != reflect.Map && v.Kind() != reflect.Pointer) || !v.IsNil())
+}
+
+func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transporter) context.Context {
+	header := tr.RequestHeader()
+	var carrier tracer.TextMapWriter
+	var md metadata.MD
+	if hasHeader(header) {
+		carrier = headerCarrier{Header: header}
+		if tr.Kind() == transport.KindGRPC {
+			// Kratos appends its headers to outgoing metadata. Remove only the
+			// keys actually injected, from a copy of the caller's metadata.
+			if md, _ = metadata.FromOutgoingContext(ctx); md != nil {
+				carrier = grpcCarrier{Header: header, md: md}
+			}
+		}
+	} else if httpTr, ok := tr.(httpTransporter); ok && tr.Kind() == transport.KindHTTP {
+		if req := httpTr.Request(); req != nil {
+			if req.Header == nil {
+				req.Header = make(http.Header)
+			}
+			carrier = tracer.HTTPHeadersCarrier(req.Header)
+		}
+	}
+	if carrier != nil {
+		if err := tracer.Inject(span.Context(), carrier); err != nil {
+			instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", err.Error())
+		}
+	}
+	if md != nil {
+		return metadata.NewOutgoingContext(ctx, md)
+	}
+	return ctx
+}
+
+type grpcCarrier struct {
+	transport.Header
+	md metadata.MD
+}
+
+func (c grpcCarrier) Set(key, value string) {
+	c.Header.Set(key, value)
+	c.md.Delete(key)
 }
 
 func startSpanTags(cfg *config, tr transport.Transporter, spanKind string) map[string]any {
@@ -386,7 +422,8 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		// must remain an error. Kratos HTTP response errors use *kratoserrors.Error.
 		var responseErr *kratoserrors.Error
 		if spanKind == ext.SpanKindClient {
-			hasProtocolStatus = errors.As(err, &responseErr)
+			// Discovery can also return a typed 503 before any HTTP exchange.
+			hasProtocolStatus = errors.As(err, &responseErr) && hasHeader(tr.ReplyHeader())
 		}
 		if hasProtocolStatus {
 			statusCode := int(kratosErr.Code)

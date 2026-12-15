@@ -339,6 +339,8 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
+require github.com/go-kratos/kratos/v3 v3.0.0
+
 require (
 	github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2 v2.14.0-dev // indirect
@@ -346,6 +348,8 @@ require (
 	github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2 v2.14.0-dev // indirect
+	github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/otelc/v2 v2.14.0-dev // indirect
+	github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/otelc/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/log/slog/v2 v2.14.0-dev // indirect
 	github.com/DataDog/dd-trace-go/contrib/opensearch-project/opensearch-go.v4/otelc/v2 v2.14.0-dev // indirect
@@ -359,7 +363,9 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.38.2 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sts v1.45.2 // indirect
 	github.com/aws/aws-xray-sdk-go/v2 v2.0.0 // indirect
+	github.com/go-playground/form/v4 v4.3.0 // indirect
 	github.com/google/pprof v0.0.0-20250403155104-27863c87afa6 // indirect
+	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674 // indirect
 	github.com/richardartoul/molecule v1.0.1-0.20240531184615-7ca0df43c0b3 // indirect
 	github.com/sony/gobreaker v0.5.0 // indirect
 	github.com/spaolacci/murmur3 v1.1.0 // indirect
@@ -409,6 +415,8 @@ replace (
 	github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2 => ../../../contrib/go-chi/chi.v5
 	github.com/DataDog/dd-trace-go/contrib/go-chi/chi/otelc/v2 => ../../../contrib/go-chi/chi/otelc
 	github.com/DataDog/dd-trace-go/contrib/go-chi/chi/v2 => ../../../contrib/go-chi/chi
+	github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/otelc/v2 => ../../../contrib/go-kratos/kratos.v3/otelc
+	github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2 => ../../../contrib/go-kratos/kratos.v3
 	github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v7/otelc/v2 => ../../../contrib/go-redis/redis.v7/otelc
 	github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v7/v2 => ../../../contrib/go-redis/redis.v7
 	github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v8/otelc/v2 => ../../../contrib/go-redis/redis.v8/otelc

@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/agenttest"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
@@ -106,6 +107,11 @@ func (tc *StreamCase) Run(ctx context.Context, t *testing.T) {
 	require.NoError(t, err)
 	_, err = stream.Recv()
 	require.ErrorIs(t, err, io.EOF)
+}
+
+// EOF does not synchronize with the interceptor's context-done goroutine.
+func (*StreamCase) WaitForSpan() *agenttest.SpanMatch {
+	return agenttest.With().Operation("grpc.client").Resource("/grpc.health.v1.Health/Watch")
 }
 
 func (*StreamCase) ExpectedTraces() trace.Traces {

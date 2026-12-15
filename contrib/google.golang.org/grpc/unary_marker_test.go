@@ -19,7 +19,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-func TestKratosUnaryDeduplication(t *testing.T) {
+// Exercise the generic interceptors' marker handling in isolation. The Kratos
+// integration suite covers the middleware that supplies the marker.
+func TestUnaryInterceptorMarkerDeduplication(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
 		for _, tc := range []struct {
@@ -70,7 +72,7 @@ func TestKratosUnaryDeduplication(t *testing.T) {
 	}
 }
 
-func TestKratosServerMarkerRequiresSpan(t *testing.T) {
+func TestUnaryServerMarkerRequiresSpan(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 	const method = "/example.Service/Call"

@@ -34,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -118,7 +119,7 @@ func TestOTelHTTP(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
 			req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
-			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.Service/Test", header: testHeader{}, request: req, pathTemplate: "/test"}
+			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.Service/Test", header: testHeader{}, reply: testHeader{}, request: req, pathTemplate: "/test"}
 			ctx := context.Background()
 			mw := Client()
 			if kind == ext.SpanKindServer {
@@ -284,6 +285,7 @@ func TestClientGRPC(t *testing.T) {
 	defer mt.Stop()
 
 	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+	ctx = metadata.AppendToOutgoingContext(ctx, tracer.DefaultTraceIDHeader, "123", "traceparent", "stale", "custom", "value")
 	header := testHeader{}
 	tr := &testTransport{
 		kind:      transport.KindGRPC,
@@ -297,10 +299,18 @@ func TestClientGRPC(t *testing.T) {
 		span, ok := tracer.SpanFromContext(ctx)
 		require.True(t, ok)
 		assert.Equal(t, strconv.FormatUint(span.Context().TraceIDLower(), 10), header.Get(tracer.DefaultTraceIDHeader))
+		md, ok := metadata.FromOutgoingContext(ctx)
+		require.True(t, ok)
+		assert.Empty(t, md.Get(tracer.DefaultTraceIDHeader))
+		assert.NotEmpty(t, header.Get("traceparent"))
+		assert.Empty(t, md.Get("traceparent"))
+		assert.Equal(t, []string{"value"}, md.Get("custom"))
 		return req, nil
 	}
 	reply, err := Client()(next)(ctx, "reply")
 	require.NoError(t, err)
+	original, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, []string{"stale"}, original.Get("traceparent"))
 	assert.Equal(t, "reply", reply)
 	parent.Finish()
 
@@ -324,7 +334,7 @@ func TestClientHTTPMetadataAndBaggage(t *testing.T) {
 
 	req, err := http.NewRequest(http.MethodGet, "http://payments.internal:8443/test", nil)
 	require.NoError(t, err)
-	header := testHeader(req.Header)
+	header := testHeader{}
 	tr := &testTransport{
 		kind:      transport.KindHTTP,
 		operation: "/example.v1.Service/Test",
@@ -340,7 +350,22 @@ func TestClientHTTPMetadataAndBaggage(t *testing.T) {
 	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 	assert.Equal(t, "payments.internal", span.Tag(ext.NetworkDestinationName))
 	assert.Equal(t, float64(8443), span.Tag(ext.NetworkDestinationPort))
-	assert.Equal(t, "user.id=1234", req.Header.Get("baggage"))
+	assert.Equal(t, "user.id=1234", header.Get("baggage"))
+	assert.NotEmpty(t, header.Get(tracer.DefaultTraceIDHeader))
+	assert.Empty(t, req.Header)
+}
+
+func TestHTTPDiscoveryFailure(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}}
+	ctx := transport.NewClientContext(context.Background(), tr)
+	want := kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")
+	_, err := Client()(func(context.Context, any) (any, error) { return nil, want })(ctx, nil)
+	require.ErrorIs(t, err, want)
+	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+	assert.Equal(t, want.Error(), span.Tag(ext.ErrorMsg))
+	assert.Nil(t, span.Tag(ext.HTTPCode))
 }
 
 func TestServerPropagatesExtractedBaggage(t *testing.T) {
@@ -569,6 +594,7 @@ func TestErrorAndOptions(t *testing.T) {
 		kind:      transport.KindHTTP,
 		operation: "/example.v1.Service/Fail",
 		header:    testHeader{},
+		reply:     testHeader{},
 		request:   req,
 	}
 	ctx := transport.NewClientContext(context.Background(), tr)
@@ -754,6 +780,7 @@ func TestHTTPConfiguredErrorStatuses(t *testing.T) {
 			req, err := http.NewRequest(http.MethodGet, "http://example.com/test", nil)
 			require.NoError(t, err)
 			tr := &testTransport{kind: transport.KindHTTP, operation: "/example.v1.Service/Test", header: testHeader{}, request: req}
+			tr.reply = testHeader{}
 			ctx := context.Background()
 			mw := Client(tc.opts...)
 			if tc.spanKind == ext.SpanKindServer {
@@ -1101,6 +1128,7 @@ type testTransport struct {
 	endpoint     string
 	operation    string
 	header       testHeader
+	reply        testHeader
 	request      *http.Request
 	pathTemplate string
 }
@@ -1111,6 +1139,6 @@ func (tr *testTransport) Kind() transport.Kind            { return tr.kind }
 func (tr *testTransport) Endpoint() string                { return tr.endpoint }
 func (tr *testTransport) Operation() string               { return tr.operation }
 func (tr *testTransport) RequestHeader() transport.Header { return tr.header }
-func (tr *testTransport) ReplyHeader() transport.Header   { return nil }
+func (tr *testTransport) ReplyHeader() transport.Header   { return tr.reply }
 func (tr *testTransport) Request() *http.Request          { return tr.request }
 func (tr *testTransport) PathTemplate() string            { return tr.pathTemplate }

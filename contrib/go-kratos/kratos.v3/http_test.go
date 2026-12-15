@@ -57,6 +57,52 @@ type failingReader struct{ err error }
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
+type dataAndErrorReader struct{}
+
+func (dataAndErrorReader) Read(p []byte) (int, error) {
+	return copy(p, "too long"), http.ErrContentLength
+}
+
+type bufferedWriter struct {
+	*httptest.ResponseRecorder
+	source io.Reader
+}
+
+func (*bufferedWriter) Flush() {}
+
+func (w *bufferedWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.source = r
+	return io.Copy(w.ResponseRecorder, r)
+}
+
+func TestHTTPResponseFilterPreservesReader(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+		src := io.LimitReader(strings.NewReader("file"), 4)
+		HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Length", "4")
+			if committed {
+				rw.WriteHeader(http.StatusOK)
+			}
+			_, err := io.Copy(rw, src)
+			assert.NoError(t, err)
+		})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Same(t, src, w.source)
+	}
+}
+
+func TestHTTPResponseFilterBufferedFlush(t *testing.T) {
+	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+	var got int
+	HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+		rw.(http.Flusher).Flush()
+		rw.WriteHeader(http.StatusInternalServerError)
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.Equal(t, w.Code, got)
+}
+
 func TestOTelNoDebugStackRealTracer(t *testing.T) {
 	tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"))
 	defer tracer.Stop()
@@ -110,22 +156,26 @@ func TestHTTPResponseFilterEmptyReadFrom(t *testing.T) {
 }
 
 func TestHTTPResponseFilterReadFromContentLengthError(t *testing.T) {
-	observed := make(chan int, 1)
-	writeErrors := make(chan error, 1)
-	srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
-		w.Header().Set("Content-Length", "0")
-		_, err := io.Copy(w, readerOnly{strings.NewReader("too long")})
-		writeErrors <- err
-		w.WriteHeader(http.StatusInternalServerError)
-	})))
-	defer srv.Close()
-	resp, err := http.Get(srv.URL)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	require.ErrorIs(t, <-writeErrors, http.ErrContentLength)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, resp.StatusCode, <-observed)
+	for _, src := range []io.Reader{readerOnly{strings.NewReader("too long")}, dataAndErrorReader{}, io.LimitReader(dataAndErrorReader{}, 8)} {
+		t.Run(fmt.Sprintf("%T", src), func(t *testing.T) {
+			observed := make(chan int, 1)
+			writeErrors := make(chan error, 1)
+			srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+				w.Header().Set("Content-Length", "0")
+				_, err := io.Copy(w, src)
+				writeErrors <- err
+				w.WriteHeader(http.StatusInternalServerError)
+			})))
+			defer srv.Close()
+			resp, err := http.Get(srv.URL)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.ErrorIs(t, <-writeErrors, http.ErrContentLength)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, resp.StatusCode, <-observed)
+		})
+	}
 }
 
 func TestHTTPFinalResponseStatus(t *testing.T) {

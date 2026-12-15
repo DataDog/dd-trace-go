@@ -23,7 +23,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestKratosUnaryAppSec(t *testing.T) {
+// Supply the marker directly to verify that the generic gRPC interceptor
+// still runs AppSec on the owning span when it skips its own span.
+func TestUnaryInterceptorMarkerAppSec(t *testing.T) {
 	for _, scenario := range []struct{ block, excluded bool }{{}, {block: true}, {block: true, excluded: true}} {
 		block, excluded := scenario.block, scenario.excluded
 		name := "monitor"

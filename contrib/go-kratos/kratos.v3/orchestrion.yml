@@ -20,10 +20,11 @@ aspects:
       - prepend-statements:
           imports:
             kratostrace: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
-            middleware: github.com/go-kratos/kratos/v3/middleware
+            slices: slices
           template: |
-            {{ .Function.Argument 0 }} = append({{ .Function.Argument 0 }}, func(s *Server) {
-              s.middleware.Use(append([]middleware.Middleware{kratostrace.Server()}, s.middleware.Match("")...)...)
+            {{- $opts := .Function.Argument 0 -}}
+            {{ $opts }} = append(slices.Clip({{ $opts }}), func(s *Server) {
+              s.middleware = kratostrace.WrapServerMatcher(s.middleware)
               s.filters = append([]FilterFunc{kratostrace.HTTPServerFilter}, s.filters...)
             })
   - id: GRPCServer
@@ -37,14 +38,13 @@ aspects:
       - prepend-statements:
           imports:
             kratostrace: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
-            middleware: github.com/go-kratos/kratos/v3/middleware
+            slices: slices
           template: |
-            {{ .Function.Argument 0 }} = append({{ .Function.Argument 0 }}, func(s *Server) {
-              s.middleware.Use(append([]middleware.Middleware{kratostrace.Server()}, s.middleware.Match("")...)...)
+            {{- $opts := .Function.Argument 0 -}}
+            {{ $opts }} = append(slices.Clip({{ $opts }}), func(s *Server) {
+              s.middleware = kratostrace.WrapServerMatcher(s.middleware)
             })
-  # Append middleware after all caller options have been applied, since
-  # WithMiddleware replaces the chain rather than extending it.
-  - id: HTTPClientMiddleware
+  - id: HTTPClient
     join-point:
       all-of:
         - import-path: github.com/go-kratos/kratos/v3/transport/http
@@ -55,11 +55,13 @@ aspects:
       - prepend-statements:
           imports:
             kratostrace: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+            slices: slices
           template: |
-            {{ .Function.Argument 1 }} = append({{ .Function.Argument 1 }}, func(o *clientOptions) {
-              o.middleware = append(o.middleware, kratostrace.Client())
+            {{- $opts := .Function.Argument 1 -}}
+            {{ $opts }} = append(slices.Clip({{ $opts }}), func(o *clientOptions) {
+              o.middleware = append(slices.Clip(o.middleware), kratostrace.Client())
             })
-  - id: GRPCClientMiddleware
+  - id: GRPCClient
     join-point:
       all-of:
         - import-path: github.com/go-kratos/kratos/v3/transport/grpc
@@ -70,7 +72,9 @@ aspects:
       - prepend-statements:
           imports:
             kratostrace: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+            slices: slices
           template: |
-            {{ .Function.Argument 1 }} = append({{ .Function.Argument 1 }}, func(o *clientOptions) {
-              o.middleware = append(o.middleware, kratostrace.Client())
+            {{- $opts := .Function.Argument 1 -}}
+            {{ $opts }} = append(slices.Clip({{ $opts }}), func(o *clientOptions) {
+              o.middleware = append(slices.Clip(o.middleware), kratostrace.Client())
             })

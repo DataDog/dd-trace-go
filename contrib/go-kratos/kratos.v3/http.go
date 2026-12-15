@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/felixge/httpsnoop"
 )
 
@@ -21,13 +22,13 @@ type httpResponseKey struct{}
 
 type responseSource struct {
 	io.Reader
-	err error
+	readData bool
 }
 
 func (r *responseSource) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
-	if err != nil {
-		r.err = err
+	if n > 0 {
+		r.readData = true
 	}
 	return n, err
 }
@@ -76,7 +77,7 @@ func (s *httpResponseState) finish(completed bool) {
 
 // HTTPServerFilter observes the final HTTP response and finishes Server spans
 // after response encoding. Register it with the Kratos HTTP Filter option in
-// addition to Server middleware. Orchestrion installs both automatically.
+// addition to Server middleware. Orchestrion and otelc install both automatically.
 // Without this filter, successful responses whose status is unavailable omit
 // the status tag instead of assuming 200.
 func HTTPServerFilter(next http.Handler) http.Handler {
@@ -103,11 +104,28 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 			},
 			ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 				return func(r io.Reader) (int64, error) {
-					source := &responseSource{Reader: r}
-					n, err := next(source)
+					state.mu.Lock()
+					committed := state.status != 0
+					state.mu.Unlock()
+					if committed {
+						return next(r)
+					}
+					// Preserve the concrete reader for net/http's sendfile path.
+					// CopyN and ServeContent expose the bytes read via LimitedReader.N.
+					limited, ok := r.(*io.LimitedReader)
+					var before int64
+					var source *responseSource
+					if ok {
+						before = limited.N
+					} else if w.Header().Get("Content-Length") != "" {
+						source = &responseSource{Reader: r}
+						r = source
+					}
+					n, err := next(r)
 					// net/http commits 200 before rejecting an oversized first write.
-					// The same error from the source does not commit a response.
-					if n > 0 || (errors.Is(err, http.ErrContentLength) && !errors.Is(source.err, http.ErrContentLength)) {
+					// A reader may return both data and the same error in one call.
+					readData := (ok && limited.N < before) || (source != nil && source.readData)
+					if n > 0 || (readData && errors.Is(err, http.ErrContentLength)) {
 						state.record(http.StatusOK)
 					}
 					return n, err
@@ -115,8 +133,10 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 			},
 			Flush: func(next httpsnoop.FlushFunc) httpsnoop.FlushFunc {
 				return func() {
-					state.record(http.StatusOK)
 					next()
+					if httptrace.KnownServerWriter(w) {
+						state.record(http.StatusOK)
+					}
 				}
 			},
 			Hijack: func(next httpsnoop.HijackFunc) httpsnoop.HijackFunc {
