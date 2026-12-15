@@ -390,7 +390,30 @@ jobs:
       - name: Run
         shell: bash
         run: |
-          env ${{ matrix.env }} ./run.sh ${{ matrix.scenario }}
+          # Retry once on transient container startup failures before any test runs.
+          # Real test failures exit immediately without a retry.
+          set -o pipefail
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+
+          for attempt in 1 2; do
+            rc=0
+            env ${{ matrix.env }} ./run.sh ${{ matrix.scenario }} 2>&1 | tee "$log" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 1 ] && grep -aqE "Container .* can't be started" "$log"; then
+              echo "::warning::Container startup failed on attempt 1. Keeping its logs and retrying once."
+              # Move the logs out of the logs*/ glob. The Test Optimization upload reads
+              # logs*/reportJunit.xml, and the first attempt's JUnit report must not reach it.
+              if compgen -G "logs*/" > /dev/null; then
+                mkdir -p startup-failed-attempt-1
+                mv -- logs*/ startup-failed-attempt-1/
+              fi
+              continue
+            fi
+            exit "$rc"
+          done
 
       - name: Upload test results to Test Optimization
         if: ${{ always() }}
@@ -401,10 +424,12 @@ jobs:
       - name: Compress artifact
         if: ${{ always() }}
         run: |
-          if compgen -G "logs*/" > /dev/null; then
-            tar -czvf artifact.tar.gz logs*/
+          shopt -s nullglob
+          artifact_dirs=(logs*/ startup-failed-attempt-*/)
+          if [ "${#artifact_dirs[@]}" -gt 0 ]; then
+            tar -czvf artifact.tar.gz "${artifact_dirs[@]}"
           else
-            echo "No logs*/ found; skipping tar."
+            echo "No logs*/ or startup-failed-attempt-1/ found; skipping tar."
           fi
 
       - name: Upload artifact
