@@ -129,10 +129,11 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
 	if len(cfg.tags) > 0 {
-		_, keep := cfg.tags[ext.ManualKeep]
-		_, drop := cfg.tags[ext.ManualDrop]
+		keep, _ := cfg.tags[ext.ManualKeep].(bool)
+		drop, _ := cfg.tags[ext.ManualDrop].(bool)
+		refresh := kind == ext.SpanKindClient && (keep || drop)
 		var before metadata.MD
-		if kind == ext.SpanKindClient && (keep || drop) {
+		if refresh {
 			before = metadata.MD{}
 			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(before)); err != nil {
 				before = nil
@@ -141,7 +142,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		for k, v := range cfg.tags {
 			span.SetTag(k, v)
 		}
-		if kind == ext.SpanKindClient && (keep || drop) {
+		if refresh {
 			ctx = refreshSampling(ctx, span, before)
 		}
 	}
@@ -244,9 +245,16 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 		for member := range strings.SplitSeq(line, ",") {
 			member = strings.TrimSpace(member)
 			if fields, ok := strings.CutPrefix(member, "dd="); ok {
+				// AppSec transport mode needs the trace source to honor the
+				// decision. Reserve it before fitting optional fields.
+				for field := range strings.SplitSeq(fields, ";") {
+					if strings.HasPrefix(field, "t.ts:") {
+						add(field)
+					}
+				}
 				for field := range strings.SplitSeq(fields, ";") {
 					key, _, _ := strings.Cut(field, ":")
-					if key != "s" && key != "p" && key != "t.dm" && field != "" {
+					if key != "s" && key != "p" && key != "t.dm" && key != "t.ts" && field != "" {
 						add(field)
 					}
 				}
@@ -327,9 +335,8 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 		merged.WriteString(tag)
 	}
 
-	// Several outgoing fields may each fit individually. Reserve the high
-	// trace ID first, then fit whole tags and finally the sampling decision.
-	var tid string
+	// Reserve the high trace ID and trace source before optional tags.
+	var tid, source string
 	remaining := make(map[string]int)
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
@@ -337,17 +344,20 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 			remaining[key]++
 			if strings.HasPrefix(tag, "_dd.p.tid=") {
 				tid = tag
+			} else if strings.HasPrefix(tag, "_dd.p.ts=") {
+				source = tag
 			}
 		}
 	}
 	add(tid)
+	add(source)
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
 			// Extraction keeps the last occurrence. Earlier copies must
 			// not consume the budget needed for the current value.
 			key, _, _ := strings.Cut(tag, "=")
 			remaining[key]--
-			if remaining[key] == 0 && key != "_dd.p.dm" && key != "_dd.p.tid" {
+			if remaining[key] == 0 && key != "_dd.p.dm" && key != "_dd.p.tid" && key != "_dd.p.ts" {
 				add(tag)
 			}
 		}

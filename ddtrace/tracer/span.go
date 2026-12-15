@@ -479,13 +479,17 @@ func (s *Span) SetTag(key string, value any) {
 	if s == nil {
 		return
 	}
-	// A service override on a running span bypasses the mapping applied
-	// after start options. Resolve it before taking the span lock.
+	// Resolve the same mapping and service-specific version as at span
+	// start before taking the span lock.
+	var mainService, version string
 	if key == ext.KeyServiceSource {
 		if override, ok := value.(sharedinternal.ServiceOverride); ok {
 			if t, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok {
 				if mapped, ok := t.config.internalConfig.ServiceMapping(override.Name); ok {
 					value = sharedinternal.ServiceOverride{Name: mapped, Source: ext.ServiceSourceMapping}
+				}
+				if cfg := t.config.internalConfig.SpanStartSnapshot(); !cfg.UniversalVersion {
+					mainService, version = cfg.ServiceName, cfg.Version
 				}
 			}
 		}
@@ -496,9 +500,19 @@ func (s *Span) SetTag(key string, value any) {
 	// A live integration override can cross a service boundary after
 	// markChildTopLevel ran. Keep the span eligible for stats without
 	// changing the top-level classification of an already running span.
-	if key == ext.KeyServiceSource && !s.finished && s.metrics[keyTopLevel] != 1 {
+	if key == ext.KeyServiceSource && !s.finished {
 		if override, ok := value.(sharedinternal.ServiceOverride); ok && override.Name != s.service {
-			s.setMetricLocked(keyMeasured, 1)
+			if s.metrics[keyTopLevel] != 1 {
+				s.setMetricLocked(keyMeasured, 1)
+			}
+			if version != "" {
+				if override.Name == mainService {
+					s.setMetaLocked(ext.Version, version)
+				} else if current, _ := s.meta.Get(ext.Version); s.service == mainService && current == version {
+					s.meta.Delete(ext.Version)
+					s.context.setSpanSnapshotMeta(ext.Version, "")
+				}
+			}
 		}
 	}
 	s.setTagLocked(key, value)

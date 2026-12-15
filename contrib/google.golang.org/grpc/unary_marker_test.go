@@ -252,6 +252,42 @@ func TestSamplingTracestateThresholdOnly(t *testing.T) {
 	assert.Equal(t, "dd=s:-1,vendor=keep", samplingTracestate(out, nil, "dd=s:-1"))
 }
 
+func TestUnaryMarkerDisabledSampling(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext", ExtractStyle: "tracecontext"})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, tag := range []string{ext.ManualKeep, ext.ManualDrop} {
+		t.Run(tag, func(t *testing.T) {
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			span.SetTag(ext.ManualKeep, true)
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			md := metadata.Pairs("traceparent", "00-11111111111111111111111111111111-2222222222222222-01", "tracestate", "dd=s:2,ot=rv:123456789abcde;th:8")
+			cfg := new(config)
+			WithCustomTag(tag, false).apply(cfg)
+			ctx, owner := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md.Copy()), ext.SpanKindClient, method)
+			require.Same(t, span, owner)
+			got, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, md, got)
+		})
+	}
+}
+
+func TestSamplingTracestateSource(t *testing.T) {
+	const prefix = "dd=s:1;p:2222222222222222;t.large:"
+	const source = ";t.ts:02"
+	state := prefix + strings.Repeat("x", 250-len(prefix)-len(source)) + source
+	out := metadata.Pairs("traceparent", "00-11111111111111111111111111111111-2222222222222222-01", "tracestate", state)
+	got := samplingTracestate(out, nil, "dd=s:2;p:1111222233334444;t.dm:-4")
+	assert.Contains(t, got, source)
+	assert.Contains(t, got, ";t.dm:-4")
+	assert.LessOrEqual(t, len(got), 256)
+
+	const tid = "_dd.p.tid=1111222233334444"
+	assert.Equal(t, []string{tid + ",_dd.p.ts=02"}, samplingTags([]string{tid + ",_dd.p.test=abc", "_dd.p.ts=02"}, nil, 42))
+}
+
 func TestSamplingTracestateRandomness(t *testing.T) {
 	const rv = "rv:123456789abcde"
 	before := metadata.Pairs("tracestate", "dd=s:1,ot="+rv+";th:8")
@@ -411,6 +447,36 @@ func TestUnaryMarkerServiceStats(t *testing.T) {
 			tags := span.AsMap()
 			assert.Equal(t, service, tags[ext.ServiceName])
 			assert.Equal(t, service != "app", tags["_dd.top_level"] == 1.0 || tags["_dd.measured"] == 1.0)
+		})
+	}
+}
+
+func TestUnaryMarkerServiceVersion(t *testing.T) {
+	const method = "/example.Service/Call"
+	const version = "1.2.3"
+	for _, tc := range []struct {
+		name, from, to string
+		option         tracer.StartOption
+	}{
+		{"leaving", "app", "payments", tracer.WithServiceVersion(version)},
+		{"entering", "payments", "app", tracer.WithServiceVersion(version)},
+		{"universal", "app", "payments", tracer.WithUniversalVersion(version)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tc.option))
+			defer tracer.Stop()
+			standalone := tracer.StartSpan("grpc.request", instrumentation.ServiceNameWithSource(tc.to, instrumentation.ServiceSourceWithServiceOption))
+			standalone.Finish()
+			for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request", tracer.ServiceName(tc.from))
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: kind + ":" + method})
+				cfg := new(config)
+				WithService(tc.to).apply(cfg)
+				_, owner := cfg.matchKratos(ctx, kind, method)
+				require.Same(t, span, owner)
+				span.Finish()
+				assert.Equal(t, standalone.AsMap()[ext.Version], span.AsMap()[ext.Version], kind)
+			}
 		})
 	}
 }
