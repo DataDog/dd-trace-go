@@ -232,6 +232,24 @@ func TestSetHeaderTagsFromRequest(t *testing.T) {
 	}, tags)
 }
 
+func TestStartInferredSpanDisabledSkipsClientIP(t *testing.T) {
+	previous := cfg
+	t.Cleanup(func() { cfg = previous })
+	cfg = newConfig()
+	cfg.traceClientIP = true
+	cfg.inferredProxyServicesEnabled = false
+	req := httptest.NewRequest(http.MethodGet, "/test", nil)
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	ctx := req.Context()
+	span, out := StartInferredSpanFromRequest(ctx, req)
+	require.Nil(t, span)
+	require.Equal(t, ctx, out)
+	allocs := testing.AllocsPerRun(100, func() {
+		StartInferredSpanFromRequest(ctx, req)
+	})
+	assert.Zero(t, allocs)
+}
+
 func TestStartInferredSpanFromRequestReportsTelemetry(t *testing.T) {
 	previousCfg := cfg
 	reportTelemetryConfigOnce = sync.Once{}

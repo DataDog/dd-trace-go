@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -401,7 +400,37 @@ type grpcCarrier struct {
 // from both sources before Set replaces the header and removes the old copy.
 func (c grpcCarrier) CallerBaggage() string {
 	const key = tracer.DefaultBaggageHeader
-	return strings.Join(slices.Concat(c.md.Get(key), c.Header.Values(key)), ",")
+	current := c.md.Get(key)
+	headers := c.Header.Values(key)
+	if len(current) == 0 {
+		return strings.Join(headers, ",")
+	}
+	if len(headers) == 0 {
+		return strings.Join(current, ",")
+	}
+
+	// Kratos reuses the header across attempts. Current metadata must
+	// shadow an earlier value even if the receiver takes the last member.
+	keys := make(map[string]struct{})
+	for _, field := range current {
+		for member := range strings.SplitSeq(field, ",") {
+			if k, _, ok := strings.Cut(member, "="); ok {
+				keys[strings.TrimSpace(k)] = struct{}{}
+			}
+		}
+	}
+	var merged strings.Builder
+	merged.WriteString(strings.Join(current, ","))
+	for _, field := range headers {
+		for member := range strings.SplitSeq(field, ",") {
+			k, _, _ := strings.Cut(member, "=")
+			if _, replaced := keys[strings.TrimSpace(k)]; !replaced {
+				merged.WriteByte(',')
+				merged.WriteString(member)
+			}
+		}
+	}
+	return merged.String()
 }
 
 func (c grpcCarrier) Set(key, value string) {

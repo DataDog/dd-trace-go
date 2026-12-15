@@ -136,7 +136,7 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 // caller is responsible for finishing a non-nil span.
 func StartInferredSpanFromRequest(ctx context.Context, r *http.Request) (*tracer.Span, context.Context) {
 	var ipTags map[string]string
-	if cfg.traceClientIP {
+	if cfg.inferredProxyServicesEnabled && cfg.traceClientIP {
 		_, clientIP := clientip.Resolve(r.Header, true, r.RemoteAddr)
 		ipTags = clientip.TagsFor(r.RemoteAddr, clientIP)
 	}

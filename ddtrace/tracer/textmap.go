@@ -675,14 +675,13 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	if p.cfg.MaxTagsHeaderLen <= 0 {
 		return nil
 	}
-	if s := p.marshalPropagatingTags(ctx); len(s) > 0 {
-		// A carrier merging tags with an existing header must enforce
-		// the same limit on the combined value.
-		if w, ok := writer.(interface{ SetDatadogTraceTags(string, string, int) }); ok {
-			w.SetDatadogTraceTags(traceTagsHeader, s, p.cfg.MaxTagsHeaderLen)
-		} else {
-			writer.Set(traceTagsHeader, s)
-		}
+	s := p.marshalPropagatingTags(ctx)
+	// A merging carrier needs the budget even when a manual drop
+	// leaves no new tags, since it may still combine existing fields.
+	if w, ok := writer.(interface{ SetDatadogTraceTags(string, string, int) }); ok {
+		w.SetDatadogTraceTags(traceTagsHeader, s, p.cfg.MaxTagsHeaderLen)
+	} else if s != "" {
+		writer.Set(traceTagsHeader, s)
 	}
 	return nil
 }

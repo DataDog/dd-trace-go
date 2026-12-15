@@ -240,6 +240,47 @@ func TestUnaryMarkerSamplingBudget(t *testing.T) {
 	}
 }
 
+func TestUnaryMarkerMultipleTagHeaders(t *testing.T) {
+	const method = "/example.Service/Call"
+	const limit = 48
+	const identity = "_dd.p.tid=1111222233334444"
+	const large = "_dd.p.test=123456789012345678901234"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ExtractStyle: "datadog", MaxTagsHeaderLen: limit})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	for _, tc := range []struct {
+		first, second, decision string
+	}{
+		{large, identity, ext.ManualKeep},
+		{identity, large, ext.ManualKeep},
+		{large, identity, ext.ManualDrop},
+	} {
+		t.Run(tc.decision+"/"+tc.first, func(t *testing.T) {
+			// A 64-bit trace has no tags left to inject after a manual drop.
+			incoming, err := tracer.Extract(tracer.TextMapCarrier{tracer.DefaultTraceIDHeader: "42", tracer.DefaultParentIDHeader: "9"})
+			require.NoError(t, err)
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request", tracer.ChildOf(incoming))
+			defer span.Finish()
+			span.SetTag(ext.ManualKeep, true)
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			ctx = metadata.AppendToOutgoingContext(ctx, tracer.DefaultTraceIDHeader, "123", tracer.DefaultParentIDHeader, "456",
+				"x-datadog-tags", tc.first, "x-datadog-tags", tc.second, "x-datadog-tags", "_dd.p.k=1")
+			cfg := new(config)
+			WithCustomTag(tc.decision, true).apply(cfg)
+			ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
+			md, _ := metadata.FromOutgoingContext(ctx)
+			values := md.Get("x-datadog-tags")
+			require.Len(t, values, 1)
+			assert.LessOrEqual(t, len(values[0]), limit)
+			assert.Contains(t, values[0], "_dd.p.k=1")
+			assert.NotContains(t, values[0], "_dd.p.test=")
+			parent, err := tracer.Extract(grpcutil.MDCarrier(md))
+			require.NoError(t, err)
+			assert.Equal(t, "1111222233334444000000000000007b", parent.TraceID())
+		})
+	}
+}
+
 func TestUnaryMarkerTraceIdentity(t *testing.T) {
 	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ExtractStyle: "datadog", MaxTagsHeaderLen: 512})
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))

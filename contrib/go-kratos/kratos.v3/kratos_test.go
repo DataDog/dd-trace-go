@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -354,6 +355,32 @@ func TestClientGRPCCallerBaggage(t *testing.T) {
 	assert.Equal(t, "value", items["header"])
 	md, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{"tenant=acme;p=1", "region=west"}, md.Get("baggage"))
+}
+
+func TestClientGRPCRetryBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	header := testHeader{"baggage": {"other=keep"}}
+	tr := &testTransport{kind: transport.KindGRPC, header: header}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	client := Client()(func(context.Context, any) (any, error) { return nil, nil })
+	for _, tenant := range []string{"first", "second", "third"} {
+		attempt := metadata.AppendToOutgoingContext(ctx, "baggage", "tenant="+tenant+";p=1")
+		_, err := client(attempt, nil)
+		require.NoError(t, err)
+		wire := header.Get("baggage")
+		assert.Equal(t, 1, strings.Count(wire, "tenant="))
+		assert.Contains(t, wire, "other=keep")
+		received, err := tracer.Extract(headerCarrier{Header: header})
+		require.NoError(t, err)
+		items := map[string]string{}
+		received.ForeachBaggageItem(func(k, v string) bool {
+			items[k] = v
+			return true
+		})
+		assert.Equal(t, tenant+";p=1", items["tenant"])
+	}
 }
 
 func TestClientGRPCOpaqueBaggage(t *testing.T) {

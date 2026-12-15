@@ -225,33 +225,52 @@ func (c *samplingCarrier) Set(key, value string) {
 // Only _dd.p.dm belongs to the sampling decision. In particular, _dd.p.tid
 // encodes the high bits of the outgoing trace ID, not necessarily our own.
 func samplingTags(outgoing, fresh []string, limit int) []string {
-	var tags []string
+	var merged strings.Builder
+	add := func(tag string) {
+		size := merged.Len() + len(tag)
+		if merged.Len() != 0 {
+			size++ // comma
+		}
+		if tag == "" || (limit > 0 && size > limit) {
+			return
+		}
+		if merged.Len() != 0 {
+			merged.WriteByte(',')
+		}
+		merged.WriteString(tag)
+	}
+
+	// Several outgoing fields may each fit individually. Reserve the high
+	// trace ID first, then fit whole tags and finally the sampling decision.
+	var tid string
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
-			if tag != "" && !strings.HasPrefix(tag, "_dd.p.dm=") {
-				tags = append(tags, tag)
+			if strings.HasPrefix(tag, "_dd.p.tid=") {
+				tid = tag
 			}
 		}
 	}
-	base := strings.Join(tags, ",")
+	add(tid)
+	for _, field := range outgoing {
+		for tag := range strings.SplitSeq(field, ",") {
+			if !strings.HasPrefix(tag, "_dd.p.dm=") && !strings.HasPrefix(tag, "_dd.p.tid=") {
+				add(tag)
+			}
+		}
+	}
+	var decision string
 	for _, field := range fresh {
 		for tag := range strings.SplitSeq(field, ",") {
 			if strings.HasPrefix(tag, "_dd.p.dm=") {
-				// The receiver discards all tags on overflow, including
-				// the trace ID. Prefer the original tags to the decision.
-				if base != "" {
-					tag = base + "," + tag
-				}
-				if limit <= 0 || len(tag) <= limit {
-					return []string{tag}
-				}
+				decision = tag
 			}
 		}
 	}
-	if base == "" {
+	add(decision)
+	if merged.Len() == 0 {
 		return nil
 	}
-	return []string{base}
+	return []string{merged.String()}
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
