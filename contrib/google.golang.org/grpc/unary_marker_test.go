@@ -22,12 +22,15 @@ import (
 )
 
 type testKratosCall struct {
-	key   string
-	check func(error) bool
+	key          string
+	check        func(error, codes.Code) bool
+	noDebugStack bool
 }
 
-func (c *testKratosCall) KratosGRPCMethod() string                 { return c.key }
-func (c *testKratosCall) SetGRPCErrorCheck(check func(error) bool) { c.check = check }
+func (c *testKratosCall) KratosGRPCMethod() string { return c.key }
+func (c *testKratosCall) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
+	c.check, c.noDebugStack = check, noDebugStack
+}
 
 func TestUnaryMarkerErrorPolicy(t *testing.T) {
 	const method = "/example.Service/Call"
@@ -40,27 +43,33 @@ func TestUnaryMarkerErrorPolicy(t *testing.T) {
 				span, ctx := tracer.StartSpanFromContext(context.Background(), "kratos.request")
 				call := &testKratosCall{key: kind + ":" + method}
 				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
-				var opt Option = NonErrorCodes(codes.NotFound)
+				var opt Option = NonErrorCodes(codes.NotFound, codes.DeadlineExceeded)
 				if policy == "check" {
 					opt = WithErrorCheck(func(m string, err error) bool {
 						assert.Equal(t, method, m)
-						return status.Code(err) != codes.NotFound
+						return err != context.DeadlineExceeded && status.Code(err) != codes.NotFound
 					})
+				}
+				opts := []Option{opt}
+				if policy == "codes" {
+					opts = append(opts, NoDebugStack())
 				}
 				var err error
 				if kind == ext.SpanKindClient {
-					err = UnaryClientInterceptor(opt)(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
+					err = UnaryClientInterceptor(opts...)(ctx, method, nil, nil, nil, func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
 						return want
 					})
 				} else {
-					_, err = UnaryServerInterceptor(opt)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+					_, err = UnaryServerInterceptor(opts...)(ctx, nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
 						return nil, want
 					})
 				}
 				require.ErrorIs(t, err, want)
 				require.NotNil(t, call.check)
-				assert.False(t, call.check(err))
-				assert.True(t, call.check(status.Error(codes.Internal, "failed")))
+				assert.Equal(t, policy == "codes", call.noDebugStack)
+				assert.False(t, call.check(err, codes.NotFound))
+				assert.False(t, call.check(context.DeadlineExceeded, codes.DeadlineExceeded))
+				assert.True(t, call.check(status.Error(codes.Internal, "failed"), codes.Internal))
 				assert.Empty(t, mt.FinishedSpans())
 				span.Finish()
 				assert.Len(t, mt.FinishedSpans(), 1)

@@ -31,6 +31,8 @@ import (
 
 	kratoserrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
+	"github.com/go-kratos/kratos/v3/middleware/circuitbreaker"
+	"github.com/go-kratos/kratos/v3/selector"
 	"github.com/go-kratos/kratos/v3/transport"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -44,17 +46,22 @@ const component = instrumentation.PackageGoKratosV3
 
 // callState belongs to one middleware invocation, never to the shared config.
 type callState struct {
-	grpcMethod     string
-	grpcErrorCheck atomic.Pointer[func(error) bool]
-	received       atomic.Bool
+	grpcMethod string
+	grpcPolicy atomic.Pointer[grpcErrorPolicy]
+	received   atomic.Bool
+}
+
+type grpcErrorPolicy struct {
+	check        func(error, codes.Code) bool
+	noDebugStack bool
 }
 
 // The generic unary interceptor can supply its error policy without importing
 // the Kratos integration or finishing the span before the middleware returns.
 func (s *callState) KratosGRPCMethod() string { return s.grpcMethod }
 
-func (s *callState) SetGRPCErrorCheck(check func(error) bool) {
-	s.grpcErrorCheck.Store(&check)
+func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
+	s.grpcPolicy.Store(&grpcErrorPolicy{check: check, noDebugStack: noDebugStack})
 }
 
 // A structural interface avoids importing the HTTP transport, allowing
@@ -180,23 +187,59 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 		spanOpts = append(spanOpts, cfg.spanOpts...)
 		span, spanCtx := tracer.StartSpanFromContext(ctx, operationName(tr, instrumentation.ComponentClient), spanOpts...)
 		var call *callState
+		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, call) }()
 		if tr.Kind() == transport.KindGRPC {
 			call = &callState{grpcMethod: ext.SpanKindClient + ":" + tr.Operation()}
 			spanCtx = context.WithValue(spanCtx, component, call)
 		} else if tr.Kind() == transport.KindHTTP && isDiscoveryEndpoint(tr.Endpoint()) {
-			// A discovery failure and an actual 503 can have the same reason.
-			// Observe this attempt only; a retry can reuse the transport.
+			// A discovery failure and a decoded 503 can have the same reason.
+			// A custom RoundTripper need not fire net/http trace hooks.
 			call = new(callState)
+			hadReply := hasHeader(tr.ReplyHeader())
+			if peer, ok := selector.FromPeerContext(spanCtx); ok && peer != nil {
+				// Kratos shares its peer across retries. Only a successful
+				// selection in this attempt rules out a local lookup failure.
+				attempt := new(selector.Peer)
+				spanCtx = selector.NewPeerContext(spanCtx, attempt)
+				defer func() {
+					if attempt.Node != nil {
+						peer.Node = attempt.Node
+						call.received.Store(true)
+					} else if !hadReply && hasHeader(tr.ReplyHeader()) {
+						// A custom transport may resolve the endpoint itself.
+						call.received.Store(true)
+					}
+				}()
+			}
 			spanCtx = clienttrace.WithClientTrace(spanCtx, &clienttrace.ClientTrace{
 				GotFirstResponseByte: func() { call.received.Store(true) },
 			})
 		}
-		defer func() { finishSpan(span, tr, err, ext.SpanKindClient, cfg, 0, call) }()
 		for key, value := range baggage.All(ctx) {
 			span.SetBaggageItem(key, value)
 		}
 		return handler(injectContext(spanCtx, span, tr), req)
 	}
+}
+
+// net/http wraps request failures in url.Error, but a decoded Kratos error
+// can itself wrap a URL parsing error. The outermost of the two wins.
+func hasHTTPResponse(err error, call *callState) bool {
+	e, ok := errors.AsType[*kratoserrors.Error](err)
+	// Compare the actual sentinel, not errors.Is: Kratos considers
+	// a remote error with the same code and reason equal to it.
+	if !ok || e == circuitbreaker.ErrNotAllowed {
+		return false
+	}
+	if requestErr, ok := errors.AsType[*url.Error](err); ok {
+		if cause, _ := errors.AsType[*url.Error](e.Unwrap()); cause != requestErr {
+			return false
+		}
+	}
+	if call != nil && e.Code == http.StatusServiceUnavailable && e.Reason == "NODE_NOT_FOUND" {
+		return call.received.Load()
+	}
+	return true
 }
 
 func isDiscoveryEndpoint(endpoint string) bool {
@@ -441,6 +484,7 @@ func prepareSpanConfig(cfg *config, spanKind string) {
 }
 
 func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind string, cfg *config, httpStatus int, call *callState) {
+	noDebugStack := cfg.noDebugStack
 	if tr.Kind() == transport.KindGRPC {
 		if errors.Is(err, io.EOF) {
 			err = nil
@@ -452,8 +496,9 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 		span.SetTag("grpc.code", code.String())
 		ignore := errors.Is(err, context.Canceled) || code == codes.Canceled
 		if call != nil && err != nil {
-			if check := call.grpcErrorCheck.Load(); check != nil {
-				ignore = !(*check)(err)
+			if policy := call.grpcPolicy.Load(); policy != nil {
+				ignore = !policy.check(err, code)
+				noDebugStack = noDebugStack || policy.noDebugStack
 			}
 		}
 		if ignore {
@@ -478,15 +523,8 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 	if tr.Kind() == transport.KindHTTP {
 		// A client-side transport failure has no response status to classify and
 		// must remain an error. Kratos HTTP response errors use *kratoserrors.Error.
-		var responseErr *kratoserrors.Error
 		if spanKind == ext.SpanKindClient {
-			// net/http wraps RoundTripper failures in url.Error. Kratos returns
-			// decoded errors directly, even for nil or reused response headers.
-			var requestErr *url.Error
-			hasProtocolStatus = errors.As(err, &responseErr) && !errors.As(err, &requestErr)
-			if hasProtocolStatus && responseErr.Code == http.StatusServiceUnavailable && responseErr.Reason == "NODE_NOT_FOUND" {
-				hasProtocolStatus = call == nil || call.received.Load()
-			}
+			hasProtocolStatus = hasHTTPResponse(err, call)
 		}
 		if hasProtocolStatus {
 			statusCode := int(kratosErr.Code)
@@ -516,7 +554,7 @@ func finishSpan(span *tracer.Span, tr transport.Transporter, err error, spanKind
 			return
 		}
 		finishOpts = append(finishOpts, tracer.WithError(err))
-		if cfg.noDebugStack {
+		if noDebugStack {
 			finishOpts = append(finishOpts, tracer.NoDebugStack())
 		}
 	}

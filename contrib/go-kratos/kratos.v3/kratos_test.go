@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,9 @@ import (
 
 	kratoserrors "github.com/go-kratos/kratos/v3/errors"
 	"github.com/go-kratos/kratos/v3/middleware"
+	"github.com/go-kratos/kratos/v3/middleware/circuitbreaker"
+	"github.com/go-kratos/kratos/v3/registry"
+	"github.com/go-kratos/kratos/v3/selector"
 	"github.com/go-kratos/kratos/v3/transport"
 	kratosgrpc "github.com/go-kratos/kratos/v3/transport/grpc"
 	kratoshttp "github.com/go-kratos/kratos/v3/transport/http"
@@ -442,6 +446,116 @@ func TestHTTPRetryWithNilOrSharedHeaders(t *testing.T) {
 	}
 }
 
+type openBreaker struct{}
+
+func (openBreaker) Allow() error { return errors.New("open") }
+func (openBreaker) MarkSuccess() {}
+func (openBreaker) MarkFailed()  {}
+
+func TestHTTPClientErrorSource(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		local   bool
+		decoded *kratoserrors.Error
+	}{
+		{name: "open_breaker", local: true},
+		{name: "remote_breaker", decoded: kratoserrors.Clone(circuitbreaker.ErrNotAllowed)},
+		{name: "custom_discovery", decoded: kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")},
+		{name: "decoder_url_cause", decoded: kratoserrors.ServiceUnavailable("INVALID_URL", "bad location").WithCause(&url.Error{Op: "parse", Err: errors.New("invalid")})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			mw := []middleware.Middleware{Client(WithStatusCheck(func(int) bool { return false }))}
+			if tc.local {
+				mw = append(mw, circuitbreaker.Client(circuitbreaker.WithBreakerFactory(func() circuitbreaker.CircuitBreaker { return openBreaker{} })))
+			}
+			endpoint := "http://example.com"
+			if tc.name == "custom_discovery" {
+				endpoint = "discovery:///svc"
+			}
+			client, err := kratoshttp.NewClient(context.Background(),
+				kratoshttp.WithEndpoint(endpoint),
+				kratoshttp.WithTransport(unavailableTransport{headers: http.Header{}}),
+				kratoshttp.WithMiddleware(mw...),
+				kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error { return tc.decoded }),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+			err = client.Invoke(context.Background(), http.MethodGet, "/test", nil, nil)
+			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+			if tc.local {
+				require.Same(t, circuitbreaker.ErrNotAllowed, err)
+				assert.Nil(t, span.Tag(ext.HTTPCode))
+				assert.Equal(t, err.Error(), span.Tag(ext.ErrorMsg))
+			} else {
+				require.Same(t, tc.decoded, err)
+				assert.Equal(t, "503", span.Tag(ext.HTTPCode))
+				assert.Nil(t, span.Tag(ext.ErrorMsg))
+			}
+		})
+	}
+}
+
+type singleNodeDiscovery struct{ registry.Discovery }
+
+func (singleNodeDiscovery) Watch(context.Context, string) (registry.Watcher, error) {
+	return &singleNodeWatcher{}, nil
+}
+
+type singleNodeWatcher struct{ sent bool }
+
+func (w *singleNodeWatcher) Next() ([]*registry.ServiceInstance, error) {
+	if w.sent {
+		return nil, context.Canceled
+	}
+	w.sent = true
+	return []*registry.ServiceInstance{{Endpoints: []string{"http://127.0.0.1:9001"}}}, nil
+}
+
+func (*singleNodeWatcher) Stop() error { return nil }
+
+func TestHTTPDiscoveryCustomTransport(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	var attempt int
+	retry := func(next middleware.Handler) middleware.Handler {
+		return func(ctx context.Context, req any) (any, error) {
+			for attempt = 1; attempt <= 3; attempt++ {
+				_, err := next(ctx, req)
+				require.Equal(t, "NODE_NOT_FOUND", kratoserrors.Reason(err))
+			}
+			return nil, nil
+		}
+	}
+	client, err := kratoshttp.NewClient(context.Background(),
+		kratoshttp.WithEndpoint("discovery:///svc"),
+		kratoshttp.WithDiscovery(singleNodeDiscovery{}), kratoshttp.WithBlock(),
+		kratoshttp.WithNodeFilter(func(_ context.Context, nodes []selector.Node) []selector.Node {
+			if attempt == 2 {
+				return nil
+			}
+			return nodes
+		}),
+		kratoshttp.WithTransport(unavailableTransport{}),
+		kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error {
+			return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "no available node")
+		}),
+		kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false }))),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.Invoke(context.Background(), http.MethodGet, "/test", nil, nil))
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	for _, i := range []int{0, 2} {
+		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
+	}
+	assert.Nil(t, spans[1].Tag(ext.HTTPCode))
+	assert.NotEmpty(t, spans[1].Tag(ext.ErrorMsg))
+}
+
 func TestHTTPDiscoveryFailure(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
@@ -770,19 +884,46 @@ func TestGRPCInterceptorErrorPolicy(t *testing.T) {
 				ctx = transport.NewServerContext(context.Background(), tr)
 				mw = Server()
 			}
-			want := status.Error(codes.NotFound, "missing")
+			want := context.DeadlineExceeded
 			_, err := mw(func(ctx context.Context, _ any) (any, error) {
 				call := ctx.Value(component).(*callState)
 				require.Equal(t, kind+":"+tr.Operation(), call.KratosGRPCMethod())
-				call.SetGRPCErrorCheck(func(err error) bool { return status.Code(err) != codes.NotFound })
+				call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
+					assert.Equal(t, want, err)
+					return code != codes.DeadlineExceeded
+				}, false)
 				return nil, want
 			})(ctx, nil)
 			require.ErrorIs(t, err, want)
 			spans := mt.FinishedSpans()
 			require.Len(t, spans, 1)
-			assert.Equal(t, "NotFound", spans[0].Tag("grpc.code"))
+			assert.Equal(t, "DeadlineExceeded", spans[0].Tag("grpc.code"))
 			assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
 		})
+	}
+}
+
+func TestGRPCInterceptorNoDebugStack(t *testing.T) {
+	tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"), tracer.WithDebugStack(true))
+	defer tracer.Stop()
+	for _, kind := range []string{ext.SpanKindClient, ext.SpanKindServer} {
+		for _, suppress := range []string{"neither", "kratos", "interceptor", "both"} {
+			t.Run(kind+"/"+suppress, func(t *testing.T) {
+				span := tracer.StartSpan("kratos.request")
+				call := new(callState)
+				call.SetGRPCErrorPolicy(func(error, codes.Code) bool { return true }, suppress == "interceptor" || suppress == "both")
+				cfg := &config{noDebugStack: suppress == "kratos" || suppress == "both"}
+				finishSpan(span, &testTransport{kind: transport.KindGRPC}, context.DeadlineExceeded, kind, cfg, 0, call)
+				tags := span.AsMap()
+				assert.NotEmpty(t, tags[ext.ErrorMsg])
+				if suppress == "neither" {
+					assert.NotEmpty(t, tags["error.handling_stack"])
+				} else {
+					assert.Empty(t, tags[ext.ErrorStack])
+					assert.Empty(t, tags["error.handling_stack"])
+				}
+			})
+		}
 	}
 }
 

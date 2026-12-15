@@ -100,7 +100,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
 	key := kind + ":" + method
 	call, ok := marker.(interface {
 		KratosGRPCMethod() string
-		SetGRPCErrorCheck(func(error) bool)
+		SetGRPCErrorPolicy(func(error, codes.Code) bool, bool)
 	})
 	if !ok {
 		return marker == key
@@ -109,10 +109,9 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
 		return false
 	}
 	if _, ignored := cfg.untracedMethods[method]; !ignored {
-		call.SetGRPCErrorCheck(func(err error) bool {
-			_, record := cfg.classifyError(method, err)
-			return record
-		})
+		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
+			return !errors.Is(err, context.Canceled) && cfg.shouldRecordError(method, err, code)
+		}, cfg.noDebugStack)
 	}
 	return true
 }
@@ -121,11 +120,12 @@ func (cfg *config) classifyError(method string, err error) (codes.Code, bool) {
 	if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) {
 		return codes.OK, false
 	}
-	errcode := status.Code(err)
-	if errcode == codes.OK || cfg.nonErrorCodes[errcode] {
-		return errcode, false
-	}
-	return errcode, cfg.errCheck == nil || cfg.errCheck(method, err)
+	code := status.Code(err)
+	return code, cfg.shouldRecordError(method, err, code)
+}
+
+func (cfg *config) shouldRecordError(method string, err error, code codes.Code) bool {
+	return code != codes.OK && !cfg.nonErrorCodes[code] && (cfg.errCheck == nil || cfg.errCheck(method, err))
 }
 
 func finishWithError(span *tracer.Span, err error, method string, cfg *config) {
