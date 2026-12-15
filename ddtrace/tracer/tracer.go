@@ -1498,13 +1498,12 @@ func (t *tracer) updateSampling(ctx *SpanContext, carrier any) {
 		return
 	}
 
-	// the span was sampled with ManualKeep rules shouldn't override
-	if ctx.trace.propagatingTag(keyDecisionMaker) == "-4" {
+	if ctx.trace.forcedKeep() {
 		return
 	}
 	// Even if the new tags invalidate the staged rule without matching
 	// another, the decision sent to the peer must survive span finish.
-	if t.rulesSampling.traces.sampleRules(ctx.trace.root, staged) || (finalizing && root) {
+	if t.rulesSampling.traces.sampleRules(ctx.trace.root, staged || (staging && root)) || staged {
 		ctx.trace.mu.Lock()
 		if staging && root {
 			ctx.trace.staged = true

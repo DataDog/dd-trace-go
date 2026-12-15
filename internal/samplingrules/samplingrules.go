@@ -500,6 +500,7 @@ type RateLimiter struct {
 	Seen        float64   // +checklocks:mu
 	PrevAllowed float64   // +checklocks:mu
 	PrevSeen    float64   // +checklocks:mu
+	refunds     int       // +checklocks:mu
 }
 
 // AllowOne returns whether a single event is allowed and the effective rate.
@@ -519,17 +520,42 @@ func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
 		r.Seen = 0
 	}
 	r.Seen++
-	var sampled bool
-	if r.Limiter.AllowN(now, 1) {
+	sampled := r.allowLocked(now)
+	if sampled {
 		r.Allowed++
-		sampled = true
 	}
 	er := (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
 	return sampled, er
 }
 
+// RefundOne releases a provisional allowance when the final rule discards
+// the trace. The next event consumes the credit before drawing another token.
+func (r *RateLimiter) RefundOne() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refunds = min(r.refunds+1, r.Limiter.Burst())
+}
+
+// +checklocks:r.mu
+func (r *RateLimiter) allowLocked(now time.Time) bool {
+	if r.refunds > 0 {
+		// Credits and natural refill share the same burst ceiling. Once
+		// full, discard any excess and resume with a full token bucket.
+		burst := r.Limiter.Burst()
+		if r.Limiter.TokensAt(now)+float64(r.refunds) < float64(burst) {
+			r.refunds--
+			return true
+		}
+		r.refunds = 0
+		r.Limiter = rate.NewLimiter(r.Limiter.Limit(), burst)
+	}
+	return r.Limiter.AllowN(now, 1)
+}
+
 // Limit returns the configured rate limit in events per second.
 func (r *RateLimiter) Limit() float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return float64(r.Limiter.Limit())
 }
 

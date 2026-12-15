@@ -165,6 +165,10 @@ type Span struct {
 	spanEvents []spanEvent `msg:"span_events,omitempty"` // events produced related to this span
 	// +checklocks:mu
 	statSpan *tracerStatSpan `msg:"-"`
+	// +checklocks:mu
+	ruleLimiter *samplingrules.RateLimiter `msg:"-"`
+	// +checklocks:mu
+	ruleAllowed bool `msg:"-"`
 
 	goExecTraced bool         `msg:"-"`
 	noDebugStack bool         `msg:"-"` // disables debug stack traces
@@ -215,6 +219,8 @@ func (s *Span) clear() {
 	s.spanLinks = nil
 	s.spanEvents = nil
 	s.statSpan = nil
+	s.ruleLimiter = nil
+	s.ruleAllowed = false
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
@@ -308,14 +314,19 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		return false
 	}
 
-	// The staged and final rules share one limiter. Reuse its decision
-	// only if the staged rate actually reached the limiter.
-	reuse := staged && sampledByRate(s.traceID, s.metrics[keyRulesSamplerAppliedRate])
+	// Span start, preparatory propagation and final injection share a
+	// single allowance. Only refund an actual debit, never a user tag.
+	reuse := staged && limiter != nil && s.ruleLimiter == limiter
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
 	trace := s.context.trace
 	if !sampledByRate(s.traceID, rate) {
+		if reuse && s.ruleAllowed {
+			limiter.RefundOne()
+		}
+		s.ruleLimiter = nil
+		delete(s.metrics, keyRulesSamplerLimiterRate)
 		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
 		if trace != nil {
 			trace.setOtelProbability(s.traceID, rate)
@@ -332,10 +343,11 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 	var sampled bool
 	var limiterRate float64
 	if reuse {
-		sampled = s.metrics[keySamplingPriority] == ext.PriorityUserKeep
+		sampled = s.ruleAllowed
 		limiterRate = s.metrics[keyRulesSamplerLimiterRate]
 	} else {
 		sampled, limiterRate = limiter.AllowOne(now)
+		s.ruleLimiter, s.ruleAllowed = limiter, sampled
 	}
 	if sampled {
 		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
@@ -1221,7 +1233,7 @@ func (s *Span) Finish(opts ...FinishOption) {
 
 	if s.Root() == s {
 		if tr, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok && tr.rulesSampling.traces.enabled() {
-			if !s.context.trace.isLocked() && s.context.trace.propagatingTag(keyDecisionMaker) != "-4" {
+			if !s.context.trace.isLocked() && !s.context.trace.forcedKeep() {
 				tr.rulesSampling.SampleTrace(s)
 			}
 		}

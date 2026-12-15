@@ -1015,6 +1015,12 @@ func (t *trace) setSamplingPriorityLocked(p int, sampler samplernames.SamplerNam
 	return t.setSamplingPriorityLockedWithForce(p, sampler, false)
 }
 
+// Manual and AppSec keeps take precedence over rules at injection and finish.
+func (t *trace) forcedKeep() bool {
+	dm := t.propagatingTag(keyDecisionMaker)
+	return dm == samplernames.Manual.DecisionMaker() || dm == samplernames.AppSec.DecisionMaker()
+}
+
 func (t *trace) isLocked() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

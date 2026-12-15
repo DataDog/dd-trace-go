@@ -14,6 +14,33 @@ import (
 
 const testDefaultRateLimit = 100.0
 
+func TestSamplingLimiterRefund(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wait time.Duration
+		want int
+	}{
+		{"same-burst", 0, 1},
+		{"partial-refill", 500 * time.Millisecond, 2},
+		{"full-refill", time.Second, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			limiter := NewRateLimiter(2)
+			now := limiter.PrevTime
+			for range 2 {
+				ok, _ := limiter.AllowOne(now)
+				assert.True(t, ok)
+			}
+			limiter.RefundOne()
+			for i := range 3 {
+				ok, _ := limiter.AllowOne(now.Add(tc.wait))
+				assert.Equal(t, i < tc.want, ok)
+			}
+			assert.Equal(t, 2.0, limiter.Limit())
+		})
+	}
+}
+
 func TestSamplingLimiter(t *testing.T) {
 	t.Run("resets-every-second", func(t *testing.T) {
 		assert := assert.New(t)

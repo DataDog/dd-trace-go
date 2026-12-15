@@ -265,32 +265,56 @@ func TestUnaryMarkerRuleHandoff(t *testing.T) {
 		want  int
 	}{
 		{"limiter", []tracer.Rule{keep}, WithCustomTag("unrelated", "value"), ext.PriorityUserKeep},
+		{"discard", []tracer.Rule{tenant("discard", 0), keep}, WithCustomTag("tenant", "discard"), ext.PriorityUserReject},
+		{"appsec", []tracer.Rule{{ServiceGlob: "payments", Rate: 0}, keep}, WithService("payments"), ext.PriorityUserKeep},
+		{"appsec-b3", []tracer.Rule{{Rate: 0}}, WithService("payments"), ext.PriorityUserKeep},
+		{"response", []tracer.Rule{{Tags: map[string]string{"grpc.code": "Unavailable"}, Rate: 1}}, WithCustomTag("unrelated", "value"), ext.PriorityUserKeep},
 		{"service", []tracer.Rule{{ServiceGlob: "payments", Rate: 0}, keep}, WithService("payments"), ext.PriorityUserReject},
 		{"no-match", []tracer.Rule{tenant("early", 1), tenant("late", 0)}, WithCustomTag("tenant", "unknown"), ext.PriorityUserKeep},
 		{"mechanism", []tracer.Rule{tenant("customer", 1), keep}, WithCustomTag("tenant", "customer"), ext.PriorityUserKeep},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "limiter" {
+			if tc.name == "limiter" || tc.name == "discard" {
 				t.Setenv("DD_TRACE_RATE_LIMIT", "2")
 			}
 			rules := tracer.TraceSamplingRules(tc.rules...)
 			if tc.name == "mechanism" {
 				rules[0].Provenance = tracer.Customer
 			}
-			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512})
+			style := "datadog,tracecontext"
+			if tc.name == "appsec-b3" {
+				style = "b3"
+			}
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, MaxTagsHeaderLen: 512})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request", tracer.Tag("tenant", "early"))
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
 			md := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
-			require.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
+			if tc.name == "appsec-b3" {
+				require.Equal(t, []string{"0"}, md.Get("x-b3-sampled"))
+			} else if tc.name != "response" {
+				require.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
+			}
 			cfg := new(config)
 			tc.opt.apply(cfg)
+			if tc.name == "appsec" || tc.name == "appsec-b3" {
+				WithCustomTag(ext.ManualKeep, 5).apply(cfg)
+			}
 			ctx, owner := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			require.Same(t, span, owner)
 			got, _ := metadata.FromOutgoingContext(ctx)
-			assert.Equal(t, []string{strconv.Itoa(tc.want)}, got.Get(tracer.DefaultPriorityHeader))
+			if tc.name == "response" {
+				span.SetTag("grpc.code", "Unavailable")
+			} else if tc.name == "appsec-b3" {
+				assert.Equal(t, []string{"1"}, got.Get("x-b3-sampled"))
+			} else {
+				assert.Equal(t, []string{strconv.Itoa(tc.want)}, got.Get(tracer.DefaultPriorityHeader))
+			}
+			if tc.name == "appsec" {
+				assert.Contains(t, strings.Join(got.Get("x-datadog-tags"), ","), "_dd.p.dm=-5")
+			}
 			if tc.name == "mechanism" {
 				assert.Contains(t, strings.Join(got.Get("tracestate"), ","), "t.dm:-11")
 				assert.Contains(t, strings.Join(got.Get("x-datadog-tags"), ","), "_dd.p.dm=-11")
@@ -298,32 +322,80 @@ func TestUnaryMarkerRuleHandoff(t *testing.T) {
 			span.SetTag("tenant", "late")
 			span.Finish()
 			assert.Equal(t, float64(tc.want), span.AsMap()["_sampling_priority_v1"])
+			if tc.name == "discard" {
+				next := tracer.StartSpan("next")
+				defer next.Finish()
+				wire := metadata.MD{}
+				require.NoError(t, tracer.Inject(next.Context(), grpcutil.MDCarrier(wire)))
+				assert.Equal(t, []string{"2"}, wire.Get(tracer.DefaultPriorityHeader))
+			}
 		})
 	}
 }
 
 func TestUnaryMarkerReplacementTrace(t *testing.T) {
 	const method = "/example.Service/Call"
-	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header"} {
+	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated"} {
 		t.Run(style, func(t *testing.T) {
-			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, TraceHeader: "custom-trace"})
+			inject := style
+			if style == "repeated" {
+				inject = "datadog"
+				t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
+			}
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: inject, TraceHeader: "custom-trace"})
 			rules := tracer.TraceSamplingRules(tracer.Rule{Tags: map[string]string{"tenant": "drop"}, Rate: 0}, tracer.Rule{Rate: 1})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
 			defer span.Finish()
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
-			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier{}}))
+			staged := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
 			other := tracer.StartSpan("replacement")
 			defer other.Finish()
 			md := metadata.MD{}
 			require.NoError(t, tracer.Inject(other.Context(), grpcutil.MDCarrier(md)))
 			require.NotEmpty(t, md)
+			if style == "repeated" {
+				md = metadata.Join(staged, md)
+			}
 			cfg := new(config)
 			WithCustomTag("tenant", "drop").apply(cfg)
 			ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md.Copy()), ext.SpanKindClient, method)
 			got, _ := metadata.FromOutgoingContext(ctx)
 			assert.Equal(t, md, got)
+		})
+	}
+}
+
+func TestUnaryMarkerPaddedB3(t *testing.T) {
+	const method = "/example.Service/Call"
+	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
+	for _, tc := range []struct{ style, key string }{
+		{"b3", "x-b3-traceid"},
+		{"b3 single header", "b3"},
+	} {
+		t.Run(tc.style, func(t *testing.T) {
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: tc.style, ExtractStyle: tc.style})
+			rules := tracer.TraceSamplingRules(tracer.Rule{ServiceGlob: "payments", Rate: 0}, tracer.Rule{Rate: 1})
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
+			defer span.Finish()
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			md.Set(tc.key, "0000000000000000"+md.Get(tc.key)[0])
+			cfg := new(config)
+			WithService("payments").apply(cfg)
+			ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			got, _ := metadata.FromOutgoingContext(ctx)
+			peer, err := tracer.Extract(grpcutil.MDCarrier(got))
+			require.NoError(t, err)
+			assert.Equal(t, span.Context().TraceID(), peer.TraceID())
+			priority, ok := peer.SamplingPriority()
+			require.True(t, ok)
+			assert.LessOrEqual(t, priority, 0)
 		})
 	}
 }

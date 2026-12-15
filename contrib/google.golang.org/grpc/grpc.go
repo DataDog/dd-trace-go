@@ -126,14 +126,24 @@ func (c *stagedCarrier) replaced(out metadata.MD) bool {
 		if key == "" || len(before.Get(key)) == 0 || len(out.Get(key)) == 0 {
 			continue
 		}
-		old, current := before.Get(key)[0], out.Get(key)[0]
+		// The Datadog and B3 extractors iterate all values in order.
+		// A repeated W3C traceparent, on the other hand, is invalid.
+		values := out.Get(key)
+		old, current := before.Get(key)[0], values[len(values)-1]
 		if key == "traceparent" {
+			if len(values) != 1 {
+				return true
+			}
 			_, old, _ = strings.Cut(old, "-")
 			_, current, _ = strings.Cut(current, "-")
 		}
 		if key == "traceparent" || key == "b3" {
 			old, _, _ = strings.Cut(old, "-")
 			current, _, _ = strings.Cut(current, "-")
+		}
+		if key == "b3" || key == "x-b3-traceid" {
+			old = strings.TrimLeft(old, "0")
+			current = strings.TrimLeft(current, "0")
 		}
 		if !strings.EqualFold(old, current) {
 			return true
@@ -186,6 +196,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	}
 	refresh := kind == ext.SpanKindClient && (manual || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
+	var priority int
 	if refresh {
 		before = metadata.MD{}
 		if manual {
@@ -197,6 +208,9 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			md, _ := metadata.FromOutgoingContext(ctx)
 			refresh = tracer.Inject(span.Context(), snapshot) == nil && !snapshot.replaced(md)
 		}
+		// A numeric AppSec keep can change priority while applying tags,
+		// before the final injection (even for carriers without trace tags).
+		priority, _ = span.Context().SamplingPriority()
 	}
 	if override {
 		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: cfg.serviceName.String(), Source: cfg.serviceSource})
@@ -208,7 +222,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, manual)
+		ctx = refreshSampling(ctx, span, before, priority, manual)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -272,7 +286,7 @@ func (c *samplingCarrier) Set(key, value string) {
 		// W3C and single-header B3 include the parent and sampling bit
 		// in one field. Keep the IDs injected by the intervening span.
 		if current := c.outgoing.Get(key); len(current) > 0 {
-			old, fresh := strings.Split(current[0], "-"), strings.Split(value, "-")
+			old, fresh := strings.Split(current[len(current)-1], "-"), strings.Split(value, "-")
 			index := 2
 			if key == "traceparent" {
 				index = 3
@@ -494,8 +508,7 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, manual bool) context.Context {
-	priority, _ := span.Context().SamplingPriority()
+func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
 	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before}
