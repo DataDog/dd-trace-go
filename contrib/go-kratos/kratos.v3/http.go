@@ -19,6 +19,19 @@ import (
 
 type httpResponseKey struct{}
 
+type responseSource struct {
+	io.Reader
+	err error
+}
+
+func (r *responseSource) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+
 type httpResponseState struct {
 	mu       sync.Mutex
 	status   int
@@ -90,9 +103,11 @@ func HTTPServerFilter(next http.Handler) http.Handler {
 			},
 			ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 				return func(r io.Reader) (int64, error) {
-					n, err := next(r)
+					source := &responseSource{Reader: r}
+					n, err := next(source)
 					// net/http commits 200 before rejecting an oversized first write.
-					if n > 0 || errors.Is(err, http.ErrContentLength) {
+					// The same error from the source does not commit a response.
+					if n > 0 || (errors.Is(err, http.ErrContentLength) && !errors.Is(source.err, http.ErrContentLength)) {
 						state.record(http.StatusOK)
 					}
 					return n, err

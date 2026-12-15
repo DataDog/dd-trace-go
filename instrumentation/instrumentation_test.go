@@ -144,8 +144,8 @@ func TestInstrumentation_AnalyticsRate(t *testing.T) {
 	for pkg, info := range pkgs {
 		t.Run(string(pkg), func(t *testing.T) {
 			// Skip packages that don't implement analytics functionality
-			if pkg == PackageAWSDatadogLambdaGo {
-				t.Skip("Lambda contrib does not implement analytics functionality")
+			if pkg == PackageAWSDatadogLambdaGo || pkg == PackageGoKratosV3 {
+				t.Skip("contrib does not implement analytics functionality")
 				return
 			}
 

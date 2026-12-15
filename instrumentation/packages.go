@@ -1026,19 +1026,6 @@ func staticName(name string) func(OperationContext) string {
 	}
 }
 
-func operationNameByRPCSystem(httpName, grpcName, fallback string) func(OperationContext) string {
-	return func(opCtx OperationContext) string {
-		switch opCtx[ext.RPCSystem] {
-		case "http":
-			return httpName
-		case ext.RPCSystemGRPC:
-			return grpcName
-		default:
-			return fallback
-		}
-	}
-}
-
 func awsBuildDefaultServiceNameV0(opCtx OperationContext) string {
 	awsService, ok := opCtx[ext.AWSService]
 	if !ok {

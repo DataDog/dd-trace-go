@@ -53,6 +53,10 @@ func TestHTTPClientQueryPrivacyAndNilHeader(t *testing.T) {
 
 type readerOnly struct{ io.Reader }
 
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
 func TestOTelNoDebugStackRealTracer(t *testing.T) {
 	tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"))
 	defer tracer.Stop()
@@ -79,20 +83,30 @@ func TestOTelNoDebugStackRealTracer(t *testing.T) {
 }
 
 func TestHTTPResponseFilterEmptyReadFrom(t *testing.T) {
-	observed := make(chan int, 1)
-	srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
-		_, _ = io.Copy(w, readerOnly{strings.NewReader("")})
-		w.WriteHeader(http.StatusInternalServerError)
-	})))
-	defer srv.Close()
-	resp, err := http.Get(srv.URL)
-	require.NoError(t, err)
-	_, err = io.Copy(io.Discard, resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
-	assert.Equal(t, resp.StatusCode, <-observed)
+	for _, source := range []struct {
+		name   string
+		reader io.Reader
+	}{
+		{"empty", strings.NewReader("")},
+		{"source_content_length_error", failingReader{http.ErrContentLength}},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			observed := make(chan int, 1)
+			srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+				_, _ = io.Copy(w, readerOnly{source.reader})
+				w.WriteHeader(http.StatusInternalServerError)
+			})))
+			defer srv.Close()
+			resp, err := http.Get(srv.URL)
+			require.NoError(t, err)
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			assert.Equal(t, resp.StatusCode, <-observed)
+		})
+	}
 }
 
 func TestHTTPResponseFilterReadFromContentLengthError(t *testing.T) {

@@ -7,12 +7,23 @@ package kratos
 
 import (
 	"context"
+	"runtime"
 	"testing"
+
+	"github.com/DataDog/go-libddwaf/v5"
 )
 
 type AppSecGRPCCase struct{ GRPCTestCase }
 
 func (*AppSecGRPCCase) PreBootstrap(_ context.Context, t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("appsec does not support Windows")
+		return
+	}
+	if ok, err := libddwaf.Usable(); !ok {
+		t.Skip("WAF is not available:", err)
+		return
+	}
 	t.Setenv("DD_APPSEC_RULES", "../../../appsec/testdata/blocking.json")
 	t.Setenv("DD_APPSEC_WAF_TIMEOUT", "1h")
 }
