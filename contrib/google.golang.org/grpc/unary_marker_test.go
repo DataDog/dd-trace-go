@@ -252,6 +252,95 @@ func TestSamplingTracestateThresholdOnly(t *testing.T) {
 	assert.Equal(t, "dd=s:-1,vendor=keep", samplingTracestate(out, nil, "dd=s:-1"))
 }
 
+func TestUnaryMarkerRuleHandoff(t *testing.T) {
+	const method = "/example.Service/Call"
+	tenant := func(value string, rate float64) tracer.Rule {
+		return tracer.Rule{Tags: map[string]string{"tenant": value}, Rate: rate}
+	}
+	keep := tracer.Rule{Rate: 1}
+	for _, tc := range []struct {
+		name  string
+		rules []tracer.Rule
+		opt   Option
+		want  int
+	}{
+		{"limiter", []tracer.Rule{keep}, WithCustomTag("unrelated", "value"), ext.PriorityUserKeep},
+		{"service", []tracer.Rule{{ServiceGlob: "payments", Rate: 0}, keep}, WithService("payments"), ext.PriorityUserReject},
+		{"no-match", []tracer.Rule{tenant("early", 1), tenant("late", 0)}, WithCustomTag("tenant", "unknown"), ext.PriorityUserKeep},
+		{"mechanism", []tracer.Rule{tenant("customer", 1), keep}, WithCustomTag("tenant", "customer"), ext.PriorityUserKeep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "limiter" {
+				t.Setenv("DD_TRACE_RATE_LIMIT", "2")
+			}
+			rules := tracer.TraceSamplingRules(tc.rules...)
+			if tc.name == "mechanism" {
+				rules[0].Provenance = tracer.Customer
+			}
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512})
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request", tracer.Tag("tenant", "early"))
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			require.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
+			cfg := new(config)
+			tc.opt.apply(cfg)
+			ctx, owner := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			require.Same(t, span, owner)
+			got, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{strconv.Itoa(tc.want)}, got.Get(tracer.DefaultPriorityHeader))
+			if tc.name == "mechanism" {
+				assert.Contains(t, strings.Join(got.Get("tracestate"), ","), "t.dm:-11")
+				assert.Contains(t, strings.Join(got.Get("x-datadog-tags"), ","), "_dd.p.dm=-11")
+			}
+			span.SetTag("tenant", "late")
+			span.Finish()
+			assert.Equal(t, float64(tc.want), span.AsMap()["_sampling_priority_v1"])
+		})
+	}
+}
+
+func TestUnaryMarkerReplacementTrace(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header"} {
+		t.Run(style, func(t *testing.T) {
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, TraceHeader: "custom-trace"})
+			rules := tracer.TraceSamplingRules(tracer.Rule{Tags: map[string]string{"tenant": "drop"}, Rate: 0}, tracer.Rule{Rate: 1})
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
+			defer span.Finish()
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier{}}))
+			other := tracer.StartSpan("replacement")
+			defer other.Finish()
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(other.Context(), grpcutil.MDCarrier(md)))
+			require.NotEmpty(t, md)
+			cfg := new(config)
+			WithCustomTag("tenant", "drop").apply(cfg)
+			ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md.Copy()), ext.SpanKindClient, method)
+			got, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, md, got)
+		})
+	}
+}
+
+func TestSamplingTracestateRuleProbability(t *testing.T) {
+	const probability = "rv:123456789abcde;th:8"
+	for _, priority := range []string{"2", "-1"} {
+		out := metadata.Pairs("tracestate", "dd=s:1,ot=future:keep;th:2;rv:00000000000000,vendor=ok")
+		got := samplingTracestate(out, nil, "dd=s:"+priority+",ot="+probability)
+		assert.Equal(t, 1, strings.Count(got, "ot="))
+		assert.Contains(t, got, probability)
+		assert.Contains(t, got, "future:keep")
+		assert.NotContains(t, got, "th:2")
+		assert.NotContains(t, got, "rv:00000000000000")
+	}
+}
+
 func TestUnaryMarkerRuleSampling(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, tc := range []struct {
@@ -277,7 +366,7 @@ func TestUnaryMarkerRuleSampling(t *testing.T) {
 				if mode == "locked" {
 					require.NoError(t, tracer.Inject(span.Context(), grpcutil.MDCarrier{}))
 				}
-				require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{grpcutil.MDCarrier(md)}))
+				require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 				initial, _ := span.Context().SamplingPriority()
 				require.NotEqual(t, tc.want, initial)
 				if mode == "standalone" {
@@ -544,11 +633,15 @@ func TestUnaryMarkerServiceVersion(t *testing.T) {
 		{"universal", "app", "payments", "", tracer.WithUniversalVersion(version)},
 		{"global-same", "app", "payments", version, tracer.WithServiceVersion(version)},
 		{"global-different", "app", "payments", "other", tracer.WithServiceVersion(version)},
+		{"global-nil", "app", "payments", "", tracer.WithServiceVersion(version)},
+		{"empty-service", "payments", "", "", tracer.WithServiceVersion(version)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := []tracer.StartOption{tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tc.option}
 			if tc.global != "" {
 				opts = append(opts, tracer.WithGlobalTag(ext.Version, tc.global))
+			} else if tc.name == "global-nil" {
+				opts = append(opts, tracer.WithGlobalTag(ext.Version, nil))
 			}
 			require.NoError(t, tracer.Start(opts...))
 			defer tracer.Stop()
@@ -563,6 +656,10 @@ func TestUnaryMarkerServiceVersion(t *testing.T) {
 				require.Same(t, span, owner)
 				span.Finish()
 				assert.Equal(t, standalone.AsMap()[ext.Version], span.AsMap()[ext.Version], kind)
+				assert.Equal(t, standalone.AsMap()[ext.ServiceName], span.AsMap()[ext.ServiceName], kind)
+				if tc.name == "global-nil" {
+					assert.NotEqual(t, version, span.AsMap()[ext.Version])
+				}
 			}
 		})
 	}

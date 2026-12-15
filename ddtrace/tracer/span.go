@@ -300,7 +300,7 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
 // Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time, staged bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -308,6 +308,9 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		return false
 	}
 
+	// The staged and final rules share one limiter. Reuse its decision
+	// only if the staged rate actually reached the limiter.
+	reuse := staged && sampledByRate(s.traceID, s.metrics[keyRulesSamplerAppliedRate])
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
@@ -326,7 +329,14 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		}
 		return true
 	}
-	sampled, limiterRate := limiter.AllowOne(now)
+	var sampled bool
+	var limiterRate float64
+	if reuse {
+		sampled = s.metrics[keySamplingPriority] == ext.PriorityUserKeep
+		limiterRate = s.metrics[keyRulesSamplerLimiterRate]
+	} else {
+		sampled, limiterRate = limiter.AllowOne(now)
+	}
 	if sampled {
 		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
 		if trace != nil {
@@ -487,10 +497,15 @@ func (s *Span) SetTag(key string, value any) {
 	if key == ext.KeyServiceSource {
 		if override, ok := value.(sharedinternal.ServiceOverride); ok {
 			if t, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok {
-				if mapped, ok := t.config.internalConfig.ServiceMapping(override.Name); ok {
-					value = sharedinternal.ServiceOverride{Name: mapped, Source: ext.ServiceSourceMapping}
+				cfg := t.config.internalConfig.SpanStartSnapshot()
+				if override.Name == "" {
+					override.Name = cfg.ServiceName
 				}
-				if cfg := t.config.internalConfig.SpanStartSnapshot(); !cfg.UniversalVersion {
+				if mapped, ok := t.config.internalConfig.ServiceMapping(override.Name); ok {
+					override.Name, override.Source = mapped, ext.ServiceSourceMapping
+				}
+				value = override
+				if !cfg.UniversalVersion {
 					mainService, version = cfg.ServiceName, cfg.Version
 					globalVersion, hasGlobalVersion = cfg.GlobalTags[ext.Version]
 				}
@@ -513,11 +528,10 @@ func (s *Span) SetTag(key string, value any) {
 					s.setMetaLocked(ext.Version, version)
 				} else if current, _ := s.meta.Get(ext.Version); s.service == mainService && current == version {
 					// The service version masked any global tag applied at start.
+					s.meta.Delete(ext.Version)
+					s.context.setSpanSnapshotMeta(ext.Version, "")
 					if hasGlobalVersion {
 						s.setTagLocked(ext.Version, globalVersion)
-					} else {
-						s.meta.Delete(ext.Version)
-						s.context.setSpanSnapshotMeta(ext.Version, "")
 					}
 				}
 			}

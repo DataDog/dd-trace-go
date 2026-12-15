@@ -1492,7 +1492,8 @@ func (t *tracer) updateSampling(ctx *SpanContext, carrier any) {
 	_, staging := carrier.(interface{ DatadogStagedHeaders() })
 	_, finalizing := carrier.(interface{ DatadogFinalizeHeaders() })
 	root := ctx.trace.root.Context() == ctx
-	if ctx.trace.samplingLockedForInjection(staging && root, finalizing && root) {
+	locked, staged := ctx.trace.samplingLockedForInjection(staging && root, finalizing && root)
+	if locked {
 		// trace sampling decision already taken and locked, no re-sampling shall occur
 		return
 	}
@@ -1501,8 +1502,9 @@ func (t *tracer) updateSampling(ctx *SpanContext, carrier any) {
 	if ctx.trace.propagatingTag(keyDecisionMaker) == "-4" {
 		return
 	}
-	// if sampling was successful, need to lock the trace to prevent further re-sampling
-	if t.rulesSampling.SampleTrace(ctx.trace.root) {
+	// Even if the new tags invalidate the staged rule without matching
+	// another, the decision sent to the peer must survive span finish.
+	if t.rulesSampling.traces.sampleRules(ctx.trace.root, staged) || (finalizing && root) {
 		ctx.trace.mu.Lock()
 		if staging && root {
 			ctx.trace.staged = true

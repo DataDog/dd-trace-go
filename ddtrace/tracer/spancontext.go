@@ -1023,22 +1023,23 @@ func (t *trace) isLocked() bool {
 
 // Only a staged local decision can be finalized by an interceptor.
 // Never reopen a priority locked by extraction or an earlier RPC.
-func (t *trace) samplingLockedForInjection(staging, finalizing bool) bool {
+func (t *trace) samplingLockedForInjection(staging, finalizing bool) (locked, staged bool) {
 	t.mu.RLock()
-	locked, staged := t.locked, t.staged
+	locked, staged = t.locked, t.staged
 	t.mu.RUnlock()
 	if locked || !staged || staging {
-		return locked || staged
+		return locked || staged, false
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.staged {
+	staged = t.staged
+	if staged {
 		t.staged = false
 		if !finalizing {
 			t.locked = true
 		}
 	}
-	return t.locked
+	return t.locked, staged
 }
 
 func (t *trace) setLocked(locked bool) {

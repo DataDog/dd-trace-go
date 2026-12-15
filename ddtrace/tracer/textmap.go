@@ -630,7 +630,14 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	} else if ctx.trace != nil && ctx.trace.hasPropagatingTag(keyTraceID128) {
 		ctx.trace.unsetPropagatingTag(keyTraceID128)
 	}
-	writer.Set(p.cfg.TraceHeader, strconv.FormatUint(ctx.traceID.Lower(), 10))
+	traceID := strconv.FormatUint(ctx.traceID.Lower(), 10)
+	// A staged writer must recognize a custom trace header when checking
+	// whether an intervening interceptor replaced the outgoing trace.
+	if w, ok := writer.(interface{ SetDatadogTraceID(string, string) }); ok {
+		w.SetDatadogTraceID(p.cfg.TraceHeader, traceID)
+	} else {
+		writer.Set(p.cfg.TraceHeader, traceID)
+	}
 	writer.Set(p.cfg.ParentHeader, strconv.FormatUint(ctx.spanID, 10))
 	if sp, ok := ctx.SamplingPriority(); ok {
 		// An interceptor refreshing an already injected context must distinguish

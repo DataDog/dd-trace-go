@@ -100,9 +100,47 @@ func manualSamplingEnabled(tag any) bool {
 }
 
 // A snapshot for comparing propagation fields must not lock rule sampling.
-type stagedCarrier struct{ grpcutil.MDCarrier }
+type stagedCarrier struct {
+	grpcutil.MDCarrier
+	traceHeader string
+}
 
 func (stagedCarrier) DatadogStagedHeaders() {}
+
+func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
+	c.traceHeader = key
+	c.Set(key, value)
+}
+
+// Compare trace IDs, not span IDs: another interceptor may have injected
+// a child of this root, or an entirely unrelated trace.
+func (c *stagedCarrier) replaced(out metadata.MD) bool {
+	before := metadata.MD(c.MDCarrier)
+	if c.traceHeader != "" && len(out.Get(c.traceHeader)) > 0 {
+		const tags = "x-datadog-tags"
+		if traceField(before.Get(tags), ",", "_dd.p.tid=") != traceField(out.Get(tags), ",", "_dd.p.tid=") {
+			return true
+		}
+	}
+	for _, key := range []string{c.traceHeader, "x-b3-traceid", "b3", "traceparent"} {
+		if key == "" || len(before.Get(key)) == 0 || len(out.Get(key)) == 0 {
+			continue
+		}
+		old, current := before.Get(key)[0], out.Get(key)[0]
+		if key == "traceparent" {
+			_, old, _ = strings.Cut(old, "-")
+			_, current, _ = strings.Cut(current, "-")
+		}
+		if key == "traceparent" || key == "b3" {
+			old, _, _ = strings.Cut(old, "-")
+			current, _, _ = strings.Cut(current, "-")
+		}
+		if !strings.EqualFold(old, current) {
+			return true
+		}
+	}
+	return false
+}
 
 // matchKratos supplies the generic error policy to the owner of the span.
 // Only match the current direction and method, not downstream RPCs.
@@ -135,12 +173,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if span == nil {
 		return ctx, nil
 	}
-	if cfg.serviceSource == instrumentation.ServiceSourceWithServiceOption {
-		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: cfg.serviceName.String(), Source: cfg.serviceSource})
-	}
-	if cfg.analyticsRate != nil {
-		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
-	}
+	override := cfg.serviceSource == instrumentation.ServiceSourceWithServiceOption
 	keep, hasKeep := cfg.tags[ext.ManualKeep]
 	drop, hasDrop := cfg.tags[ext.ManualDrop]
 	manual := manualSamplingEnabled(keep) || manualSamplingEnabled(drop)
@@ -151,17 +184,25 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	if hasDrop {
 		ruleTags--
 	}
-	refresh := kind == ext.SpanKindClient && (manual || (ruleTags > 0 && span.Root() == span))
+	refresh := kind == ext.SpanKindClient && (manual || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
 	if refresh {
 		before = metadata.MD{}
-		var snapshot tracer.TextMapWriter = grpcutil.MDCarrier(before)
-		if !manual {
-			snapshot = stagedCarrier{grpcutil.MDCarrier(before)}
+		if manual {
+			if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(before)); err != nil {
+				before = nil
+			}
+		} else {
+			snapshot := &stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}
+			md, _ := metadata.FromOutgoingContext(ctx)
+			refresh = tracer.Inject(span.Context(), snapshot) == nil && !snapshot.replaced(md)
 		}
-		if err := tracer.Inject(span.Context(), snapshot); err != nil {
-			before = nil
-		}
+	}
+	if override {
+		span.SetTag(ext.KeyServiceSource, instrumentation.ServiceOverride{Name: cfg.serviceName.String(), Source: cfg.serviceSource})
+	}
+	if cfg.analyticsRate != nil {
+		span.SetTag(ext.EventSampleRate, *cfg.analyticsRate)
 	}
 	for k, v := range cfg.tags {
 		span.SetTag(k, v)
@@ -198,7 +239,24 @@ func (*samplingCarrier) DatadogFinalizeHeaders() {}
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
 	c.maxTagsLen = limit
+	c.stateChanged = c.stateChanged || traceField(c.before.Get(key), ",", "_dd.p.dm=") != traceField([]string{value}, ",", "_dd.p.dm=")
 	c.MDCarrier.Set(key, value)
+}
+
+func traceField(lines []string, sep, prefix string) string {
+	var result string
+	for _, line := range lines {
+		if sep == ";" {
+			// The tracer emits the Datadog member first.
+			line, _, _ = strings.Cut(line, ",")
+		}
+		for field := range strings.SplitSeq(line, sep) {
+			if strings.HasPrefix(field, prefix) {
+				result = field
+			}
+		}
+	}
+	return result
 }
 
 func (c *samplingCarrier) SetDatadogSamplingPriority(key, value string) {
@@ -231,8 +289,10 @@ func (c *samplingCarrier) Set(key, value string) {
 		}
 	case "tracestate":
 		// Propagating tags can be emitted in a different order. Compare the
-		// probability member, not the serialized Datadog tag map.
-		c.stateChanged = otelFields(c.before.Get(key)) != otelFields([]string{value})
+		// probability member and decision maker, not the serialized tag map.
+		old, fresh := c.before.Get(key), []string{value}
+		c.stateChanged = c.stateChanged || otelFields(old) != otelFields(fresh) ||
+			traceField(old, ";", "t.dm:") != traceField(fresh, ";", "t.dm:")
 		if len(c.outgoing.Get(key)) != 0 || len(c.outgoing.Get("traceparent")) != 0 {
 			value = samplingTracestate(c.outgoing, c.before, value)
 		}
@@ -270,12 +330,13 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 		}
 	}
 	var vendors []string
-	// A rule, unlike a manual decision, can supply a new probability
-	// threshold even if the staged decision was a drop with no ot member.
+	// A probability decision can be a keep or a drop. Only replace
+	// sampling subfields, not extensions added by other interceptors.
 	probability := otelFields([]string{fresh})
-	hasThreshold := strings.HasPrefix(probability, "th:") || strings.Contains(probability, ";th:")
-	if hasThreshold && priority == "dd=s:2" {
-		vendors = append(vendors, "ot="+probability)
+	userPriority := priority == "dd=s:2" || priority == "dd=s:-1"
+	hasThreshold := userPriority && (strings.HasPrefix(probability, "th:") || strings.Contains(probability, ";th:"))
+	if hasThreshold {
+		vendors = append(vendors, ruleOtelState(probability, otelFields(out.Get("tracestate"))))
 	}
 	for _, line := range out.Get("tracestate") {
 		for member := range strings.SplitSeq(line, ",") {
@@ -299,8 +360,8 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 			if len(member) > 512 || len(vendors) >= 31 {
 				continue
 			}
-			if fields, ok := strings.CutPrefix(member, "ot="); ok && (priority == "dd=s:2" || priority == "dd=s:-1") {
-				if hasThreshold && priority == "dd=s:2" {
+			if fields, ok := strings.CutPrefix(member, "ot="); ok && userPriority {
+				if hasThreshold {
 					continue
 				}
 				member = manualOtelState(fields, before.Get("tracestate"), fresh)
@@ -318,6 +379,25 @@ func samplingTracestate(out, before metadata.MD, fresh string) string {
 		state.WriteString(member)
 	}
 	return state.String()
+}
+
+func ruleOtelState(fresh, outgoing string) string {
+	if outgoing == "" {
+		return "ot=" + fresh
+	}
+	fields := make([]string, 0, 4)
+	for field := range strings.SplitSeq(fresh, ";") {
+		if strings.HasPrefix(field, "rv:") || strings.HasPrefix(field, "th:") {
+			fields = append(fields, field)
+		}
+	}
+	value := strings.Join(fields, ";")
+	for field := range strings.SplitSeq(outgoing, ";") {
+		if field != "" && !strings.HasPrefix(field, "rv:") && !strings.HasPrefix(field, "th:") && len(value)+1+len(field) <= 256 {
+			value += ";" + field
+		}
+	}
+	return "ot=" + value
 }
 
 // A forced decision has no probability threshold. Drop locally generated
@@ -406,15 +486,7 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 			}
 		}
 	}
-	var decision string
-	for _, field := range fresh {
-		for tag := range strings.SplitSeq(field, ",") {
-			if strings.HasPrefix(tag, "_dd.p.dm=") {
-				decision = tag
-			}
-		}
-	}
-	add(decision)
+	add(traceField(fresh, ",", "_dd.p.dm="))
 	if merged.Len() == 0 {
 		return nil
 	}

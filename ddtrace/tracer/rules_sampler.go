@@ -93,7 +93,7 @@ func (r *rulesSampler) SampleTrace(s *Span) bool {
 	if s == nil {
 		return false
 	}
-	return r.traces.sampleRules(s)
+	return r.traces.sampleRules(s, false)
 }
 
 func (r *rulesSampler) SampleTraceGlobalRate(s *Span) bool {
@@ -175,7 +175,7 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	return true
 }
 
-func (rs *traceRulesSampler) sampleRules(span *Span) bool {
+func (rs *traceRulesSampler) sampleRules(span *Span, staged bool) bool {
 	if !rs.enabled() {
 		return false
 	}
@@ -200,7 +200,7 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	if !matched {
 		return false
 	}
-	rs.applyRate(span, rate, time.Now(), sampler)
+	span.applyTraceRuleSampling(rate, sampler, rs.limiter, time.Now(), staged)
 	return true
 }
 
@@ -209,7 +209,7 @@ func (rs *traceRulesSampler) applyRate(span *Span, rate float64, now time.Time, 
 	if rs != nil {
 		limiter = rs.limiter
 	}
-	span.applyTraceRuleSampling(rate, sampler, limiter, now)
+	span.applyTraceRuleSampling(rate, sampler, limiter, now, false)
 }
 
 // fixedRate returns the global sample rate when it alone drives rule-based
