@@ -203,14 +203,8 @@ func (c *samplingCarrier) Set(key, value string) {
 			value = strings.Join(old, "-")
 		}
 	case "tracestate":
-		// The Datadog p: subfield must agree with traceparent.
-		if current := c.outgoing.Get("traceparent"); len(current) > 0 {
-			parts := strings.Split(current[0], "-")
-			if len(parts) >= 4 && len(parts[2]) == 16 {
-				if before, after, ok := strings.Cut(value, ";p:"); ok && len(after) >= 16 {
-					value = before + ";p:" + parts[2] + after[16:]
-				}
-			}
+		if len(c.outgoing.Get(key)) != 0 || len(c.outgoing.Get("traceparent")) != 0 {
+			value = samplingTracestate(c.outgoing, value)
 		}
 	default:
 		// A custom propagator can encode the decision under any key.
@@ -220,6 +214,55 @@ func (c *samplingCarrier) Set(key, value string) {
 		}
 	}
 	c.MDCarrier.Set(key, value)
+}
+
+// Only s: and t.dm: follow the owner's sampling decision. The outgoing
+// traceparent and tracestate may belong to an intervening interceptor.
+func samplingTracestate(out metadata.MD, fresh string) string {
+	dd, _, _ := strings.Cut(fresh, ",")
+	priority, _, _ := strings.Cut(dd, ";")
+	var state strings.Builder
+	state.WriteString(priority)
+	if parents := out.Get("traceparent"); len(parents) > 0 {
+		if parts := strings.Split(parents[0], "-"); len(parts) >= 4 && len(parts[2]) == 16 {
+			state.WriteString(";p:" + parts[2])
+		}
+	}
+	add := func(field string) {
+		if state.Len()+1+len(field) <= 256 {
+			state.WriteByte(';')
+			state.WriteString(field)
+		}
+	}
+	var vendors []string
+	for _, line := range out.Get("tracestate") {
+		for member := range strings.SplitSeq(line, ",") {
+			member = strings.TrimSpace(member)
+			if fields, ok := strings.CutPrefix(member, "dd="); ok {
+				for field := range strings.SplitSeq(fields, ";") {
+					key, _, _ := strings.Cut(field, ":")
+					if key != "s" && key != "p" && key != "t.dm" && field != "" {
+						add(field)
+					}
+				}
+			} else if member != "" && len(member) <= 512 && len(vendors) < 31 {
+				vendors = append(vendors, member)
+			}
+		}
+	}
+	for field := range strings.SplitSeq(dd, ";") {
+		if strings.HasPrefix(field, "t.dm:") {
+			add(field)
+		}
+	}
+	for _, member := range vendors {
+		if state.Len()+1+len(member) > 4096 {
+			break
+		}
+		state.WriteByte(',')
+		state.WriteString(member)
+	}
+	return state.String()
 }
 
 // Only _dd.p.dm belongs to the sampling decision. In particular, _dd.p.tid
@@ -243,8 +286,11 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 	// Several outgoing fields may each fit individually. Reserve the high
 	// trace ID first, then fit whole tags and finally the sampling decision.
 	var tid string
+	remaining := make(map[string]int)
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
+			key, _, _ := strings.Cut(tag, "=")
+			remaining[key]++
 			if strings.HasPrefix(tag, "_dd.p.tid=") {
 				tid = tag
 			}
@@ -253,7 +299,11 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 	add(tid)
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
-			if !strings.HasPrefix(tag, "_dd.p.dm=") && !strings.HasPrefix(tag, "_dd.p.tid=") {
+			// Extraction keeps the last occurrence. Earlier copies must
+			// not consume the budget needed for the current value.
+			key, _, _ := strings.Cut(tag, "=")
+			remaining[key]--
+			if remaining[key] == 0 && key != "_dd.p.dm" && key != "_dd.p.tid" {
 				add(tag)
 			}
 		}

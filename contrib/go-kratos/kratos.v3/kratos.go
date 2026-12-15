@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -209,7 +210,11 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 		for key, value := range baggage.All(ctx) {
 			span.SetBaggageItem(key, value)
 		}
-		return handler(injectContext(spanCtx, span, tr), req)
+		out, restore := injectContext(spanCtx, span, tr)
+		if restore != nil {
+			defer restore()
+		}
+		return handler(out, req)
 	}
 }
 
@@ -343,10 +348,10 @@ func hasHeader(h transport.Header) bool {
 	return h != nil && ((v.Kind() != reflect.Map && v.Kind() != reflect.Pointer) || !v.IsNil())
 }
 
-func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transporter) context.Context {
+func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transporter) (context.Context, func()) {
 	header := tr.RequestHeader()
 	var carrier tracer.TextMapWriter
-	var md metadata.MD
+	var grpc *grpcCarrier
 	// The Kratos HTTP transport snapshots RequestHeader at construction.
 	// A preceding middleware can replace the map on the request it sends.
 	httpTr, isHTTP := tr.(httpTransporter)
@@ -357,8 +362,9 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		if tr.Kind() == transport.KindGRPC {
 			// Kratos appends its headers to outgoing metadata. Remove only the
 			// keys actually injected, from a copy of the caller's metadata.
-			md, _ = metadata.FromOutgoingContext(ctx)
-			carrier = grpcCarrier{Header: header, md: md}
+			md, _ := metadata.FromOutgoingContext(ctx)
+			grpc = &grpcCarrier{Header: header, md: md}
+			carrier = grpc
 		}
 	} else if isHTTP && tr.Kind() == transport.KindHTTP {
 		if req := httpTr.Request(); req != nil {
@@ -370,10 +376,13 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", err.Error())
 		}
 	}
-	if md != nil {
-		return metadata.NewOutgoingContext(ctx, md)
+	if grpc != nil {
+		if grpc.md != nil {
+			ctx = metadata.NewOutgoingContext(ctx, grpc.md)
+		}
+		return ctx, grpc.restore
 	}
-	return ctx
+	return ctx, nil
 }
 
 // Custom response transporters may send a separate RequestHeader carrier.
@@ -393,35 +402,36 @@ func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
 
 type grpcCarrier struct {
 	transport.Header
-	md metadata.MD
+	md      metadata.MD
+	restore func()
 }
 
 // Kratos appends its request headers to outgoing metadata. Merge baggage
 // from both sources before Set replaces the header and removes the old copy.
-func (c grpcCarrier) CallerBaggage() string {
+func (c *grpcCarrier) CallerBaggage() string {
 	const key = tracer.DefaultBaggageHeader
-	current := c.md.Get(key)
-	headers := c.Header.Values(key)
-	if len(current) == 0 {
-		return strings.Join(headers, ",")
+	request := c.Header.Values(key)
+	outgoing := c.md.Get(key)
+	if len(request) == 0 {
+		return strings.Join(outgoing, ",")
 	}
-	if len(headers) == 0 {
-		return strings.Join(current, ",")
+	if len(outgoing) == 0 {
+		return strings.Join(request, ",")
 	}
 
-	// Kratos reuses the header across attempts. Current metadata must
-	// shadow an earlier value even if the receiver takes the last member.
+	// Kratos appends middleware headers last. Only a valid member can
+	// override a value from the outgoing metadata.
 	keys := make(map[string]struct{})
-	for _, field := range current {
+	for _, field := range request {
 		for member := range strings.SplitSeq(field, ",") {
-			if k, _, ok := strings.Cut(member, "="); ok {
+			if k, v, ok := strings.Cut(member, "="); ok && strings.TrimSpace(v) != "" {
 				keys[strings.TrimSpace(k)] = struct{}{}
 			}
 		}
 	}
 	var merged strings.Builder
-	merged.WriteString(strings.Join(current, ","))
-	for _, field := range headers {
+	merged.WriteString(strings.Join(request, ","))
+	for _, field := range outgoing {
 		for member := range strings.SplitSeq(field, ",") {
 			k, _, _ := strings.Cut(member, "=")
 			if _, replaced := keys[strings.TrimSpace(k)]; !replaced {
@@ -433,7 +443,7 @@ func (c grpcCarrier) CallerBaggage() string {
 	return merged.String()
 }
 
-func (c grpcCarrier) Set(key, value string) {
+func (c *grpcCarrier) Set(key, value string) {
 	// Opaque W3C baggage keys may contain '%' in their legacy header
 	// names. gRPC rejects the entire RPC for an invalid metadata key.
 	key = strings.ToLower(key)
@@ -443,6 +453,27 @@ func (c grpcCarrier) Set(key, value string) {
 	for _, ch := range key {
 		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-' || ch == '_' || ch == '.') {
 			return
+		}
+	}
+	if key == tracer.DefaultBaggageHeader {
+		// Kratos reuses the transport across retries. Header has no Delete,
+		// so keep new baggage in the attempt-local metadata when possible.
+		original := c.Header.Values(key)
+		if len(original) == 0 {
+			if c.md == nil {
+				c.md = metadata.MD{}
+			}
+			c.md.Set(key, value)
+			return
+		}
+		original = slices.Clone(original)
+		c.restore = func() {
+			if sent := c.Header.Values(key); len(sent) == 1 && sent[0] == value {
+				c.Header.Set(key, original[0])
+				for _, v := range original[1:] {
+					c.Header.Add(key, v)
+				}
+			}
 		}
 	}
 	c.Header.Set(key, value)
