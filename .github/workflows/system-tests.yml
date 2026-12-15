@@ -48,6 +48,13 @@ jobs:
     timeout-minutes: 5
     outputs:
       system-tests: ${{ steps.detect.outputs.system-tests }}
+      # Whether this run builds and runs system tests: on every event but
+      # pull requests, and on pull requests from this repository (forks can't
+      # push or read its secrets) when the classifier asks for them.
+      run-system-tests: >-
+        ${{ github.event_name != 'pull_request'
+            || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
+                && steps.detect.outputs.system-tests == 'true') }}
       system-tests-scenarios: ${{ steps.system-tests-parameters.outputs.scenarios }}
       system-tests-scenarios-groups: ${{ steps.system-tests-parameters.outputs.scenarios-groups }}
       system-tests-desired-execution-time: ${{ steps.system-tests-parameters.outputs.desired-execution-time }}
@@ -105,10 +112,7 @@ jobs:
   build-service-extensions-callout:
     needs:
       - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
+    if: needs.changes.outputs.run-system-tests == 'true'
     uses: ./.github/workflows/docker-build-and-push.yml
     with:
       image: ghcr.io/datadog/dd-trace-go/service-extensions-callout
@@ -125,10 +129,7 @@ jobs:
   build-haproxy:
     needs:
       - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
+    if: needs.changes.outputs.run-system-tests == 'true'
     uses: ./.github/workflows/docker-build-and-push.yml
     with:
       image: ghcr.io/datadog/dd-trace-go/haproxy-spoa
@@ -145,10 +146,7 @@ jobs:
   build-apim-callout:
     needs:
       - changes
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
+    if: needs.changes.outputs.run-system-tests == 'true'
     uses: ./.github/workflows/docker-build-and-push.yml
     with:
       image: ghcr.io/datadog/dd-trace-go/apim-callout
@@ -170,10 +168,7 @@ jobs:
       - build-service-extensions-callout
       - build-haproxy
       - build-apim-callout
-    if: >-
-      (github.event_name != 'pull_request'
-        || (github.event.pull_request.head.repo.full_name == 'DataDog/dd-trace-go'
-            && needs.changes.outputs.system-tests == 'true'))
+    if: needs.changes.outputs.run-system-tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
