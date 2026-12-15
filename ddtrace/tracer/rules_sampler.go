@@ -48,7 +48,6 @@ func EqualsFalseNegative(a, b []SamplingRule) bool {
 }
 
 // matchSamplingRule reports whether the span matches all criteria in the rule.
-// +checklocksignore — Called from Finish() before s.finish(); span fields read-only at this point.
 func matchSamplingRule(sr *SamplingRule, s *Span) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -57,6 +56,7 @@ func matchSamplingRule(sr *SamplingRule, s *Span) bool {
 
 // matchSamplingRuleLocked is matchSamplingRule for a caller that already holds
 // s.mu for reading. It reads the span fields without taking any lock.
+// +checklocksread:s.mu
 func matchSamplingRuleLocked(sr *SamplingRule, s *Span) bool {
 	if sr.Service != nil && !sr.Service.MatchString(s.service) {
 		return false

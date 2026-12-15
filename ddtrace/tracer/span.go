@@ -435,6 +435,7 @@ func (s *Span) matchTagsForSampling(tagPatterns map[string]func(string) bool) bo
 
 // matchTagsForSamplingLocked is matchTagsForSampling for a caller that already
 // holds s.mu. It takes no lock itself.
+// +checklocksread:s.mu
 func (s *Span) matchTagsForSamplingLocked(tagPatterns map[string]func(string) bool) bool {
 	for k, matchFunc := range tagPatterns {
 		if v, ok := s.meta.Get(k); ok && matchFunc(v) {

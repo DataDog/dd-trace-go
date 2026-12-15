@@ -5,6 +5,8 @@
 
 package tracer
 
+import "slices"
+
 // rootSnapshot holds the root span values that late readers need. The trace
 // copies them before the root is released for reuse. Late readers then never
 // read a struct that another span may have reused.
@@ -16,6 +18,7 @@ type rootSnapshot struct {
 }
 
 // snapshotLocked reads the root values. The caller must hold s.mu.
+// +checklocksread:s.mu
 func (s *Span) snapshotLocked() rootSnapshot {
 	return rootSnapshot{
 		service:  s.service,
@@ -67,13 +70,5 @@ func (t *trace) publishRootSnapshot() {
 
 // containsSpan reports whether spans contains s.
 func containsSpan(spans []*Span, s *Span) bool {
-	if s == nil {
-		return false
-	}
-	for _, sp := range spans {
-		if sp == s {
-			return true
-		}
-	}
-	return false
+	return s != nil && slices.Contains(spans, s)
 }
