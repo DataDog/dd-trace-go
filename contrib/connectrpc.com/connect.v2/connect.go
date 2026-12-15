@@ -34,6 +34,13 @@
 // Observability, the tracer merges the W3C baggage that the application set into the baggage that
 // it injects, without the llmobs.* members, or removes it if none is left: the calls through the
 // CallInfo, and a stream that injects its trace headers again, keep the members that it merged.
+// The tracer doesn't tell the client interceptor whether it merged the baggage, so the interceptor
+// tells it from the baggage that the tracer injects: through a propagator that reads the request
+// header before it injects (see tracer.WithPropagator), without LLM Observability, the baggage
+// that the tracer replaces with the span's baggage items of all of its keys is taken for merged, so
+// a stream that injects its trace headers again doesn't add back the members with those keys that
+// the application added; and if the span has no baggage items, the baggage is removed if it only
+// holds the llmobs.* members that the tracer injects, or if its first member exceeds 8192 bytes.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's
@@ -622,14 +629,19 @@ func (c *mergingCarrier) Set(key, value string) {
 }
 
 // finish deletes the application's baggage if the tracer read it, set no baggage header, and
-// would have merged none of its members. c may be nil.
+// would have merged none of its members: it has none that the tracer merges, or the first one
+// exceeds the tracer's limit on bytes, where the tracer stops. c may be nil.
 func (c *mergingCarrier) finish() {
 	if c == nil || c.read == "" || c.set {
 		return
 	}
 	for member := range strings.SplitSeq(c.read, ",") {
+		member = strings.TrimSpace(member)
 		if _, ok := mergeableKey(member); ok {
-			return
+			if len(member) <= baggageMaxBytes {
+				return
+			}
+			break
 		}
 	}
 	c.header.Delete(baggageKey)
@@ -640,7 +652,8 @@ func (c *mergingCarrier) finish() {
 // that it skips (see mergeableKey) and those of the keys of the span's baggage items, which win,
 // until one would exceed its limits on baggage: value merged read if it has a member of the key of
 // each of them, up to one that wouldn't have fit. Otherwise the tracer replaced read, as it does
-// without LLM Observability.
+// without LLM Observability. The tracer doesn't tell which: a value that replaced read with the
+// span's baggage items of all of its keys is taken for a merge, as the package documentation says.
 func mergedInto(read, value string) bool {
 	for member := range strings.SplitSeq(read, ",") {
 		member = strings.TrimSpace(member)
@@ -660,12 +673,19 @@ const (
 )
 
 // mergeableKey returns the key of a member of the application's W3C baggage, and reports whether
-// the tracer merges it with LLM Observability: it skips the members without a key and the
-// llmobs.* ones, which it injects itself.
+// the tracer merges it with LLM Observability: it skips the members without a key and those of
+// llmobsBaggageKeys.
 func mergeableKey(member string) (key string, ok bool) {
 	key, _, ok = strings.Cut(member, "=")
 	key = strings.TrimSpace(key)
-	return key, ok && key != "" && !strings.HasPrefix(key, "llmobs.")
+	return key, ok && key != "" && !slices.Contains(llmobsBaggageKeys, key)
+}
+
+// llmobsBaggageKeys are the keys of the llmobs.* baggage members that the tracer injects itself
+// with LLM Observability.
+var llmobsBaggageKeys = []string{
+	"llmobs.parent_id", "llmobs.trace_id", "llmobs.ml_app", "llmobs.session_id", "llmobs.sample_rate",
+	"llmobs.sampling_decision", "llmobs.parent_agent_span_id", "llmobs.parent_agent_name",
 }
 
 // hasKey reports whether the W3C baggage value has a member of key.

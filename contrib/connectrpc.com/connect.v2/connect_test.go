@@ -3026,6 +3026,7 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 			name: "members past the tracer's byte limit", caller: "a=" + longValue + ",b=" + longValue + ",c=" + longValue, interceptors: 2, calls: 2,
 			want: []string{"a=" + longValue, "b=" + longValue},
 		},
+		{name: "first member past the tracer's byte limit", caller: "a=" + strings.Repeat("x", 8192) + ",b=1", interceptors: 2, calls: 2},
 		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
 		{name: "only stale llmobs members, stacked interceptors", caller: "llmobs.parent_id=stale", interceptors: 2, calls: 2},
 	} {
@@ -3146,11 +3147,14 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 func TestCallerBaggageReadByPropagator(t *testing.T) {
 	for _, test := range []struct {
 		name        string
+		caller      string
 		spanBaggage bool
 		want        []string
 	}{
-		{name: "span without baggage", want: []string{"tenant=acme"}},
-		{name: "span with baggage", spanBaggage: true, want: []string{"user=alice"}},
+		{name: "span without baggage", caller: "tenant=acme", want: []string{"tenant=acme"}},
+		{name: "span with baggage", caller: "tenant=acme", spanBaggage: true, want: []string{"user=alice"}},
+		// The tracer doesn't inject llmobs.custom: it would merge it with LLM Observability.
+		{name: "span without baggage, an llmobs.* member", caller: "llmobs.custom=example", want: []string{"llmobs.custom=example"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
@@ -3163,7 +3167,7 @@ func TestCallerBaggageReadByPropagator(t *testing.T) {
 				parent.SetBaggageItem("user", "alice")
 			}
 			ctx, info := connectrpc.NewClientContext(ctx)
-			info.RequestHeader().Set("baggage", "tenant=acme")
+			info.RequestHeader().Set("baggage", test.caller)
 			for i := range 2 {
 				stream, err := traceFakeClient(ctx, bidiSpec, &fakeClientStream{})
 				require.NoError(t, err)
