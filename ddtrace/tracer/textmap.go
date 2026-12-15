@@ -676,7 +676,13 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		return nil
 	}
 	if s := p.marshalPropagatingTags(ctx); len(s) > 0 {
-		writer.Set(traceTagsHeader, s)
+		// A carrier merging tags with an existing header must enforce
+		// the same limit on the combined value.
+		if w, ok := writer.(interface{ SetDatadogTraceTags(string, string, int) }); ok {
+			w.SetDatadogTraceTags(traceTagsHeader, s, p.cfg.MaxTagsHeaderLen)
+		} else {
+			writer.Set(traceTagsHeader, s)
+		}
 	}
 	return nil
 }
@@ -2099,8 +2105,9 @@ func (b *baggageHeaderBuilder) addMember(member string) bool {
 func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, header string, llmobsOn bool) {
 	for member := range strings.SplitSeq(header, ",") {
 		member = strings.TrimSpace(member)
-		k, _, ok := strings.Cut(member, "=")
-		if !ok {
+		k, v, ok := strings.Cut(member, "=")
+		// The extractor rejects the entire header for one empty value.
+		if !ok || strings.TrimSpace(v) == "" {
 			continue
 		}
 		key := strings.TrimSpace(k)

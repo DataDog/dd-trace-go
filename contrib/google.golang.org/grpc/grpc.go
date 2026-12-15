@@ -164,15 +164,21 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 // the configured priority key, which can look like a baggage header.
 type samplingCarrier struct {
 	grpcutil.MDCarrier
-	outgoing metadata.MD
-	before   metadata.MD
+	outgoing   metadata.MD
+	before     metadata.MD
+	maxTagsLen int
 }
 
-func (c samplingCarrier) SetDatadogSamplingPriority(key, value string) {
+func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
+	c.maxTagsLen = limit
 	c.MDCarrier.Set(key, value)
 }
 
-func (c samplingCarrier) Set(key, value string) {
+func (c *samplingCarrier) SetDatadogSamplingPriority(key, value string) {
+	c.MDCarrier.Set(key, value)
+}
+
+func (c *samplingCarrier) Set(key, value string) {
 	switch key {
 	case tracer.DefaultBaggageHeader:
 		return
@@ -218,7 +224,7 @@ func (c samplingCarrier) Set(key, value string) {
 
 // Only _dd.p.dm belongs to the sampling decision. In particular, _dd.p.tid
 // encodes the high bits of the outgoing trace ID, not necessarily our own.
-func samplingTags(outgoing, fresh []string) []string {
+func samplingTags(outgoing, fresh []string, limit int) []string {
 	var tags []string
 	for _, field := range outgoing {
 		for tag := range strings.SplitSeq(field, ",") {
@@ -227,29 +233,38 @@ func samplingTags(outgoing, fresh []string) []string {
 			}
 		}
 	}
+	base := strings.Join(tags, ",")
 	for _, field := range fresh {
 		for tag := range strings.SplitSeq(field, ",") {
 			if strings.HasPrefix(tag, "_dd.p.dm=") {
-				tags = append(tags, tag)
+				// The receiver discards all tags on overflow, including
+				// the trace ID. Prefer the original tags to the decision.
+				if base != "" {
+					tag = base + "," + tag
+				}
+				if limit <= 0 || len(tag) <= limit {
+					return []string{tag}
+				}
 			}
 		}
 	}
-	if len(tags) == 0 {
+	if base == "" {
 		return nil
 	}
-	return []string{strings.Join(tags, ",")}
+	return []string{base}
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
 func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	if err := tracer.Inject(span.Context(), samplingCarrier{grpcutil.MDCarrier(fields), md, before}); err != nil {
+	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before}
+	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
 	const tags = "x-datadog-tags"
 	if fields[tags] != nil || before[tags] != nil {
-		fields[tags] = samplingTags(md[tags], fields[tags])
+		fields[tags] = samplingTags(md[tags], fields[tags], carrier.maxTagsLen)
 	}
 	if md == nil {
 		md = metadata.MD{}

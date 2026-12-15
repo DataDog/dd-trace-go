@@ -493,6 +493,14 @@ func (s *Span) SetTag(key string, value any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// A live integration override can cross a service boundary after
+	// markChildTopLevel ran. Keep the span eligible for stats without
+	// changing the top-level classification of an already running span.
+	if key == ext.KeyServiceSource && !s.finished && s.metrics[keyTopLevel] != 1 {
+		if override, ok := value.(sharedinternal.ServiceOverride); ok && override.Name != s.service {
+			s.setMetricLocked(keyMeasured, 1)
+		}
+	}
 	s.setTagLocked(key, value)
 }
 

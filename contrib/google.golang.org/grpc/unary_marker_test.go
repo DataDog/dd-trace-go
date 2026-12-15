@@ -175,11 +175,13 @@ func TestInjectSpanLLMObsCallerBaggage(t *testing.T) {
 	require.NoError(t, err)
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "client", tracer.ChildOf(parent))
 	defer span.Finish()
-	ctx = metadata.AppendToOutgoingContext(ctx, "baggage", "tenant=acme;p=1", "baggage", "region=west")
+	ctx = metadata.AppendToOutgoingContext(ctx, "baggage", "empty=,tenant=acme;p=1", "baggage", "blank=   ,region=west")
 	md, _ := metadata.FromOutgoingContext(injectSpanIntoContext(ctx))
 	require.Len(t, md.Get("baggage"), 1)
 	header := md.Get("baggage")[0]
 	assert.Contains(t, header, "llmobs.parent_id=555")
+	assert.NotContains(t, header, "empty=")
+	assert.NotContains(t, header, "blank=")
 	assert.Equal(t, 1, strings.Count(header, "tenant=acme;p=1"))
 	assert.Contains(t, header, "region=west")
 	extracted, err := tracer.Extract(grpcutil.MDCarrier(md))
@@ -205,6 +207,37 @@ func TestInjectSpanRetainsCallerBaggage(t *testing.T) {
 	assert.Equal(t, []string{"span=value,caller=first,other=second"}, md.Get("baggage"))
 	require.Len(t, md.Get("traceparent"), 1)
 	assert.NotEqual(t, "old", md.Get("traceparent")[0])
+}
+
+func TestUnaryMarkerSamplingBudget(t *testing.T) {
+	const method = "/example.Service/Call"
+	const tags = "_dd.p.tid=1111222233334444,_dd.p.test=1234567890"
+	const decision = ",_dd.p.dm=-4"
+	for _, limit := range []int{len(tags), len(tags) + len(decision) - 1, len(tags) + len(decision)} {
+		t.Run(strconv.Itoa(limit), func(t *testing.T) {
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ExtractStyle: "datadog", MaxTagsHeaderLen: limit})
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+			ctx = metadata.AppendToOutgoingContext(ctx, tracer.DefaultTraceIDHeader, "123", tracer.DefaultParentIDHeader, "456",
+				tracer.DefaultPriorityHeader, "0", "x-datadog-tags", tags)
+			cfg := new(config)
+			WithCustomTag(ext.ManualKeep, true).apply(cfg)
+			ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
+			md, _ := metadata.FromOutgoingContext(ctx)
+			want := tags
+			if limit == len(tags)+len(decision) {
+				want += decision
+			}
+			assert.Equal(t, []string{want}, md.Get("x-datadog-tags"))
+			assert.Equal(t, []string{"2"}, md.Get(tracer.DefaultPriorityHeader))
+			parent, err := tracer.Extract(grpcutil.MDCarrier(md))
+			require.NoError(t, err)
+			assert.Equal(t, "1111222233334444000000000000007b", parent.TraceID())
+		})
+	}
 }
 
 func TestUnaryMarkerTraceIdentity(t *testing.T) {
@@ -264,6 +297,28 @@ func TestUnaryMarkerCustomPropagator(t *testing.T) {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{"sample=true"}, md.Get("custom-decision"))
 	assert.Equal(t, []string{"456"}, md.Get("custom-parent"))
+}
+
+func TestUnaryMarkerServiceStats(t *testing.T) {
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithService("app"), tracer.WithStatsComputation(true)))
+	defer tracer.Stop()
+	parent, ctx := tracer.StartSpanFromContext(t.Context(), "parent")
+	defer parent.Finish()
+	const method = "/example.Service/Call"
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
+	for _, service := range []string{"payments", "app"} {
+		t.Run(service, func(t *testing.T) {
+			span, child := tracer.StartSpanFromContext(ctx, "kratos.client.request")
+			cfg := new(config)
+			WithService(service).apply(cfg)
+			_, owner := cfg.matchKratos(child, ext.SpanKindClient, method)
+			require.Same(t, span, owner)
+			span.Finish()
+			tags := span.AsMap()
+			assert.Equal(t, service, tags[ext.ServiceName])
+			assert.Equal(t, service != "app", tags["_dd.top_level"] == 1.0 || tags["_dd.measured"] == 1.0)
+		})
+	}
 }
 
 func TestUnaryMarkerServiceMapping(t *testing.T) {

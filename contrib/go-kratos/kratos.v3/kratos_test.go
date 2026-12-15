@@ -24,6 +24,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/llmobstest"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 
@@ -316,6 +318,42 @@ func TestFinishInferredHTTPSpan(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClientGRPCCallerBaggage(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
+	_, _, err := tracertest.Bootstrap(t, tracer.WithLogStartup(false), llmobstest.New(t).TracerOption(),
+		tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("test-app"))
+	require.NoError(t, err)
+	parent, err := tracer.Extract(tracer.TextMapCarrier{
+		tracer.DefaultTraceIDHeader: "123", tracer.DefaultParentIDHeader: "456",
+		"baggage": "llmobs.parent_id=555,llmobs.trace_id=6928d1a700000000abcdef0123456789",
+	})
+	require.NoError(t, err)
+	header := testHeader{"baggage": {"header=value"}}
+	tr := &testTransport{kind: transport.KindGRPC, header: header}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	ctx = metadata.AppendToOutgoingContext(ctx, "baggage", "tenant=acme;p=1", "baggage", "region=west")
+	_, err = Client(WithSpanOptions(tracer.ChildOf(parent)))(func(out context.Context, _ any) (any, error) {
+		md, _ := metadata.FromOutgoingContext(out)
+		assert.Empty(t, md.Get("baggage"))
+		return nil, nil
+	})(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, header.Values("baggage"), 1)
+	assert.Contains(t, header.Get("baggage"), "llmobs.parent_id=555")
+	received, err := tracer.Extract(headerCarrier{Header: header})
+	require.NoError(t, err)
+	items := map[string]string{}
+	received.ForeachBaggageItem(func(k, v string) bool {
+		items[k] = v
+		return true
+	})
+	assert.Equal(t, "acme;p=1", items["tenant"])
+	assert.Equal(t, "west", items["region"])
+	assert.Equal(t, "value", items["header"])
+	md, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, []string{"tenant=acme;p=1", "region=west"}, md.Get("baggage"))
 }
 
 func TestClientGRPCOpaqueBaggage(t *testing.T) {

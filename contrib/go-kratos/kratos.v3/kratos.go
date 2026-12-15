@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -394,6 +395,13 @@ func requestCarrier(req *http.Request) tracer.HTTPHeadersCarrier {
 type grpcCarrier struct {
 	transport.Header
 	md metadata.MD
+}
+
+// Kratos appends its request headers to outgoing metadata. Merge baggage
+// from both sources before Set replaces the header and removes the old copy.
+func (c grpcCarrier) CallerBaggage() string {
+	const key = tracer.DefaultBaggageHeader
+	return strings.Join(slices.Concat(c.md.Get(key), c.Header.Values(key)), ",")
 }
 
 func (c grpcCarrier) Set(key, value string) {
