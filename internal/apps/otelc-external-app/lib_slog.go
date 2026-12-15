@@ -1,10 +1,17 @@
 // Unless explicitly stated otherwise all files in this repository are licensed
 // under the Apache License Version 2.0.
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
-// Copyright 2016-present Datadog, Inc.
+// Copyright 2026-present Datadog, Inc.
 
-package crashtracker_test
+package main
 
-import "os/exec"
+import (
+	"io"
+	"log/slog"
+)
 
-func detachSupervisor(_ *exec.Cmd) {}
+func init() {
+	registerLibrary("slog", func() {
+		_ = slog.New(slog.NewJSONHandler(io.Discard, nil))
+	})
+}

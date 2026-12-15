@@ -870,6 +870,13 @@
         "default": "false"
       }
     ],
+    "DD_MCP_ENRICHMENT_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
     "DD_METRICS_OTEL_ENABLED": [
       {
         "implementation": "A",
@@ -1239,6 +1246,13 @@
         "implementation": "C",
         "type": "boolean",
         "default": "false"
+      }
+    ],
+    "DD_TEST_OPTIMIZATION_RUNTIME_TAGS": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
       }
     ],
     "DD_TEST_SESSION_NAME": [
@@ -2409,7 +2423,7 @@
     ],
     "OTEL_RESOURCE_ATTRIBUTES": [
       {
-        "implementation": "B",
+        "implementation": "C",
         "type": "string",
         "default": ""
       }

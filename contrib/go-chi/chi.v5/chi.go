@@ -4,7 +4,7 @@
 // Copyright 2016 Datadog, Inc.
 
 // Package chi provides tracing functions for tracing the go-chi/chi/v5 package (https://github.com/go-chi/chi).
-package chi // import "github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2"
+package chi
 
 import (
 	"math"
@@ -58,6 +58,9 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 		// The cache is scoped to this handler because a
 		// chain is only meaningful relative to the router that recorded it.
 		var subrouterCache sync.Map
+		// The cache of method and pattern chain -> served by a mount handler (see
+		// servedMount), scoped to this handler for the same reason.
+		var mountCache sync.Map
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if cfg.ignoreRequest(r) {
 				next.ServeHTTP(w, r)
@@ -80,7 +83,7 @@ func Middleware(opts ...Option) func(next http.Handler) http.Handler {
 
 			next := next // avoid modifying the value of next in the outer closure scope
 			if instr.AppSecEnabled() && !cfg.appsecDisabled {
-				next = withAppsec(next, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled), cfg, &subrouterCache)
+				next = withAppsec(next, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled), cfg, &subrouterCache, &mountCache)
 				// Note that the following response writer passed to the handler
 				// implements the `interface { Status() int }` expected by httpsec.
 			}

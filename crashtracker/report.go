@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	internal "github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 )
 
@@ -28,6 +29,7 @@ const dataSchemaVersion = "1.8"
 type Report struct {
 	Timestamp int64    `json:"timestamp"` // unix ms when the supervisor built the report (no crash time is available in the dump)
 	DDSource  string   `json:"ddsource"`  // "crashtracker"
+	Status    string   `json:"status"`    // log status
 	DDTags    string   `json:"ddtags"`    // service,env,version,language_name:go,data_schema_version:...
 	Error     Error    `json:"error"`
 	OSInfo    OSInfo   `json:"os_info"`
@@ -137,6 +139,16 @@ func buildDDTags(cfg *config, r *Report) string {
 	for k, v := range internal.GetGitMetadataTags() {
 		writeTag(k, v)
 	}
+	if internal.BoolEnv(internal.EnvGitMetadataEnabledFlag, true) {
+		branch := env.Get(internal.EnvGitBranch)
+		if branch == "" {
+			branch = internal.ParseTagString(env.Get(internal.EnvDDTags))[internal.TagGitBranch]
+		}
+		branch = normalizeGitBranch(branch)
+		if !strings.ContainsRune(branch, ',') {
+			writeTag(internal.TagGitBranch, branch)
+		}
+	}
 
 	writeTag("data_schema_version", dataSchemaVersion)
 	writeBool("incomplete", reportIncomplete(r))
@@ -165,4 +177,13 @@ func reportIncomplete(r *Report) bool {
 // newUUID returns a random UUID for the report's ddtags uuid entry.
 func newUUID() string {
 	return uuid.NewString()
+}
+
+func normalizeGitBranch(branch string) string {
+	for _, prefix := range []string{"refs/heads/", "refs/tags/", "origin/"} {
+		if after, ok := strings.CutPrefix(branch, prefix); ok {
+			return after
+		}
+	}
+	return branch
 }

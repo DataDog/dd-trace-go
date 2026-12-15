@@ -25,9 +25,13 @@ func withEvaluationTelemetryOptOut(hook of.Hook, enabled bool) of.Hook {
 	return evaluationTelemetryOptOutHook{Hook: hook}
 }
 
-func (h evaluationTelemetryOptOutHook) Finally(ctx context.Context, hookContext of.HookContext, details of.InterfaceEvaluationDetails, hints of.HookHints) {
+func evaluationTelemetryOptedOut(hookContext of.HookContext) bool {
 	optedOut, _ := hookContext.EvaluationContext().Attribute("dd_evaluation_telemetry_opt_out").(bool)
-	if !optedOut {
+	return optedOut
+}
+
+func (h evaluationTelemetryOptOutHook) Finally(ctx context.Context, hookContext of.HookContext, details of.InterfaceEvaluationDetails, hints of.HookHints) {
+	if !evaluationTelemetryOptedOut(hookContext) {
 		h.Hook.Finally(ctx, hookContext, details, hints)
 	}
 }

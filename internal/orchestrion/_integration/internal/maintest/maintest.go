@@ -8,8 +8,9 @@
 // there, and go test never builds one.
 //
 // Each otelc build here recompiles most of the dependency closure, which takes
-// minutes in CI. Only otelc-autostart uses it, for the rule with target: main.
-// Check a rule that applies to every package with a harness test case instead.
+// minutes in CI. Only otelc-autostart and profiler-autostart use it, for the
+// rules that apply to a package main. Check a rule that applies to every package with a harness test
+// case instead.
 package maintest
 
 import (
@@ -116,8 +117,9 @@ func RequireOtelc(t *testing.T) {
 
 // Build builds pkg, a path relative to the module root such as
 // "./otelc-autostart", with otelc when withOtelc is true and with go otherwise,
-// and returns the binary. An otelc build calls RequireOtelc first.
-func Build(t *testing.T, pkg string, withOtelc bool) string {
+// and returns the binary. An otelc build calls RequireOtelc first. buildArgs,
+// such as -tags, are passed to go build.
+func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string {
 	t.Helper()
 	if withOtelc {
 		RequireOtelc(t)
@@ -132,18 +134,24 @@ func Build(t *testing.T, pkg string, withOtelc bool) string {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
+	args := append(append([]string{"go", "build", "-o", bin}, buildArgs...), pkg)
 	var build *exec.Cmd
 	if withOtelc {
 		// A private work dir keeps this build from fighting over .otelc-build
 		// with whatever invoked the test.
-		build = exec.Command("otelc", "--work-dir", t.TempDir(), "go", "build", "-o", bin, pkg)
+		build = exec.Command("otelc", append([]string{"--work-dir", t.TempDir()}, args...)...)
 	} else {
-		build = exec.Command("go", "build", "-o", bin, pkg)
+		build = exec.Command(args[0], args[1:]...)
 	}
 	build.Dir = moduleDir
 	// Workspace mode resolves modules differently from the module graph otelc
 	// analyzes, so both builds are pinned to module mode.
 	build.Env = append(os.Environ(), "GOWORK=off")
+	if !withOtelc {
+		// The orchestrion GOFLAGS lane puts -toolexec in GOFLAGS, which would
+		// instrument the plain build too.
+		build.Env = append(build.Env, "GOFLAGS=")
+	}
 	t.Log("building (slow with otelc: it recompiles the dependency closure)")
 	out, err := build.CombinedOutput()
 	require.NoErrorf(t, err, "build failed:\n%s", out)

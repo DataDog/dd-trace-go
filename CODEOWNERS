@@ -7,7 +7,9 @@
 #
 #   /path/to/dir/     anchored, applies to everything beneath it (slash required)
 #   /path/to/file.go  anchored, exact match
+#   /path/to/prefix*  anchored filename prefix, including matching directories
 #   *suffix           suffix match at any depth (one leading "*", no "/")
+#   prefix*suffix     name match at any depth (one "*", no "/")
 #
 # Note: Later matches take precedence
 
@@ -71,6 +73,7 @@
 /internal/appsec/               @DataDog/asm-go
 /instrumentation/appsec/        @DataDog/asm-go
 *appsec.go                      @DataDog/asm-go
+appsec_*.go                     @DataDog/asm-go
 *appsec_test.go                 @DataDog/asm-go
 /.github/workflows/appsec.yml   @DataDog/asm-go
 /contrib/azure/                 @DataDog/asm-go
