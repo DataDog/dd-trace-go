@@ -1,5 +1,5 @@
 variables:
-  MACROBENCHMARKS_CI_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/benchmarking-platform:go-go-prof-app-and-serviceextensions-and-haproxy-0003
+  MACROBENCHMARKS_CI_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/benchmarking-platform:go-go-prof-app-and-serviceextensions-and-haproxy-0004
 
 .on-graphite-never: &on-graphite-never
   if: $CI_COMMIT_BRANCH =~ /^graphite-base\/.*$/
@@ -42,7 +42,7 @@ variables:
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
   image: $MACROBENCHMARKS_CI_IMAGE
   script:
-    - git clone --branch fix/go-prof-app-build-timeouts https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
+    - git clone --branch throwaway/go-prof-app-combined https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
     - "./generate-run-plan-and-run-benchmarks.sh"
   artifacts:
     name: "artifacts"
@@ -294,7 +294,7 @@ notify-slo-breaches:
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
   image: $MACROBENCHMARKS_CI_IMAGE
   script:
-    - git clone --branch fix/go-prof-app-build-timeouts https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
+    - git clone --branch throwaway/go-prof-app-combined https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
     - bp-runner bp-runner.envoy_serviceextension.yml --debug
   artifacts:
     name: "artifacts"
@@ -392,7 +392,7 @@ se-no-tracer-no-ext_proc:
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
   image: $MACROBENCHMARKS_CI_IMAGE
   script:
-    - git clone --branch fix/go-prof-app-build-timeouts https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
+    - git clone --branch throwaway/go-prof-app-combined https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform platform && cd platform
     - bp-runner bp-runner.haproxy_spoa.yml --debug
   artifacts:
     name: "artifacts"
