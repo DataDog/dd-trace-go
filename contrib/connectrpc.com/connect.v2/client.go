@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -133,7 +134,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		if span != nil || cfg.core.StreamMessages() {
 			traced := newClientStream(ctx, cfg, stream, span, spec, header, protocol, peer)
 			traced.injectCtx, traced.injected = ctx, injected
-			traced.receiveAwaitsWrite = awaitsWrite(spec, info)
+			traced.receiveAwaitsWrite = awaitsWrite(spec, info, stream)
 			cfg.core.LinkPassThroughTarget(ctx, traced)
 			stream = traced
 		} else if _, ok := tracer.SpanFromContext(ctx); ok {
@@ -500,29 +501,49 @@ func (s *clientStream) prepare(messageSpan *tracer.Span, traced bool) {
 	s.call.TagPendingMetadata(messageSpan)
 }
 
-// awaitsWrite reports whether the first Receive of the stream that next has just opened for the
-// call to spec may wait for a write-side operation to send the request header. The first Receive of
-// a stream sends it, unless a write-side operation already has, as connect.ClientStream documents
+// awaitsWrite reports whether the first Receive of stream, which next has just opened for the call
+// to spec, may wait for a write-side operation to send the request header. The first Receive of a
+// stream sends it, unless a write-side operation already has, as connect.ClientStream documents
 // and as connectinprocess and custom transports may do, but connecthttp only does so in connect
-// v2.1.0 and later (connectrpc/connect-go#1109, #1123). Before, its Receive doesn't run prepare, as
-// it may run concurrently with the application setting the request header, which connect v2.1.0
-// and later no longer allow (connectrpc/connect-go#1128). connecthttp sets its ClientInfo as the
-// CallInfo's TransportInfo when it opens the stream. If the CallInfo's transport fields describe
-// another call (see carried), such as one that an interceptor within this one made sharing the
-// CallInfo after the transport opened the stream, the stream may still be connecthttp's, so its
-// Receive doesn't run prepare either: a custom transport's stream then misses it, as it does if the
-// transport doesn't fill in the CallInfo's Spec, but a racing write to the header can't happen.
+// v2.1.0 and later (connectrpc/connect-go#1109, #1123). Before, its Receive doesn't run prepare,
+// as it may run concurrently with the application setting the request header, which connect
+// v2.1.0 and later no longer allow (connectrpc/connect-go#1128). A stream of connecthttp's own
+// types is known to be connecthttp's. Another stream, a custom transport's or the stream wrapper
+// of an interceptor within this one, which may hide connecthttp's, is known by the CallInfo:
+// connecthttp sets its ClientInfo as the TransportInfo when it opens the stream. If the CallInfo's
+// transport fields describe another call (see carried), such as one that an interceptor within
+// this one made sharing the CallInfo after the transport opened the stream, the stream may still
+// be connecthttp's, so its Receive doesn't run prepare either: a custom transport's stream then
+// misses it, as it does if the transport doesn't fill in the CallInfo's Spec. A wrapped
+// connecthttp stream after such a call to the same procedure, whose Spec matches, is taken for a
+// custom transport's, whose Receive runs prepare: running it at the first write instead would race
+// with a custom transport's first Receive that sends the request header concurrently.
 //
 // TODO: remove once the go.mod minimum of connect is v2.1.0 or later.
-func awaitsWrite(spec connectrpc.Spec, info *connectrpc.CallInfo) bool {
+func awaitsWrite(spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) bool {
 	if connectV21OrLater {
 		return false
 	}
-	if !carried(spec, info) {
+	if isHTTPStream(stream) || !carried(spec, info) {
 		return true
 	}
 	_, overHTTP := info.TransportInfo.(*connecthttp.ClientInfo)
 	return overHTTP
+}
+
+// httpPackage is the import path of connecthttp.
+var httpPackage = reflect.TypeFor[connecthttp.ClientInfo]().PkgPath()
+
+// isHTTPStream reports whether stream is of a type that connecthttp declares, or points to one.
+func isHTTPStream(stream connectrpc.ClientStream) bool {
+	t := reflect.TypeOf(stream)
+	if t == nil {
+		return false
+	}
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t.PkgPath() == httpPackage
 }
 
 // injectAgain injects the trace headers into the request header again, replacing those of a call

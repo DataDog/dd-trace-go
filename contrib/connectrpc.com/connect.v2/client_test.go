@@ -2735,31 +2735,44 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 	// itself reads the metadata from the first Receive, and so does connecthttp in connect v2.1.0 and
 	// later (see receiveSendsRequest), so only the HTTP transports of earlier versions allow setting
 	// it concurrently. With nested, an interceptor within the tracing one makes another call
-	// sharing the CallInfo once the transport has opened the stream, which leaves the CallInfo's
-	// transport fields describing that call.
-	nestedCall := func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
-		return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
-			stream, err := next(ctx, spec)
-			if err != nil {
-				return nil, err
+	// sharing the CallInfo once the transport has opened the stream, through a transport without
+	// a wire protocol, which leaves the CallInfo's transport fields describing that call: to
+	// another procedure, or with sameProcedure to the same one, whose Spec matches the stream's.
+	nestedCall := func(sameProcedure bool) connectrpc.ClientInterceptor {
+		return func(next connectrpc.ClientFunc) connectrpc.ClientFunc {
+			return func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				stream, err := next(ctx, spec)
+				if err != nil {
+					return nil, err
+				}
+				other := connectrpc.NewClient(fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, "", "")))
+				if sameProcedure {
+					var nested connectrpc.ClientStream
+					if nested, err = other.CallClientStream(ctx, spec); err == nil {
+						err = nested.Close()
+					}
+				} else {
+					err = other.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), new(wrapperspb.StringValue))
+				}
+				if err != nil {
+					_ = stream.Close()
+					return nil, err
+				}
+				return stream, nil
 			}
-			other := connectrpc.NewClient(fakeTransport(fakeClientFunc(&fakeClientStream{receive: returns(nil)}, connectrpc.ProtocolNameConnect, fakePeerAddr)))
-			if err := other.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), new(wrapperspb.StringValue)); err != nil {
-				_ = stream.Close()
-				return nil, err
-			}
-			return stream, nil
 		}
 	}
 	for _, mode := range []struct {
 		name   string
 		opts   []Option
-		nested bool
+		nested connectrpc.ClientInterceptor
 	}{
 		{name: "call span"},
 		{name: "message spans", opts: []Option{WithStreamCalls(false)}},
-		{name: "call span after a nested call", nested: true},
-		{name: "message spans after a nested call", opts: []Option{WithStreamCalls(false)}, nested: true},
+		{name: "call span after a nested call", nested: nestedCall(false)},
+		{name: "message spans after a nested call", opts: []Option{WithStreamCalls(false)}, nested: nestedCall(false)},
+		{name: "call span after a nested call to the same procedure", nested: nestedCall(true)},
+		{name: "message spans after a nested call to the same procedure", opts: []Option{WithStreamCalls(false)}, nested: nestedCall(true)},
 	} {
 		for _, transport := range []testTransport{connectTransport, grpcTransport, grpcWebTransport} {
 			t.Run("header set after Receive started/"+mode.name+"/"+transport.name, func(t *testing.T) {
@@ -2768,8 +2781,8 @@ func TestStreamingClientMetadataTags(t *testing.T) {
 				}
 				mt := startMockTracer(t)
 				interceptors := []connectrpc.ClientInterceptor{NewClientInterceptor(slices.Concat(mode.opts, []Option{WithMetadataTags()})...)}
-				if mode.nested {
-					interceptors = append(interceptors, nestedCall)
+				if mode.nested != nil {
+					interceptors = append(interceptors, mode.nested)
 				}
 				client := newTestRig(t, transport, rigOptions{}).client(interceptors...)
 				for range 20 {
