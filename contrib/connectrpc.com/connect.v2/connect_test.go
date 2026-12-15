@@ -3280,43 +3280,66 @@ func TestWebSocketStreamBaggageThatTheTracerDeletes(t *testing.T) {
 // TestCloseDuringRejectedWebSocketUpgrade checks that the call span records connecthttp's error for
 // a WebSocket upgrade that the server rejects with an HTTP status, which the first Receive returns
 // while Close runs. connect v2.2.0 marks it remote, but with a cause, so it isn't taken for a
-// server's verdict: its message tells it from the teardown, local or remote.
+// server's verdict: its message tells it from the teardown, local or remote, even if an
+// interceptor within the tracing one wraps it in or joins it with an error of its own, as it may a
+// verdict.
 func TestCloseDuringRejectedWebSocketUpgrade(t *testing.T) {
-	for _, remote := range []bool{true, false} {
-		t.Run(fmt.Sprintf("remote %t", remote), func(t *testing.T) {
-			mt := startMockTracer(t)
-			// As connecthttp's dialError builds it, before Receive marks it remote.
-			rejection := connectrpc.Errorf(connectrpc.CodeUnavailable, "dial WebSocket: HTTP status %d", http.StatusServiceUnavailable).
-				WithCause(errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 503"))
-			if remote {
-				rejection = rejection.WithRemote()
-			}
-			receiving, closing := make(chan struct{}), make(chan struct{})
-			stream, err := traceFakeClient(context.Background(), bidiSpec, &fakeClientStream{
-				receive: func() error {
-					close(receiving)
-					<-closing
-					return rejection
-				},
-				close: func() error {
-					close(closing)
-					return nil
-				},
-			})
-			require.NoError(t, err)
-			received := make(chan error, 1)
-			go func() { received <- stream.Receive(&wrapperspb.StringValue{}) }()
-			<-receiving
-			require.NoError(t, stream.Close())
-			var receiveErr error
-			requireReturns(t, "Receive", func() { receiveErr = <-received })
-			require.ErrorIs(t, receiveErr, rejection)
-
-			clients := spansNamed(mt.FinishedSpans(), operationClient)
-			require.Len(t, clients, 1)
-			assertStatus(t, connectTransport, clients[0], connectrpc.CodeUnavailable)
-		})
+	wraps := []struct {
+		name string
+		wrap func(rejection *connectrpc.Error) error
+	}{
+		{"unwrapped", func(rejection *connectrpc.Error) error { return rejection }},
+		{"behind an interceptor's connect error", func(rejection *connectrpc.Error) error {
+			return connectrpc.NewError(connectrpc.CodeOf(rejection), "inner interceptor").WithCause(rejection)
+		}},
+		{"wrapped", func(rejection *connectrpc.Error) error { return fmt.Errorf("inner interceptor: %w", rejection) }},
+		{"joined", func(rejection *connectrpc.Error) error {
+			return errors.Join(errors.New("inner interceptor"), rejection)
+		}},
+		{"adapted", func(rejection *connectrpc.Error) error { return connectErrorAs{err: rejection} }},
 	}
+	for _, remote := range []bool{true, false} {
+		for _, wrap := range wraps {
+			t.Run(fmt.Sprintf("remote %t/%s", remote, wrap.name), func(t *testing.T) {
+				testCloseDuringRejectedWebSocketUpgrade(t, remote, wrap.wrap)
+			})
+		}
+	}
+}
+
+func testCloseDuringRejectedWebSocketUpgrade(t *testing.T, remote bool, wrap func(*connectrpc.Error) error) {
+	mt := startMockTracer(t)
+	// As connecthttp's dialError builds it, before Receive marks it remote.
+	rejection := connectrpc.Errorf(connectrpc.CodeUnavailable, "dial WebSocket: HTTP status %d", http.StatusServiceUnavailable).
+		WithCause(errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 503"))
+	if remote {
+		rejection = rejection.WithRemote()
+	}
+	returned := wrap(rejection)
+	receiving, closing := make(chan struct{}), make(chan struct{})
+	stream, err := traceFakeClient(context.Background(), bidiSpec, &fakeClientStream{
+		receive: func() error {
+			close(receiving)
+			<-closing
+			return returned
+		},
+		close: func() error {
+			close(closing)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	received := make(chan error, 1)
+	go func() { received <- stream.Receive(&wrapperspb.StringValue{}) }()
+	<-receiving
+	require.NoError(t, stream.Close())
+	var receiveErr error
+	requireReturns(t, "Receive", func() { receiveErr = <-received })
+	require.Equal(t, returned, receiveErr)
+
+	clients := spansNamed(mt.FinishedSpans(), operationClient)
+	require.Len(t, clients, 1)
+	assertStatus(t, connectTransport, clients[0], connectrpc.CodeUnavailable)
 }
 
 // TestDropTraceHeadersKeepsCallerBaggageOnce checks that dropTraceHeaders gives back the

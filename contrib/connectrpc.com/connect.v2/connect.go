@@ -245,25 +245,31 @@ var library = connecttrace.Library{
 // errors, as errors.Join joins them, and so does WithCause for an error that has a cause. A
 // verdict is remote, without a cause with connect v2.1.0 and later (see connectV21OrLater).
 func holdsVerdict(err error) bool {
+	return holdsConnectError(err, isPeerVerdict)
+}
+
+// holdsConnectError reports whether err's tree holds a *connectrpc.Error for which matches, which
+// isn't passed nil, reports true, walking it as holdsVerdict describes.
+func holdsConnectError(err error, matches func(*connectrpc.Error) bool) bool {
 	for err != nil {
 		if connectErr, ok := err.(*connectrpc.Error); ok {
 			if connectErr == nil {
 				return false
 			}
-			if isPeerVerdict(connectErr) {
+			if matches(connectErr) {
 				return true
 			}
 			err = connectErr.Unwrap()
 			continue
 		}
-		if connectErr := adaptedConnectError(err); connectErr != nil && isPeerVerdict(connectErr) {
+		if connectErr := adaptedConnectError(err); connectErr != nil && matches(connectErr) {
 			return true
 		}
 		switch wrapper := err.(type) {
 		case interface{ Unwrap() error }:
 			err = wrapper.Unwrap()
 		case interface{ Unwrap() []error }:
-			return slices.ContainsFunc(wrapper.Unwrap(), holdsVerdict)
+			return slices.ContainsFunc(wrapper.Unwrap(), func(err error) bool { return holdsConnectError(err, matches) })
 		default:
 			return false
 		}
@@ -278,7 +284,7 @@ func isPeerVerdict(connectErr *connectrpc.Error) bool {
 }
 
 // adaptedConnectError returns the *connectrpc.Error that err's As method yields, if any, which
-// errors.As checks as it checks err. Like errors.As, holdsVerdict then goes on with err's own
+// errors.As checks as it checks err. Like errors.As, holdsConnectError then goes on with err's own
 // chain, not with the yielded error's causes: an error that adapts itself with
 // connectrpc.NewError(code, message).WithCause(err) is one of them, so they may lead back to err.
 func adaptedConnectError(err error) *connectrpc.Error {
