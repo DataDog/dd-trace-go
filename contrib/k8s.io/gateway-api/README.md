@@ -73,6 +73,7 @@ The following environment variables are used to configure the Datadog AppSec Gat
 |--------------------------------------|---------------|----------------------------------------------------------------------------------------------------------------------------|
 | `DD_REQUEST_MIRROR_LISTEN_ADDR`      | `:8080`       | Value passed in to [net/http.ListenAndServe](https://pkg.go.dev/net/http#ListenAndServe) to receive requests               |
 | `DD_REQUEST_MIRROR_HEALTHCHECK_ADDR` | `:8081`       | Value passed in to [net/http.ListenAndServe](https://pkg.go.dev/net/http#ListenAndServe) to listen to healthcheck requests |
+| `DD_TRACE_RESOURCE_RENAMING_ENABLED` | _(unset)_     | Span resource naming. Unless set to `false`, the span resource is the method and the simplified request path, such as `GET /users/{param:int}`, and the span gets an `http.endpoint` tag. `false` keeps the method and the raw path as resource, without `http.endpoint`. When unset, it follows AppSec enablement, which is on unless `DD_APPSEC_ENABLED=false`; an explicit `true` or `false` takes precedence over `DD_APPSEC_ENABLED`. |
 
 By default, the request mirror traces won't enable the Datadog's APM product. It can be enabled using the env var
 `DD_APM_TRACING_ENABLED=true`

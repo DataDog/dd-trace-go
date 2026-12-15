@@ -69,6 +69,12 @@ jobs:
       - run: .github/scripts/update_reference.sh
         env:
           TARGET: ".github/workflows/system-tests.yml"
+          PATTERN: '(datadog_ci@)(\S+)(\s+# Automated:.*)'
+          REF: ${{ steps.system-test-ref.outputs.commit }}
+
+      - run: .github/scripts/update_reference.sh
+        env:
+          TARGET: ".github/workflows/system-tests.yml"
           PATTERN: '(\s+ref:\s+)(\S+)(\s+# Automated:.*)'
           REF: ${{ steps.system-test-ref.outputs.commit }}
 

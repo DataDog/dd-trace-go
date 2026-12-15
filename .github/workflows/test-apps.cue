@@ -53,12 +53,12 @@ import "encoding/json"
     {
         name: "prod",
         site: "datadoghq.com",
-        policy: "dd-trace-go",
+        org_uuid: "${{ secrets.DATADOG_ORG_UUID }}",
     },
     {
         name: "staging",
         site: "datad0g.com",
-        policy: "dd-trace-go-staging",
+        org_uuid: "${{ secrets.DATADOG_STAGING_ORG_UUID }}",
     },
 ]
 
@@ -148,17 +148,19 @@ jobs: {
                     },
                     {
                         name: "Get Datadog credentials",
-                        id: "dd-sts",
-                        uses: "DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2",
+                        id: "dd-wif",
+                        uses: "DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70", // v1.1.0
                         with: {
-                            policy: "\(env.policy)",
+                            org_uuid: "\(env.org_uuid)",
+                            site: "\(env.site)",
+                            exchange_retries: 5,
                         },
                     },
                     {
                         name: "Start Agent",
                         uses: "datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a", // v1.3.1
                         with: {
-                            api_key: "${{ steps.dd-sts.outputs.api_key }}",
+                            api_key: "${{ steps.dd-wif.outputs.api_key }}",
                             datadog_site: "\(env.site)",
                         },
                     },

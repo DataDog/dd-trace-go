@@ -47,6 +47,18 @@ func Start(tlsConfig *tls.Config) (*Server, error) {
 	return s, nil
 }
 
+// Listen starts a node without TLS on addr, such as a fixed port that a
+// client uses by default.
+func Listen(addr string) (*Server, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{URL: "http://" + ln.Addr().String(), ln: ln}
+	go s.serve()
+	return s, nil
+}
+
 // Close stops accepting connections.
 func (s *Server) Close() error {
 	return s.ln.Close()

@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 
+	"github.com/go-chi/chi"
 	"github.com/go-chi/chi/middleware"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
@@ -59,6 +60,11 @@ type commitTracker struct {
 	flushed  bool
 	hijacked bool
 
+	// rctx is the routing context of the request, whose RoutePath the tracker
+	// records in routePath when the response starts (see routedPath).
+	rctx      *chi.Context
+	routePath *string
+
 	// flushStatus is the status of the response at the first successful flush: the
 	// status that chi had, or 200 (what the client got). A later WriteHeader does
 	// not change it: the wire already has the status.
@@ -71,6 +77,40 @@ type trackerCarrier interface {
 }
 
 func (t *commitTracker) tracker() *commitTracker { return t }
+
+// WriteHeader records the routing path when the final response starts, then
+// sends the status: as for net/http, a status 1xx other than 101 is
+// informational (103 Early Hints), and a router routes the request after it.
+func (t *commitTracker) WriteHeader(code int) {
+	if code >= http.StatusOK || code == http.StatusSwitchingProtocols {
+		t.recordRoutePath()
+	}
+	t.WrapResponseWriter.WriteHeader(code)
+}
+
+// Write records the routing path, then sends b.
+func (t *commitTracker) Write(b []byte) (int, error) {
+	t.recordRoutePath()
+	return t.WrapResponseWriter.Write(b)
+}
+
+// recordRoutePath records RoutePath when the response starts: a middleware can
+// restore it after the handler.
+func (t *commitTracker) recordRoutePath() {
+	if t.rctx != nil && t.routePath == nil {
+		path := t.rctx.RoutePath
+		t.routePath = &path
+	}
+}
+
+// routedPath returns RoutePath as it was when the response that the tracker w
+// records started, or as it is when it did not start.
+func routedPath(w http.ResponseWriter, rctx *chi.Context) string {
+	if tc, ok := w.(trackerCarrier); ok && tc.tracker().routePath != nil {
+		return *tc.tracker().routePath
+	}
+	return rctx.RoutePath
+}
 
 // Committed reports whether the response is sent (or recorded as sent by a
 // writer that it can see). httpsec uses it to decide if a block response can
@@ -100,8 +140,11 @@ func (t *commitTracker) Status() int {
 	return 0
 }
 
+// markFlushed records a flush that is on the wire: if it is the first, it starts
+// the response, as WriteHeader or Write.
 func (t *commitTracker) markFlushed() {
 	t.flushed = true
+	t.recordRoutePath()
 	if t.flushStatus == 0 {
 		t.flushStatus = t.WrapResponseWriter.Status()
 		if t.flushStatus == 0 {

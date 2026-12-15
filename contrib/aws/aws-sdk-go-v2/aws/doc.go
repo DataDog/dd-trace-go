@@ -32,6 +32,13 @@
 // "_datadog" attribute. To link a message that the consumer sends on, extract that pathway with
 // datastreams.ExtractFromBase64Carrier and pass the context to the next SendMessage.
 //
+// SNS Publish and PublishBatch set one produce checkpoint per message, tagged with the topic name.
+// A Publish to a mobile platform endpoint (a TargetArn of the form
+// arn:aws:sns:region:account:endpoint/platform/application/id) uses the platform application name
+// instead, so all endpoints of one application share one topic rather than one per device. A
+// Publish with no topic name, such as one to a phone number or to a malformed endpoint ARN, sets no
+// checkpoint; its trace context is still injected.
+//
 // Usage Example:
 //
 //	import (
