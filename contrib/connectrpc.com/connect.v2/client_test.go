@@ -2193,28 +2193,38 @@ func TestClientUnknownProtocol(t *testing.T) {
 	}
 }
 
-// panickingPropagator is a propagator whose Inject panics while armed.
+// panickingPropagator is a propagator whose Inject panics while armed, before it injects or, with
+// afterInject, after.
 type panickingPropagator struct {
 	tracer.Propagator
-	armed *atomic.Bool
+	armed       *atomic.Bool
+	afterInject bool
 }
 
 func (p panickingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	if p.armed.Load() && !p.afterInject {
+		panic("propagator bug")
+	}
+	err := p.Propagator.Inject(ctx, carrier)
 	if p.armed.Load() {
 		panic("propagator bug")
 	}
-	return p.Propagator.Inject(ctx, carrier)
+	return err
 }
 
 // TestPassedThroughInjectionPanic checks that a call passed through to a traced call, whose
 // injection of the traced call's trace headers panics, doesn't keep the traced call's span from
-// finishing, nor drop the members that the application added to the baggage header.
+// finishing, nor drop the members that the application added to the baggage header, even if it
+// panics once it has replaced them.
 func TestPassedThroughInjectionPanic(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		// recover is set when the interceptor that opens the call passed through recovers its panic,
 		// which otherwise escapes through the traced call's Send.
 		recover bool
+		// afterInject is set when the propagator panics once it has injected the trace headers of
+		// a span with a baggage item, user=alice.
+		afterInject bool
 		// end, if set, ends the traced call once its Send has returned.
 		end       func(*testing.T, connectrpc.ClientStream, context.CancelFunc)
 		wantError string
@@ -2222,17 +2232,31 @@ func TestPassedThroughInjectionPanic(t *testing.T) {
 		{name: "recovered, then Close", recover: true, end: func(t *testing.T, stream connectrpc.ClientStream, _ context.CancelFunc) {
 			require.NoError(t, stream.Close())
 		}},
+		{name: "recovered after the injection, then Close", recover: true, afterInject: true, end: func(t *testing.T, stream connectrpc.ClientStream, _ context.CancelFunc) {
+			require.NoError(t, stream.Close())
+		}},
 		{name: "recovered, then the context canceled", recover: true, end: func(_ *testing.T, _ connectrpc.ClientStream, cancel context.CancelFunc) {
 			cancel()
 		}},
 		{name: "escaping the Send", wantError: "panic: propagator bug"},
+		{name: "escaping the Send after the injection", afterInject: true, wantError: "panic: propagator bug"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
 			var armed atomic.Bool
-			propagator := panickingPropagator{Propagator: tracer.NewPropagator(nil), armed: &armed}
+			propagator := panickingPropagator{Propagator: tracer.NewPropagator(nil), armed: &armed, afterInject: test.afterInject}
 			tr, agent, err := tracertest.Bootstrap(t, tracer.WithPropagator(propagator), tracer.WithLogger(testutils.DiscardLogger()))
 			require.NoError(t, err)
-			base, info := connectrpc.NewClientContext(context.Background())
+			base := context.Background()
+			// The call span and the Send's message span.
+			wantSpans, wantBaggage := 2, []string{"tenant=acme"}
+			var parent *tracer.Span
+			if test.afterInject {
+				parent, base = tracer.StartSpanFromContext(base, "parent")
+				parent.SetBaggageItem("user", "alice")
+				wantSpans, wantBaggage = 3, []string{"user=alice", "tenant=acme"}
+			}
+			base, info := connectrpc.NewClientContext(base)
 			ctx, cancel := context.WithCancel(base)
 			defer cancel()
 			// The interceptor within the tracing one opens, on Send, a call to the same procedure
@@ -2260,13 +2284,15 @@ func TestPassedThroughInjectionPanic(t *testing.T) {
 			} else {
 				require.PanicsWithValue(t, "propagator bug", func() { _ = stream.Send(wrapperspb.String("hello")) })
 			}
-			assert.Equal(t, []string{"tenant=acme"}, info.RequestHeader().Values("baggage"))
+			assert.Equal(t, wantBaggage, info.RequestHeader().Values("baggage"))
 			if test.end != nil {
 				test.end(t, stream, cancel)
 			}
+			if parent != nil {
+				parent.Finish()
+			}
 
-			// The call span and the Send's message span.
-			flushUntil(t, tr, agent, 2)
+			flushUntil(t, tr, agent, wantSpans)
 			call := agent.RequireSpan(t, agenttest.With().Operation(operationClient))
 			if test.wantError != "" {
 				assert.Equal(t, test.wantError, call.Meta[ext.ErrorMsg])

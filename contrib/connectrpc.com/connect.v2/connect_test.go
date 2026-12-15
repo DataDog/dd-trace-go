@@ -2859,7 +2859,19 @@ func TestAddedTraceHeaderValues(t *testing.T) {
 // LLM Observability, the tracer merges the baggage header that it injects into with its own, which
 // a later injection or write-back keeps.
 func TestAddedBaggageKeptOnReinjection(t *testing.T) {
-	for _, llmobs := range []bool{false, true} {
+	for _, tracerMode := range []struct {
+		name string
+		// llmobs is whether LLM Observability is enabled: the tracer then merges the application's
+		// baggage into the baggage that it injects.
+		llmobs bool
+		// reading is whether the tracer's propagator reads the carrier before it injects: the
+		// tracer still replaces the application's baggage.
+		reading bool
+	}{
+		{name: "replacing"},
+		{name: "replacing, through a reading propagator", reading: true},
+		{name: "merging", llmobs: true},
+	} {
 		for _, mode := range []struct {
 			name string
 			opts []Option
@@ -2900,14 +2912,16 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 					if opening {
 						when = "while the stream opens"
 					}
-					t.Run(fmt.Sprintf("llmobs=%v/%s/%s %s", llmobs, mode.name, other.name, when), func(t *testing.T) {
-						if llmobs {
+					t.Run(fmt.Sprintf("%s/%s/%s %s", tracerMode.name, mode.name, other.name, when), func(t *testing.T) {
+						switch {
+						case tracerMode.llmobs:
+							bootstrapLLMObs(t)
+						case tracerMode.reading:
 							t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
-							collector := llmobstest.New(t)
-							_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
-								tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+							_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(readingPropagator{tracer.NewPropagator(nil)}),
+								tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()))
 							require.NoError(t, err)
-						} else {
+						default:
 							startMockTracer(t)
 						}
 						parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
@@ -2951,7 +2965,7 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 						// the call span, with LLM Observability, they are merged by the tracer,
 						// which drops the llmobs.* ones.
 						wantStale := 1
-						if llmobs && mode.span {
+						if tracerMode.llmobs && mode.span {
 							wantStale = 0
 						}
 						assert.Equal(t, wantStale, strings.Count(baggage, "llmobs.parent_id=stale"), baggage)
@@ -2968,6 +2982,9 @@ func TestAddedBaggageKeptOnReinjection(t *testing.T) {
 // client stacks tracing interceptors, as manual and automatic instrumentation do, or the CallInfo
 // is reused.
 func TestCallerBaggageWithLLMObs(t *testing.T) {
+	// longValue is a baggage value of which two fit within the tracer's limit of 8192 bytes, but
+	// not three.
+	longValue := strings.Repeat("x", 3000)
 	for _, test := range []struct {
 		name string
 		// caller is the baggage header that the application sets before the calls.
@@ -2997,15 +3014,23 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 			name: "untraced call while a stream with a call span opens", caller: "tenant=acme", spanBaggage: true, interceptors: 1, calls: 2,
 			untracedWhileOpening: true, want: []string{"user=alice", "tenant=acme"},
 		},
+		{
+			name: "members past the tracer's limits", caller: baggageOf(70), spanBaggage: true, interceptors: 2, calls: 2,
+			want: append([]string{"user=alice"}, strings.Split(baggageOf(baggageMaxMembers-1), ",")...),
+		},
+		{
+			name: "members past the tracer's limits, without span baggage", caller: baggageOf(70), interceptors: 2, calls: 2,
+			want: strings.Split(baggageOf(baggageMaxMembers), ","),
+		},
+		{
+			name: "members past the tracer's byte limit", caller: "a=" + longValue + ",b=" + longValue + ",c=" + longValue, interceptors: 2, calls: 2,
+			want: []string{"a=" + longValue, "b=" + longValue},
+		},
 		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
 		{name: "only stale llmobs members, stacked interceptors", caller: "llmobs.parent_id=stale", interceptors: 2, calls: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
-			collector := llmobstest.New(t)
-			_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
-				tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
-			require.NoError(t, err)
+			bootstrapLLMObs(t)
 			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
 			defer parent.Finish()
 			if test.spanBaggage {
@@ -3015,13 +3040,7 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 			client := connectrpc.ClientFunc(func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
 				info, _ := connectrpc.CallInfoForClientContext(ctx)
 				stream := &fakeClientStream{send: func() error {
-					var members []string
-					for _, value := range info.RequestHeader().Values("baggage") {
-						for member := range strings.SplitSeq(value, ",") {
-							members = append(members, strings.TrimSpace(member))
-						}
-					}
-					sent = append(sent, members)
+					sent = append(sent, baggageMembers(info.RequestHeader()))
 					return nil
 				}}
 				if test.untracedWhileOpening {
@@ -3052,11 +3071,7 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 	// An untraced call through the CallInfo sends the application's baggage as it set it, which a
 	// traced call's tracer merged.
 	t.Run("untraced call after a traced one", func(t *testing.T) {
-		t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
-		collector := llmobstest.New(t)
-		_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
-			tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
-		require.NoError(t, err)
+		bootstrapLLMObs(t)
 		parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
 		defer parent.Finish()
 		parent.SetBaggageItem("user", "alice")
@@ -3071,6 +3086,133 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 		assert.Equal(t, []string{"tenant=acme"}, info.RequestHeader().Values("baggage"))
 		require.NoError(t, untraced.Close())
 	})
+
+	// A stream without a call span writes back the trace headers that it injected, into which the
+	// tracer merged the application's baggage, after a traced call sharing the CallInfo merged it
+	// again with a member that the application added since: the stream sends that member once, and
+	// the others as it merged them, as it would had no call shared the CallInfo.
+	for _, opening := range []bool{true, false} {
+		when := "once the stream is open"
+		if opening {
+			when = "while the stream opens"
+		}
+		t.Run("traced call merging an added member "+when, func(t *testing.T) {
+			bootstrapLLMObs(t)
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			parent.SetBaggageItem("user", "alice")
+			ctx, info := connectrpc.NewClientContext(ctx)
+			header := info.RequestHeader()
+			header.Set("baggage", "llmobs.parent_id=stale,tenant=acme")
+			addAndCall := func(ctx context.Context) {
+				require.ElementsMatch(t, []string{"user=alice", "tenant=acme"}, baggageMembers(header))
+				header.Add("baggage", "region=eu")
+				other, err := traceFakeClient(ctx, unarySpec, &fakeClientStream{receive: returns(nil)})
+				require.NoError(t, err)
+				require.ElementsMatch(t, []string{"user=alice", "tenant=acme", "region=eu"}, baggageMembers(header))
+				require.NoError(t, other.Close())
+			}
+			var (
+				nextCtx context.Context
+				sent    []string
+			)
+			next := func(ctx context.Context, spec connectrpc.Spec) (connectrpc.ClientStream, error) {
+				nextCtx = ctx
+				if opening {
+					addAndCall(ctx)
+				}
+				stream := &fakeClientStream{send: func() error {
+					sent = baggageMembers(header)
+					return nil
+				}}
+				return fakeClientFunc(stream, connectrpc.ProtocolNameConnect, fakePeerAddr)(ctx, spec)
+			}
+			stream, err := NewClientInterceptor(WithStreamCalls(false))(next)(ctx, bidiSpec)
+			require.NoError(t, err)
+			defer func() { _ = stream.Close() }()
+			if !opening {
+				addAndCall(nextCtx)
+			}
+			sendHello(stream)
+			assert.ElementsMatch(t, []string{"user=alice", "tenant=acme", "region=eu"}, sent)
+		})
+	}
+}
+
+// TestCallerBaggageReadByPropagator checks the W3C baggage header that the application sets before
+// a call without LLM Observability, through a propagator that reads the carrier before it injects,
+// as one that extracts through its delegate does: the tracer replaces it if the span has baggage
+// items, as it does without such a propagator, and leaves it otherwise.
+func TestCallerBaggageReadByPropagator(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		spanBaggage bool
+		want        []string
+	}{
+		{name: "span without baggage", want: []string{"tenant=acme"}},
+		{name: "span with baggage", spanBaggage: true, want: []string{"user=alice"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+			_, _, err := tracertest.Bootstrap(t, tracer.WithPropagator(readingPropagator{tracer.NewPropagator(nil)}),
+				tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()))
+			require.NoError(t, err)
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			defer parent.Finish()
+			if test.spanBaggage {
+				parent.SetBaggageItem("user", "alice")
+			}
+			ctx, info := connectrpc.NewClientContext(ctx)
+			info.RequestHeader().Set("baggage", "tenant=acme")
+			for i := range 2 {
+				stream, err := traceFakeClient(ctx, bidiSpec, &fakeClientStream{})
+				require.NoError(t, err)
+				assert.ElementsMatch(t, test.want, baggageMembers(info.RequestHeader()), "call %d", i)
+				require.NoError(t, stream.Close())
+			}
+		})
+	}
+}
+
+// readingPropagator is a propagator that reads the carrier before it injects, as one that extracts
+// through its delegate does.
+type readingPropagator struct {
+	tracer.Propagator
+}
+
+func (p readingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	_, _ = p.Extract(carrier)
+	return p.Propagator.Inject(ctx, carrier)
+}
+
+// bootstrapLLMObs starts a tracer with LLM Observability, which merges the application's W3C
+// baggage into the baggage that it injects.
+func bootstrapLLMObs(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,tracecontext,baggage")
+	collector := llmobstest.New(t)
+	_, _, err := tracertest.Bootstrap(t, tracer.WithLLMObsEnabled(true), tracer.WithLLMObsMLApp("connect-test"),
+		tracer.WithLogStartup(false), tracer.WithLogger(testutils.DiscardLogger()), collector.TracerOption())
+	require.NoError(t, err)
+}
+
+// baggageOf returns a W3C baggage value of n members.
+func baggageOf(n int) string {
+	members := make([]string, n)
+	for i := range members {
+		members[i] = fmt.Sprintf("key%d=value", i)
+	}
+	return strings.Join(members, ",")
+}
+
+// baggageMembers returns the members of the W3C baggage values of header.
+func baggageMembers(header *connectrpc.Header) []string {
+	var members []string
+	for _, value := range header.Values("baggage") {
+		for member := range strings.SplitSeq(value, ",") {
+			members = append(members, strings.TrimSpace(member))
+		}
+	}
+	return members
 }
 
 // TestReusedCallInfo checks calls that share a CallInfo, attached with connect.NewClientContext:

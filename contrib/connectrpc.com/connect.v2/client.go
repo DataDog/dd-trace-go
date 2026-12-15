@@ -65,7 +65,7 @@ func (cfg *config) injectPassedThrough(ctx context.Context, procedure string, in
 	// stream without spans whose ctx has no span.
 	header := info.RequestHeader()
 	spanContext := cfg.core.PassedThroughSpanContext(ctx, procedure, info)
-	keepAddedBaggage(header, func() bool { return cfg.injectSpanContext(spanContext, header) })
+	keepAddedBaggage(header, func() { cfg.injectSpanContext(spanContext, header) })
 }
 
 func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, info *connectrpc.CallInfo, next connectrpc.ClientFunc) (stream connectrpc.ClientStream, err error) {
@@ -118,12 +118,12 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 		// application may have finished while next opened the stream: they are written back
 		// without reading it again.
 		if injectionChanged(header, injected) {
-			keepAddedBaggage(header, func() bool {
+			keepAddedBaggage(header, func() {
 				if span == nil {
 					restoreInjected(header, injected)
-					return false
+					return
 				}
-				return cfg.inject(ctx, header)
+				cfg.inject(ctx, header)
 			})
 			injected = injectedSlices(header)
 		}
@@ -160,16 +160,15 @@ func (cfg *config) linkFailedOpen(ctx context.Context, procedure string, info *c
 }
 
 // injectSpanContext replaces the trace headers that an earlier call injected into header with
-// those of spanContext, unless it is nil, and reports whether the tracer merged or deleted the
-// application's W3C baggage, as inject does.
-func (cfg *config) injectSpanContext(spanContext *tracer.SpanContext, header *connectrpc.Header) (merged bool) {
+// those of spanContext, unless it is nil.
+func (cfg *config) injectSpanContext(spanContext *tracer.SpanContext, header *connectrpc.Header) {
 	clearInjected(header)
 	if spanContext == nil {
-		return false
+		return
 	}
 	carrier, merging := injectionCarrier(header)
 	cfg.core.InjectSpanContext(spanContext, carrier)
-	return merging.finish()
+	merging.finish()
 }
 
 // injectedTarget is the connecttrace.PassThroughTarget of a client call without a traced stream:
@@ -182,10 +181,7 @@ type injectedTarget struct {
 // InjectPassedThrough implements connecttrace.PassThroughTarget: it writes back the values that
 // the call injected.
 func (t *injectedTarget) InjectPassedThrough() {
-	keepAddedBaggage(t.header, func() bool {
-		restoreInjected(t.header, t.injected)
-		return false
-	})
+	keepAddedBaggage(t.header, func() { restoreInjected(t.header, t.injected) })
 }
 
 // openedProtocol returns the protocol of the call that next opened a stream for, or failed or
@@ -536,12 +532,12 @@ func awaitsWrite(spec connectrpc.Spec, info *connectrpc.CallInfo) bool {
 // are then those of the application's span, which the application may finish while the stream is
 // open.
 func (s *clientStream) injectAgain(traced bool) {
-	keepAddedBaggage(s.header, func() bool {
+	keepAddedBaggage(s.header, func() {
 		if traced && s.span != nil {
-			return s.cfg.inject(s.injectCtx, s.header)
+			s.cfg.inject(s.injectCtx, s.header)
+			return
 		}
 		restoreInjected(s.header, s.injected)
-		return false
 	})
 }
 

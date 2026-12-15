@@ -446,12 +446,13 @@ func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 
 // keepAddedBaggage runs reinject, which injects the trace headers into header again, keeping the
 // members that the application added to the W3C baggage header, as dropAdded does, and those that
-// the tracer merged into the injected value (see mergingCarrier): reinject replaces them if it
-// writes the baggage header, unless it reports that the tracer merged them, or deleted them, as it
-// does with LLM Observability. A call sharing the CallInfo that injected its own baggage has
-// already replaced or merged them, as any injection does. A value that the injected value written
-// back already merged, such as the one that clearInjected gave back, isn't added again.
-func keepAddedBaggage(header *connectrpc.Header, reinject func() (merged bool)) {
+// the tracer merged into the injected value (see mergingCarrier), even if reinject panics: reinject
+// replaces them if it writes the baggage header. Only the members that the value it writes didn't
+// merge are added back: with LLM Observability, the tracer merges them all again, and a value
+// written back merged those that the application had set when it was injected, which a call
+// sharing the CallInfo may have merged since with those added later. A call sharing the CallInfo
+// that injected its own baggage has already replaced or merged them, as any injection does.
+func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
 	var added []string
 	if values := header.Values(baggageKey); !isInjected(values) {
 		added = slices.Clone(values)
@@ -461,20 +462,55 @@ func keepAddedBaggage(header *connectrpc.Header, reinject func() (merged bool)) 
 		}
 		added = append(added, values[1:]...)
 	}
-	if reinject() || len(added) == 0 {
+	if len(added) == 0 {
+		reinject()
 		return
 	}
-	values := header.Values(baggageKey)
-	if !isInjected(values) {
-		// reinject wrote no baggage: clearInjected kept the application's.
-		return
+	defer func() {
+		values := header.Values(baggageKey)
+		if !isInjected(values) {
+			// reinject wrote no baggage, or panicked before it did: clearInjected kept the
+			// application's.
+			return
+		}
+		merged := mergedBaggage(values)
+		for _, value := range added {
+			if value = unmergedMembers(value, merged); value != "" {
+				header.Add(baggageKey, value)
+			}
+		}
+	}()
+	reinject()
+}
+
+// unmergedMembers returns the members of the W3C baggage value that aren't members of merged.
+func unmergedMembers(value, merged string) string {
+	if merged == "" {
+		return value
 	}
-	if merged := mergedBaggage(values); merged != "" && added[0] == merged {
-		added = added[1:]
+	var kept []string
+	dropped := false
+	for member := range strings.SplitSeq(value, ",") {
+		if hasMember(merged, strings.TrimSpace(member)) {
+			dropped = true
+		} else {
+			kept = append(kept, member)
+		}
 	}
-	for _, value := range added {
-		header.Add(baggageKey, value)
+	if !dropped {
+		return value
 	}
+	return strings.Join(kept, ",")
+}
+
+// hasMember reports whether the W3C baggage value holds member, ignoring surrounding whitespace.
+func hasMember(value, member string) bool {
+	for m := range strings.SplitSeq(value, ",") {
+		if strings.TrimSpace(m) == member {
+			return true
+		}
+	}
+	return false
 }
 
 // injectionChanged reports whether the injected values of header are no longer exactly those of
@@ -527,13 +563,12 @@ func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
 }
 
 // inject replaces the trace headers that an earlier call injected into header with those of the
-// span of ctx, if any, and reports whether the tracer merged or deleted the application's W3C
-// baggage (see mergingCarrier).
-func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) (merged bool) {
+// span of ctx, if any.
+func (cfg *config) inject(ctx context.Context, header *connectrpc.Header) {
 	clearInjected(header)
 	carrier, merging := injectionCarrier(header)
 	cfg.core.Inject(ctx, carrier)
-	return merging.finish()
+	merging.finish()
 }
 
 // injectionCarrier returns the carrier to inject into header, from which clearInjected removed an
@@ -550,9 +585,12 @@ func injectionCarrier(header *connectrpc.Header) (tracer.TextMapWriter, *merging
 // mergingCarrier is the headerCarrier of an injection into a header that holds the application's
 // W3C baggage. With LLM Observability, the tracer reads it through ForeachKey, and merges its
 // members, except the llmobs.* ones and those of the span's baggage items, into the baggage header
-// that it injects, or deletes it if it injects none. Set keeps the baggage that the tracer read
-// with the injected value, which clearInjected gives back. finish deletes the baggage that the
-// tracer would have deleted: it can only delete from its own carriers.
+// that it injects, or deletes it if it injects none. Without LLM Observability, the tracer doesn't
+// read it, and replaces it if it injects baggage, but a propagator may read it all the same (see
+// tracer.WithPropagator): a read doesn't tell a merge. Set tells one by the value that it sets,
+// and keeps the baggage that the tracer merged with that value, which clearInjected gives back.
+// finish deletes the baggage that the tracer would have deleted: it can only delete from its own
+// carriers.
 type mergingCarrier struct {
 	headerCarrier
 	// read is the application's baggage that the tracer read, if it did.
@@ -576,17 +614,66 @@ func (c *mergingCarrier) Set(key, value string) {
 		return
 	}
 	c.set = true
-	setInjected(c.header, key, value, c.read)
+	merged := ""
+	if c.read != "" && mergedInto(c.read, value) {
+		merged = c.read
+	}
+	setInjected(c.header, key, value, merged)
 }
 
-// finish deletes the application's baggage if the tracer read it but set no baggage header, and
-// reports whether the tracer read it, and so merged or deleted it. c may be nil.
-func (c *mergingCarrier) finish() (merged bool) {
-	if c == nil || c.read == "" {
-		return false
+// finish deletes the application's baggage if the tracer read it, set no baggage header, and
+// would have merged none of its members. c may be nil.
+func (c *mergingCarrier) finish() {
+	if c == nil || c.read == "" || c.set {
+		return
 	}
-	if !c.set {
-		c.header.Delete(baggageKey)
+	for member := range strings.SplitSeq(c.read, ",") {
+		if _, ok := mergeableKey(member); ok {
+			return
+		}
+	}
+	c.header.Delete(baggageKey)
+}
+
+// mergedInto reports whether the baggage value that the tracer injected after it read the
+// application's baggage read merged it. The tracer merges read's members in order, except those
+// that it skips (see mergeableKey) and those of the keys of the span's baggage items, which win,
+// until one would exceed its limits on baggage: value merged read if it has a member of the key of
+// each of them, up to one that wouldn't have fit. Otherwise the tracer replaced read, as it does
+// without LLM Observability.
+func mergedInto(read, value string) bool {
+	for member := range strings.SplitSeq(read, ",") {
+		member = strings.TrimSpace(member)
+		key, ok := mergeableKey(member)
+		if !ok || hasKey(value, key) {
+			continue
+		}
+		return strings.Count(value, ",")+1 >= baggageMaxMembers || len(value)+len(",")+len(member) > baggageMaxBytes
 	}
 	return true
+}
+
+// baggageMaxMembers and baggageMaxBytes are the tracer's limits on the W3C baggage that it injects.
+const (
+	baggageMaxMembers = 64
+	baggageMaxBytes   = 8192
+)
+
+// mergeableKey returns the key of a member of the application's W3C baggage, and reports whether
+// the tracer merges it with LLM Observability: it skips the members without a key and the
+// llmobs.* ones, which it injects itself.
+func mergeableKey(member string) (key string, ok bool) {
+	key, _, ok = strings.Cut(member, "=")
+	key = strings.TrimSpace(key)
+	return key, ok && key != "" && !strings.HasPrefix(key, "llmobs.")
+}
+
+// hasKey reports whether the W3C baggage value has a member of key.
+func hasKey(value, key string) bool {
+	for member := range strings.SplitSeq(value, ",") {
+		if k, _, ok := strings.Cut(member, "="); ok && strings.TrimSpace(k) == key {
+			return true
+		}
+	}
+	return false
 }
