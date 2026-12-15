@@ -647,7 +647,7 @@ func loadConfig() *Config {
 	cfg.headerAsTags = newDynamicConfig("trace_header_tags", headerTags, headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
 
 	tags, globalTagsOrigin := p.GetTagsWithOrigin("DD_TAGS")
-	cfg.globalTags = newDynamicConfig("trace_tags", parseGlobalTags(tags), globalTagsOrigin, equalMap[string], nil)
+	cfg.globalTags = newDynamicConfig("trace_tags", cleanGlobalTags(tags), globalTagsOrigin, equalMap[string], nil)
 	for k, v := range cfg.globalTags.Get() {
 		reportGlobalTagTelemetry(k, v, globalTagsOrigin)
 	}
