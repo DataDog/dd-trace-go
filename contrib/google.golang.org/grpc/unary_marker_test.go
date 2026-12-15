@@ -7,18 +7,20 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"testing"
 
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
-	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
-	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 )
 
 type testKratosCall struct {
@@ -69,6 +71,9 @@ func TestUnaryMarkerErrorPolicy(t *testing.T) {
 				assert.Equal(t, policy == "codes", call.noDebugStack)
 				assert.False(t, call.check(err, codes.NotFound))
 				assert.False(t, call.check(context.DeadlineExceeded, codes.DeadlineExceeded))
+				assert.False(t, call.check(context.Canceled, codes.Canceled))
+				unavailable := errors.Join(status.Error(codes.Unavailable, "down"), context.Canceled)
+				assert.True(t, call.check(unavailable, status.Code(unavailable)))
 				assert.True(t, call.check(status.Error(codes.Internal, "failed"), codes.Internal))
 				assert.Empty(t, mt.FinishedSpans())
 				span.Finish()

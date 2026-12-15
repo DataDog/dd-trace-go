@@ -397,6 +397,34 @@ func TestClientHTTPMetadataAndBaggageWithSeparateCarrier(t *testing.T) {
 	assert.Empty(t, req.Header)
 }
 
+type failingTransport struct{ err error }
+
+func (rt failingTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, rt.err
+}
+
+func TestHTTPClientTransportErrorPrivacy(t *testing.T) {
+	t.Setenv(envClientQueryStringEnabled, "false")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	cause := errors.New("dial failed")
+	client, err := kratoshttp.NewClient(t.Context(),
+		kratoshttp.WithEndpoint("http://example.com"),
+		kratoshttp.WithTransport(failingTransport{err: cause}),
+		kratoshttp.WithMiddleware(Client()),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+	err = client.Invoke(t.Context(), http.MethodGet, "/items?token=secret#private", nil, nil)
+	require.ErrorIs(t, err, cause)
+	var requestErr *url.Error
+	require.ErrorAs(t, err, &requestErr)
+	assert.Contains(t, requestErr.URL, "token=secret")
+	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+	assert.Nil(t, span.Tag(ext.HTTPCode))
+	assert.Equal(t, `Get "http://example.com/items": dial failed`, span.Tag(ext.ErrorMsg))
+}
+
 type unavailableTransport struct{ headers http.Header }
 
 func (rt unavailableTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -515,12 +543,53 @@ func (w *singleNodeWatcher) Next() ([]*registry.ServiceInstance, error) {
 
 func (*singleNodeWatcher) Stop() error { return nil }
 
+func TestHTTPDiscoveryTransportRetries(t *testing.T) {
+	for _, headers := range []http.Header{nil, {"Retry-After": {"1"}}} {
+		t.Run("headers="+strconv.FormatBool(headers != nil), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			retry := func(next middleware.Handler) middleware.Handler {
+				return func(ctx context.Context, req any) (any, error) {
+					_, err := next(ctx, req)
+					require.Error(t, err)
+					return next(ctx, req)
+				}
+			}
+			client, err := kratoshttp.NewClient(t.Context(),
+				kratoshttp.WithEndpoint("discovery:///svc"),
+				kratoshttp.WithTransport(unavailableTransport{headers: headers}),
+				kratoshttp.WithErrorDecoder(func(context.Context, *http.Response) error {
+					if headers != nil {
+						// Even an identical payload is remote when the custom
+						// transport returns a response with shared headers.
+						return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", selector.ErrNoAvailable.Error())
+					}
+					return kratoserrors.ServiceUnavailable("NODE_NOT_FOUND", "remote failure")
+				}),
+				kratoshttp.WithMiddleware(retry, Client(WithStatusCheck(func(int) bool { return false }))),
+			)
+			require.NoError(t, err)
+			defer client.Close()
+			require.Error(t, client.Invoke(t.Context(), http.MethodGet, "/test", nil, nil))
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 2)
+			for _, span := range spans {
+				assert.Equal(t, "503", span.Tag(ext.HTTPCode))
+				assert.Nil(t, span.Tag(ext.ErrorMsg))
+			}
+		})
+	}
+}
+
 func TestHTTPDiscoveryCustomTransport(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 	var attempt int
+	var shared *selector.Peer
 	retry := func(next middleware.Handler) middleware.Handler {
 		return func(ctx context.Context, req any) (any, error) {
+			shared, _ = selector.FromPeerContext(ctx)
+			require.NotNil(t, shared)
 			for attempt = 1; attempt <= 3; attempt++ {
 				_, err := next(ctx, req)
 				require.Equal(t, "NODE_NOT_FOUND", kratoserrors.Reason(err))
@@ -531,8 +600,14 @@ func TestHTTPDiscoveryCustomTransport(t *testing.T) {
 	client, err := kratoshttp.NewClient(context.Background(),
 		kratoshttp.WithEndpoint("discovery:///svc"),
 		kratoshttp.WithDiscovery(singleNodeDiscovery{}), kratoshttp.WithBlock(),
-		kratoshttp.WithNodeFilter(func(_ context.Context, nodes []selector.Node) []selector.Node {
-			if attempt == 2 {
+		kratoshttp.WithNodeFilter(func(ctx context.Context, nodes []selector.Node) []selector.Node {
+			peer, ok := selector.FromPeerContext(ctx)
+			require.True(t, ok)
+			assert.Same(t, shared, peer)
+			if attempt > 1 {
+				require.NotNil(t, peer.Node)
+			}
+			if attempt == 2 && peer.Node.Address() == nodes[0].Address() {
 				return nil
 			}
 			return nodes
@@ -898,6 +973,32 @@ func TestGRPCInterceptorErrorPolicy(t *testing.T) {
 			spans := mt.FinishedSpans()
 			require.Len(t, spans, 1)
 			assert.Equal(t, "DeadlineExceeded", spans[0].Tag("grpc.code"))
+			assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+		})
+	}
+}
+
+func TestGRPCExplicitStatusWithContextCause(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, io.EOF} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			tr := &testTransport{kind: transport.KindGRPC, operation: "/svc/Method", header: testHeader{}}
+			want := kratoserrors.ServiceUnavailable("DOWN", "unavailable").WithCause(cause)
+			var seen codes.Code
+			_, err := Server()(func(ctx context.Context, _ any) (any, error) {
+				ctx.Value(component).(*callState).SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
+					assert.Same(t, want, err)
+					seen = code
+					return code != codes.Unavailable
+				}, false)
+				return nil, want
+			})(transport.NewServerContext(t.Context(), tr), nil)
+			require.Same(t, want, err)
+			assert.Equal(t, codes.Unavailable, seen)
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "Unavailable", spans[0].Tag("grpc.code"))
 			assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
 		})
 	}

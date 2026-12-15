@@ -110,7 +110,10 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) bool {
 	}
 	if _, ignored := cfg.untracedMethods[method]; !ignored {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
-			return !errors.Is(err, context.Canceled) && cfg.shouldRecordError(method, err, code)
+			if code == codes.Canceled && errors.Is(err, context.Canceled) {
+				return false
+			}
+			return cfg.shouldRecordError(method, err, code)
 		}, cfg.noDebugStack)
 	}
 	return true
