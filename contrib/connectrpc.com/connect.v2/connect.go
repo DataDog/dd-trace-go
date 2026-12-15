@@ -484,7 +484,7 @@ func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
 			// application's.
 			return
 		}
-		merged := mergedBaggage(values)
+		merged := memberSet(mergedBaggage(values))
 		for _, value := range added {
 			if value = unmergedMembers(value, merged); value != "" {
 				header.Add(baggageKey, value)
@@ -494,15 +494,30 @@ func keepAddedBaggage(header *connectrpc.Header, reinject func()) {
 	reinject()
 }
 
-// unmergedMembers returns the members of the W3C baggage value that aren't members of merged.
-func unmergedMembers(value, merged string) string {
-	if merged == "" {
+// memberSet returns the members of the W3C baggage value, without surrounding whitespace, or nil
+// if value is empty. The application may forward the baggage of a request it serves, of any size,
+// so keepAddedBaggage looks its members up in a set, in time linear in the size of the baggage.
+func memberSet(value string) map[string]struct{} {
+	if value == "" {
+		return nil
+	}
+	members := make(map[string]struct{}, strings.Count(value, ",")+1)
+	for member := range strings.SplitSeq(value, ",") {
+		members[strings.TrimSpace(member)] = struct{}{}
+	}
+	return members
+}
+
+// unmergedMembers returns the members of the W3C baggage value that aren't in merged (see
+// memberSet).
+func unmergedMembers(value string, merged map[string]struct{}) string {
+	if len(merged) == 0 {
 		return value
 	}
 	var kept []string
 	dropped := false
 	for member := range strings.SplitSeq(value, ",") {
-		if hasMember(merged, strings.TrimSpace(member)) {
+		if _, ok := merged[strings.TrimSpace(member)]; ok {
 			dropped = true
 		} else {
 			kept = append(kept, member)
@@ -512,16 +527,6 @@ func unmergedMembers(value, merged string) string {
 		return value
 	}
 	return strings.Join(kept, ",")
-}
-
-// hasMember reports whether the W3C baggage value holds member, ignoring surrounding whitespace.
-func hasMember(value, member string) bool {
-	for m := range strings.SplitSeq(value, ",") {
-		if strings.TrimSpace(m) == member {
-			return true
-		}
-	}
-	return false
 }
 
 // injectionChanged reports whether the injected values of header are no longer exactly those of

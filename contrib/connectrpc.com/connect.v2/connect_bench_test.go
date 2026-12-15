@@ -8,6 +8,7 @@ package connect
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"testing"
 
 	connectrpc "connectrpc.com/connect/v2"
@@ -263,6 +264,22 @@ func BenchmarkStreamingInterceptor(b *testing.B) {
 				_ = stream.CloseSend()
 				_ = stream.Receive(&wrapperspb.StringValue{})
 				_ = stream.Close()
+			}
+		})
+	}
+}
+
+// BenchmarkKeepAddedBaggage measures a re-injection of the trace headers with LLM Observability,
+// whose tracer merged the application's W3C baggage of n members, which the application may have
+// forwarded from a request: the time grows linearly with n.
+func BenchmarkKeepAddedBaggage(b *testing.B) {
+	for _, n := range []int{64, 512, 4096} {
+		members := baggageOf(n)
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			for b.Loop() {
+				header := new(connectrpc.Header)
+				setInjected(header, baggageKey, "user=alice", members)
+				keepAddedBaggage(header, func() { setInjected(header, baggageKey, "user=alice", members) })
 			}
 		})
 	}
