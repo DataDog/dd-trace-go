@@ -33,7 +33,9 @@ func TestCITestCoreShards(t *testing.T) {
 		t.Fatal(err)
 	}
 	const base = "github.com/DataDog/dd-trace-go/v2/"
-	shuffle := []string{base + "a", base + "b", base + "c", base + "d", base + "e"}
+	const gotestingPkg = base + "internal/civisibility/integrations/gotesting"
+	otherShuffle := []string{base + "a", gotestingPkg + "/fixture", gotestingPkg + "extra"}
+	shuffle := append([]string{gotestingPkg}, otherShuffle...)
 	noShuffle := []string{
 		base + "ddtrace/tracer",
 		base + "internal/civisibility/utils",
@@ -53,8 +55,15 @@ func TestCITestCoreShards(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		write("go", "#!/usr/bin/env bash\nif [[ -n \"${GO_LIST_FAIL:-}\" ]]; then exit 1; fi\n[[ $* == 'list ./...' ]] || exit 1\nprintf '%s\\n' "+strings.Join(packages, " ")+"\n")
-		write("gotestsum", "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$CALLS\"\nexit \"${GOTESTSUM_EXIT:-0}\"\n")
+		write("go", "#!/usr/bin/env bash\nif [[ -n \"${GO_LIST_FAIL:-}\" ]]; then exit 1; fi\n[[ $* == 'list ./...' ]] || exit 1\nprintf '%s\\n' \"${GO_LIST_PACKAGES:-"+strings.Join(packages, " ")+"}\" | tr ' ' '\\n'\n")
+		write("gotestsum", `#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$CALLS"
+profile=coverage.txt
+[[ $* == *gotestsum-report-noshuffle.xml* ]] && profile=coverage-noshuffle.txt
+[[ $* == *gotestsum-report-exectrace.xml* ]] && profile=internal/exectracetest/coverage.txt
+if [[ "$profile" == "${GOTESTSUM_FAIL_PROFILE:-}" ]]; then exit 7; fi
+exit 0
+`)
 		calls := filepath.Join(dir, "calls")
 		cmd := exec.CommandContext(t.Context(), bashPath, script)
 		cmd.Dir = dir
@@ -102,7 +111,7 @@ func TestCITestCoreShards(t *testing.T) {
 		"internal/exectracetest/coverage.txt": {"./..."},
 	}
 	union := make(map[string]bool)
-	for _, shard := range []string{"all", "", "unset", "0/3", "1/3", "2/3"} {
+	for _, shard := range []string{"all", "", "unset", "gotesting", "other"} {
 		t.Run(shard, func(t *testing.T) {
 			got, output, err := run(t, shard)
 			if err != nil {
@@ -110,20 +119,19 @@ func TestCITestCoreShards(t *testing.T) {
 			}
 			want := all
 			switch shard {
-			case "0/3":
+			case "gotesting":
+				want = map[string][]string{"coverage.txt": {gotestingPkg}}
+			case "other":
 				want = map[string][]string{
+					"coverage.txt":                        otherShuffle,
 					"coverage-noshuffle.txt":              noShuffle,
 					"internal/exectracetest/coverage.txt": {"./..."},
 				}
-			case "1/3":
-				want = map[string][]string{"coverage.txt": {shuffle[0], shuffle[2], shuffle[4]}}
-			case "2/3":
-				want = map[string][]string{"coverage.txt": {shuffle[1], shuffle[3]}}
 			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("invocations = %v, want %v", got, want)
 			}
-			if strings.Contains(shard, "/") {
+			if shard == "gotesting" || shard == "other" {
 				for _, selected := range got {
 					for _, pkg := range selected {
 						if union[pkg] {
@@ -142,7 +150,23 @@ func TestCITestCoreShards(t *testing.T) {
 			}
 		}
 	}
-	for _, shard := range []string{"invalid", "3/3", "0/2"} {
+	for _, tc := range []struct {
+		name, shard, packages string
+	}{
+		{"missing-gotesting", "gotesting", strings.Join(append(append([]string{}, otherShuffle...), noShuffle...), " ")},
+		{"empty-other", "other", strings.Join(append([]string{gotestingPkg}, noShuffle...), " ")},
+		{"empty-shuffle", "all", strings.Join(noShuffle, " ")},
+		{"empty-noshuffle", "all", strings.Join(shuffle, " ")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, output, err := run(t, tc.shard, "GO_LIST_PACKAGES="+tc.packages)
+			if err == nil || len(got) != 0 || !strings.Contains(output, "empty package group") && !strings.Contains(output, "selected no packages") {
+				t.Fatalf("invalid package selection: invocations=%v, error=%v\n%s", got, err, output)
+			}
+		})
+	}
+
+	for _, shard := range []string{"invalid", "0/3", "1/3", "2/3", "0/2"} {
 		t.Run(shard, func(t *testing.T) {
 			got, output, err := run(t, shard)
 			if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
@@ -153,12 +177,25 @@ func TestCITestCoreShards(t *testing.T) {
 			}
 		})
 	}
-	for _, shard := range []string{"all", "0/3", "1/3", "2/3"} {
-		t.Run("fail/"+shard, func(t *testing.T) {
-			if _, _, err := run(t, shard, "GOTESTSUM_EXIT=1"); err == nil {
-				t.Fatalf("shard %s succeeded when gotestsum failed", shard)
+	for _, shard := range []string{"all", "gotesting", "other"} {
+		for profile := range all {
+			if shard == "gotesting" && profile != "coverage.txt" {
+				continue
 			}
-		})
+			t.Run("fail/"+shard+"/"+profile, func(t *testing.T) {
+				got, output, err := run(t, shard, "GOTESTSUM_FAIL_PROFILE="+profile)
+				if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
+					t.Fatalf("error = %v, want exit status 1\n%s", err, output)
+				}
+				wantCalls := 3
+				if shard == "gotesting" {
+					wantCalls = 1
+				}
+				if len(got) != wantCalls {
+					t.Fatalf("ran %d commands, want %d", len(got), wantCalls)
+				}
+			})
+		}
 		t.Run("go-list-fail/"+shard, func(t *testing.T) {
 			got, _, err := run(t, shard, "GO_LIST_FAIL=1")
 			if err == nil {

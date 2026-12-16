@@ -457,20 +457,8 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 			}
 		}
 		want := "true"
-		if jobID == "test-core" {
-			want = "${{ matrix.shard == 'all' }}"
-		}
 		if got != want {
 			t.Errorf("%s seed gate = %q, want %q", jobID, got, want)
-		}
-		if jobID == "test-core" {
-			strategy, _ := job["strategy"].(map[string]any)
-			matrix, _ := strategy["matrix"].(map[string]any)
-			shardExpr, _ := matrix["shard"].(string)
-			const wantShardExpr = `${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["all"]' || '["0/3", "1/3", "2/3"]') }}`
-			if shardExpr != wantShardExpr {
-				t.Errorf("test-core shard matrix = %q, want %q", shardExpr, wantShardExpr)
-			}
 		}
 	}
 
@@ -504,6 +492,57 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	}
 	if !strings.HasPrefix(pattern, strings.TrimSuffix(name, "-${{ strategy.job-index }}")) {
 		t.Errorf("pattern %q does not pair with upload name %q", pattern, name)
+	}
+}
+
+func TestUnitIntegrationTestCoreSharding(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	job, _ := jobs["test-core"].(map[string]any)
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	const wantShardExpr = `${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["all"]' || '["gotesting", "other"]') }}`
+	if matrix["shard"] != wantShardExpr {
+		t.Errorf("test-core shard matrix = %q, want %q", matrix["shard"], wantShardExpr)
+	}
+	steps, _ := job["steps"].([]any)
+	checked := make(map[string]bool)
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		name, _ := step["name"].(string)
+		with, _ := step["with"].(map[string]any)
+		switch name {
+		case "Test Core":
+			env, _ := step["env"].(map[string]any)
+			if env["CORE_SHARD"] != "${{ matrix.shard }}" {
+				t.Errorf("Test Core CORE_SHARD = %q", env["CORE_SHARD"])
+			}
+		case "Upload Coverage to Datadog":
+			const wantFiles = "${{ matrix.shard == 'gotesting' && 'coverage.txt' || 'coverage.txt coverage-noshuffle.txt ./internal/exectracetest/coverage.txt' }}"
+			if with["files"] != wantFiles {
+				t.Errorf("core coverage files = %q, want %q", with["files"], wantFiles)
+			}
+		case "Start CI service containers", "Wait for CI service containers", "Install orchestrion binary":
+			if step["if"] != "matrix.shard != 'gotesting'" {
+				t.Errorf("%s condition = %q", name, step["if"])
+			}
+		case "Stop CI service containers":
+			if step["if"] != "always() && matrix.shard != 'gotesting'" {
+				t.Errorf("%s condition = %q", name, step["if"])
+			}
+		default:
+			continue
+		}
+		checked[name] = true
+	}
+	for _, name := range []string{
+		"Test Core", "Upload Coverage to Datadog", "Start CI service containers",
+		"Wait for CI service containers", "Install orchestrion binary", "Stop CI service containers",
+	} {
+		if !checked[name] {
+			t.Errorf("missing test-core step %q", name)
+		}
 	}
 }
 

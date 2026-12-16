@@ -358,7 +358,7 @@ jobs:
         shard: >-
           ${{ fromJSON((github.event_name == 'schedule' ||
           github.event_name == 'workflow_dispatch') &&
-          '["all"]' || '["0/3", "1/3", "2/3"]') }}
+          '["all"]' || '["gotesting", "other"]') }}
     runs-on:
       group: "APM Larger Runners"
     # Bound runner use on hangs. Dynamic-analysis lanes need room for
@@ -384,6 +384,7 @@ jobs:
           submodules: recursive
 
       - name: Start CI service containers
+        if: matrix.shard != 'gotesting'
         run: docker compose up -d datadog-agent
 
       - name: Setup Go
@@ -398,9 +399,7 @@ jobs:
              "modules":["core"],
              "tags":${{ toJSON(inputs.build_tags || 'standard') }},
              "coverage":"core"}
-          # Only the full suite seeds. Shards restore the same cache
-          # without saving.
-          seed: ${{ matrix.shard == 'all' }}
+          seed: "true"
 
       - name: Restore and install development tools
         id: tools
@@ -412,11 +411,13 @@ jobs:
       # The gotesting fixture tests invoke this binary directly; without it
       # they pay `go run` module resolution inside their per-test timeouts.
       - name: Install orchestrion binary
+        if: matrix.shard != 'gotesting'
         uses: ./.github/actions/install-orchestrion
 
       # Containers were started (non-blocking) before Go setup above, so most of
       # the wait time already overlapped with it; this just waits out whatever's left.
       - name: Wait for CI service containers
+        if: matrix.shard != 'gotesting'
         run: docker compose up -d --wait --wait-timeout 120 datadog-agent
 
       - name: Test Core
@@ -493,12 +494,9 @@ jobs:
         with:
           api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: >-
-            ${{ matrix.shard == 'all' &&
-            format('coverage.txt {0}',
-            'coverage-noshuffle.txt internal/exectracetest/coverage.txt')
-            || matrix.shard == '0/3' &&
-            'coverage-noshuffle.txt internal/exectracetest/coverage.txt'
-            || 'coverage.txt' }}
+            ${{ matrix.shard == 'gotesting' && 'coverage.txt' ||
+            'coverage.txt coverage-noshuffle.txt
+            ./internal/exectracetest/coverage.txt' }}
           format: go-coverprofile
 
       - name: Report cache metrics to Datadog
@@ -518,7 +516,7 @@ jobs:
         uses: ./.github/actions/supported_configurations_validation
 
       - name: Stop CI service containers
-        if: always()
+        if: always() && matrix.shard != 'gotesting'
         run: docker compose down
 
   # Automates internal/apps/telemetry-errors/README.md's memfd/OTel-process-context
