@@ -187,7 +187,8 @@ func (c *samplingSnapshot) replaced(out metadata.MD) bool {
 	// pair could be unrelated correlation IDs.
 	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-	if traceHeader == "" && shared(c.wireKey) && (!stagedID || !otherFormat) {
+	renamed := c.traceHeader != "" && !stagedID
+	if traceHeader == "" && shared(c.wireKey) && (renamed || !otherFormat) {
 		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
@@ -286,7 +287,8 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	checkState := len(staged.Get("x-datadog-tags")) != 0 || len(staged.Get("tracestate")) != 0
 	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
 	// manual tag path. Snapshot before applying it even without other tags.
-	refresh := kind == ext.SpanKindClient && (manual || (hasKeep && appSecKeep(keep)) || changed || ((override || ruleTags > 0) && span.Root() == span))
+	appSec := hasKeep && appSecKeep(keep)
+	refresh := kind == ext.SpanKindClient && (manual || appSec || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before, reinjected metadata.MD
 	var items map[string]string
 	var priority int
@@ -376,7 +378,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, reinjected, items, priority, manual || changed)
+		ctx = refreshSampling(ctx, span, before, reinjected, items, priority, manual || appSec || changed)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -802,37 +804,64 @@ func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string
 // replay the supported priorities without changing the live span.
 func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 	fields := metadata.MD{}
-	replay := &samplingSnapshot{
-		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(fields)},
-		items:         items,
-	}
-	for _, priority := range []int{ext.PriorityUserReject, ext.PriorityAutoReject, ext.PriorityAutoKeep, ext.PriorityUserKeep} {
-		replay.previous = &priority
-		if err := tracer.Inject(span.Context(), replay); err != nil {
-			return nil
+	collect := func(previous *int) {
+		// A propagator can write partial results before rejecting a priority.
+		md := metadata.MD{}
+		replay := &samplingSnapshot{
+			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)},
+			items:         items,
+			previous:      previous,
 		}
+		if err := tracer.Inject(span.Context(), replay); err != nil {
+			return
+		}
+		for key, values := range md {
+			fields[key] = append(fields[key], values...)
+		}
+	}
+	// Only the live trace has the actual decision maker and trace tags.
+	collect(nil)
+	for _, priority := range []int{ext.PriorityUserReject, ext.PriorityAutoReject, ext.PriorityAutoKeep, ext.PriorityUserKeep} {
+		collect(&priority)
 	}
 	return fields
 }
 
-// A delegated propagator can copy baggage under an arbitrary prefix on
-// keep. A matching payload alone does not prove we own that caller field.
-func (c *samplingCarrier) includeReinjectedMarkers() {
+// A delegated propagator can copy baggage under any alias on keep. For
+// ambiguous values, require the marker to survive without the matching
+// baggage. Batch the check to bound the number of propagator calls.
+func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
+	var filtered map[string]string
+	var ambiguous []string
 	for key, values := range c.reinjected {
 		wire := c.outgoing[key]
-		if len(c.before[key]) != 0 || len(wire) != 1 || !slices.Contains(values, wire[0]) {
+		if len(c.before[key]) != 0 || len(wire) == 0 || !slices.Contains(values, wire[0]) {
 			continue
 		}
 		decoded, err := url.PathUnescape(wire[0])
 		baggage := false
 		for name, item := range c.items {
-			if strings.HasSuffix(key, strings.ToLower(name)) && (wire[0] == item || (err == nil && decoded == item)) {
+			if wire[0] == item || (err == nil && decoded == item) {
+				if filtered == nil {
+					filtered = maps.Clone(c.items)
+				}
+				delete(filtered, name)
 				baggage = true
-				break
 			}
 		}
-		if !baggage {
-			c.missing[key] = wire
+		if baggage {
+			ambiguous = append(ambiguous, key)
+		} else {
+			c.missing[key] = wire[:1]
+		}
+	}
+	if filtered != nil {
+		markers := replaySelectors(span, filtered)
+		for _, key := range ambiguous {
+			wire := c.outgoing[key]
+			if slices.Contains(markers[key], wire[0]) {
+				c.missing[key] = wire[:1]
+			}
 		}
 	}
 }
@@ -845,7 +874,7 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items,
 		before: before, reinjected: reinjected, missing: maps.Clone(before),
 	}
-	carrier.includeReinjectedMarkers()
+	carrier.includeReinjectedMarkers(span)
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
@@ -871,7 +900,11 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		if _, emitted := fields[key]; emitted || key == tracer.DefaultBaggageHeader || len(staged) != 1 {
 			continue
 		}
-		if slices.Equal(md[key], staged) && !carrier.baggageField(key, staged[0]) {
+		wire := md[key]
+		if len(wire) == 0 || slices.ContainsFunc(wire, func(v string) bool { return v != staged[0] }) {
+			continue
+		}
+		if !carrier.baggageField(key, staged[0]) {
 			fields[key] = nil
 		}
 	}
