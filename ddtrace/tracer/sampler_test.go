@@ -1692,6 +1692,22 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert.Equal(1.0, limiterRate)
 	})
 
+	t.Run("staged-root-after-child", func(t *testing.T) {
+		limiter := samplingrules.NewRateLimiter(1)
+		now := time.Now()
+		root := makeSpanAt("root", "test-service", now)
+		child := makeSpanAt("child", "test-service", now)
+		child.context.trace = root.context.trace
+		root.applyTraceRuleSampling(nil, 1, samplernames.RuleRate, limiter, now, false)
+		child.applyTraceRuleSampling(nil, 0, samplernames.RuleRate, limiter, now, false)
+		root.applyTraceRuleSampling(nil, 1, samplernames.RuleRate, limiter, now, true)
+		priority, _ := getMetric(root, keySamplingPriority)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		effective, ok := getMetric(root, keyRulesSamplerLimiterRate)
+		require.True(t, ok)
+		assert.Equal(t, 1.0, effective)
+	})
+
 	t.Run("limited-rate", func(t *testing.T) {
 		assert := assert.New(t)
 		now := time.Now()

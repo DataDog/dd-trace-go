@@ -525,6 +525,8 @@ type Decision struct {
 	debit   *debit
 	id      uint64
 	Allowed bool
+	// EffectiveRate belongs to this attempt, even if a child samples the same trace.
+	EffectiveRate float64
 }
 
 // From reports whether this is a live decision from the given limiter.
@@ -562,8 +564,8 @@ func (r *RateLimiter) decide(now time.Time, reversible bool) (Decision, float64)
 	if d.Allowed {
 		r.Allowed++
 	}
-	er := (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
-	return d, er
+	d.EffectiveRate = (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
+	return d, d.EffectiveRate
 }
 
 // Commit releases the refund checkpoint when a span's decision is final.

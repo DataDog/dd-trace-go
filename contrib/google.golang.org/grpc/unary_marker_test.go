@@ -368,6 +368,9 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	}
 	priority, _ := sc.SamplingPriority()
 	w.Set("custom-priority", strconv.Itoa(priority))
+	if p.mode == "standalone-w3c" {
+		return p.Propagator.Inject(sc, carrier)
+	}
 	return nil
 }
 
@@ -759,6 +762,7 @@ func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) erro
 			w.Set("decision-"+v, strconv.Itoa(priority))
 			if priority > 0 {
 				w.Set("keep-"+v, "yes")
+				w.Set("route-alias-"+v, v)
 			}
 			return true
 		}
@@ -1043,6 +1047,7 @@ func TestUnaryMarkerIntermediateDecision(t *testing.T) {
 		{"caller", ext.ManualKeep, ext.ManualDrop, "-1"},
 		{"repeated", ext.ManualKeep, ext.ManualDrop, "-1"},
 		{"collision", ext.ManualKeep, ext.ManualDrop, "-1"},
+		{"two-collisions", ext.ManualKeep, ext.ManualDrop, "-1"},
 		{"mixed", ext.ManualKeep, ext.ManualDrop, "-1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1065,9 +1070,12 @@ func TestUnaryMarkerIntermediateDecision(t *testing.T) {
 				md.Set("keep-green", "caller")
 			case "repeated":
 				md.Append("keep-green", "yes")
-			case "collision":
+			case "collision", "two-collisions":
 				span.SetBaggageItem("green", "yes")
 				md.Set("baggage", "route=green,green=yes")
+				if tc.name == "collision" {
+					md.Delete("route-alias-green")
+				}
 			case "mixed":
 				md.Append("keep-green", "caller")
 			}
@@ -1082,6 +1090,9 @@ func TestUnaryMarkerIntermediateDecision(t *testing.T) {
 				assert.Equal(t, []string{"yes"}, out.Get("keep-green"))
 			case "drop", "repeated", "collision":
 				assert.Empty(t, out.Get("keep-green"))
+			case "two-collisions":
+				assert.Empty(t, out.Get("keep-green"))
+				assert.Equal(t, []string{"green"}, out.Get("route-alias-green"))
 			case "mixed":
 				assert.Equal(t, []string{"yes", "caller"}, out.Get("keep-green"))
 			case "caller":
@@ -1323,6 +1334,8 @@ type delegatedMarker struct{ tracer.Propagator }
 func (p delegatedMarker) Inject(sc *tracer.SpanContext, carrier any) error {
 	if priority, _ := sc.SamplingPriority(); priority > 0 {
 		carrier.(tracer.TextMapWriter).Set("ot-baggage-keep", "acme%20corp")
+		carrier.(tracer.TextMapWriter).Set("x-keep", "yes")
+		carrier.(tracer.TextMapWriter).Set("x-keep", "yes")
 		sc.ForeachBaggageItem(func(k, v string) bool {
 			if k == "tenant" {
 				carrier.(tracer.TextMapWriter).Set("x-tenant-context", v)
@@ -1334,6 +1347,29 @@ func (p delegatedMarker) Inject(sc *tracer.SpanContext, carrier any) error {
 		})
 	}
 	return p.Propagator.Inject(sc, carrier)
+}
+
+func TestUnaryMarkerRepeatedFields(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := delegatedMarker{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "baggage"})}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualKeep, true)
+	span.SetBaggageItem("tenant", "team blue")
+	md := metadata.MD{}
+	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+	// Kratos replaces duplicate writes, whereas MDCarrier appends.
+	md.Set("x-keep", "yes")
+	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+	md.Append("x-tenant-context", "team blue")
+	span.SetTag(ext.ManualDrop, true)
+	ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+	out, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, []string{"team blue", "team blue"}, out.Get("x-tenant-context"))
+	assert.Empty(t, out.Get("x-keep"))
 }
 
 func TestUnaryMarkerLateCallerBaggage(t *testing.T) {
@@ -1474,8 +1510,19 @@ func TestUnaryMarkerLiveDecisionMaker(t *testing.T) {
 }
 
 func TestUnaryMarkerRenamedDatadogWithW3C(t *testing.T) {
+	for _, mode := range []string{"renamed", "standalone-w3c"} {
+		t.Run(mode, func(t *testing.T) { testCustomIDWithW3C(t, mode) })
+	}
+}
+
+func testCustomIDWithW3C(t *testing.T, mode string) {
 	const method = "/example.Service/Call"
-	p := renamingPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512}), false}
+	var p tracer.Propagator = renamingPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512}), false}
+	priorityKey := tracer.DefaultPriorityHeader
+	if mode == "standalone-w3c" {
+		p = decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
+		priorityKey = "custom-priority"
+	}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
@@ -1492,7 +1539,7 @@ func TestUnaryMarkerRenamedDatadogWithW3C(t *testing.T) {
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(other.Context(), grpcutil.MDCarrier(md)))
 	require.NotEqual(t, staged.Get("custom-id"), md.Get("custom-id"))
-	require.Equal(t, []string{"-1"}, md.Get(tracer.DefaultPriorityHeader))
+	require.Equal(t, []string{"-1"}, md.Get(priorityKey))
 	require.NotEmpty(t, staged.Get("traceparent"))
 	md.Set("traceparent", staged.Get("traceparent")...)
 	md.Set("tracestate", staged.Get("tracestate")...)
@@ -1559,6 +1606,27 @@ func TestUnaryMarkerWrappedConfig(t *testing.T) {
 			assert.Equal(t, md, out)
 		})
 	}
+}
+
+func TestUnaryMarkerUnchangedAppSec(t *testing.T) {
+	const method = "/example.Service/Call"
+	p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512})
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualKeep, 5)
+	staged := metadata.MD{}
+	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+	require.Equal(t, []string{"2"}, staged.Get(tracer.DefaultPriorityHeader))
+	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, staged}
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+	md := metadata.MD{"traceparent": staged.Get("traceparent"), "tracestate": staged.Get("tracestate")}
+	cfg := new(config)
+	WithCustomTag(ext.ManualKeep, 5).apply(cfg)
+	ctx, _ = cfg.matchKratos(metadata.NewOutgoingContext(ctx, md.Copy()), ext.SpanKindClient, method)
+	out, _ := metadata.FromOutgoingContext(ctx)
+	assert.Equal(t, md, out)
 }
 
 func TestUnaryMarkerSamePriority(t *testing.T) {

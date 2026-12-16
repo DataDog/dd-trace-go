@@ -371,7 +371,7 @@ func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate f
 		setOtel = true
 	} else {
 		if provisional {
-			limiterRate = t.matchedLimiterRate
+			limiterRate = s.ruleDecision.EffectiveRate
 		} else {
 			s.ruleDecision, limiterRate = limiter.Decide(now)
 		}
