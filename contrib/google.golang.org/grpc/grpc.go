@@ -169,7 +169,7 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Check for an independent sampling field before trusting a standalone
 // propagator's inferred pair.
-func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bool {
+func (c *samplingSnapshot) customDecision(span *tracer.Span) bool {
 	priority, _ := span.Context().SamplingPriority()
 	if c.previous != nil {
 		priority = *c.previous
@@ -196,10 +196,18 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
 				continue
 			}
-			if len(before[key]) == 0 || len(fields[key]) == 0 {
-				return true
+			// A keep-only legacy baggage copy isn't a sampling decision.
+			if name, ok := strings.CutPrefix(key, tracer.DefaultBaggageHeaderPrefix); ok && (len(before[key]) == 0 || len(fields[key]) == 0) {
+				if item, exists := c.items[name]; exists && !slices.ContainsFunc(headers[key], func(v string) bool {
+					decoded, err := url.PathUnescape(v)
+					return v != item && (err != nil || decoded != item)
+				}) {
+					continue
+				}
 			}
-			if len(out[key]) > 0 && !slices.Equal(before[key], fields[key]) {
+			// A replacement may omit its priority entirely. The two
+			// replays, not the outgoing carrier, identify decision fields.
+			if !slices.Equal(before[key], fields[key]) {
 				return true
 			}
 		}
@@ -234,8 +242,9 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 	// Request correlation fields can mirror the trace/span pair even
 	// when a separate sampling flag accompanies W3C. An explicitly
 	// configured trace header still takes precedence above.
-	correlation := strings.EqualFold(c.wireKey, "x-request-id") || strings.EqualFold(c.wireKey, "x-correlation-id")
-	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && !correlation && c.customDecision(span, out))) {
+	name := strings.TrimPrefix(strings.ToLower(c.wireKey), "x-")
+	correlation := name == "request-id" || name == "correlation-id"
+	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && !correlation && c.customDecision(span))) {
 		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
@@ -901,18 +910,10 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		}
 	}
 	aliases := make(map[string][]string)
-	suffix := "-dd-probe"
 	for key, values := range c.missing {
 		wire := c.outgoing[key]
 		if len(values) == 0 || len(wire) == 0 || wire[0] != values[0] || key == tracer.DefaultBaggageHeader {
 			continue
-		}
-		if len(c.before[key]) != 0 && len(wire) == 1 {
-			continue
-		}
-		// Unmarking a moved key must not strip part of its original name.
-		for strings.Contains(key, suffix) {
-			suffix += suffix
 		}
 		aliases[wire[0]] = append(aliases[wire[0]], key)
 		if decoded, err := url.PathUnescape(wire[0]); err == nil && decoded != wire[0] {
@@ -921,6 +922,9 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 	}
 	// Vary all matching items together: one set of priority replays
 	// regardless of the number of distinct baggage values.
+	// Prefix rather than append: fixed-width serializers may discard
+	// everything appended to a full value.
+	const prefix = "dd-probe-"
 	var probe map[string]string
 	var candidates []string
 	for name, item := range c.items {
@@ -931,7 +935,7 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		if probe == nil {
 			probe = maps.Clone(c.items)
 		}
-		probe[name] = item + suffix
+		probe[name] = prefix + item
 		candidates = append(candidates, keys...)
 		aliases[item] = nil // Probe duplicate items, but check their keys only once.
 	}
@@ -939,14 +943,20 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		return
 	}
 	markers := replaySelectors(span, probe)
-	// A different item in the same batch can select the marker key.
+	// Only normalize keys that actually moved. A stable field that
+	// happens to contain the probe text must not mask another alias.
 	for key, values := range markers {
-		if original := strings.ReplaceAll(key, suffix, ""); original != key {
+		if len(c.before[key]) != 0 || len(c.reinjected[key]) != 0 || len(c.outgoing[key]) != 0 {
+			continue
+		}
+		if original := strings.ReplaceAll(key, prefix, ""); original != key {
 			markers[original] = append(markers[original], values...)
 		}
 	}
 	for _, key := range candidates {
-		if !slices.Contains(markers[key], c.outgoing[key][0]) {
+		// Changing a selector can suppress a constant marker. Only a
+		// field that followed the probe value is evidence of a copy.
+		if values := markers[key]; len(values) != 0 && !slices.Contains(values, c.outgoing[key][0]) {
 			delete(c.missing, key)
 		}
 	}
@@ -962,9 +972,6 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 	}
 	carrier.includeReinjectedMarkers(span)
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
-		return ctx
-	}
-	if current, _ := span.Context().SamplingPriority(); !manual && current == priority && !carrier.stateChanged {
 		return ctx
 	}
 	const tags = "x-datadog-tags"
@@ -996,7 +1003,11 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		}
 		if !carrier.baggageField(key, staged[0]) {
 			fields[key] = nil
+			carrier.stateChanged = true
 		}
+	}
+	if current, _ := span.Context().SamplingPriority(); !manual && current == priority && !carrier.stateChanged {
+		return ctx
 	}
 	if md == nil {
 		md = metadata.MD{}
