@@ -16,6 +16,9 @@ import (
 )
 
 func TestToolsCacheRepoRoot(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
 	raw, err := os.ReadFile("../../.github/actions/tools-cache/action.yml")
 	if err != nil {
 		t.Fatal(err)
