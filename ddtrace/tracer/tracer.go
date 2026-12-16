@@ -379,9 +379,13 @@ func buildLLMObsConfig(c *config) (llmobsconfig.Config, error) {
 		resolvedAgentless = false
 	} else {
 		var err error
+		// An agent that did not answer at startup may still come up, so keep
+		// agent mode as the tracer and telemetry do. Only a disabled agent is
+		// known to be absent.
 		resolvedAgentless, err = llmobs.ResolveAgentlessEnabled(
 			c.internalConfig.LLMObsAgentlessEnabled(),
 			af.evpProxyV2,
+			c.agentEnabled() && !af.reachable,
 		)
 		if err != nil {
 			return llmobsconfig.Config{}, err
@@ -404,6 +408,13 @@ func buildLLMObsConfig(c *config) (llmobsconfig.Config, error) {
 			Site:       c.internalConfig.Site(),
 		},
 		TestBaseURL: c.llmobsTestBaseURL,
+	}
+	if resolvedAgentless {
+		if u := c.internalConfig.RawAgentURL(); u != nil && u.Scheme == "unix" {
+			// The tracer client dials the agent socket. Let LLMObs build a
+			// network client to reach the intake.
+			cfg.TracerConfig.HTTPClient = nil
+		}
 	}
 	if c.llmobsHTTPClient != nil {
 		cfg.TracerConfig.HTTPClient = c.llmobsHTTPClient

@@ -3273,6 +3273,7 @@ func TestResolveAgentlessEnabled(t *testing.T) {
 		name                string
 		agentlessEnabled    *bool
 		agentSupportsLLMObs bool
+		agentUnreachable    bool
 		wantResolved        bool
 		wantErr             string
 	}{
@@ -3306,11 +3307,29 @@ func TestResolveAgentlessEnabled(t *testing.T) {
 			agentSupportsLLMObs: false,
 			wantErr:             "agent is not available or does not support LLMObs",
 		},
+		{
+			name:             "unset defaults to agent mode when agent is unreachable",
+			agentlessEnabled: nil,
+			agentUnreachable: true,
+			wantResolved:     false,
+		},
+		{
+			name:             "explicit false uses agent mode when agent is unreachable",
+			agentlessEnabled: &falseVal,
+			agentUnreachable: true,
+			wantResolved:     false,
+		},
+		{
+			name:             "explicit true is honored when agent is unreachable",
+			agentlessEnabled: &trueVal,
+			agentUnreachable: true,
+			wantResolved:     true,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			resolved, err := llmobs.ResolveAgentlessEnabled(tc.agentlessEnabled, tc.agentSupportsLLMObs)
+			resolved, err := llmobs.ResolveAgentlessEnabled(tc.agentlessEnabled, tc.agentSupportsLLMObs, tc.agentUnreachable)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
