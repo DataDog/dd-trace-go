@@ -26,10 +26,6 @@ const componentName = "gin-gonic/gin"
 
 var instr *instrumentation.Instrumentation
 
-// errHandlerPanic is the span error when a handler panics. It does not contain
-// the panic value, because that value can contain request data or credentials.
-var errHandlerPanic = errors.New("handler panicked")
-
 func init() {
 	instr = instrumentation.Load(instrumentation.PackageGin)
 }
@@ -66,12 +62,14 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 			recovered any
 		)
 		defer func() {
-			// Reached on normal return, after a panic was recovered below, or
-			// while runtime.Goexit unwinds (panicked stays false there).
+			// Reached on normal return, while a panic raised again below
+			// unwinds, or while runtime.Goexit unwinds (panicked stays false).
+			nilPanic := panicked && recovered == nil
+			if nilPanic {
+				httptrace.RecordPanic(span, recovered)
+			}
 			finishSpan(cfg, c, finishSpans, panicked, recovered)
-			if panicked {
-				// A recovery middleware earlier in the chain only runs once the
-				// span is finished, so the panic is re-raised after recording it.
+			if nilPanic {
 				panic(recovered)
 			}
 		}()
@@ -85,8 +83,15 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 				if !normal {
 					// recover returns nil for runtime.Goexit and, with
 					// GODEBUG=panicnil=1, for panic(nil). Goexit keeps unwinding
-					// past this function, so the code below only runs for panics.
+					// past this function, so the code after it only runs for panics.
 					recovered = recover()
+					if recovered != nil {
+						if !cfg.useGinErrors || len(c.Errors) == 0 {
+							httptrace.RecordPanic(span, recovered)
+						}
+						panicked = true
+						panic(recovered)
+					}
 				}
 			}()
 			// AppSec runs the rest of the chain itself, so it has to sit inside
@@ -126,17 +131,14 @@ func (cfg *config) routeTag(route string, req *http.Request) tracer.StartSpanOpt
 
 func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFunc, panicked bool, recovered any) {
 	status := c.Writer.Status()
-	var finishOpts []tracer.FinishOption
-	if panicked && recovered != http.ErrAbortHandler {
-		if !c.Writer.Written() && !isBrokenConnection(recovered) {
-			// Nothing has been sent yet, so the response is going to be a 500.
-			status = http.StatusInternalServerError
-		}
-		finishOpts = append(finishOpts, tracer.WithError(errHandlerPanic))
+	panicked = panicked && recovered != http.ErrAbortHandler
+	if panicked && !c.Writer.Written() && !isBrokenConnection(recovered) {
+		// Nothing has been sent yet, so the response is going to be a 500.
+		status = http.StatusInternalServerError
 	}
 	statusError := cfg.isStatusError != nil && cfg.isStatusError(status)
-	if cfg.useGinErrors && (statusError || len(finishOpts) > 0) && len(c.Errors) > 0 {
-		// Applied after the panic error so that the errors the user opted into win.
+	var finishOpts []tracer.FinishOption
+	if cfg.useGinErrors && (statusError || panicked) && len(c.Errors) > 0 {
 		finishOpts = append(finishOpts, tracer.WithError(errors.New(c.Errors.String())))
 	}
 	if cfg.isStatusError == nil {

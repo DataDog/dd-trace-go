@@ -512,7 +512,7 @@ func TestAppSecPanic(t *testing.T) {
 	spans := mt.FinishedSpans()
 	require.Len(t, spans, 1)
 	require.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
-	require.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+	require.Equal(t, "boom", spans[0].Tag(ext.ErrorMsg))
 }
 
 // TestHidesEscapedColon checks that a route that gin reports with more ":name"

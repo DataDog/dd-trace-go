@@ -28,6 +28,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/agenttest"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
@@ -331,6 +332,64 @@ func TestError(t *testing.T) {
 // deliberate panic(nil) in the panicnil=1 test.
 func panicWith(v any) { panic(v) }
 
+type savedCart struct{ quantities map[string]int }
+
+//go:noinline
+func (c *savedCart) addItem(sku string) { c.quantities[sku]++ }
+
+//go:noinline
+func sortedColumn(columns []string, idx int) string { return columns[idx] }
+
+func TestPanicsAreDistinct(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(Middleware("shop"))
+	router.POST("/carts/:id/items", func(*gin.Context) {
+		(&savedCart{}).addItem("sku_TEST01")
+	})
+	router.GET("/tables/sort-column", func(c *gin.Context) {
+		c.String(http.StatusOK, sortedColumn(strings.Split(c.Query("columns"), ","), 5))
+	})
+	router.POST("/charges", func(c *gin.Context) {
+		span, _ := tracer.SpanFromContext(c.Request.Context())
+		span.SetTag(ext.Error, errors.New("charge declined for account 1001"))
+		c.Status(http.StatusInternalServerError)
+	})
+
+	for _, r := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil),
+		httptest.NewRequest(http.MethodGet, "/tables/sort-column?columns=id,name,total", nil),
+		httptest.NewRequest(http.MethodPost, "/charges", nil),
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+	}
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	const pkg = "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2"
+	for i, want := range []struct{ errorType, errorMsg, topFrame string }{
+		{"runtime.plainError", "assignment to entry in nil map", pkg + ".(*savedCart).addItem"},
+		{"runtime.boundsError", "runtime error: index out of range [5] with length 3", pkg + ".sortedColumn"},
+	} {
+		s := spans[i]
+		assert.Equal(t, "500", s.Tag(ext.HTTPCode))
+		assert.Equal(t, want.errorType, s.Tag(ext.ErrorType))
+		assert.Equal(t, want.errorMsg, s.Tag(ext.ErrorMsg))
+		stack, _ := s.Tag(ext.ErrorHandlingStack).(string)
+		assert.True(t, strings.HasPrefix(stack, want.topFrame+"\n"), "error.handling_stack starts with %s:\n%s", want.topFrame, stack)
+	}
+	// The 500 status doesn't replace the error the handler set.
+	assert.Equal(t, "500", spans[2].Tag(ext.HTTPCode))
+	assert.Equal(t, "*errors.errorString", spans[2].Tag(ext.ErrorType))
+	assert.Equal(t, "charge declined for account 1001", spans[2].Tag(ext.ErrorMsg))
+	assert.Contains(t, spans[2].Tag(ext.ErrorHandlingStack), pkg+".TestPanicsAreDistinct.func3")
+}
+
 func TestPanicWithRecoveryMiddleware(t *testing.T) {
 	t.Run("recovery registered before the tracer", func(t *testing.T) {
 		mt := mocktracer.Start()
@@ -351,7 +410,8 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		require.Len(t, spans, 1)
 		span := spans[0]
 		assert.Equal(t, "500", span.Tag(ext.HTTPCode))
-		assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
+		assert.Equal(t, "string", span.Tag(ext.ErrorType))
+		assert.Equal(t, "boom", span.Tag(ext.ErrorMsg))
 		assert.Equal(t, "GET /boom", span.Tag(ext.ResourceName))
 	})
 
@@ -372,28 +432,8 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
-		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
-	})
-
-	t.Run("panic value is not recorded", func(t *testing.T) {
-		mt := mocktracer.Start()
-		defer mt.Stop()
-
-		router := gin.New()
-		router.Use(gin.Recovery())
-		router.Use(Middleware("foobar"))
-		router.GET("/secret", func(*gin.Context) {
-			panic("token=s3cr3t")
-		})
-
-		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest("GET", "/secret", nil))
-
-		spans := mt.FinishedSpans()
-		require.Len(t, spans, 1)
-		for k, v := range spans[0].Tags() {
-			assert.NotContains(t, fmt.Sprint(v), "s3cr3t", "tag %s", k)
-		}
+		assert.Equal(t, "*errors.errorString", spans[0].Tag(ext.ErrorType))
+		assert.Equal(t, "kaboom", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("broken connection keeps the staged status", func(t *testing.T) {
@@ -505,6 +545,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		require.Len(t, spans, 1)
 		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
 		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "db down")
+		assert.Nil(t, spans[0].Tag(ext.ErrorStack))
 	})
 
 	t.Run("gin errors are not tagged on a panic without WithUseGinErrors", func(t *testing.T) {
@@ -525,7 +566,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Nil(t, spans[0].Tag("gin.errors"))
-		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "boom", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("nil panic is propagated with panicnil=1", func(t *testing.T) {
@@ -546,6 +587,34 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "*runtime.PanicNilError", spans[0].Tag(ext.ErrorType))
+		assert.True(t, strings.HasPrefix(spans[0].Tag(ext.ErrorStack).(string), "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2.Middleware"))
+	})
+
+	t.Run("panic seen by an outer traced handler", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("shop"))
+		router.POST("/carts/:id/items", func(*gin.Context) {
+			(&savedCart{}).addItem("sku_TEST01")
+		})
+		serve := func(w http.ResponseWriter, r *http.Request) {
+			tw, tr, afterHandle, _ := httptrace.BeforeHandle(nil, w, r)
+			defer afterHandle()
+			router.ServeHTTP(tw, tr)
+		}
+
+		assert.Panics(t, func() {
+			serve(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil))
+		})
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		for _, s := range spans {
+			stack, _ := s.Tag(ext.ErrorHandlingStack).(string)
+			assert.True(t, strings.HasPrefix(stack, "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2.(*savedCart).addItem\n"), stack)
+		}
 	})
 
 	t.Run("runtime.Goexit is not turned into a panic", func(t *testing.T) {
@@ -630,7 +699,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "202", spans[0].Tag(ext.HTTPCode))
-		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "late", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("panic is propagated", func(t *testing.T) {
