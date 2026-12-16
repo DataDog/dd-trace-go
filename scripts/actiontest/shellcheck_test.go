@@ -49,6 +49,13 @@ func TestShellcheckScript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			pwd := exec.CommandContext(t.Context(), "bash", "-c", "pwd -P")
+			pwd.Dir = dir
+			pwdOutput, err := pwd.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			shellDir := strings.TrimSpace(string(pwdOutput))
 			for _, name := range []string{"scripts", ".github", "bin"} {
 				if tc.noScripts && name == "scripts" {
 					continue
@@ -77,7 +84,9 @@ func TestShellcheckScript(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := os.Symlink(target, filepath.Join(dir, "bin", name)); err != nil {
+				target = strings.ReplaceAll(filepath.ToSlash(target), "'", "'\\''")
+				wrapper := "#!/bin/bash\nexec '" + target + "' \"$@\"\n"
+				if err := os.WriteFile(filepath.Join(dir, "bin", name), []byte(wrapper), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -103,18 +112,33 @@ exit "$P1"
 			args := []string{script}
 			invalid := tc.invalid
 			if invalid == "absolute" {
-				invalid = filepath.Join(dir, "scripts/a file.sh")
+				invalid = shellDir + "/scripts/a file.sh"
 			}
 			if invalid != "" {
 				args = append(args, invalid)
 			}
 			cmd := exec.CommandContext(t.Context(), "bash", args...)
 			cmd.Dir = dir
-			cmd.Env = []string{
+			overrides := []string{
 				"PATH=" + filepath.Join(dir, "bin"), "CALLS=" + calls,
 				fmt.Sprintf("P1=%d", tc.p1), fmt.Sprintf("P2=%d", tc.p2),
 				"P1OUT=" + tc.p1out, "P2OUT=" + tc.p2out, "P2ERR=" + tc.p2err,
 			}
+			for _, entry := range os.Environ() {
+				key, _, _ := strings.Cut(entry, "=")
+				overridden := false
+				for _, value := range overrides {
+					name, _, _ := strings.Cut(value, "=")
+					if strings.EqualFold(key, name) {
+						overridden = true
+						break
+					}
+				}
+				if !overridden {
+					cmd.Env = append(cmd.Env, entry)
+				}
+			}
+			cmd.Env = append(cmd.Env, overrides...)
 			output, runErr := cmd.CombinedOutput()
 			status := 0
 			if runErr != nil {
@@ -156,7 +180,7 @@ exit "$P1"
 			for i, pass := range passes {
 				got := strings.Split(strings.TrimSuffix(pass, "\n"), "\n")
 				if tc.docker {
-					prefix := []string{"run", "--rm", "--volume", dir + ":/mnt", "koalaman/shellcheck:stable"}
+					prefix := []string{"run", "--rm", "--volume", shellDir + ":/mnt", "koalaman/shellcheck:stable"}
 					if len(got) < len(prefix) || !slices.Equal(got[:len(prefix)], prefix) {
 						t.Fatalf("docker args = %q, want prefix %q", got, prefix)
 					}
