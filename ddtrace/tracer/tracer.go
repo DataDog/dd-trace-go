@@ -1484,7 +1484,7 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 		// propagator may use them to select a sampling header. Run
 		// sampling above on the real context to preserve root identity.
 		previous, items := c.DatadogSamplingHeaders()
-		observer, observe := carrier.(interface{ SetDatadogSamplingConfig(string, int) })
+		observer, observe := carrier.(interface{ SetDatadogSamplingConfig(string, string, int) })
 		if observe || previous != nil || len(items) != 0 || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
 			view := &SpanContext{
 				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace, samplingOnly: true,
@@ -1504,7 +1504,7 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 				defer samplingConfigs.Delete(view)
 				err := t.config.propagator.Inject(view, carrier)
 				if cfg := config.Load(); cfg != nil {
-					observer.SetDatadogSamplingConfig(cfg.TraceHeader, cfg.MaxTagsHeaderLen)
+					observer.SetDatadogSamplingConfig(cfg.TraceHeader, cfg.ParentHeader, cfg.MaxTagsHeaderLen)
 				}
 				return err
 			}

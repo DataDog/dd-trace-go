@@ -131,20 +131,25 @@ func (stagedCarrier) DatadogStagedHeaders() {}
 // Replay the original priority with the current propagator inputs.
 type samplingSnapshot struct {
 	stagedCarrier
-	previous *int
-	items    map[string]string
-	traceID  string
-	spanID   string
-	pending  string
-	wireKey  string
+	previous  *int
+	items     map[string]string
+	traceID   string
+	spanID    string
+	pending   string
+	wireKey   string
+	parentKey string
+	pairs     []idPair
 }
 
 // Writer adapters can rename the trace key, and standalone propagators
 // have no configuration to report. Track the trace/parent pair as a
 // fallback, never a lone matching value (e.g. a request ID).
 func (c *samplingSnapshot) Set(key, value string) {
+	// A configured parent identifies the corresponding trace write even
+	// when a wrapper appends another pair of decimal correlation IDs.
 	if c.pending != "" && value == c.spanID {
 		c.wireKey = c.pending
+		c.pairs = append(c.pairs, idPair{trace: c.pending, parent: key})
 	}
 	c.pending = ""
 	if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
@@ -153,8 +158,17 @@ func (c *samplingSnapshot) Set(key, value string) {
 	c.MDCarrier.Set(key, value)
 }
 
-func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader string, _ int) {
+type idPair struct{ trace, parent string }
+
+func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader, parentHeader string, _ int) {
 	c.traceHeader = traceHeader
+	for _, pair := range c.pairs {
+		if strings.EqualFold(pair.parent, parentHeader) {
+			c.wireKey = pair.trace
+			c.parentKey = pair.parent
+			break
+		}
+	}
 }
 
 func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
@@ -187,47 +201,54 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 	if err := tracer.Inject(span.Context(), replay); err != nil {
 		return false
 	}
-	// A field that disappears on one priority might just be baggage
-	// sent on keep. Repeat that priority with different baggage before
-	// counting a matching value as an independent decision.
+	// Decide from explicit fields first. A rejected baggage probe
+	// must not mask a priority found later in the metadata map.
 	before := metadata.MD(c.MDCarrier)
 	items := indexBaggage(c.items)
-	for _, side := range []*samplingSnapshot{c, replay} {
-		var varied metadata.MD
-		for key, values := range metadata.MD(side.MDCarrier) {
+	candidates := make(baggageValues)
+	var keys []string
+	for _, headers := range []metadata.MD{before, fields} {
+		for key, values := range headers {
 			switch key {
 			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
 				continue
 			}
-			if slices.Equal(before[key], fields[key]) {
+			if len(values) == 0 || slices.Equal(before[key], fields[key]) {
 				continue
 			}
-			if len(before[key]) > 0 && len(fields[key]) > 0 {
-				// A stripped flag alone does not establish a second trace.
-				// A delegated Datadog writer can still lose its priority.
-				if len(out[key]) > 0 || c.traceHeader != "" {
+			if len(before[key]) != 0 && len(fields[key]) != 0 {
+				// An exact priority transition identifies the format even
+				// when middleware stripped its header. A boolean flag alone
+				// on a W3C-only propagator does not.
+				if len(out[key]) != 0 || c.traceHeader != "" ||
+					(slices.Contains(before[key], strconv.Itoa(priority)) && slices.Contains(fields[key], strconv.Itoa(probe))) {
 					return true
 				}
 				continue
 			}
-			if len(values) == 0 {
-				continue
-			}
-			if !items.matches(values[0]) {
+			if !items.selectValue(values[0], candidates) {
 				return true
 			}
-			if varied == nil {
-				varied = metadata.MD{}
-				check := &samplingSnapshot{
-					stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(varied)},
-					previous:      side.previous,
-					items:         variedBaggage(c.items),
-				}
-				if err := tracer.Inject(span.Context(), check); err != nil {
-					return false
-				}
-			}
-			if slices.Equal(varied[key], values) {
+			keys = append(keys, key)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	// Vary only matching payloads, leaving unrelated selectors intact.
+	for _, side := range []*samplingSnapshot{c, replay} {
+		varied := metadata.MD{}
+		check := &samplingSnapshot{
+			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(varied)},
+			previous:      side.previous,
+			items:         variedBaggage(c.items, candidates),
+		}
+		if err := tracer.Inject(span.Context(), check); err != nil {
+			continue
+		}
+		for _, key := range keys {
+			values := metadata.MD(side.MDCarrier)[key]
+			if len(values) > 0 && values[0] != "" && slices.Equal(varied[key], values) {
 				return true
 			}
 		}
@@ -255,17 +276,16 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			break
 		}
 	}
-	// A wrapper can filter Datadog entirely while still reporting its
-	// configuration. Require a separate decision even for renamed keys.
+	// Only trust a renamed ID without additional evidence when it was
+	// followed by the actual delegated parent, not an unrelated pair.
 	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-	// A writer may rename the Datadog ID to a request ID. In that
-	// case the delegated configuration and parent identify the pair.
 	name := strings.TrimPrefix(strings.ToLower(c.wireKey), "x-")
 	correlation := name == "request-id" || name == "correlation-id"
-	delegated := c.traceHeader != "" && shared(tracer.DefaultParentIDHeader)
-	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && (!correlation || delegated) && c.customDecision(span, out))) {
-		traceHeader = c.wireKey
+	if traceHeader == "" && shared(c.wireKey) {
+		if !otherFormat || (!stagedID && (shared(c.parentKey) || (!correlation && c.customDecision(span, out)))) {
+			traceHeader = c.wireKey
+		}
 	}
 	if traceHeader != "" {
 		const tags = "x-datadog-tags"
@@ -491,7 +511,7 @@ func (c *samplingCarrier) DatadogSamplingHeaders() (*int, map[string]string) {
 	return nil, c.items
 }
 
-func (c *samplingCarrier) SetDatadogSamplingConfig(traceHeader string, limit int) {
+func (c *samplingCarrier) SetDatadogSamplingConfig(traceHeader, _ string, limit int) {
 	c.maxTagsLen = limit
 	// This callback runs after injection, including through writer adapters.
 	// Don't recreate orphan sampling fields when middleware removed the
@@ -920,9 +940,12 @@ func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 
 // Vary the payload without growing it beyond a serializer's byte limit.
 // Change both ends, including values already starting with probe text.
-func variedBaggage(items map[string]string) map[string]string {
-	probe := make(map[string]string, len(items))
+func variedBaggage(items map[string]string, selected baggageValues) map[string]string {
+	probe := maps.Clone(items)
 	for name, item := range items {
+		if !selected[item] || item == "" {
+			continue
+		}
 		b := []byte(item)
 		for i, ch := range b {
 			switch {
@@ -952,12 +975,16 @@ func indexBaggage(items map[string]string) baggageValues {
 	return values
 }
 
-func (values baggageValues) matches(value string) bool {
-	if values[value] {
-		return true
+func (values baggageValues) selectValue(value string, selected baggageValues) bool {
+	if !values[value] {
+		decoded, err := url.PathUnescape(value)
+		if err != nil || !values[decoded] {
+			return false
+		}
+		value = decoded
 	}
-	decoded, err := url.PathUnescape(value)
-	return err == nil && values[decoded]
+	selected[value] = true
+	return true
 }
 
 // A delegated propagator can copy baggage under any alias on keep.
@@ -973,30 +1000,92 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		return
 	}
 	items := indexBaggage(c.items)
-	var markers metadata.MD
+	candidates := make(baggageValues)
+	var aliases []string
 	for key, values := range c.missing {
 		wire := c.outgoing[key]
 		if len(values) == 0 || len(wire) == 0 || wire[0] != values[0] || key == tracer.DefaultBaggageHeader {
 			continue
 		}
-		if !items.matches(wire[0]) {
+		// A field belonging only to the previous selector cannot be
+		// explained by a newly propagated item of the same value.
+		if c.reinjected != nil && len(c.reinjected[key]) == 0 {
 			continue
 		}
-		// An explicit keep marker can carry a routing payload. Its
-		// presence, not the payload, represents the sampling decision.
-		name := strings.TrimPrefix(key, "x-")
-		if name == "keep" || strings.HasPrefix(name, "keep-") {
+		if !items.selectValue(wire[0], candidates) {
 			continue
 		}
-		if markers == nil {
-			markers = replaySelectors(span, variedBaggage(c.items))
-		}
-		// A stable constant is independent of baggage. Otherwise the
-		// value may have moved with its key, or failed validation.
-		// Never try to strip probe text from an application header.
-		if !slices.Contains(markers[key], wire[0]) {
+		if wire[0] == "" {
+			// Empty input cannot be varied within its original byte budget.
 			delete(c.missing, key)
+			continue
 		}
+		aliases = append(aliases, key)
+	}
+	if len(aliases) == 0 {
+		return
+	}
+	probe := variedBaggage(c.items, candidates)
+	markers := replaySelectors(span, probe)
+	// A copy of the selector itself may have participated in the batch.
+	// Retry only missing payloads, restoring the other selectors. This
+	// keeps the number of replays independent of the baggage count.
+	retry := make(baggageValues)
+	replacements := make(map[string]string, len(candidates))
+	for name, item := range c.items {
+		if candidates[item] {
+			replacements[item] = strings.ToLower(probe[name])
+		}
+	}
+	for _, key := range aliases {
+		if len(markers[key]) != 0 {
+			continue
+		}
+		// A selector can also equal the payload. Compare the moved
+		// field without touching a pre-existing application key.
+		value := c.outgoing[key][0]
+		if replacement := replacements[value]; replacement != "" {
+			moved := strings.ReplaceAll(key, strings.ToLower(value), replacement)
+			if len(c.outgoing[moved]) == 0 && len(markers[moved]) != 0 {
+				markers[key] = markers[moved]
+				continue
+			}
+		}
+		items.selectValue(value, retry)
+	}
+	// If a selector and an exact-match alias both vanished, keep
+	// selectors embedded in the missing keys stable for the retry.
+	if len(retry) > 1 {
+		for _, key := range aliases {
+			if len(markers[key]) == 0 {
+				for token := range strings.SplitSeq(key, "-") {
+					if token != c.outgoing[key][0] {
+						delete(retry, token)
+					}
+				}
+			}
+		}
+	}
+	if len(retry) > 0 && len(retry) < len(candidates) {
+		replayed := replaySelectors(span, variedBaggage(c.items, retry))
+		for _, key := range aliases {
+			if len(markers[key]) == 0 && retry[c.outgoing[key][0]] {
+				markers[key] = replayed[key]
+			}
+		}
+	}
+	for _, key := range aliases {
+		value := c.outgoing[key][0]
+		if slices.Contains(markers[key], value) {
+			continue
+		}
+		// A route marker can carry the route itself. Do not treat every
+		// header with a keep prefix as such a marker.
+		name := strings.TrimPrefix(key, "x-")
+		if name == "keep-route" && value == c.items["route"] {
+			continue
+		}
+		delete(c.missing, key)
 	}
 }
 
