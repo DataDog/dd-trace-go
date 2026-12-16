@@ -355,7 +355,7 @@ type decimalPropagator struct {
 func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
 	traceKey := "custom-id"
-	if p.mode == "w3c" || p.mode == "filtered" || p.mode == "duplicate" {
+	if p.mode == "w3c" || p.mode == "filtered" || p.mode == "duplicate" || p.mode == "flag" {
 		if p.mode == "filtered" {
 			carrier = w3cOnlyWriter{w}
 		}
@@ -368,6 +368,10 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 		}
 		w.Set("x-request-id", strconv.FormatUint(sc.TraceIDLower(), 10))
 		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
+		if p.mode == "flag" {
+			priority, _ := sc.SamplingPriority()
+			w.Set("x-sampled", strconv.FormatBool(priority > 0))
+		}
 		return nil
 	}
 	if p.mode == "correlations" {
@@ -390,7 +394,7 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 }
 
 func TestUnaryMarkerW3CWithoutDatadog(t *testing.T) {
-	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate"} {
+	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate", "flag", "filtered-keep"} {
 		t.Run(style, func(t *testing.T) {
 			testW3CWithoutDatadog(t, style)
 		})
@@ -400,13 +404,17 @@ func TestUnaryMarkerW3CWithoutDatadog(t *testing.T) {
 func testW3CWithoutDatadog(t *testing.T, style string) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 	mode := "w3c"
+	keepOnly := style == "filtered-keep"
 	switch style {
-	case "filtered":
-		mode, style = style, "datadog,tracecontext"
-	case "duplicate":
+	case "filtered", "filtered-keep":
+		mode, style = "filtered", "datadog,tracecontext"
+	case "duplicate", "flag":
 		mode, style = style, "tracecontext"
 	}
 	p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, MaxTagsHeaderLen: 512}), mode}
+	if keepOnly {
+		p.Propagator = keepOnlyPropagator{p.Propagator}
+	}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
@@ -439,6 +447,14 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	out, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{strings.TrimSuffix(parent, "00") + "01"}, out.Get("traceparent"))
 	assert.Equal(t, []string{"456"}, out.Get("x-request-id"))
+	if mode == "flag" {
+		assert.Equal(t, []string{"true"}, out.Get("x-sampled"))
+	}
+	if keepOnly {
+		assert.Equal(t, []string{"yes"}, out.Get("x-keep"))
+	}
+	assert.NotContains(t, out, tracer.DefaultPriorityHeader)
+	assert.NotContains(t, out, "x-datadog-tags")
 }
 
 func TestUnaryMarkerReplacementTrace(t *testing.T) {
@@ -1059,6 +1075,41 @@ func TestUnaryMarkerManualReplay(t *testing.T) {
 		}
 		assert.Equal(t, []string{want}, out.Get("decision-green"))
 	}
+}
+
+type countingPropagator struct {
+	tracer.Propagator
+	calls int
+}
+
+func (p *countingPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	p.calls++
+	return p.Propagator.Inject(sc, carrier)
+}
+
+func TestUnaryMarkerBatchedCleanup(t *testing.T) {
+	p := &countingPropagator{Propagator: customSamplingPropagator{tracer.NewPropagator(nil)}}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span := tracer.StartSpan("kratos.request")
+	defer span.Finish()
+	c := samplingCarrier{items: map[string]string{}, outgoing: metadata.MD{}, missing: metadata.MD{}}
+	for i := range 64 {
+		name, value := "item"+strconv.Itoa(i), "value"+strconv.Itoa(i)
+		c.items[name] = value
+		c.outgoing.Set("alias-"+name, value)
+	}
+	c.reinjected = c.outgoing.Copy()
+	c.includeReinjectedMarkers(span)
+	assert.Empty(t, c.missing)
+	assert.LessOrEqual(t, p.calls, 5)
+
+	// The selector and the marker value both collide with baggage.
+	c.items = map[string]string{"route": "blue-dd-probe", "tenant": "yes", "copy": "yes"}
+	c.outgoing = metadata.Pairs("keep-blue-dd-probe", "yes", "route-alias-blue-dd-probe", "blue-dd-probe")
+	c.reinjected = c.outgoing.Copy()
+	c.includeReinjectedMarkers(span)
+	assert.Equal(t, metadata.Pairs("keep-blue-dd-probe", "yes"), c.missing)
 }
 
 func TestUnaryMarkerSelectorValueMarker(t *testing.T) {

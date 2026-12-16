@@ -231,7 +231,11 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 	// configuration. Require a separate decision even for renamed keys.
 	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && c.customDecision(span, out))) {
+	// Request correlation fields can mirror the trace/span pair even
+	// when a separate sampling flag accompanies W3C. An explicitly
+	// configured trace header still takes precedence above.
+	correlation := strings.EqualFold(c.wireKey, "x-request-id") || strings.EqualFold(c.wireKey, "x-correlation-id")
+	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && !correlation && c.customDecision(span, out))) {
 		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
@@ -448,6 +452,7 @@ type samplingCarrier struct {
 	items        map[string]string
 	baggage      map[string]string
 	maxTagsLen   int
+	priorityKey  string
 	stateChanged bool
 }
 
@@ -457,8 +462,18 @@ func (c *samplingCarrier) DatadogSamplingHeaders() (*int, map[string]string) {
 	return nil, c.items
 }
 
-func (c *samplingCarrier) SetDatadogSamplingConfig(_ string, limit int) {
+func (c *samplingCarrier) SetDatadogSamplingConfig(traceHeader string, limit int) {
 	c.maxTagsLen = limit
+	// This callback runs after injection, including through writer adapters.
+	// Don't recreate orphan sampling fields when middleware removed the
+	// Datadog context and retained only another propagation format.
+	if len(c.before.Get(traceHeader)) > 0 && len(c.outgoing.Get(traceHeader)) == 0 {
+		for _, key := range []string{c.priorityKey, tracer.DefaultPriorityHeader, "x-datadog-tags"} {
+			if key != "" && len(c.outgoing.Get(key)) == 0 {
+				metadata.MD(c.MDCarrier).Delete(key)
+			}
+		}
+	}
 }
 
 // Custom propagators may emit a legacy baggage item only on keep.
@@ -506,6 +521,7 @@ func traceField(lines []string, sep, prefix string) string {
 }
 
 func (c *samplingCarrier) SetDatadogSamplingPriority(key, value string) {
+	c.priorityKey = key
 	c.MDCarrier.Set(key, value)
 }
 
@@ -885,6 +901,7 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		}
 	}
 	aliases := make(map[string][]string)
+	suffix := "-dd-probe"
 	for key, values := range c.missing {
 		wire := c.outgoing[key]
 		if len(values) == 0 || len(wire) == 0 || wire[0] != values[0] || key == tracer.DefaultBaggageHeader {
@@ -893,35 +910,43 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		if len(c.before[key]) != 0 && len(wire) == 1 {
 			continue
 		}
-		aliases[wire[0]] = append(aliases[wire[0]], key)
-	}
-	for value, keys := range aliases {
-		const suffix = "-dd-probe"
-		decoded, err := url.PathUnescape(value)
-		var probe map[string]string
-		for name, item := range c.items {
-			if value == item || (err == nil && decoded == item) {
-				if probe == nil {
-					probe = maps.Clone(c.items)
-				}
-				probe[name] = item + suffix
-			}
+		// Unmarking a moved key must not strip part of its original name.
+		for strings.Contains(key, suffix) {
+			suffix += suffix
 		}
-		if probe == nil {
+		aliases[wire[0]] = append(aliases[wire[0]], key)
+		if decoded, err := url.PathUnescape(wire[0]); err == nil && decoded != wire[0] {
+			aliases[decoded] = append(aliases[decoded], key)
+		}
+	}
+	// Vary all matching items together: one set of priority replays
+	// regardless of the number of distinct baggage values.
+	var probe map[string]string
+	var candidates []string
+	for name, item := range c.items {
+		keys, ok := aliases[item]
+		if !ok {
 			continue
 		}
-		markers := replaySelectors(span, probe)
-		selector := strings.ToLower(value)
-		for _, key := range keys {
-			if slices.Contains(markers[key], value) {
-				continue
-			}
-			if selector != "" && strings.Contains(key, selector) {
-				moved := strings.ReplaceAll(key, selector, selector+suffix)
-				if slices.Contains(markers[moved], value) {
-					continue
-				}
-			}
+		if probe == nil {
+			probe = maps.Clone(c.items)
+		}
+		probe[name] = item + suffix
+		candidates = append(candidates, keys...)
+		aliases[item] = nil // Probe duplicate items, but check their keys only once.
+	}
+	if probe == nil {
+		return
+	}
+	markers := replaySelectors(span, probe)
+	// A different item in the same batch can select the marker key.
+	for key, values := range markers {
+		if original := strings.ReplaceAll(key, suffix, ""); original != key {
+			markers[original] = append(markers[original], values...)
+		}
+	}
+	for _, key := range candidates {
+		if !slices.Contains(markers[key], c.outgoing[key][0]) {
 			delete(c.missing, key)
 		}
 	}
