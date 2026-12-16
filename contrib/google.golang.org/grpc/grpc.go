@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -130,6 +132,24 @@ type samplingSnapshot struct {
 	stagedCarrier
 	previous *int
 	items    map[string]string
+	traceID  string
+	spanID   string
+	pending  string
+}
+
+// A writer-only wrapper hides SetDatadogTraceID. Datadog writes its
+// decimal trace ID before the parent ID (both can match on a root).
+func (c *samplingSnapshot) Set(key, value string) {
+	if c.traceHeader == "" {
+		if c.pending != "" && value == c.spanID {
+			c.traceHeader = c.pending
+		}
+		c.pending = ""
+		if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
+			c.pending = key
+		}
+	}
+	c.MDCarrier.Set(key, value)
 }
 
 func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
@@ -263,7 +283,12 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			})
 		}
 		before = metadata.MD{}
-		snapshot := &samplingSnapshot{stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}, items: items}
+		snapshot := &samplingSnapshot{
+			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)},
+			items:         items,
+			traceID:       strconv.FormatUint(span.Context().TraceIDLower(), 10),
+			spanID:        strconv.FormatUint(span.Context().SpanID(), 10),
+		}
 		if changed {
 			snapshot.previous = &previous
 		}
@@ -361,8 +386,9 @@ func (c *samplingCarrier) baggageField(key, value string) bool {
 	if !ok {
 		return false
 	}
+	decoded, err := url.PathUnescape(value)
 	for k, v := range c.items {
-		if strings.EqualFold(k, name) && v == value {
+		if strings.EqualFold(k, name) && (v == value || (err == nil && v == decoded)) {
 			return true
 		}
 	}
@@ -630,11 +656,52 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 	return []string{merged.String()}
 }
 
+// A selector changes only when middleware also propagated its new value.
+// Replay uses the staged selector so its old marker can be removed.
+func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string) map[string]string {
+	var updated map[string]string
+	span.Context().ForeachBaggageItem(func(key, value string) bool {
+		if old, ok := staged[key]; ok && old == value {
+			return true
+		}
+		if wire, ok := outgoingItem(md, key); ok && wire == value {
+			if updated == nil {
+				updated = make(map[string]string, len(staged))
+				maps.Copy(updated, staged)
+			}
+			updated[key] = value
+		}
+		return true
+	})
+	if updated != nil {
+		return updated
+	}
+	return staged
+}
+
+func outgoingItem(md metadata.MD, key string) (string, bool) {
+	for _, line := range md.Get(tracer.DefaultBaggageHeader) {
+		for member := range strings.SplitSeq(line, ",") {
+			pair, _, _ := strings.Cut(member, ";")
+			k, v, ok := strings.Cut(pair, "=")
+			if ok && strings.TrimSpace(k) == key {
+				decoded, err := url.PathUnescape(strings.TrimSpace(v))
+				return decoded, err == nil
+			}
+		}
+	}
+	if values := md.Get(tracer.DefaultBaggageHeaderPrefix + key); len(values) > 0 {
+		decoded, err := url.PathUnescape(values[len(values)-1])
+		return decoded, err == nil
+	}
+	return "", false
+}
+
 // Another interceptor may have changed the span since Kratos injected it.
 func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, items map[string]string, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: items}
+	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: outgoingItems(span, md, items)}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
@@ -643,6 +710,15 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	}
 	const tags = "x-datadog-tags"
 	if fields[tags] != nil || before[tags] != nil {
+		// A writer-only adapter hides the configured limit. Do not grow
+		// beyond the existing wire size or the newly encoded header.
+		if carrier.maxTagsLen == 0 {
+			for _, values := range [][]string{md[tags], fields[tags]} {
+				for _, value := range values {
+					carrier.maxTagsLen = max(carrier.maxTagsLen, len(value))
+				}
+			}
+		}
 		fields[tags] = samplingTags(md[tags], fields[tags], carrier.maxTagsLen)
 	}
 	// A custom propagator may express keep solely by a field's presence.

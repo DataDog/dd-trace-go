@@ -10,6 +10,7 @@
 package kratos
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -355,13 +356,20 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	if current == again || (current.Request != nil && current.Request == again.Request && current.Request != previous.Request) {
 		return true
 	}
-	// A retry can replace a retained body with an empty io.NopCloser.
-	// Require a fresh header map as well for value-typed wrappers.
+	// A retry can replace both the header map and the body with
+	// empty placeholders. Inspect size without reading a borrowed body.
 	header := reflect.ValueOf(current.Header).Pointer()
 	newHeader := header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
 	body := reflect.ValueOf(current.Body)
-	if (newHeader || body.Kind() == reflect.Pointer) && body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
-		return true
+	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
+		if body.Kind() == reflect.Pointer {
+			return true
+		}
+		// io.NopCloser embeds the reader but hides its Size method.
+		// Unlike Len, Size still reports the original size after decoding.
+		if wrappedBodyHasData(body) {
+			return true
+		}
 	}
 	// Retry cleanup can replace even an already empty map. Without a
 	// distinct request or body, only accept a new empty map for the
@@ -370,6 +378,23 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 		return false
 	}
 	return newHeader
+}
+
+func wrappedBodyHasData(body reflect.Value) bool {
+	if body.Kind() != reflect.Struct || body.Type().PkgPath() != "io" {
+		return false
+	}
+	reader := body.FieldByName("Reader")
+	if !reader.CanInterface() {
+		return false
+	}
+	switch r := reader.Interface().(type) {
+	case *strings.Reader:
+		return r != nil && r.Size() > 0
+	case *bytes.Reader:
+		return r != nil && r.Size() > 0
+	}
+	return false
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {

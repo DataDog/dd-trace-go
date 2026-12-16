@@ -1033,7 +1033,10 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"reply_after_populated", true, true},
 		{"reply_after_empty", false, true},
 		{"json_body", false, true},
+		{"json_reused_headers", false, true},
+		{"json_nil_headers", false, true},
 		{"body_cleanup", false, false},
+		{"combined_cleanup", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
@@ -1046,23 +1049,31 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 				tr.reply.Set("Retry-After", "1")
 			}
 			tr.response = &http.Response{StatusCode: 503, Header: http.Header(tr.reply), Body: http.NoBody}
-			if tc.name == "json_body" {
+			if strings.HasPrefix(tc.name, "json_") {
 				tr.response.Body = io.NopCloser(strings.NewReader("{}"))
+			}
+			if tc.name == "json_nil_headers" {
+				tr.response.Header = nil
 			}
 			ctx := transport.NewClientContext(t.Context(), tr)
 			local := kratoserrors.ServiceUnavailable("LOCAL", "request not sent")
 			handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, _ any) (any, error) {
 				tr.reply = testHeader{}
 				if tc.received {
-					tr.response = &http.Response{StatusCode: 503, Header: http.Header(tr.reply), Body: http.NoBody}
-					if tc.name == "json_body" {
+					h := http.Header(tr.reply)
+					if tc.name == "json_reused_headers" || tc.name == "json_nil_headers" {
+						h = tr.response.Header
+					}
+					tr.response = &http.Response{StatusCode: 503, Header: h, Body: http.NoBody}
+					if strings.HasPrefix(tc.name, "json_") {
 						tr.response.Body = io.NopCloser(strings.NewReader(`{"code":503,"reason":"BUSY","message":"retry"}`))
 					}
 					return nil, kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 				}
-				if tc.name == "body_cleanup" {
+				if tc.name == "body_cleanup" || tc.name == "combined_cleanup" {
 					tr.response.Body = io.NopCloser(strings.NewReader(""))
-				} else {
+				}
+				if tc.name != "body_cleanup" {
 					tr.response.Header = http.Header(tr.reply)
 				}
 				return nil, local
