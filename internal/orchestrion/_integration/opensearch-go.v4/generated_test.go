@@ -19,10 +19,50 @@ func Test(t *testing.T) {
 	harness.Run(t, new(TestCase))
 }
 
+func TestAPIClients(t *testing.T) {
+	harness.Run(t, new(TestCaseAPIClients))
+}
+
+func TestAPIDefaultClients(t *testing.T) {
+	harness.Run(t, new(TestCaseAPIDefaultClients))
+}
+
+func TestAliasedImport(t *testing.T) {
+	harness.Run(t, new(TestCaseAliasedImport))
+}
+
 func TestClient(t *testing.T) {
 	harness.Run(t, new(TestCaseClient))
 }
 
+func TestConstructorError(t *testing.T) {
+	harness.Run(t, new(TestCaseConstructorError))
+}
+
+func TestConstructors(t *testing.T) {
+	harness.Run(t, new(TestCaseConstructors))
+}
+
+func TestContribAPIClient(t *testing.T) {
+	harness.Run(t, new(TestCaseContribAPIClient))
+}
+
+func TestContribClient(t *testing.T) {
+	harness.Run(t, new(TestCaseContribClient))
+}
+
 func TestDefaultClient(t *testing.T) {
 	harness.Run(t, new(TestCaseDefaultClient))
+}
+
+func TestDependency(t *testing.T) {
+	harness.Run(t, new(TestCaseDependency))
+}
+
+func TestManualTraceClient(t *testing.T) {
+	harness.Run(t, new(TestCaseManualTraceClient))
+}
+
+func TestPackageVar(t *testing.T) {
+	harness.Run(t, new(TestCasePackageVar))
 }

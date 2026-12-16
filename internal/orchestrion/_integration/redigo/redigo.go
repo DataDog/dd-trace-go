@@ -85,7 +85,9 @@ func (tc *TestCase) Run(ctx context.Context, t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	res, err := client.Do("GET", tc.key, ctx)
+	// DoContext on a pooled connection requires the traced connection to
+	// implement redis.ConnWithContext.
+	res, err := redis.DoContext(client, ctx, "GET", tc.key)
 	require.NoError(t, err)
 	require.NotEmpty(t, res)
 }

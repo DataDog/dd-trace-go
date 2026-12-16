@@ -34,3 +34,12 @@ func New() *http.Transport {
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 }
+
+// NewDirect returns a transport like [New] that never uses a proxy. It is for
+// the Lambda Runtime API and Extensions API: a proxy from the environment can
+// break function init, so aws-lambda-go also sends those calls without one.
+func NewDirect() *http.Transport {
+	t := New()
+	t.Proxy = nil
+	return t
+}

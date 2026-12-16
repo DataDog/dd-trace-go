@@ -21,6 +21,8 @@ const (
 	EnvGitRepositoryURL = "DD_GIT_REPOSITORY_URL"
 	// EnvGitCommitSha specifies the environment variable name git commit sha
 	EnvGitCommitSha = "DD_GIT_COMMIT_SHA"
+	// EnvGitBranch specifies the environment variable name for git branch
+	EnvGitBranch = "DD_GIT_BRANCH"
 	// EnvDDTags specifies the environment variable name global tags
 	EnvDDTags = "DD_TAGS"
 
@@ -28,6 +30,8 @@ const (
 	TagRepositoryURL = "git.repository_url"
 	// TagCommitSha specifies the tag name for git commit sha
 	TagCommitSha = "git.commit.sha"
+	// TagGitBranch specifies the tag name for git branch
+	TagGitBranch = "git.branch"
 	// TagGoPath specifies the tag name for go module path
 	TagGoPath = "go_path"
 

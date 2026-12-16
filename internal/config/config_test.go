@@ -3278,3 +3278,30 @@ func TestInjectDatadogAttributeEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestOtelResourceAttributesWithSpaces(t *testing.T) {
+	t.Run("single tag with a space and a trailing comma", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,")
+
+		assert.Equal(t, map[string]any{"service": "my app"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("several tags with spaces", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,custom=a b")
+
+		assert.Equal(t, map[string]any{"service": "my app", "custom": "a b"}, loadConfig().GlobalTags())
+	})
+}
+
+func TestDiscardedOtelResourceAttributesFallBackToDDValues(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel-service,service.version=9.9.9,deployment.environment=otel-env,invalid")
+	t.Setenv("DD_SERVICE", "dd-service")
+	t.Setenv("DD_VERSION", "1.2.3")
+	t.Setenv("DD_ENV", "dd-env")
+
+	cfg := loadConfig()
+
+	assert.Equal(t, "dd-service", cfg.ServiceName())
+	assert.Equal(t, "1.2.3", cfg.Version())
+	assert.Equal(t, "dd-env", cfg.Env())
+}
