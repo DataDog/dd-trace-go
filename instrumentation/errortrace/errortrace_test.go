@@ -210,6 +210,20 @@ func TestWrapKeepsOuterError(t *testing.T) {
 	})
 }
 
+// TestWrapTypedNilInChain checks that wrapping an error whose chain holds a
+// nil *TracerError does not panic, and records a new stack.
+func TestWrapTypedNilInChain(t *testing.T) {
+	err := fmt.Errorf("op: %w", Wrap(nil))
+
+	var wrapped *TracerError
+	assert.NotPanics(t, func() { wrapped = Wrap(err) })
+	if assert.NotNil(t, wrapped) {
+		assert.Equal(t, "op: <nil>", wrapped.Error())
+		assert.Equal(t, err, wrapped.Unwrap())
+		assert.NotEmpty(t, wrapped.Format())
+	}
+}
+
 func TestUnwrap(t *testing.T) {
 	t.Run("unwrap nil", func(t *testing.T) {
 		assert := assert.New(t)

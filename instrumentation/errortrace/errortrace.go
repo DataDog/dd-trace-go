@@ -51,8 +51,11 @@ func WrapN(err error, skip uint) *TracerError {
 			return e
 		}
 		// err wraps a TracerError. Keep err, so its message and its own error
-		// types stay, and reuse the stack recorded for the TracerError.
-		return &TracerError{rawStack: e.rawStack, inner: err}
+		// types stay, and reuse the stack recorded for the TracerError. A nil
+		// one has no stack, so a new one is recorded below.
+		if e != nil {
+			return &TracerError{rawStack: e.rawStack, inner: err}
+		}
 	}
 
 	telemetry.Count(telemetry.NamespaceTracers, "errorstack.source", []string{"source:TracerError"}).Submit(1)
