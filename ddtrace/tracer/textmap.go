@@ -631,6 +631,11 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		ctx.trace.unsetPropagatingTag(keyTraceID128)
 	}
 	traceID := strconv.FormatUint(ctx.traceID.Lower(), 10)
+	if ctx.samplingOnly {
+		if slot, ok := samplingConfigs.Load(ctx); ok {
+			slot.(*atomic.Pointer[PropagatorConfig]).Store(p.cfg)
+		}
+	}
 	// A staged writer must recognize a custom trace header when checking
 	// whether an intervening interceptor replaced the outgoing trace.
 	if w, ok := writer.(interface{ SetDatadogTraceID(string, string) }); ok {

@@ -6,6 +6,7 @@
 package kratos
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1035,8 +1036,10 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"json_body", false, true},
 		{"json_reused_headers", false, true},
 		{"json_nil_headers", false, true},
+		{"json_buffer", false, true},
 		{"body_cleanup", false, false},
 		{"combined_cleanup", false, false},
+		{"pointer_cleanup", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
@@ -1066,12 +1069,19 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					}
 					tr.response = &http.Response{StatusCode: 503, Header: h, Body: http.NoBody}
 					if strings.HasPrefix(tc.name, "json_") {
-						tr.response.Body = io.NopCloser(strings.NewReader(`{"code":503,"reason":"BUSY","message":"retry"}`))
+						const data = `{"code":503,"reason":"BUSY","message":"retry"}`
+						if tc.name == "json_buffer" {
+							tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
+						} else {
+							tr.response.Body = io.NopCloser(strings.NewReader(data))
+						}
 					}
 					return nil, kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 				}
 				if tc.name == "body_cleanup" || tc.name == "combined_cleanup" {
 					tr.response.Body = io.NopCloser(strings.NewReader(""))
+				} else if tc.name == "pointer_cleanup" {
+					tr.response.Body = &struct{ io.ReadCloser }{http.NoBody}
 				}
 				if tc.name != "body_cleanup" {
 					tr.response.Header = http.Header(tr.reply)

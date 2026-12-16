@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -132,24 +131,12 @@ type samplingSnapshot struct {
 	stagedCarrier
 	previous *int
 	items    map[string]string
-	traceID  string
-	spanID   string
-	pending  string
 }
 
-// A writer-only wrapper hides SetDatadogTraceID. Datadog writes its
-// decimal trace ID before the parent ID (both can match on a root).
-func (c *samplingSnapshot) Set(key, value string) {
-	if c.traceHeader == "" {
-		if c.pending != "" && value == c.spanID {
-			c.traceHeader = c.pending
-		}
-		c.pending = ""
-		if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
-			c.pending = key
-		}
-	}
-	c.MDCarrier.Set(key, value)
+// A root span can have identical trace, parent, and request IDs.
+// Use the configured trace key rather than inferring it from their values.
+func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader string, _ int) {
+	c.traceHeader = traceHeader
 }
 
 func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
@@ -286,8 +273,6 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		snapshot := &samplingSnapshot{
 			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)},
 			items:         items,
-			traceID:       strconv.FormatUint(span.Context().TraceIDLower(), 10),
-			spanID:        strconv.FormatUint(span.Context().SpanID(), 10),
 		}
 		if changed {
 			snapshot.previous = &previous
@@ -379,6 +364,10 @@ func (c *samplingCarrier) DatadogSamplingHeaders() (*int, map[string]string) {
 	return nil, c.items
 }
 
+func (c *samplingCarrier) SetDatadogSamplingConfig(_ string, limit int) {
+	c.maxTagsLen = limit
+}
+
 // Custom propagators may emit a legacy baggage item only on keep.
 // Match its full field, never a sampling field with a similar suffix.
 func (c *samplingCarrier) baggageField(key, value string) bool {
@@ -389,7 +378,10 @@ func (c *samplingCarrier) baggageField(key, value string) bool {
 	decoded, err := url.PathUnescape(value)
 	for k, v := range c.items {
 		if strings.EqualFold(k, name) && (v == value || (err == nil && v == decoded)) {
-			return true
+			// If the propagator already serialized this item via W3C,
+			// a priority-dependent legacy field is a separate marker.
+			wire, sent := w3cItem(c.before, k)
+			return !sent || wire != v
 		}
 	}
 	return false
@@ -679,16 +671,34 @@ func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string) 
 	return staged
 }
 
-func outgoingItem(md metadata.MD, key string) (string, bool) {
-	for _, line := range md.Get(tracer.DefaultBaggageHeader) {
-		for member := range strings.SplitSeq(line, ",") {
-			pair, _, _ := strings.Cut(member, ";")
-			k, v, ok := strings.Cut(pair, "=")
-			if ok && strings.TrimSpace(k) == key {
-				decoded, err := url.PathUnescape(strings.TrimSpace(v))
-				return decoded, err == nil
-			}
+// As in tracer extraction, the last gRPC header wins as a whole and
+// later members in that header replace earlier values of the same key.
+func w3cItem(md metadata.MD, key string) (string, bool) {
+	lines := md.Get(tracer.DefaultBaggageHeader)
+	if len(lines) == 0 {
+		return "", false
+	}
+	var value string
+	for member := range strings.SplitSeq(lines[len(lines)-1], ",") {
+		pair, _, _ := strings.Cut(member, ";")
+		k, v, ok := strings.Cut(pair, "=")
+		if ok && strings.TrimSpace(k) == key {
+			value = strings.TrimSpace(v)
 		}
+	}
+	if value == "" {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(value)
+	if err != nil {
+		return value, true
+	}
+	return decoded, true
+}
+
+func outgoingItem(md metadata.MD, key string) (string, bool) {
+	if value, ok := w3cItem(md, key); ok {
+		return value, true
 	}
 	if values := md.Get(tracer.DefaultBaggageHeaderPrefix + key); len(values) > 0 {
 		decoded, err := url.PathUnescape(values[len(values)-1])
@@ -710,8 +720,8 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	}
 	const tags = "x-datadog-tags"
 	if fields[tags] != nil || before[tags] != nil {
-		// A writer-only adapter hides the configured limit. Do not grow
-		// beyond the existing wire size or the newly encoded header.
+		// Custom propagators without a Datadog configuration may still
+		// emit tags. Use a conservative bound only in that case.
 		if carrier.maxTagsLen == 0 {
 			for _, values := range [][]string{md[tags], fields[tags]} {
 				for _, value := range values {

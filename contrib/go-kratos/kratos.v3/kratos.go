@@ -361,15 +361,8 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	header := reflect.ValueOf(current.Header).Pointer()
 	newHeader := header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
 	body := reflect.ValueOf(current.Body)
-	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
-		if body.Kind() == reflect.Pointer {
-			return true
-		}
-		// io.NopCloser embeds the reader but hides its Size method.
-		// Unlike Len, Size still reports the original size after decoding.
-		if wrappedBodyHasData(body) {
-			return true
-		}
+	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body && wrappedBodyHasData(body) {
+		return true
 	}
 	// Retry cleanup can replace even an already empty map. Without a
 	// distinct request or body, only accept a new empty map for the
@@ -381,6 +374,8 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 }
 
 func wrappedBodyHasData(body reflect.Value) bool {
+	// A changed pointer by itself can also be an empty cleanup wrapper.
+	// io.NopCloser embeds the reader but hides its Size method.
 	if body.Kind() != reflect.Struct || body.Type().PkgPath() != "io" {
 		return false
 	}
@@ -389,6 +384,10 @@ func wrappedBodyHasData(body reflect.Value) bool {
 		return false
 	}
 	switch r := reader.Interface().(type) {
+	case *bytes.Buffer:
+		// ReadAll drains the buffer and resets Len, but retains its
+		// backing storage. A new zero-value buffer has no storage.
+		return r != nil && r.Cap() > 0
 	case *strings.Reader:
 		return r != nil && r.Size() > 0
 	case *bytes.Reader:

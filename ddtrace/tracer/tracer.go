@@ -1457,6 +1457,11 @@ func (t *tracer) Stop() {
 	t.config.httpClient.CloseIdleConnections()
 }
 
+// A propagator adapter may forward only TextMapWriter.Set. Associate the
+// actual Datadog configuration with the private view for this injection
+// only, without growing every SpanContext or modifying a shared trace.
+var samplingConfigs sync.Map // *SpanContext -> *atomic.Pointer[PropagatorConfig]
+
 // Inject uses the configured or default TextMap Propagator.
 func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 	if !t.config.internalConfig.TracingEnabled() {
@@ -1479,7 +1484,8 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 		// propagator may use them to select a sampling header. Run
 		// sampling above on the real context to preserve root identity.
 		previous, items := c.DatadogSamplingHeaders()
-		if previous != nil || len(items) != 0 || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
+		observer, observe := carrier.(interface{ SetDatadogSamplingConfig(string, int) })
+		if observe || previous != nil || len(items) != 0 || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
 			view := &SpanContext{
 				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace, samplingOnly: true,
 				origin:   ctx.origin, // +checklocksignore - Read-only after init.
@@ -1491,6 +1497,16 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 			if previous != nil {
 				view.trace = newTrace()
 				view.setSamplingPriority(*previous, samplernames.Unknown)
+			}
+			if observe {
+				var config atomic.Pointer[PropagatorConfig]
+				samplingConfigs.Store(view, &config)
+				defer samplingConfigs.Delete(view)
+				err := t.config.propagator.Inject(view, carrier)
+				if cfg := config.Load(); cfg != nil {
+					observer.SetDatadogSamplingConfig(cfg.TraceHeader, cfg.MaxTagsHeaderLen)
+				}
+				return err
 			}
 			ctx = view
 		}
