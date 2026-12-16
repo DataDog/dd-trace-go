@@ -477,7 +477,10 @@ func TestClientGRPCLegacyBaggageRetry(t *testing.T) {
 				assert.NotContains(t, header.Get("baggage"), "tenant=")
 			} else {
 				assert.Equal(t, []string{tenant}, md.Get("ot-baggage-tenant"))
-				staged := out.Value(component).(*callState).KratosGRPCHeaders()
+				call := out.Value(component).(*callState)
+				staged := call.KratosGRPCHeaders()
+				call.KratosGRPCSpan().SetBaggageItem("tenant", "changed")
+				assert.Equal(t, tenant, call.KratosGRPCBaggage()["tenant"])
 				assert.Equal(t, []string{tenant}, staged.Get("ot-baggage-tenant"))
 				assert.Equal(t, []string{"east"}, staged.Get("ot-baggage-region"))
 				assert.Equal(t, "east", header.Get("ot-baggage-region"))
@@ -1030,6 +1033,7 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"reply_after_populated", true, true},
 		{"reply_after_empty", false, true},
 		{"json_body", false, true},
+		{"body_cleanup", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
@@ -1056,7 +1060,11 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					}
 					return nil, kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 				}
-				tr.response.Header = http.Header(tr.reply)
+				if tc.name == "body_cleanup" {
+					tr.response.Body = io.NopCloser(strings.NewReader(""))
+				} else {
+					tr.response.Header = http.Header(tr.reply)
+				}
 				return nil, local
 			})
 			_, err := handler(ctx, nil)

@@ -129,9 +129,12 @@ func (stagedCarrier) DatadogStagedHeaders() {}
 type samplingSnapshot struct {
 	stagedCarrier
 	previous *int
+	items    map[string]string
 }
 
-func (c *samplingSnapshot) DatadogSamplingHeaders() *int { return c.previous }
+func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
+	return c.previous, c.items
+}
 
 func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 	c.traceHeader = key
@@ -142,13 +145,18 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // a child of this root, or an entirely unrelated trace.
 func (c *stagedCarrier) replaced(out metadata.MD) bool {
 	before := metadata.MD(c.MDCarrier)
-	if c.traceHeader != "" && len(out.Get(c.traceHeader)) > 0 {
+	traceHeader := c.traceHeader
+	if traceHeader == "" && len(before.Get(tracer.DefaultTraceIDHeader)) != 0 {
+		// A writer-only adapter hides SetDatadogTraceID.
+		traceHeader = tracer.DefaultTraceIDHeader
+	}
+	if traceHeader != "" && len(out.Get(traceHeader)) > 0 {
 		const tags = "x-datadog-tags"
 		if traceField(before.Get(tags), ",", "_dd.p.tid=") != traceField(out.Get(tags), ",", "_dd.p.tid=") {
 			return true
 		}
 	}
-	for _, key := range []string{c.traceHeader, "x-b3-traceid", "b3", "traceparent"} {
+	for _, key := range []string{traceHeader, "x-b3-traceid", "b3", "traceparent"} {
 		if key == "" || len(before.Get(key)) == 0 || len(out.Get(key)) == 0 {
 			continue
 		}
@@ -229,14 +237,33 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		previous = injected.KratosGRPCPriority()
 		changed = current != previous
 	}
+	var staged metadata.MD
+	if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); ok {
+		staged = original.KratosGRPCHeaders()
+	}
+	// A forced keep can replace a rule keep without changing priority.
+	// Compare the decision maker and probability state in that case.
+	checkState := len(staged.Get("x-datadog-tags")) != 0 || len(staged.Get("tracestate")) != 0
 	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
 	// manual tag path. Snapshot before applying it even without other tags.
 	refresh := kind == ext.SpanKindClient && (manual || (hasKeep && appSecKeep(keep)) || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
+	var items map[string]string
 	var priority int
-	if refresh {
+	if refresh || (kind == ext.SpanKindClient && checkState) {
+		if original, ok := marker.(interface{ KratosGRPCBaggage() map[string]string }); ok {
+			items = original.KratosGRPCBaggage()
+		} else {
+			span.Context().ForeachBaggageItem(func(k, v string) bool {
+				if items == nil {
+					items = make(map[string]string)
+				}
+				items[k] = v
+				return true
+			})
+		}
 		before = metadata.MD{}
-		snapshot := &samplingSnapshot{stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}}
+		snapshot := &samplingSnapshot{stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}, items: items}
 		if changed {
 			snapshot.previous = &previous
 		}
@@ -248,14 +275,18 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			// its effect on the tags budget. Use the actual injection
 			// for identity and tag cleanup, but compare custom fields
 			// with the replay so baggage changes are not forwarded.
-			if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); ok {
-				if staged := original.KratosGRPCHeaders(); staged != nil {
-					snapshot.MDCarrier = grpcutil.MDCarrier(staged)
-					before["x-datadog-tags"] = staged.Get("x-datadog-tags")
-					before["tracestate"] = staged.Get("tracestate")
+			if staged != nil {
+				if !refresh {
+					old, current := staged.Get("tracestate"), before.Get("tracestate")
+					refresh = otelFields(old) != otelFields(current) ||
+						traceField(old, ";", "t.dm:") != traceField(current, ";", "t.dm:") ||
+						traceField(staged.Get("x-datadog-tags"), ",", "_dd.p.dm=") != traceField(before.Get("x-datadog-tags"), ",", "_dd.p.dm=")
 				}
+				snapshot.MDCarrier = grpcutil.MDCarrier(staged)
+				before["x-datadog-tags"] = staged.Get("x-datadog-tags")
+				before["tracestate"] = staged.Get("tracestate")
 			}
-			if !manual {
+			if refresh && !manual {
 				md, _ := metadata.FromOutgoingContext(ctx)
 				refresh = !snapshot.replaced(md)
 			}
@@ -288,7 +319,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, priority, manual || changed)
+		ctx = refreshSampling(ctx, span, before, items, priority, manual || changed)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -312,13 +343,31 @@ type samplingCarrier struct {
 	outgoing     metadata.MD
 	before       metadata.MD
 	missing      metadata.MD
+	items        map[string]string
 	maxTagsLen   int
 	stateChanged bool
 }
 
 func (*samplingCarrier) DatadogFinalizeHeaders() {}
 
-func (*samplingCarrier) DatadogSamplingHeaders() *int { return nil }
+func (c *samplingCarrier) DatadogSamplingHeaders() (*int, map[string]string) {
+	return nil, c.items
+}
+
+// Custom propagators may emit a legacy baggage item only on keep.
+// Match its full field, never a sampling field with a similar suffix.
+func (c *samplingCarrier) baggageField(key, value string) bool {
+	name, ok := strings.CutPrefix(key, tracer.DefaultBaggageHeaderPrefix)
+	if !ok {
+		return false
+	}
+	for k, v := range c.items {
+		if strings.EqualFold(k, name) && v == value {
+			return true
+		}
+	}
+	return false
+}
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
 	c.maxTagsLen = limit
@@ -352,7 +401,9 @@ func (c *samplingCarrier) Set(key, value string) {
 	switch key {
 	case tracer.DefaultBaggageHeader:
 		return
-	case "x-b3-sampled", "x-datadog-tags":
+	case "x-b3-sampled":
+	case "x-datadog-tags":
+		c.stateChanged = c.stateChanged || traceField(c.before.Get(key), ",", "_dd.p.dm=") != traceField([]string{value}, ",", "_dd.p.dm=")
 	case "traceparent", "b3":
 		// W3C and single-header B3 include the parent and sampling bit
 		// in one field. Keep the IDs injected by the intervening span.
@@ -384,7 +435,8 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		if c.before == nil || slices.Contains(c.before.Get(key), value) {
+		old := c.before.Get(key)
+		if c.before == nil || slices.Contains(old, value) || (len(old) == 0 && c.baggageField(key, value)) {
 			return
 		}
 	}
@@ -579,10 +631,10 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, priority int, manual bool) context.Context {
+func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, items map[string]string, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before)}
+	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: items}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
@@ -599,7 +651,7 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 		if _, emitted := fields[key]; emitted || key == tracer.DefaultBaggageHeader || len(staged) != 1 {
 			continue
 		}
-		if slices.Equal(md[key], staged) {
+		if slices.Equal(md[key], staged) && !carrier.baggageField(key, staged[0]) {
 			fields[key] = nil
 		}
 	}

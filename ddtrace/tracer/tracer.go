@@ -1472,21 +1472,22 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 	}
 
 	t.updateSampling(ctx, carrier)
-	if c, ok := carrier.(interface{ DatadogSamplingHeaders() *int }); ok && ctx != nil {
+	if c, ok := carrier.(interface {
+		DatadogSamplingHeaders() (*int, map[string]string)
+	}); ok && ctx != nil {
 		// Compare decisions with the same baggage inputs. A custom
 		// propagator may use them to select a sampling header. Run
 		// sampling above on the real context to preserve root identity.
-		previous := c.DatadogSamplingHeaders()
-		if previous != nil || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
+		previous, items := c.DatadogSamplingHeaders()
+		if previous != nil || len(items) != 0 || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
 			view := &SpanContext{
 				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace, samplingOnly: true,
 				origin:   ctx.origin, // +checklocksignore - Read-only after init.
 				isRemote: ctx.isRemote, reparentID: ctx.reparentID, updated: true,
 			}
-			ctx.ForeachBaggageItem(func(k, v string) bool {
+			for k, v := range items {
 				view.setBaggageItem(k, v)
-				return true
-			})
+			}
 			if previous != nil {
 				view.trace = newTrace()
 				view.setSamplingPriority(*previous, samplernames.Unknown)

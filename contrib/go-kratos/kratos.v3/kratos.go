@@ -52,6 +52,7 @@ type callState struct {
 	grpcSpan        *tracer.Span
 	grpcPriority    int
 	grpcHeaders     metadata.MD
+	grpcBaggage     map[string]string
 	grpcPolicy      atomic.Pointer[grpcErrorPolicy]
 	received        atomic.Bool
 	checkReply      bool
@@ -74,6 +75,8 @@ func (s *callState) KratosGRPCSpan() *tracer.Span { return s.grpcSpan }
 func (s *callState) KratosGRPCPriority() int { return s.grpcPriority }
 
 func (s *callState) KratosGRPCHeaders() metadata.MD { return s.grpcHeaders }
+
+func (s *callState) KratosGRPCBaggage() map[string]string { return s.grpcBaggage }
 
 func (s *callState) SetGRPCErrorPolicy(check func(error, codes.Code) bool, noDebugStack bool) {
 	s.grpcPolicy.Store(&grpcErrorPolicy{check: check, noDebugStack: noDebugStack})
@@ -352,10 +355,12 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	if current == again || (current.Request != nil && current.Request == again.Request && current.Request != previous.Request) {
 		return true
 	}
-	// io.NopCloser can wrap a reader in a struct, not a pointer. Check
-	// the dynamic value before comparing: readers may contain slices.
+	// A retry can replace a retained body with an empty io.NopCloser.
+	// Require a fresh header map as well for value-typed wrappers.
+	header := reflect.ValueOf(current.Header).Pointer()
+	newHeader := header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
 	body := reflect.ValueOf(current.Body)
-	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
+	if (newHeader || body.Kind() == reflect.Pointer) && body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
 		return true
 	}
 	// Retry cleanup can replace even an already empty map. Without a
@@ -364,8 +369,7 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	if len(current.Header) == 0 && (err.Reason != kratoserrors.UnknownReason || err.Message != "" || len(err.Metadata) != 0) {
 		return false
 	}
-	header := reflect.ValueOf(current.Header).Pointer()
-	return header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
+	return newHeader
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {
@@ -531,6 +535,15 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 	}
 	if grpc != nil {
 		call.grpcHeaders = grpc.injected
+		// A custom propagator can use baggage to select its sampling
+		// header. Keep that selection stable across middleware changes.
+		span.Context().ForeachBaggageItem(func(key, value string) bool {
+			if call.grpcBaggage == nil {
+				call.grpcBaggage = make(map[string]string)
+			}
+			call.grpcBaggage[key] = value
+			return true
+		})
 		if grpc.md != nil {
 			ctx = metadata.NewOutgoingContext(ctx, grpc.md)
 		}
