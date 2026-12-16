@@ -1020,6 +1020,28 @@ func TestHTTPClientHeaderlessResponse(t *testing.T) {
 	}
 }
 
+func TestHTTPClientResetRetainedHeaders(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := &responseClientTransport{
+		testTransport: &testTransport{kind: transport.KindHTTP, header: testHeader{}, reply: testHeader{"Retry-After": {"1"}}},
+		copyResponse:  true,
+	}
+	tr.response = &http.Response{StatusCode: 503, Header: http.Header(tr.reply), Body: http.NoBody}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	local := kratoserrors.ServiceUnavailable("LOCAL", "request not sent")
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(context.Context, any) (any, error) {
+		tr.reply = testHeader{}
+		tr.response.Header = http.Header(tr.reply)
+		return nil, local
+	})
+	_, err := handler(ctx, nil)
+	require.Same(t, local, err)
+	span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
+	assert.Nil(t, span.Tag(ext.HTTPCode))
+	assert.Equal(t, local.Error(), span.Tag(ext.ErrorMsg))
+}
+
 func TestHTTPClientPreallocatedReply(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()

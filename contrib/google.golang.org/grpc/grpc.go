@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -294,15 +295,46 @@ type samplingCarrier struct {
 	outgoing     metadata.MD
 	before       metadata.MD
 	missing      metadata.MD
-	baggage      map[string]bool
+	baggage      map[string]string
 	maxTagsLen   int
 	stateChanged bool
 }
 
 func (*samplingCarrier) DatadogFinalizeHeaders() {}
 
-func (c *samplingCarrier) SetDatadogBaggage(key, _ string) {
-	c.missing.Delete(key)
+func (c *samplingCarrier) PreserveDatadogBaggage(prefix string) {
+	prefix = strings.ToLower(prefix)
+	for key := range c.missing {
+		if name, ok := strings.CutPrefix(key, prefix); ok {
+			// gRPC rejects percent-encoded keys, so staged names need no decoding.
+			if _, exists := c.baggage[name]; exists {
+				delete(c.missing, key)
+			}
+		}
+	}
+}
+
+// A wrapper exposing only TextMapWriter hides both the configured prefix
+// and the baggage callback. Match the item value too: the same name can
+// designate a sampling field when baggage travels separately via W3C.
+func (c *samplingCarrier) isBaggage(key, value string) bool {
+	if len(c.baggage) == 0 {
+		return false
+	}
+	decoded, err := url.PathUnescape(value)
+	matches := func(item string) bool {
+		return value == item || (err == nil && decoded == strings.TrimSpace(item))
+	}
+	if name, ok := strings.CutPrefix(key, tracer.DefaultBaggageHeaderPrefix); ok {
+		item, exists := c.baggage[name]
+		return exists && matches(item)
+	}
+	for name, item := range c.baggage {
+		if name != "" && strings.HasSuffix(key, name) && matches(item) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
@@ -369,7 +401,7 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		if c.before == nil || c.baggage[key] || slices.Contains(c.before.Get(key), value) {
+		if c.before == nil || slices.Contains(c.before.Get(key), value) || c.isBaggage(key, value) {
 			return
 		}
 	}
@@ -569,12 +601,12 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	fields := metadata.MD{}
 	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before)}
 	// Custom propagators can write span baggage through plain Set. Collect
-	// the names outside Inject, which can hold the baggage read lock.
-	span.Context().ForeachBaggageItem(func(key, _ string) bool {
+	// the items outside Inject, which can hold the baggage read lock.
+	span.Context().ForeachBaggageItem(func(key, value string) bool {
 		if carrier.baggage == nil {
-			carrier.baggage = make(map[string]bool)
+			carrier.baggage = make(map[string]string)
 		}
-		carrier.baggage[tracer.DefaultBaggageHeaderPrefix+strings.ToLower(key)] = true
+		carrier.baggage[strings.ToLower(strings.TrimSpace(key))] = value
 		return true
 	})
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
@@ -590,7 +622,10 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	// A custom propagator may express keep solely by a field's presence.
 	// Remove a vanished marker only if the outgoing value is still ours.
 	for key, staged := range carrier.missing {
-		if _, emitted := fields[key]; !emitted && key != tracer.DefaultBaggageHeader && !carrier.baggage[key] && slices.Equal(md[key], staged) {
+		if _, emitted := fields[key]; emitted || key == tracer.DefaultBaggageHeader || len(staged) != 1 {
+			continue
+		}
+		if slices.Equal(md[key], staged) && !carrier.isBaggage(key, staged[0]) {
 			fields[key] = nil
 		}
 	}

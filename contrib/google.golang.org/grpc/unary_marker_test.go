@@ -666,6 +666,10 @@ func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) erro
 		w.Set("ot-baggage-keep", "yes")
 	}
 	sc.ForeachBaggageItem(func(k, v string) bool {
+		if k == "priority" {
+			w.Set(tracer.DefaultBaggageHeader, k+"="+v)
+			return true
+		}
 		w.Set(tracer.DefaultBaggageHeaderPrefix+k, v)
 		return true
 	})
@@ -851,6 +855,7 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 	defer span.Finish()
 	span.SetTag(ext.ManualDrop, true)
+	span.SetBaggageItem("priority", "tenant-priority")
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, md.Copy()}
@@ -865,7 +870,74 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	assert.Equal(t, []string{"2"}, out.Get("ot-baggage-priority"))
 	assert.Equal(t, []string{"yes"}, out.Get("ot-baggage-keep"))
 	assert.Equal(t, []string{"outgoing"}, out.Get("ot-baggage-tenant"))
+	assert.Equal(t, []string{"priority=tenant-priority"}, out.Get("baggage"))
 	assert.Equal(t, []string{"456"}, out.Get("custom-parent"))
+}
+
+// Like a third-party adapter, expose only the public carrier interface.
+type writerOnlyPropagator struct{ tracer.Propagator }
+
+func (p writerOnlyPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	return p.Propagator.Inject(sc, struct{ tracer.TextMapWriter }{carrier.(tracer.TextMapWriter)})
+}
+
+func TestUnaryMarkerCustomBaggageRefresh(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, mode := range []string{"byte-limit", "item-limit", "wrapped", "wrapped-encoded"} {
+		t.Run(mode, func(t *testing.T) {
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", BaggagePrefix: "custom-"})
+			if strings.HasPrefix(mode, "wrapped") {
+				p = writerOnlyPropagator{p}
+			}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			span.SetTag(ext.ManualDrop, true)
+			if mode == "item-limit" {
+				for i := range 100 {
+					span.SetBaggageItem("item"+strconv.Itoa(i), "original")
+				}
+			} else {
+				span.SetBaggageItem("tenant", "original")
+			}
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, md.Copy()}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			switch mode {
+			case "byte-limit":
+				span.SetBaggageItem("tenant", strings.Repeat("x", 8193))
+			case "wrapped":
+				md.Set("custom-tenant", "caller")
+				span.SetBaggageItem("tenant", "updated")
+			case "wrapped-encoded":
+				md.Set("custom-tenant", "caller")
+				span.SetBaggageItem("tenant", "updated + value")
+			}
+			span.SetTag(ext.ManualKeep, true)
+			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{"2"}, out.Get(tracer.DefaultPriorityHeader))
+			count := 0
+			for k, values := range md {
+				if strings.HasPrefix(k, "custom-") {
+					count++
+					require.Equal(t, values, out.Get(k), k)
+				}
+			}
+			for k := range out {
+				if strings.HasPrefix(k, "custom-") {
+					assert.Contains(t, md, k)
+				}
+			}
+			if mode == "item-limit" {
+				assert.Equal(t, 64, count)
+			} else {
+				assert.Equal(t, 1, count)
+			}
+		})
+	}
 }
 
 func TestUnaryMarkerCustomDrop(t *testing.T) {

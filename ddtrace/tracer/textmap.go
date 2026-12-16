@@ -653,6 +653,12 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	}
 	baggageItems, baggageBytes := 0, 0
 	ctx.ForeachBaggageItem(func(k, v string) bool {
+		if refresh, ok := writer.(interface{ PreserveDatadogBaggage(string) }); ok {
+			// Report the prefix once instead of selecting a new subset
+			// under the propagation caps during a sampling refresh.
+			refresh.PreserveDatadogBaggage(p.cfg.BaggagePrefix)
+			return false
+		}
 		// Cap at baggageMaxItems/baggageMaxBytes the same way
 		// propagatorBaggage.injectTextMap already does for the "baggage"
 		// header -- this prefix path had no such limit.
@@ -674,13 +680,7 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		if baggageByteCapped(baggageBytes, addBytes) {
 			return false
 		}
-		// A sampling refresh must distinguish baggage from a decision
-		// field that disappeared, even with a custom baggage prefix.
-		if w, ok := writer.(interface{ SetDatadogBaggage(string, string) }); ok {
-			w.SetDatadogBaggage(p.cfg.BaggagePrefix+ek, ev)
-		} else {
-			writer.Set(p.cfg.BaggagePrefix+ek, ev)
-		}
+		writer.Set(p.cfg.BaggagePrefix+ek, ev)
 		baggageBytes += addBytes
 		baggageItems++
 		return true

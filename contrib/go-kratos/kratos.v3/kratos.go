@@ -352,12 +352,17 @@ func freshResponse(previous, current, again *http.Response) bool {
 	if current == again || (current.Request != nil && current.Request == again.Request && current.Request != previous.Request) {
 		return true
 	}
-	header := reflect.ValueOf(current.Header).Pointer()
-	if header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer() {
+	body := reflect.ValueOf(current.Body)
+	if body.Kind() == reflect.Pointer && !body.IsNil() && current.Body == again.Body && current.Body != previous.Body {
 		return true
 	}
-	body := reflect.ValueOf(current.Body)
-	return body.Kind() == reflect.Pointer && !body.IsNil() && current.Body == again.Body && current.Body != previous.Body
+	// Replacing a populated map with an empty one can just be retry
+	// cleanup. Require independent response evidence in that case.
+	if len(previous.Header) != 0 && len(current.Header) == 0 {
+		return false
+	}
+	header := reflect.ValueOf(current.Header).Pointer()
+	return header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {
