@@ -182,9 +182,12 @@ func (c *samplingSnapshot) replaced(out metadata.MD) bool {
 			break
 		}
 	}
-	// When middleware strips Datadog headers, prefer a surviving trace
-	// format over a correlation pair that happens to match the root IDs.
-	if traceHeader == "" && shared(c.wireKey) && !shared("traceparent") && !shared("b3") && !shared("x-b3-traceid") {
+	// If the writer renamed the Datadog key, compare it independently
+	// of W3C and B3. If a known key was stripped instead, the inferred
+	// pair could be unrelated correlation IDs.
+	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
+	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
+	if traceHeader == "" && shared(c.wireKey) && (!stagedID || !otherFormat) {
 		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
@@ -340,7 +343,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				md, _ := metadata.FromOutgoingContext(ctx)
 				updated := outgoingItems(span, md, items)
 				if !maps.Equal(updated, items) {
-					reinjected = snapshot.replaySelectors(span, updated)
+					reinjected = replaySelectors(span, updated)
 					items = updated
 				}
 			}
@@ -503,9 +506,7 @@ func (c *samplingCarrier) Set(key, value string) {
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
 		old := c.before.Get(key)
-		// Replayed values can authorize an update, never deletion of a
-		// caller field absent from the original injection. Require every
-		// outgoing copy to match a known decision.
+		// Require every outgoing copy to match a known decision.
 		if candidates, wire := c.reinjected[key], c.outgoing[key]; len(candidates) > 0 && len(wire) > 0 {
 			changed := false
 			for _, v := range wire {
@@ -796,24 +797,44 @@ func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string
 	return "", false
 }
 
-// Middleware can reinject the new selector before or after changing the
-// priority. Capture both possibilities before applying interceptor tags.
-func (c *samplingSnapshot) replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
+// Middleware can propagate an intermediate decision different from both
+// the staged and final priority. Only on a propagated selector change,
+// replay the supported priorities without changing the live span.
+func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 	fields := metadata.MD{}
 	replay := &samplingSnapshot{
 		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(fields)},
 		items:         items,
 	}
-	if err := tracer.Inject(span.Context(), replay); err != nil {
-		return nil
-	}
-	if c.previous != nil {
-		replay.previous = c.previous
+	for _, priority := range []int{ext.PriorityUserReject, ext.PriorityAutoReject, ext.PriorityAutoKeep, ext.PriorityUserKeep} {
+		replay.previous = &priority
 		if err := tracer.Inject(span.Context(), replay); err != nil {
 			return nil
 		}
 	}
 	return fields
+}
+
+// A delegated propagator can copy baggage under an arbitrary prefix on
+// keep. A matching payload alone does not prove we own that caller field.
+func (c *samplingCarrier) includeReinjectedMarkers() {
+	for key, values := range c.reinjected {
+		wire := c.outgoing[key]
+		if len(c.before[key]) != 0 || len(wire) != 1 || !slices.Contains(values, wire[0]) {
+			continue
+		}
+		decoded, err := url.PathUnescape(wire[0])
+		baggage := false
+		for name, item := range c.items {
+			if strings.HasSuffix(key, strings.ToLower(name)) && (wire[0] == item || (err == nil && decoded == item)) {
+				baggage = true
+				break
+			}
+		}
+		if !baggage {
+			c.missing[key] = wire
+		}
+	}
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
@@ -824,6 +845,7 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items,
 		before: before, reinjected: reinjected, missing: maps.Clone(before),
 	}
+	carrier.includeReinjectedMarkers()
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
