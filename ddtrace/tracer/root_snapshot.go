@@ -5,7 +5,11 @@
 
 package tracer
 
-import "slices"
+// Lock order for root snapshots and late readers/writers:
+//   - span.mu -> trace.mu (in finish, sampleRulesFor, and applyTraceRuleSampling)
+//   - root.mu -> trace.mu (in rootSnapshotOf and SetUser)
+//   - publishRootSnapshot runs on the worker with no trace lock held, and unlocks
+//     root.mu before it locks trace.mu.
 
 // rootSnapshot holds the root span values that late readers need. The trace
 // copies them before the root is released for reuse. Late readers then never
@@ -36,6 +40,9 @@ func rootSnapshotOf(root *Span, t *trace) rootSnapshot {
 	if root == nil {
 		return rootSnapshot{}
 	}
+	if snap, flushed := t.flushedRootSnapshot(); flushed {
+		return snap
+	}
 	root.mu.RLock()
 	defer root.mu.RUnlock()
 	if snap, flushed := t.flushedRootSnapshot(); flushed {
@@ -58,17 +65,30 @@ func (t *trace) flushedRootSnapshot() (rootSnapshot, bool) {
 // copy and the flag are set under the same lock, so a reader never sees the
 // flag without the copy. Call it before the root is released for reuse.
 func (t *trace) publishRootSnapshot() {
+	if t.isFlushed() {
+		return
+	}
 	root := t.root
+	if root == nil {
+		return
+	}
 	root.mu.RLock()
 	snap := root.snapshotLocked()
 	root.mu.RUnlock()
 	t.mu.Lock()
-	t.rootCopy = snap
-	t.flushed = true
+	if !t.flushed {
+		t.rootCopy = snap
+		t.flushed = true
+	}
 	t.mu.Unlock()
 }
 
-// containsSpan reports whether spans contains s.
-func containsSpan(spans []*Span, s *Span) bool {
-	return s != nil && slices.Contains(spans, s)
+// hasTraceRoot reports whether any span in spans is the local root of its trace.
+func hasTraceRoot(spans []*Span) bool {
+	for _, s := range spans {
+		if s != nil && s.isTraceRoot {
+			return true
+		}
+	}
+	return false
 }

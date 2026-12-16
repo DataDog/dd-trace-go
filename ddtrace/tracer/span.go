@@ -312,7 +312,7 @@ func (s *Span) applyTraceRuleSampling(t *trace, rule *SamplingRule, rate float64
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.finished || t.isFlushed() {
+	if t.isFlushed() || s.finished {
 		return false
 	}
 
@@ -569,8 +569,8 @@ func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Spans are marked finished before they are flushed. Writes after that point
-	// could race with the flush or with a span that reuses this struct.
+	// Spans are marked finished before they are flushed. This guard blocks
+	// writes between Finish and release so they cannot race with the flush.
 	if s.finished {
 		return false
 	}

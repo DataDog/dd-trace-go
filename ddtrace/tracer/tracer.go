@@ -957,9 +957,13 @@ type chunk struct {
 	willSend       bool // willSend indicates whether the trace will be sent to the agent.
 	spansToRelease []*Span
 	filterRejected bool
-	// publishRoot is the trace whose root this chunk releases. Its root values
-	// are copied before the release.
+	// publishRoot is the trace whose root this chunk releases directly. Its
+	// root values are copied before the release.
 	publishRoot *trace
+	// deferredRoot is the trace whose root was sent in a partial flush and is
+	// shared between that partial chunk and the final full-flush chunk. The
+	// second processed chunk publishes the root snapshot and releases the root.
+	deferredRoot *trace
 }
 
 func (c *chunk) releasableSpans() []*Span {
@@ -977,17 +981,31 @@ func (c *chunk) clear() {
 	c.spans = nil
 	c.spansToRelease = nil
 	c.publishRoot = nil
+	c.deferredRoot = nil
+}
+
+func (t *tracer) releaseDeferredRoot(tr *trace) {
+	if tr == nil || tr.rootPendingChunks.Add(-1) != 0 {
+		return
+	}
+	tr.publishRootSnapshot()
+	if tr.root != nil {
+		root := [1]*Span{tr.root}
+		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), root[:])
+	}
 }
 
 func (t *tracer) processOutChunk(trace *chunk) {
 	origSpans := trace.spans
 	spansToRelease := trace.releasableSpans()
+	deferredRoot := trace.deferredRoot
 	if trace.publishRoot != nil {
 		// Copy the root values before the root can be released and reused.
 		trace.publishRoot.publishRootSnapshot()
 	}
 	if trace.filterRejected {
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+		t.releaseDeferredRoot(deferredRoot)
 		clear(origSpans)
 		trace.clear()
 		return
@@ -997,6 +1015,7 @@ func (t *tracer) processOutChunk(trace *chunk) {
 		t.traceWriter.add(trace.spans)
 	}
 	releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+	t.releaseDeferredRoot(deferredRoot)
 	clear(origSpans)
 	trace.clear()
 }

@@ -1209,29 +1209,40 @@ func TestSpanPoolRootFlagOnlyOnRoot(t *testing.T) {
 // TestSpanPoolLateWritesAfterFlushAreNoOps checks that late calls on a context whose trace
 // is flushed do not write to the root. The root is released and can be reused after a flush.
 func TestSpanPoolLateWritesAfterFlushAreNoOps(t *testing.T) {
-	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1.0}]`)
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"name":"root","sample_rate":1.0}]`)
 	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(true))
 	require.NoError(t, err)
 	defer stop()
 
 	root := tr.StartSpan("root")
 	trc := root.context.trace
-	child := root.StartChild("child")
-	child.Finish()
+	rootCtx := root.Context()
 	root.Finish()
 	flush(1)
 	transport.Traces() // drain
 
 	require.True(t, trc.isFlushed())
 
-	// SetUser after the flush must not write to the released root.
-	child.SetUser("late-user")
-	_, hasUser := root.meta.Get(keyUserID)
+	// Start a new trace so the pooled root can be reused by a live span.
+	reused := tr.StartSpan("other-root")
+	defer reused.Finish()
+
+	// Start a live late child on the flushed trace's context.
+	lateChild := tr.StartSpan("late-child", ChildOf(rootCtx))
+	defer lateChild.Finish()
+
+	// SetUser on the late child must not write to the released or reused root.
+	lateChild.SetUser("late-user")
+	reused.mu.RLock()
+	_, hasUser := reused.meta.Get(keyUserID)
+	reused.mu.RUnlock()
 	assert.False(t, hasUser)
 
-	// Rule sampling after the flush must not write to the released root.
+	// Rule sampling after the flush must not write to the released or reused root.
 	assert.False(t, tr.rulesSampling.sampleTraceOf(root, trc))
-	_, hasRate := root.metrics[keyRulesSamplerAppliedRate]
+	reused.mu.RLock()
+	_, hasRate := reused.metrics[keyRulesSamplerAppliedRate]
+	reused.mu.RUnlock()
 	assert.False(t, hasRate)
 }
 
