@@ -179,18 +179,6 @@ func (t *httpTransport) sendStats(p *pb.ClientStatsPayload, tracerObfuscationVer
 	}
 	// Mark the POST replayable so net/http transparently retries on a fresh
 	// connection when an idle UDS conn was silently closed by the agent.
-	// http.NewRequest already populates req.GetBody for *bytes.Buffer bodies.
-	//
-	// Duplication risk: if the agent received and processed the payload before
-	// resetting the connection (read-side ECONNRESET), a retry will deliver the
-	// same ClientStatsPayload twice. The agent does not deduplicate stats the
-	// way it deduplicates traces (by span ID), so a duplicate payload can
-	// overcount metrics for that flush window. This is an accepted trade-off:
-	// the read-side reset is the rarer path (stdlib already recovers from
-	// pre-write failures transparently via the Idempotency-Key path), and a
-	// transient one-window overcount that self-corrects on the next flush is
-	// less harmful than silently dropping stats. For EPIPE and write-side
-	// resets the retry is always safe — the bytes never reached the agent.
 	req.Header.Set(idempotencyKeyHeader, newIdempotencyKey())
 	resp, err := t.doWithStaleConnRetry(req)
 	if err != nil {
@@ -200,8 +188,6 @@ func (t *httpTransport) sendStats(p *pb.ClientStatsPayload, tracerObfuscationVer
 	defer resp.Body.Close()
 	if code := resp.StatusCode; code >= 400 {
 		reportAPIErrorsMetric(resp, err, statsAPIPath)
-		// error, check the body for context information and
-		// return a nice error.
 		msg := make([]byte, 1000)
 		n, _ := resp.Body.Read(msg)
 		resp.Body.Close()
@@ -224,12 +210,6 @@ func (t *httpTransport) send(p payload) (body io.ReadCloser, err error) {
 	req.ContentLength = int64(stats.size)
 	// Mark the POST replayable so net/http transparently retries on a fresh
 	// connection when an idle UDS conn was silently closed by the agent.
-	// http.NewRequest does not auto-populate GetBody for the custom payload
-	// type, so we set it explicitly. The payload is returned directly (not
-	// wrapped in io.NopCloser) so that the stdlib's request path calls
-	// req.Body.Close() on it: payloadV04.Close is a no-op, and
-	// payloadV1.Close signals the pool-return handoff via atomic.Or
-	// (idempotent), which is required for payloadV1 to return to its pool.
 	req.GetBody = func() (io.ReadCloser, error) {
 		p.reset()
 		return p, nil
@@ -243,15 +223,8 @@ func (t *httpTransport) send(p payload) (body io.ReadCloser, err error) {
 	if t := getGlobalTracer(); t != nil {
 		tc := t.TracerConf()
 		if tc.TracingAsTransport || tc.CanComputeStats || tc.OTLPSpanMetricsEnabled {
-			// "yes" is the spec-correct value. Previously "t" was used for the
-			// TracingAsTransport and CanComputeStats paths; both values are accepted by
-			// the Agent, but "yes" is canonical going forward.
 			req.Header.Set("Datadog-Client-Computed-Stats", "yes")
 		} else {
-			// Once a global tracer exists, live TracerConf() is authoritative and must
-			// override any "yes" baked into the static header map at startup (see
-			// traceTransportHeaders) — otherwise disabling OTLPSpanMetricsEnabled at
-			// runtime would never clear a header set before that config existed.
 			req.Header.Del("Datadog-Client-Computed-Stats")
 		}
 		droppedTraces := int(tracerstats.Count(tracerstats.AgentDroppedP0Traces))
@@ -274,12 +247,8 @@ func (t *httpTransport) send(p payload) (body io.ReadCloser, err error) {
 		reportAPIErrorsMetric(response, err, tracesPathFor(protocol))
 		defer response.Body.Close()
 		if code == http.StatusNotFound && protocol == traceProtocolV1 {
-			// Distinguish this from the generic error below: it's evidence this
-			// backend doesn't support v1 specifically, not just a request failure.
 			return nil, errV1TracesNotSupported
 		}
-		// error, check the body for context information and
-		// return a nice error.
 		msg := make([]byte, 1000)
 		n, _ := response.Body.Read(msg)
 		txt := http.StatusText(code)
@@ -324,10 +293,6 @@ const staleConnRetryAttempts = 6
 func (t *httpTransport) doWithStaleConnRetry(req *http.Request) (*http.Response, error) {
 	resp, err := t.client.Do(req)
 	for range staleConnRetryAttempts {
-		// req.GetBody is nil when the caller did not set it explicitly and
-		// the stdlib did not auto-populate it (only *bytes.Buffer,
-		// *bytes.Reader, and *strings.Reader get auto-populated). When it is
-		// nil we cannot rewind the body and must return the original error.
 		if err == nil || !isTransientConnError(err) || req.GetBody == nil {
 			return resp, err
 		}
@@ -336,9 +301,6 @@ func (t *httpTransport) doWithStaleConnRetry(req *http.Request) (*http.Response,
 		}
 		body, gbErr := req.GetBody()
 		if gbErr != nil {
-			// Fall back to the original error — re-rewinding the body failed,
-			// so the caller will see the actual transport error rather than a
-			// confusing rewind failure.
 			return resp, err
 		}
 		req.Body = body
@@ -375,9 +337,9 @@ func isTransientConnError(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "connection reset") ||
-		strings.Contains(msg, "forcibly closed") || // WSAECONNRESET on Windows
-		strings.Contains(msg, "aborted by the software") || // WSAECONNABORTED on Windows
-		strings.Contains(msg, "socket is not connected") || // ENOTCONN on Windows (WSAENOTCONN)
+		strings.Contains(msg, "forcibly closed") ||
+		strings.Contains(msg, "aborted by the software") ||
+		strings.Contains(msg, "socket is not connected") ||
 		strings.Contains(msg, "use of closed network connection")
 }
 

@@ -58,7 +58,6 @@ type ciVisibilityTransport struct {
 //
 //	A pointer to an initialized civisibilityTransport instance.
 func newCiVisibilityTransport(config *config) *ciVisibilityTransport {
-	// Initialize the default headers with encoder metadata.
 	defaultHeaders := map[string]string{
 		"Datadog-Meta-Lang":             "go",
 		"Datadog-Meta-Lang-Version":     strings.TrimPrefix(runtime.Version(), "go"),
@@ -73,13 +72,11 @@ func newCiVisibilityTransport(config *config) *ciVisibilityTransport {
 		defaultHeaders["Datadog-Entity-ID"] = eid
 	}
 
-	// Determine if agentless mode is enabled (sourced from internal/config).
 	agentlessEnabled := config.internalConfig.CIVisibilityAgentless()
 	httpClient := config.httpClient
 
 	testCycleURL := ""
 	if agentlessEnabled {
-		// Agentless mode is enabled.
 		httpClient = internal.DefaultHTTPClient(config.internalConfig.AgentTimeout(), false)
 		APIKeyValue := config.internalConfig.APIKey()
 		if APIKeyValue == "" {
@@ -88,23 +85,19 @@ func newCiVisibilityTransport(config *config) *ciVisibilityTransport {
 
 		defaultHeaders["dd-api-key"] = APIKeyValue
 
-		// Check for a custom agentless URL.
 		agentlessURL := ""
 		if v := config.internalConfig.CIVisibilityAgentlessURL(); v != "" {
 			agentlessURL = v
 		}
 
 		if agentlessURL == "" {
-			// Use the standard agentless URL format.
 			site := internalconfig.Get().Site()
 
 			testCycleURL = fmt.Sprintf("https://%s.%s/%s", TestCycleSubdomain, site, TestCyclePath)
 		} else {
-			// Use the custom agentless URL.
 			testCycleURL = fmt.Sprintf("%s/%s", agentlessURL, TestCyclePath)
 		}
 	} else {
-		// Use agent mode with the EVP proxy.
 		defaultHeaders["X-Datadog-EVP-Subdomain"] = TestCycleSubdomain
 		testCycleURL = fmt.Sprintf("%s/%s/%s", config.internalConfig.AgentURL().String(), EvpProxyPath, TestCyclePath)
 	}

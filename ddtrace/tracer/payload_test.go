@@ -845,12 +845,10 @@ func TestPayloadConcurrentAccess(t *testing.T) {
 			for range 10 {
 				wg.Go(func() {
 
-					// Push some spans
 					for range 5 {
 						_, _ = p.push(spans)
 					}
 
-					// Read size and item count concurrently
 					for range 10 {
 						stats := p.stats()
 						_ = stats.size
@@ -895,14 +893,12 @@ func TestPayloadConcurrentReadWrite(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			p := tt.payload
 
-			// Add some initial data
 			span := newBasicSpan("test")
 			spans := spanList{span}
 			_, _ = p.push(spans)
 
 			var wg sync.WaitGroup
 
-			// Concurrent writers
 			for range 5 {
 				wg.Go(func() {
 					for range 10 {
@@ -911,7 +907,6 @@ func TestPayloadConcurrentReadWrite(t *testing.T) {
 				})
 			}
 
-			// Concurrent readers
 			for range 5 {
 				wg.Go(func() {
 					buf := make([]byte, 1024)
@@ -922,7 +917,6 @@ func TestPayloadConcurrentReadWrite(t *testing.T) {
 				})
 			}
 
-			// Concurrent size/count checkers
 			for range 3 {
 				wg.Go(func() {
 					for range 20 {
@@ -935,7 +929,6 @@ func TestPayloadConcurrentReadWrite(t *testing.T) {
 
 			wg.Wait()
 
-			// Verify final state
 			if p.stats().itemCount == 0 {
 				t.Error("Expected payload to have items")
 			}

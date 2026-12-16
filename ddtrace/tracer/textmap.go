@@ -207,7 +207,6 @@ func NewPropagator(cfg *PropagatorConfig, propagators ...Propagator) Propagator 
 	}
 	switch cfg.BehaviorExtract {
 	case propagationBehaviorExtractContinue, propagationBehaviorExtractRestart, propagationBehaviorExtractIgnore:
-		// valid
 	default:
 		if cfg.BehaviorExtract != "" {
 			log.Warn("unrecognized propagation behavior: %s. Defaulting to continue", cfg.BehaviorExtract) //errtrack:ignore invalid user configuration
@@ -344,15 +343,9 @@ func (p *chainedPropagator) Extract(carrier any) (*SpanContext, error) {
 		return nil, err
 	}
 
-	// "restart" propagation behavior starts a new trace with a new trace ID
-	// and sampling decision. The incoming context is referenced via a span
-	// link. Baggage is propagated.
-	//
-	// If incomingCtx is nil or baggage-only (no upstream trace context), there
-	// is no trace to link to, so fall through to continue behavior.
 	if p.propagationBehaviorExtract == propagationBehaviorExtractRestart && incomingCtx != nil && !incomingCtx.baggageOnly { // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 		ctx := &SpanContext{
-			baggageOnly: true, // signals spanStart to generate new traceID/spanID
+			baggageOnly: true,
 		}
 
 		link := SpanLink{
@@ -374,9 +367,6 @@ func (p *chainedPropagator) Extract(carrier any) (*SpanContext, error) {
 		}
 		ctx.spanLinks = []SpanLink{link}
 
-		// incomingCtx.baggage is already fully populated here: extractIncomingSpanContext
-		// extracts baggage unconditionally, independent of onlyExtractFirst and of the
-		// trace-context extractor loop.
 		if baggage := incomingCtx.baggage; len(baggage) > 0 { // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 			ctx.baggage = maps.Clone(baggage) // +checklocksignore - Initialization time, not shared yet.
 			atomic.StoreUint32(&ctx.hasBaggage, 1)
@@ -394,8 +384,6 @@ func (p *chainedPropagator) Extract(carrier any) (*SpanContext, error) {
 		deleteLLMObsBaggage(incomingCtx)
 	}
 
-	// "continue" continues the trace from the incoming context. Baggage is
-	// propagated.
 	return incomingCtx, nil
 }
 
@@ -428,23 +416,18 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 	pendingBaggage := p.extractBaggage(carrier)
 
 	var ctx *SpanContext
-	var producer Propagator // propagator that produced ctx
+	var producer Propagator
 	var links []SpanLink
 
 	for _, v := range p.extractors {
 		if _, isBaggage := v.(*propagatorBaggage); isBaggage {
-			continue // already handled by extractBaggage above
+			continue
 		}
 
-		// If incomingCtx is nil, no extraction has run yet
 		firstExtraction := (ctx == nil)
 		extractedCtx, err := v.Extract(carrier)
 
 		if firstExtraction {
-			// Hard errors always bail immediately, regardless of onlyExtractFirst.
-			// ErrSpanContextNotFound falls through to try the next extractor either
-			// way: onlyExtractFirst only stops the loop once a context is actually
-			// found below, it does not skip failed extractors (see PR #2339).
 			if err != nil && err != ErrSpanContextNotFound {
 				return nil, nil, err
 			}
@@ -454,9 +437,7 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 					break
 				}
 			}
-		} else { // A trace context was already extracted by a previous propagator
-			// When trace IDs match, merge W3C tracestate and resolve parent ID conflicts.
-			// When trace IDs differ, create span links to preserve the terminated context.
+		} else {
 			if extractedCtx.TraceID() == ctx.TraceID() {
 				if pW3C, ok := v.(*propagatorW3c); ok {
 					pW3C.propagateTracestate(ctx, extractedCtx)
@@ -472,7 +453,7 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 						overrideDatadogParentID(ctx, extractedCtx, ddCtx)
 					}
 				}
-			} else if extractedCtx != nil { // Trace IDs do not match - create span links
+			} else if extractedCtx != nil {
 				link := SpanLink{TraceID: extractedCtx.TraceIDLower(), SpanID: extractedCtx.SpanID(), TraceIDHigh: extractedCtx.TraceIDUpper(), Attributes: map[string]string{"reason": "terminated_context", "context_headers": getPropagatorName(v)}}
 				if trace := extractedCtx.trace; trace != nil {
 					if p := trace.priority.Load(); p != nil && uint32(*p) > 0 { // +checklocksignore - Initialization time, freshly extracted trace not yet shared.
@@ -496,16 +477,12 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 			atomic.StoreUint32(&ctx.hasBaggage, 1)
 			return ctx, nil, nil
 		}
-		// 0 successful extractions
 		return nil, nil, ErrSpanContextNotFound
 	}
 	if len(pendingBaggage) > 0 {
 		if ctx.baggage == nil { // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
-			// Common case: no OT "ot-baggage-<key>" headers were extracted, so
-			// pendingBaggage can be taken directly instead of copied into a new map.
 			ctx.baggage = pendingBaggage // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 		} else {
-			// ctx.baggage already holds OT-baggage items; merge, don't replace.
 			maps.Copy(ctx.baggage, pendingBaggage) // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 		}
 		atomic.StoreUint32(&ctx.hasBaggage, 1)
@@ -514,7 +491,7 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 	if len(links) > 0 {
 		ctx.spanLinks = links // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 	}
-	if log.DebugEnabled() { // safeDebugString is not cheap; avoid it when debug logging is off.
+	if log.DebugEnabled() {
 		log.Debug("Extracted span context: %s", ctx.safeDebugString())
 	}
 	return ctx, producer, nil
@@ -558,27 +535,18 @@ func getPropagatorName(p Propagator) string {
 // but will include the non-DD vendors in the W3C trace context's tracestate.
 func (p *propagatorW3c) propagateTracestate(ctx *SpanContext, w3cCtx *SpanContext) {
 	if w3cCtx == nil {
-		return // It's not valid, so ignore it.
+		return
 	}
 	if ctx.TraceID() != w3cCtx.TraceID() {
-		return // The trace-ids must match.
+		return
 	}
 	if w3cCtx.trace == nil {
-		return // this shouldn't happen, since it should have a propagating tag already
+		return
 	}
 	if ctx.trace == nil {
 		ctx.trace = newTrace()
 	}
-	// Get the tracestate header from extracted w3C context, and propagate
-	// it to the span context that will be returned.
-	// Note: Other trace context fields like sampling priority, propagated tags,
-	// and origin will remain unchanged.
 	ts := w3cCtx.trace.propagatingTag(tracestateHeader)
-	// On the dual-header path (both Datadog and W3C headers, same trace ID) the
-	// Datadog context wins extraction and carries no ot= of its own, while the
-	// inbound OTel sampling decision was parsed onto the W3C context. Carry it
-	// over so composeTracestate re-emits it; otherwise it strips the inbound ot=
-	// from the raw tracestate and the threshold is lost.
 	if crv, cth, _ := ctx.trace.otelTracestate(); crv == nil && cth == nil {
 		wrv, wth, wunknown := w3cCtx.trace.otelTracestate()
 		var rv, th uint64
@@ -640,23 +608,10 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	}
 	baggageItems, baggageBytes := 0, 0
 	ctx.ForeachBaggageItem(func(k, v string) bool {
-		// Cap at baggageMaxItems/baggageMaxBytes the same way
-		// propagatorBaggage.injectTextMap already does for the "baggage"
-		// header -- this prefix path had no such limit.
 		if baggageItemCapped(baggageItems) {
 			return false
 		}
-		// Percent-encode as propagatorBaggage.injectTextMap does for the
-		// "baggage" header, so a decoded control byte (e.g. a CRLF from
-		// percent-decoded baggage) can't reach the header name/value
-		// verbatim and poison the request. Keys use the legacy safe set
-		// because this extractor percent-decodes keys.
 		ek, ev := encodeLegacyKey(k), encodeValue(v)
-		// The header name carries p.cfg.BaggagePrefix on top of the encoded
-		// key, so it must count toward the byte cap too -- otherwise the
-		// actual emitted bytes (prefix + key + value, times up to
-		// baggageMaxItems headers) can exceed baggageMaxBytes even though
-		// this check passes.
 		addBytes := len(p.cfg.BaggagePrefix) + len(ek) + len(ev)
 		if baggageByteCapped(baggageBytes, addBytes) {
 			return false
@@ -1242,18 +1197,12 @@ func (*propagatorW3c) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) 
 		}
 	}
 	writer.Set(traceparentHeader, fmt.Sprintf("00-%s-%016x-%v", traceID, ctx.spanID, flags))
-	// if context priority / origin / tags were updated after extraction,
-	// or if there is a span on the trace
-	// or the tracestateHeader doesn't start with `dd=`
-	// we need to recreate tracestate
 	if ctx.updated ||
 		(!ctx.isRemote || ctx.isRemote && ctx.trace != nil && ctx.trace.root != nil) ||
 		(ctx.trace != nil && !strings.HasPrefix(ctx.trace.propagatingTag(tracestateHeader), "dd=")) ||
 		ctx.trace.propagatingTagsLen() == 0 {
-		// compose a new value for the tracestate
 		writer.Set(tracestateHeader, composeTracestate(ctx, p, ctx.trace.propagatingTag(tracestateHeader)))
 	} else {
-		// use a cached value for the tracestate (e.g., no updating p: key)
 		writer.Set(tracestateHeader, ctx.trace.propagatingTag(tracestateHeader))
 	}
 	return nil
@@ -1294,25 +1243,25 @@ var (
 	// keyLUT: equivalent to ,|=|[^\x20-\x7E]+
 	keyLUT = func() [128]uint8 {
 		var t [128]uint8
-		for i := range 0x20 { // 0x00–0x1F: collapse
+		for i := range 0x20 {
 			t[i] = 0xFF
 		}
 		t[','] = '_'
 		t['='] = '_'
-		t[0x7F] = 0xFF // 0x7F: collapse
+		t[0x7F] = 0xFF
 		return t
 	}()
 
 	// valueLUT: equivalent to ,|;|~|[^\x20-\x7E]+
 	valueLUT = func() [128]uint8 {
 		var t [128]uint8
-		for i := range 0x20 { // 0x00–0x1F: collapse
+		for i := range 0x20 {
 			t[i] = 0xFF
 		}
 		t[','] = '_'
 		t[';'] = '_'
 		t['~'] = '_'
-		t['='] = '~' // '=' encodes as '~'
+		t['='] = '~'
 		t[0x7F] = 0xFF
 		return t
 	}()
@@ -1465,11 +1414,6 @@ func composeTracestate(ctx *SpanContext, priority int, oldState string) string {
 		b.WriteString(sanitizeOrigin(ctx.origin)) // +checklocksignore - Read-only after init.
 	}
 
-	// if the context is remote and there is a reparentID, set p as reparentId
-	// if the context is remote and there is no reparentID, don't set p
-	// if the context is not remote, set p as context.spanId
-	// this ID can be used by downstream tracers to set a _dd.parent_id tag
-	// to allow the backend to reparent orphaned spans if necessary
 	if !ctx.isRemote {
 		b.WriteString(";p:")
 		b.WriteString(spanIDHexEncoded(ctx.SpanID(), 16))
@@ -1482,11 +1426,9 @@ func composeTracestate(ctx *SpanContext, priority int, oldState string) string {
 		if !strings.HasPrefix(k, "_dd.p.") {
 			return true
 		}
-		// Datadog propagating tags must be appended to the tracestateHeader
-		// with the `t.` prefix. Tag value must have all `=` signs replaced with a tilde (`~`).
 		key := sanitizeTagKey(k[len("_dd.p."):])
 		value := sanitizeTagValue(v)
-		if b.Len()+len(key)+len(value)+4 > tracestateDDMaxSize { // the +4 here is to account for the `t.` prefix, the `;` needed between the tags, and the `:` between the key and value
+		if b.Len()+len(key)+len(value)+4 > tracestateDDMaxSize {
 			return false
 		}
 		b.WriteString(";t.")
@@ -1495,26 +1437,16 @@ func composeTracestate(ctx *SpanContext, priority int, oldState string) string {
 		b.WriteString(value)
 		return true
 	})
-	// Emit the OpenTelemetry `ot=` member as the second list-member (right
-	// after `dd=`), keeping both DD-managed members at the front so a crowded
-	// tracestate can't truncate them. An inherited value may be rv-only or
-	// th-only; a DD-generated one is always the rv+th pair.
 	rv, th, unknown := ctx.trace.otelTracestate()
 	if rv != nil || th != nil || unknown != "" {
 		b.WriteString(",ot=")
 		appendOtelValue(&b, rv, th, unknown)
 		listLength++
 	}
-	// the old state is split by vendors, must be concatenated with a `,`
 	if len(oldState) == 0 {
 		return b.String()
 	}
 	for s := range strings.SplitSeq(strings.Trim(oldState, " \t"), ",") {
-		// The W3C spec allows optional whitespace (OWS) around the commas
-		// separating list-members, so an entry may arrive as " dd=..." or
-		// " ot=...". Trim before the prefix check: filtering on the raw entry
-		// would miss OWS-prefixed managed members and re-emit them here,
-		// producing duplicate dd=/ot= list-members and an invalid tracestate.
 		s = strings.Trim(s, " \t")
 		// dd= and ot= are DD-managed and re-emitted above; drop any inbound copy.
 		if strings.HasPrefix(s, "dd=") || strings.HasPrefix(s, "ot=") {
@@ -1526,16 +1458,10 @@ func composeTracestate(ctx *SpanContext, priority int, oldState string) string {
 			// the whole re-composed header.
 			continue
 		}
-		// +1 accounts for the "," separator written below. dd= and ot= are
-		// already written above and stay under tracestateMaxSize on their
-		// own, so stop adding further vendors here instead of silently
-		// re-emitting a header that exceeds the cap.
 		if b.Len()+1+len(s) > tracestateMaxSize {
 			break
 		}
 		listLength++
-		// if the resulting tracestateHeader exceeds 32 list-members,
-		// remove the rightmost list-member(s)
 		if listLength > 32 {
 			break
 		}
@@ -1585,7 +1511,6 @@ type w3cExtractScratch struct {
 // absent entirely, so this was left out of scope for now.
 func (*propagatorW3c) extractTextMap(reader TextMapReader) (*SpanContext, error) {
 	var s w3cExtractScratch
-	// to avoid parsing tracestate header(s) if traceparent is invalid
 	if err := reader.ForeachKey(func(k, v string) error {
 		switch {
 		case strings.EqualFold(k, traceparentHeader):
@@ -1605,10 +1530,6 @@ func (*propagatorW3c) extractTextMap(reader TextMapReader) (*SpanContext, error)
 		return nil, err
 	}
 	if s.parentHeader == "" {
-		// No traceparent header present. This is exactly the condition under
-		// which parseTraceparent would return ErrSpanContextNotFound below, so
-		// return early without allocating a SpanContext for the (common)
-		// no-upstream-context case.
 		return nil, ErrSpanContextNotFound
 	}
 	var ctx SpanContext
@@ -1647,7 +1568,7 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 	if headerLen < 55 {
 		return ErrSpanContextCorrupted
 	}
-	parts := strings.SplitN(header, "-", 5) // 5 because we expect 4 required + 1 optional substrings
+	parts := strings.SplitN(header, "-", 5)
 	if len(parts) < 4 {
 		return ErrSpanContextCorrupted
 	}
@@ -1665,12 +1586,10 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 		// It's allowed to be longer in other versions.
 		return ErrSpanContextCorrupted
 	}
-	// parsing traceID
 	fullTraceID := strings.Trim(parts[1], nonWordCutset)
 	if len(fullTraceID) != 32 {
 		return ErrSpanContextCorrupted
 	}
-	// checking that the entire TraceID is a valid hex string
 	if !isValidIDCaseInsensitive(fullTraceID) {
 		return ErrSpanContextCorrupted
 	}
@@ -1681,7 +1600,6 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 	if err := extractTraceID128(ctx, fullTraceID); err != nil {
 		return err
 	}
-	// parsing spanID
 	spanID := strings.Trim(parts[2], nonWordCutset)
 	if len(spanID) != 16 {
 		return ErrSpanContextCorrupted
@@ -1695,7 +1613,6 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 	if ctx.spanID == 0 {
 		return ErrSpanContextNotFound
 	}
-	// parsing flags
 	flags := parts[3]
 	f, err := strconv.ParseUint(flags, 16, 8)
 	if err != nil {
@@ -1737,11 +1654,6 @@ func parseTracestate(ctx *SpanContext, header string) {
 		return
 	}
 	if len(header) > tracestateMaxSize {
-		// Only individual members are size-checked below (dd= at 256, the ot= value
-		// at 256, other vendors at 512); an oversized header is otherwise stored and
-		// re-propagated verbatim regardless of how many members it carries.
-		// Treat it like an absent header rather than trying to selectively
-		// trim it.
 		log.Warn("tracestate header exceeds the maximum size (%d), dropping it", tracestateMaxSize) //errtrack:ignore incoming request header exceeds a documented limit
 		return
 	}
@@ -1749,11 +1661,6 @@ func parseTracestate(ctx *SpanContext, header string) {
 	for group := range strings.SplitSeq(header, ",") {
 		group = strings.Trim(group, "\t ")
 		if after, ok := strings.CutPrefix(group, "ot="); ok {
-			// OpenTelemetry consistent probability sampling: read rv/th so DD
-			// can honor an upstream decision. Malformed values are treated as
-			// absent (never reject the trace). An oversized member is dropped
-			// without being parsed, and stripped from the stored tracestate
-			// below so it is not re-propagated.
 			if tracestateEntryOversized(group) {
 				// Don't log the member: it comes from an untrusted peer.
 				log.Debug("tracestate ot= member value exceeds the maximum size (%d), dropping it", tracestateOTValueMaxSize)
@@ -1781,7 +1688,6 @@ func parseTracestate(ctx *SpanContext, header string) {
 		}
 		ddMembers := strings.Split(group[len("dd="):], ";")
 		dropDM := false
-		// indicate that backend could reparent this as a root
 		for _, member := range ddMembers {
 			keyVal := strings.SplitN(member, ":", 2)
 			if len(keyVal) != 2 {
@@ -1793,25 +1699,16 @@ func parseTracestate(ctx *SpanContext, header string) {
 			} else if key == "s" {
 				stateP, err := strconv.Atoi(val)
 				if err != nil {
-					// If the tracestate priority is absent,
-					// we rely on the traceparent sampled flag
-					// set in the parseTraceparent function.
 					continue
 				}
-				// The sampling priority and decision maker values are set based on
-				// the specification in the internal W3C context propagation RFC.
-				// See the document for more details.
 				parentP, _ := ctx.SamplingPriority()
 				if (parentP == 1 && stateP > 0) || (parentP == 0 && stateP <= 0) {
-					// As extracted from tracestate
 					ctx.setSamplingPriority(stateP, samplernames.Unknown)
 				}
 				if parentP == 1 && stateP <= 0 {
-					// Auto keep (1) and set the decision maker to default
 					ctx.setSamplingPriority(ext.PriorityAutoKeep, samplernames.Default)
 				}
 				if parentP == 0 && stateP > 0 {
-					// Auto drop (0) and drop the decision maker
 					ctx.setSamplingPriority(ext.PriorityAutoReject, samplernames.Unknown)
 					dropDM = true
 				}
@@ -1829,12 +1726,6 @@ func parseTracestate(ctx *SpanContext, header string) {
 			}
 		}
 	}
-	// Store the propagating tag, rebuilding the header to exclude oversized
-	// dd= and non-dd entries when present. Filtering here -- not just in
-	// composeTracestate -- matters because other readers (e.g. the SpanLink
-	// built from this tag on a restart/terminated-context extraction, or an
-	// inject that reuses the cached tracestate tag verbatim) consume this
-	// stored value directly, without ever going through composeTracestate.
 	if !needsCleaning {
 		setPropagatingTagUnsafe(ctx, tracestateHeader, header)
 		return
@@ -1946,9 +1837,6 @@ func urlEncode(input string, safeCharacters string) string {
 			continue
 		}
 		if c == ' ' {
-			// url.QueryEscape is the only stdlib escaper that covers every
-			// unsafe character, but it encodes a space as '+'. All its other
-			// output is a valid %XX escape. Override the space here.
 			encoded.WriteString("%20")
 			continue
 		}
@@ -2022,16 +1910,11 @@ func (*propagatorBaggage) injectTextMap(ctx *SpanContext, writer TextMapWriter) 
 			return true
 		}
 		if !isTokenKey(k) {
-			// A key outside the RFC 7230 token set cannot appear on the wire
-			// without changing its identity, so drop the member instead.
 			log.Warn("baggage key %q is outside the W3C token set, dropping item", k) //errtrack:ignore invalid baggage key on a request path
 			return true
 		}
 		return b.add(encodeKey(k), encodeValue(v))
 	})
-	// Without LLMObs, a caller's baggage header is replaced as it always was. With
-	// LLMObs enabled, its members are kept after ours, except the llmobs.* members,
-	// so a carrier reused for another request does not keep an earlier parent.
 	callerHeader := false
 	if llmobsOn {
 		if reader, ok := writer.(TextMapReader); ok {
@@ -2191,14 +2074,13 @@ func (*propagatorBaggage) extractTextMap(reader TextMapReader) (*SpanContext, er
 		return nil, nil
 	}
 
-	// Single pass: enforce baggageMaxItems and baggageMaxBytes, validate, and apply.
 	var baggage map[string]string
 	ctr := 0
 	byteCount := 0
 	for kv := range strings.SplitSeq(baggageHeader, ",") {
 		itemBytes := len(kv)
 		if ctr > 0 {
-			itemBytes++ // comma separator
+			itemBytes++
 		}
 		if baggageItemCapped(ctr) {
 			log.Warn("baggage item count exceeded limit (%d), dropping remaining items", baggageMaxItems) //errtrack:ignore request baggage exceeds a documented limit

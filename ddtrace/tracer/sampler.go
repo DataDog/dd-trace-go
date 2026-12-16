@@ -307,15 +307,8 @@ func (ps *prioritySampler) apply(spn *Span) {
 		spn.setSamplingPriority(ext.PriorityAutoReject, samplernames.AgentRate)
 	}
 	spn.SetTag(keySamplingPriorityRate, rate)
-	// Only set the Knuth sampling rate tag when actual agent rates have been
-	// received. The initial default rate (1.0) is a client-side fallback that
-	// does not represent an agent-configured rate, so it must not propagate
-	// as _dd.p.ksr to stay consistent with other tracers.
 	if fromAgent {
 		spn.SetTag(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
-		// Emit the OTel (rv, th) pair for this genuine probability decision.
-		// Gated on fromAgent for the same reason as _dd.p.ksr: the default
-		// fallback rate is not an agent-configured probability.
 		if spn.context != nil && spn.context.trace != nil {
 			spn.context.trace.setOtelProbability(spn.traceID, rate)
 		}

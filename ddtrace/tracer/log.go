@@ -281,29 +281,19 @@ func (t *tracer) addOTelStartupInfo(info *startupInfo) {
 
 	tracesOTLP := t.otlpTracesPipelineEnabled()
 	metricsOTLP := t.config.otelRuntimeMetricsShouldBeEnabled
-	// An SDK MeterProvider the application installed before the tracer
-	// started exports runtime metrics with settings the tracer cannot read.
 	ownMeterProvider := metricsOTLP && t.config.otelMeterProviderInstalled
 	semantics := cfg.OTelSemanticsEnabled() && cfg.TracingEnabled()
-	// The bridge links the OpenTelemetry trace API to the tracer only in Orchestrion builds.
 	bridge := cfg.TraceOTelEnabled() && orchestrion.Enabled()
-	// DD_LOGS_OTEL_ENABLED alone does not count: the tracer never starts the
-	// OTel logs pipeline and cannot tell whether ddtrace/opentelemetry/log is
-	// linked or started.
 	spanMetricsOTLP := t.otlpSpanMetricsEnabled()
 	info.OTelEnabled = tracesOTLP || metricsOTLP || semantics || spanMetricsOTLP || bridge
 
 	if tracesOTLP {
 		info.OTLPTracesEndpoint = sanitizeOTLPEndpoint(cfg.OTLPTraceURL())
-		// The OTLP trace writer only sends protobuf over HTTP.
 		info.OTLPTracesProtocol = "http/protobuf"
 		headers := cfg.OTLPTraceHeaders()
-		// The writer always sets Content-Type itself, overriding any configured value.
 		delete(headers, "Content-Type")
 		info.OTLPTracesHeaders = redactOTLPHeaders(headers)
 	}
-	// The OTel MeterProvider and the span metrics exporter resolve their
-	// transport separately, so they can disagree on a setting.
 	var metricsExporters []otlpExporterInfo
 	if ownMeterProvider {
 		metricsExporters = append(metricsExporters, runtimeMetricsExporterInfo(cfg))
@@ -316,14 +306,10 @@ func (t *tracer) addOTelStartupInfo(info *startupInfo) {
 		})
 	}
 	info.OTLPMetricsEndpoint, info.OTLPMetricsProtocol, info.OTLPMetricsHeaders = commonOTLPExporterInfo(metricsExporters)
-	// Only the MeterProvider reads these: span metrics are always delta and
-	// flushed on the stats interval.
 	if ownMeterProvider {
 		info.OTelMetricExportInterval = cfg.RuntimeMetricsExportInterval().Milliseconds()
 		info.OTLPMetricsTemporalityPreference = cfg.RuntimeMetricsTemporalityPreference()
 	}
-	// The tracer does not start the OTel logs pipeline: these describe the
-	// configuration ddtrace/opentelemetry/log uses once started.
 	if cfg.LogsOTelEnabled() {
 		info.OTelLogsExporter = "otlp"
 		info.OTLPLogsEndpoint, info.OTLPLogsProtocol = otlpLogsEndpoint(cfg)
@@ -331,11 +317,9 @@ func (t *tracer) addOTelStartupInfo(info *startupInfo) {
 		info.BLRPScheduleDelay = cfg.BLRPScheduleDelay().Milliseconds()
 		info.BLRPExportTimeout = cfg.BLRPExportTimeout().Milliseconds()
 		info.BLRPMaxQueueSize = cfg.BLRPMaxQueueSize()
-		// The batch processor caps the export batch size at the queue size.
 		info.BLRPMaxExportBatchSize = min(cfg.BLRPMaxExportBatchSize(), info.BLRPMaxQueueSize)
 	}
 
-	// The logger only filters debug messages; info and above are always emitted.
 	info.OTelLogLevel = "info"
 	if log.DebugEnabled() {
 		info.OTelLogLevel = "debug"

@@ -53,7 +53,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 		require.Nil(t, err)
 		defer stop()
 
-		// Apply RC. Assert _dd.rule_psr shows the RC sampling rate (0.5) is applied
 		input := remoteconfig.ProductUpdate{
 			"path": []byte(
 				`{"lib_config": {"tracing_sampling_rate": 0.5}, "service_target": {"service": "my-service", "env": "my-env"}}`,
@@ -66,10 +65,8 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 		rate, _ := getMetric(s, keyRulesSamplerAppliedRate)
 		require.Equal(t, 0.5, rate)
 
-		// Telemetry
 		assertTelemetryConfig(t, telemetryClient.Configuration, "trace_sample_rate", 0.5, telemetry.OriginRemoteConfig)
 
-		// Apply RC with sampling rules. Assert _dd.rule_psr shows the corresponding rule matched rate.
 		input = remoteconfig.ProductUpdate{
 			"path": []byte(`{"lib_config": {"tracing_sampling_rate": 0.5,
 			"tracing_sampling_rules":[{
@@ -88,7 +85,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 		rate, _ = getMetric(s, keyRulesSamplerAppliedRate)
 		require.Equal(t, 1.0, rate)
 		require.Equal(t, samplernames.RemoteUserRule.DecisionMaker(), s.context.trace.propagatingTag(keyDecisionMaker))
-		// Spans not matching the rule still gets the global rate
 		s = tracer.StartSpan("not.web.request")
 		s.Finish()
 		rate, _ = getMetric(s, keyRulesSamplerAppliedRate)
@@ -97,7 +93,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 			require.Equal(t, samplernames.RuleRate.DecisionMaker(), s.context.trace.propagatingTag(keyDecisionMaker))
 		}
 
-		// Unset RC. Assert _dd.rule_psr is not set
 		input = remoteconfig.ProductUpdate{
 			"path": []byte(`{"lib_config": {}, "service_target": {"service": "my-service", "env": "my-env"}}`),
 		}
@@ -107,7 +102,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 		s.Finish()
 		require.NotContains(t, keyRulesSamplerAppliedRate, s.metrics)
 
-		// assert telemetry config contains trace_sample_rate with Nan (marshalled as nil)
 		assertTelemetryConfig(t, telemetryClient.Configuration, "trace_sample_rate", nil, telemetry.OriginDefault)
 	})
 
@@ -747,7 +741,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 				assert.Nil(t, err)
 				defer stop()
 
-				// Apply RC. Assert configuration is updated to the RC values.
 				initialInput := remoteconfig.ProductUpdate{
 					samplingRatePath: samplingRateConfig,
 					tagsPath:         tagsConfig,
@@ -762,7 +755,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 				require.Equal(t, "my-tag-from-rc", globalconfig.HeaderTag("X-Test-Header"))
 				ddTag, _ := getMeta(s, "ddtag")
 				require.Equal(t, "from-rc", ddTag)
-				// Telemetry
 				assertCalled(t, telemetryClient, []telemetry.Configuration{
 					{Name: "trace_sample_rate", Value: 0.2, Origin: telemetry.OriginRemoteConfig},
 					{Name: "trace_header_tags", Value: "X-Test-Header:my-tag-from-rc", Origin: telemetry.OriginRemoteConfig},
@@ -773,7 +765,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 					},
 				})
 
-				// Apply the RC update.
 				applyStatus = tracer.onRemoteConfigUpdate(tt.input)
 				require.Len(t, applyStatus, len(tt.input))
 				for path := range applyStatus {
@@ -788,8 +779,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 				ddTag, _ = getMeta(s, "ddtag")
 				require.Equal(t, tt.expectedSpanTag, ddTag)
 
-				// Check expected telemetry.
-				// DD_TRACE_SAMPLE_RATE=0.1 is set, so resets report OriginEnvVar.
 				samplingRateOrigin := telemetry.OriginEnvVar
 				if tt.expectedSamplingRate == rcSamplingRate {
 					samplingRateOrigin = telemetry.OriginRemoteConfig
@@ -802,7 +791,7 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 				if tt.expectedSpanTag == rcSpanTag {
 					spanTagOrigin = telemetry.OriginRemoteConfig
 				}
-				spanTagValue := "ddtag:" + tt.expectedSpanTag + "," + ext.RuntimeID + ":" + globalconfig.RuntimeID() // runtimeID is always injected into the RC tag set
+				spanTagValue := "ddtag:" + tt.expectedSpanTag + "," + ext.RuntimeID + ":" + globalconfig.RuntimeID()
 				assertCalled(t, telemetryClient, []telemetry.Configuration{
 					{Name: "trace_sample_rate", Value: tt.expectedSamplingRate, Origin: samplingRateOrigin},
 					{Name: "trace_header_tags", Value: "X-Test-Header:" + tt.expectedHeaderTag, Origin: headerTagOrigin},
@@ -835,33 +824,24 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 			require.Equal(t, enabled, found)
 		}
 
-		// Tracer starts off as not subscribed to the LIVE_DEBUGGING product.
 		checkLiveDebuggerRemoteConfigState(false)
 
-		// Enable Live Debugger through RC and check that we subscribe to the
-		// LIVE_DEBUGGING product.
 		input := remoteconfig.ProductUpdate{
 			"path": []byte(
 				`{"lib_config": {"dynamic_instrumentation_enabled": true}, "service_target": {"service": "my-service", "env": "my-env"}}`,
 			),
 		}
 		tr.onRemoteConfigUpdate(input)
-		// Tracer is now subscribed.
 		checkLiveDebuggerRemoteConfigState(true)
 
-		// Disable Live Debugger through RC and check that we unsubscribe from the
-		// LIVE_DEBUGGING product.
 		input = remoteconfig.ProductUpdate{
 			"path": []byte(
 				`{"lib_config": {"dynamic_instrumentation_enabled": false}, "service_target": {"service": "my-service", "env": "my-env"}}`,
 			),
 		}
 		tr.onRemoteConfigUpdate(input)
-		// Tracer is back to not subscribed.
 		checkLiveDebuggerRemoteConfigState(false)
 
-		// Enable Live Debugger through RC again, and check that we re-subscribe to the
-		// LIVE_DEBUGGING product.
 		input = remoteconfig.ProductUpdate{
 			"path": []byte(
 				`{"lib_config": {"dynamic_instrumentation_enabled": true}, "service_target": {"service": "my-service", "env": "my-env"}}`,
@@ -886,7 +866,6 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 
 		tr, _, _, stop, err := startTestTracer(t,
 			WithService("my-service"), WithEnv("my-env"),
-			// Configure the tracer to explicitly disable dynamic instrumentation.
 			WithDynamicInstrumentationEnabled(false),
 		)
 		require.Nil(t, err)
@@ -899,19 +878,14 @@ func TestOnRemoteConfigUpdate(t *testing.T) {
 			require.Equal(t, enabled, found)
 		}
 
-		// Tracer starts off as not subscribed to the LIVE_DEBUGGING product.
 		checkLiveDebuggerRemoteConfigState(false)
 
-		// Enable Live Debugger through RC and check that we subscribe to the
-		// LIVE_DEBUGGING product.
 		input := remoteconfig.ProductUpdate{
 			"path": []byte(
 				`{"lib_config": {"dynamic_instrumentation_enabled": true}, "service_target": {"service": "my-service", "env": "my-env"}}`,
 			),
 		}
 		tr.onRemoteConfigUpdate(input)
-		// Tracer is still not subscribed; the remote config update did not override
-		// the tracer's explicit configuration.
 		checkLiveDebuggerRemoteConfigState(false)
 	})
 
@@ -1063,8 +1037,6 @@ func TestDeadLockIssue3541(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.TODO())
 
-	// It's not possible to use startTestTracer to reproduce the issue,
-	// because it doesn't start the remote config client.
 	Start(WithRuntimeMetrics(), WithTestDefaults(nil))
 	defer Stop()
 
@@ -1076,7 +1048,6 @@ func TestDeadLockIssue3541(t *testing.T) {
 		span.Finish()
 	}()
 
-	// wait for the goroutine to finish
 	<-ctx.Done()
 	assert.Equal(t, context.Canceled, ctx.Err())
 }

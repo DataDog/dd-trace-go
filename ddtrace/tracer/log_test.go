@@ -56,8 +56,6 @@ func TestStartupLog(t *testing.T) {
 	})
 
 	t.Run("agent version surfaces", func(t *testing.T) {
-		// AgentVersion is exported specifically so it lands in the startup
-		// log — the field a support triager will actually want.
 		assert := assert.New(t)
 		tp := new(log.RecordLogger)
 		tracer, _, _, stop, err := startTestTracer(t, WithLogger(tp))
@@ -530,7 +528,6 @@ func TestAgentURLFromEnv(t *testing.T) {
 
 func TestInvalidAgentURL(t *testing.T) {
 	assert := assert.New(t)
-	// invalid socket URL
 	t.Setenv("DD_TRACE_AGENT_URL", "var/run/datadog/apm.socket")
 	tp := new(log.RecordLogger)
 	tracer, err := newTracer(WithLogger(tp), withNoopInfoHTTPClient())
@@ -539,11 +536,10 @@ func TestInvalidAgentURL(t *testing.T) {
 	tp.Reset()
 	tp.Ignore(commonLogIgnore...)
 	logStartup(tracer)
-	logEntry, found := findLogEntry(tp.Logs(), `"agent_url":"http://localhost:8126/v0.4/traces"`) // falls back to v0.4 when agent doesn't support v1
+	logEntry, found := findLogEntry(tp.Logs(), `"agent_url":"http://localhost:8126/v0.4/traces"`)
 	if !found {
 		t.Fatal("Expected to find log entry")
 	}
-	// assert that it is the default URL
 	assert.Regexp(`"agent_url":"http://localhost:8126/v0.4/traces"`, logEntry)
 }
 

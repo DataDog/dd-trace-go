@@ -111,25 +111,16 @@ func TestTextMapCarrierForeachKeyError(t *testing.T) {
 func TestTextMapExtractTracestatePropagation(t *testing.T) {
 	tests := []struct {
 		name, propagationStyle, traceparent string
-		onlyExtractFirst                    bool // value of DD_TRACE_PROPAGATION_EXTRACT_FIRST
+		onlyExtractFirst                    bool
 		wantTracestatePropagation           bool
 		conflictingParentID                 bool
 	}{
 		{
-			/*
-				With only Datadog propagation set, the tracestate header should
-				be ignored, and not propagated to the returned trace context.
-			*/
 			name:             "datadog-only",
 			propagationStyle: "datadog",
 			traceparent:      "00-00000000000000000000000000000004-2222222222222222-01",
 		},
 		{
-			/*
-				With Datadog, B3, AND w3c propagation set, the tracestate header should
-				be propagated to the returned trace context. This test also verifies that
-				b3 extraction doesn't override the local context value.
-			*/
 			name:                      "datadog-b3-w3c",
 			propagationStyle:          "datadog,b3,tracecontext",
 			traceparent:               "00-00000000000000000000000000000004-2222222222222222-01",
@@ -137,10 +128,6 @@ func TestTextMapExtractTracestatePropagation(t *testing.T) {
 			conflictingParentID:       true,
 		},
 		{
-			/*
-				With Datadog AND w3c propagation set, the tracestate header should
-				be propagated to the returned trace context.
-			*/
 			name:                      "datadog-and-w3c",
 			propagationStyle:          "datadog,tracecontext",
 			traceparent:               "00-00000000000000000000000000000004-2222222222222222-01",
@@ -148,40 +135,20 @@ func TestTextMapExtractTracestatePropagation(t *testing.T) {
 			conflictingParentID:       true,
 		},
 		{
-			/*
-				With Datadog AND w3c propagation set, but mismatching trace-ids,
-				the tracestate header should be ignored and not propagated to
-				the returned trace context.
-			*/
 			name:             "datadog-and-w3c-mismatching-ids",
 			propagationStyle: "datadog,tracecontext",
 			traceparent:      "00-00000000000000000000000000000088-2222222222222222-01",
 		},
 		{
-			/*
-				With Datadog AND w3c propagation set, but the traceparent is malformed,
-				the tracestate header should be ignored and not propagated to
-				the returned trace context.
-			*/
 			name:             "datadog-and-w3c-malformed",
 			propagationStyle: "datadog,tracecontext",
 			traceparent:      "00-00000000000000000000000000000004-22asdf!2-01",
 		},
 		{
-			/*
-				With Datadog AND w3c propagation set, but there is no traceparent,
-				the tracestate header should be ignored and not propagated to
-				the returned trace context.
-			*/
 			name:             "datadog-and-w3c-no-traceparent",
 			propagationStyle: "datadog,tracecontext",
 		},
 		{
-			/*
-				With Datadog AND w3c propagation set, but DD_TRACE_PROPAGATION_EXTRACT_FIRST
-				is true, the tracestate header should be ignored and not propagated to
-				the returned trace context.
-			*/
 			name:             "datadog-and-w3c-only-extract-first",
 			propagationStyle: "datadog,tracecontext",
 			traceparent:      "00-00000000000000000000000000000004-2222222222222222-01",
@@ -470,19 +437,7 @@ func Test257CharacterDDTracestateLengh(t *testing.T) {
 	ctx.trace.replacePropagatingTags(map[string]string{
 		"tracestate": "valid_vendor=a:1",
 	})
-	// need to create a tracestate where the dd portion will be 257 chars long
-	// we currently have:
-	// 3 chars ->  dd=
-	// 4 chars ->  s:2;
-	// 6 chars ->  o:rum;
-	// 13 in total - so 244 characters left
-	// shortest propagated key/val is `t.a:0` 5 chars
-	// plus 1 for the `;` between tags
-	// so 19 including a propagated tag, leaving 238 chars to hit 257
-	// acount for the t._:0 characters, leaves us with 234 characters for the key
-	// this will give us a tracestate 257 characters long
-	// note that there is no ending `;`
-	longKey := strings.Repeat("a", 234) // 234 is correct num for 257
+	longKey := strings.Repeat("a", 234)
 	shortKey := "a"
 
 	ctx.trace.setPropagatingTag("_dd.p."+shortKey, "0")
@@ -492,11 +447,10 @@ func Test257CharacterDDTracestateLengh(t *testing.T) {
 	err = tracer.Inject(ctx, headers)
 	assert.Nil(err)
 	assert.Contains(headers[tracestateHeader], "valid_vendor=a:1")
-	// iterating through propagatingTags map doesn't guarantee order in tracestate header
 	ddTag, _, _ := strings.Cut(headers[tracestateHeader], ",")
 	assert.Contains(ddTag, "s:2")
 	assert.Regexp(regexp.MustCompile(`dd=[\w:,]+`), ddTag)
-	assert.LessOrEqual(len(ddTag), tracestateDDMaxSize) // one of the propagated tags will not be propagated
+	assert.LessOrEqual(len(ddTag), tracestateDDMaxSize)
 }
 
 func TestExtractTracestateDropsOversizedDD(t *testing.T) {
@@ -505,7 +459,6 @@ func TestExtractTracestateDropsOversizedDD(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	// Build a dd= entry that exceeds tracestateDDMaxSize.
 	ddEntry := "dd=s:1;o:rum;p:0000000000000001;t.foo:" + strings.Repeat("a", tracestateDDMaxSize)
 	require.Greater(t, len(ddEntry), tracestateDDMaxSize)
 	rawTracestate := ddEntry + ",vendor1=v1,vendor2=v2"
@@ -517,15 +470,12 @@ func TestExtractTracestateDropsOversizedDD(t *testing.T) {
 	sctx, err := tracer.Extract(headers)
 	require.NoError(t, err)
 
-	// Oversized dd entry must not appear in the stored propagating tag.
 	stored := sctx.trace.propagatingTag(tracestateHeader)
 	assert.NotContains(t, stored, "dd=")
 	assert.Contains(t, stored, "vendor1=v1")
 	assert.Contains(t, stored, "vendor2=v2")
-	// dd entry was not parsed, so its origin/reparentID were not extracted.
 	assert.Empty(t, sctx.origin)
 	assert.Empty(t, sctx.reparentID)
-	// And no _dd.p.foo propagating tag was created from t.foo.
 	assert.False(t, sctx.trace.hasPropagatingTag("_dd.p.foo"))
 }
 
@@ -559,7 +509,6 @@ func TestExtractTracestateDropsOversizedOT(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	// Build an ot= entry whose value is one character over the limit.
 	prefix := "ot=rv:ef284ace7a91e1;th:8;zz:"
 	otEntry := prefix + strings.Repeat("a", tracestateOTValueMaxSize+1-len(strings.TrimPrefix(prefix, "ot=")))
 	require.Equal(t, tracestateOTValueMaxSize+1, len(strings.TrimPrefix(otEntry, "ot=")))
@@ -571,20 +520,17 @@ func TestExtractTracestateDropsOversizedOT(t *testing.T) {
 	sctx, err := tracer.Extract(headers)
 	require.NoError(t, err)
 
-	// The oversized ot= is treated as absent: nothing inherited from it.
 	rv, th, unknown := sctx.trace.otelTracestate()
 	assert.Nil(t, rv)
 	assert.Nil(t, th)
 	assert.Empty(t, unknown)
 	assert.Nil(t, sctx.trace.otel)
 
-	// It is stripped from the stored tag, other members are kept.
 	stored := sctx.trace.propagatingTag(tracestateHeader)
 	assert.NotContains(t, stored, "ot=")
 	assert.Contains(t, stored, "dd=")
 	assert.Contains(t, stored, "vendor1=v1")
 
-	// And it is not re-emitted by an inject that reuses the cached tag.
 	assert.NotContains(t, injectTracestate(t, sctx), "ot=")
 }
 
@@ -666,9 +612,6 @@ func TestExtractTracestateDropsOversizedDDWithWhitespace(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.Stop()
 
-	// Same as the basic oversized-dd case but with leading OWS on the dd entry.
-	// W3C list-member parsing allows surrounding whitespace, so the prefix and
-	// length check must trim each entry before evaluating it.
 	ddEntry := " dd=s:1;o:rum;p:0000000000000001;t.foo:" + strings.Repeat("a", tracestateDDMaxSize)
 	rawTracestate := "vendor1=v1," + ddEntry + ",vendor2=v2"
 
@@ -746,14 +689,14 @@ func TestTextMapPropagator(t *testing.T) {
 			dst := map[string]string{}
 			err = tracer.Inject(child.Context(), TextMapCarrier(dst))
 			assert.Nil(t, err)
-			ddHeadersLen := 3 // x-datadog-parent-id, x-datadog-trace-id, x-datadog-sampling-priority
+			ddHeadersLen := 3
 			if tc.xDatadogTagsHeader != "" {
-				ddHeadersLen++ // x-datadog-tags
+				ddHeadersLen++
 			}
 			if strings.Contains(tc.injectStyle, "tracecontext") {
-				ddHeadersLen += 2 // tracestate, traceparent
+				ddHeadersLen += 2
 			}
-			assert.Len(t, dst, ddHeadersLen) // ensure that no extra headers exist that shouldn't
+			assert.Len(t, dst, ddHeadersLen)
 			assert.Equal(t, strconv.Itoa(int(childSpanID)), dst["x-datadog-parent-id"])
 			assert.Equal(t, strconv.Itoa(int(childSpanID)), dst["x-datadog-trace-id"])
 			assert.Equal(t, "1", dst["x-datadog-sampling-priority"])
@@ -762,7 +705,6 @@ func TestTextMapPropagator(t *testing.T) {
 			}
 			assertTraceTags(t, tc.xDatadogTagsHeader, dst["x-datadog-tags"])
 			if strings.Contains(tc.injectStyle, "tracecontext") {
-				// other unit tests check the value of these W3C headers, so just make sure they're present
 				assert.NotEmpty(t, dst[tracestateHeader])
 				assert.NotEmpty(t, dst[traceparentHeader])
 			}
@@ -1352,7 +1294,7 @@ func TestEnvVars(t *testing.T) {
 			{envPropagationStyleExtract: "traceContext"},
 			{envPropagationStyle: "traceContext"},
 			{otelHeaderPropagationStyle: "traceContext"},
-			{envPropagationStyleExtract: "traceContext", envPropagationStyle: "none" /* none should have no affect */},
+			{envPropagationStyleExtract: "traceContext", envPropagationStyle: "none"},
 		}
 		for _, testEnv := range testEnvs {
 			for k, v := range testEnv {
@@ -1360,7 +1302,7 @@ func TestEnvVars(t *testing.T) {
 			}
 			var tests = []struct {
 				in              TextMapCarrier
-				out             []uint64 // contains [<span_id>, <sampling_decision>]
+				out             []uint64
 				tid             traceID
 				origin          string
 				propagatingTags map[string]string
@@ -1368,7 +1310,6 @@ func TestEnvVars(t *testing.T) {
 				{
 					in: TextMapCarrier{
 						traceparentHeader: "00-00000000000000001111111111111111-2222222222222222-01",
-						// no tracestate header, shouldn't put an empty tracestate in propagatingTags
 					},
 					tid:             traceIDFrom64Bits(1229782938247303441),
 					out:             []uint64{2459565876494606882, 1},
@@ -1445,7 +1386,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: "00-00000000000000001111111111111111-2222222222222222-01",
 						tracestateHeader:  "dd=s:2;o:rum:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE",
 					},
-					out:    []uint64{2459565876494606882, 2}, // tracestate priority takes precedence
+					out:    []uint64{2459565876494606882, 2},
 					tid:    traceIDFrom64Bits(1229782938247303441),
 					origin: "rum:rum",
 					propagatingTags: map[string]string{
@@ -1459,7 +1400,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: "00-00000000000000001111111111111111-2222222222222222-01",
 						tracestateHeader:  "dd=s:;o:rum:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE",
 					},
-					out:    []uint64{2459565876494606882, 1}, // tracestate priority takes precedence
+					out:    []uint64{2459565876494606882, 1},
 					tid:    traceIDFrom64Bits(1229782938247303441),
 					origin: "rum:rum",
 					propagatingTags: map[string]string{
@@ -1473,7 +1414,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: " \t-00-00000000000000001111111111111111-2222222222222222-01 \t-",
 						tracestateHeader:  "othervendor=t61rcWkgMzE,dd=o:rum:rum;s:;t.dm:-4;t.usr.id:baz64~~",
 					},
-					out: []uint64{2459565876494606882, 1}, // tracestate priority takes precedence
+					out: []uint64{2459565876494606882, 1},
 					tid: traceIDFrom64Bits(1229782938247303441),
 
 					origin: "rum:rum",
@@ -1488,7 +1429,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: "00-00000000000000001111111111111111-2222222222222222-01",
 						tracestateHeader:  "othervendor=t61rcWkgMzE,dd=o:2;s:fake_origin;t.dm:-4;t.usr.id:baz64~~,",
 					},
-					out:    []uint64{2459565876494606882, 1}, // tracestate priority takes precedence
+					out:    []uint64{2459565876494606882, 1},
 					tid:    traceIDFrom64Bits(1229782938247303441),
 					origin: "2",
 					propagatingTags: map[string]string{
@@ -1502,7 +1443,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: "00-00000000000000001111111111111111-2222222222222222-01",
 						tracestateHeader:  "othervendor=t61rcWkgMzE,dd=o:~_~;s:fake_origin;t.dm:-4;t.usr.id:baz64~~,",
 					},
-					out:    []uint64{2459565876494606882, 1}, // tracestate priority takes precedence
+					out:    []uint64{2459565876494606882, 1},
 					tid:    traceIDFrom64Bits(1229782938247303441),
 					origin: "=_=",
 					propagatingTags: map[string]string{
@@ -1516,7 +1457,7 @@ func TestEnvVars(t *testing.T) {
 						traceparentHeader: "cc-00000000000000001111111111111111-2222222222222222-01-what-the-future-will-be-like",
 						tracestateHeader:  "othervendor=t61rcWkgMzE,dd=o:~_~;s:fake_origin;t.dm:-4;t.usr.id:baz64~~,",
 					},
-					out:    []uint64{2459565876494606882, 1}, // tracestate priority takes precedence
+					out:    []uint64{2459565876494606882, 1},
 					tid:    traceIDFrom64Bits(1229782938247303441),
 					origin: "=_=",
 					propagatingTags: map[string]string{
@@ -1560,29 +1501,29 @@ func TestEnvVars(t *testing.T) {
 			}
 			var tests = []TextMapCarrier{
 				{tracestateHeader: "dd=s:2;o:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE"},
-				{traceparentHeader: "00-.2345678901234567890123456789012-1234567890123456-01"}, // invalid length
-				{traceparentHeader: "00-1234567890123456789012345678901.-1234567890123456-01"}, // invalid length
-				{traceparentHeader: "00-00000000000000001111111111111111-0000000000000000-01"}, // invalid length
-				{traceparentHeader: "00-00000000000000000000000000000000-0001000000000000-01"}, // invalid length
-				{traceparentHeader: "00-0000000000000.000000000000000000-0001000000000000-01"}, // invalid length
-				{traceparentHeader: "00-1234567890123---ffffffffffffffff--fffffffffffffff-01"}, // invalid length
-				{traceparentHeader: "00-_234567890123---ffffffffffffffff--fffffffffffffff-01"}, // invalid length
-				{traceparentHeader: "00-12345678901234567890123456789011-1234567890123456-0."}, // invalid length
-				{traceparentHeader: "00--2345678901234567890123456789011-1234567890123456-00"}, // invalid length
-				{traceparentHeader: "00-2345678-901234567890123456789011-1234567890123456-00"}, // invalid length
-				{traceparentHeader: "------------------------------------1234567890123456---"}, // invalid length
-				{traceparentHeader: "0"},       // invalid length
-				{traceparentHeader: "\t- -\t"}, // invalid length
+				{traceparentHeader: "00-.2345678901234567890123456789012-1234567890123456-01"},
+				{traceparentHeader: "00-1234567890123456789012345678901.-1234567890123456-01"},
+				{traceparentHeader: "00-00000000000000001111111111111111-0000000000000000-01"},
+				{traceparentHeader: "00-00000000000000000000000000000000-0001000000000000-01"},
+				{traceparentHeader: "00-0000000000000.000000000000000000-0001000000000000-01"},
+				{traceparentHeader: "00-1234567890123---ffffffffffffffff--fffffffffffffff-01"},
+				{traceparentHeader: "00-_234567890123---ffffffffffffffff--fffffffffffffff-01"},
+				{traceparentHeader: "00-12345678901234567890123456789011-1234567890123456-0."},
+				{traceparentHeader: "00--2345678901234567890123456789011-1234567890123456-00"},
+				{traceparentHeader: "00-2345678-901234567890123456789011-1234567890123456-00"},
+				{traceparentHeader: "------------------------------------1234567890123456---"},
+				{traceparentHeader: "0"},
+				{traceparentHeader: "\t- -\t"},
 				{
-					traceparentHeader: "00-000000000000000011111111111121111-2222222222222222-01", // invalid length
+					traceparentHeader: "00-000000000000000011111111111121111-2222222222222222-01",
 					tracestateHeader:  "dd=s:2;o:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE",
 				},
 				{
-					traceparentHeader: "100-00000000000000001111111111111111-2222222222222222-01", // invalid length
+					traceparentHeader: "100-00000000000000001111111111111111-2222222222222222-01",
 					tracestateHeader:  "dd=s:2;o:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE",
 				},
 				{
-					traceparentHeader: "ff-00000000000000001111111111111111-2222222222222222-01", // invalid version
+					traceparentHeader: "ff-00000000000000001111111111111111-2222222222222222-01",
 					tracestateHeader:  "dd=s:2;o:rum;t.dm:-4;t.usr.id:baz64~~,othervendor=t61rcWkgMzE",
 				},
 			}
@@ -2086,16 +2027,13 @@ func TestEnvVars(t *testing.T) {
 						t.FailNow()
 					}
 
-					// Verify the extracted trace is locked
 					assert.True(pCtx.trace.isLocked())
 
 					s := tracer.StartSpan("op", ChildOf(pCtx), WithSpanID(1))
 					sctx := s.Context()
 
-					// Initially, the child span context should not be marked as updated
 					assert.False(sctx.updated)
 
-					// Setting User modifies propagating tags, so updated=true
 					if tc.userID != "" {
 						s.SetUser(tc.userID, WithPropagation())
 						assert.True(sctx.updated)
@@ -2117,10 +2055,8 @@ func TestEnvVars(t *testing.T) {
 					assert.Equal(tc.out[1], sctx.spanID)
 
 					checkSameElements(assert, tc.outMap[traceparentHeader], headers[traceparentHeader])
-					// The tracestate should be recomposed because updated=true
 					assert.Contains(headers[tracestateHeader], "dd=")
 					ddTag, _, _ := strings.Cut(headers[tracestateHeader], ",")
-					// -3 as we don't count dd= as part of the "value" length limit
 					assert.LessOrEqual(len(ddTag)-3, 256)
 				})
 			}
@@ -2330,8 +2266,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	}
 
 	t.Run("continue/same-trace-id", func(t *testing.T) {
-		// Default behavior: trace is continued from the incoming Datadog context.
-		// Same trace ID across propagators means no conflicting span link is created.
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
 		defer tr.Stop()
@@ -2375,9 +2309,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("continue/extract-first/same-trace-id", func(t *testing.T) {
-		// Default behavior + extract-first: extraction stops after Datadog (the first
-		// configured extractor), so W3C never runs. Baggage is still propagated: it is
-		// extracted independently of the trace-context extractor loop.
 		t.Setenv(envPropagationExtractFirst, "true")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2396,10 +2327,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("continue/extract-first/unique-trace-ids", func(t *testing.T) {
-		// Default behavior + extract-first, with unique trace IDs: unlike
-		// continue/unique-trace-ids, no terminated_context span link is created here,
-		// because extraction stops after Datadog and the conflicting W3C context is
-		// never seen. Baggage is still propagated.
 		t.Setenv(envPropagationExtractFirst, "true")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2418,12 +2345,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/same-trace-id", func(t *testing.T) {
-		// restart mode: a new local trace context is created regardless of the incoming
-		// trace ID. The incoming context is referenced via a span link with
-		// reason=propagation_behavior_extract. Baggage is propagated.
-		//
-		// Tracestate is enriched by the Datadog propagator with the p: sub-key (parent
-		// span ID). Flags=1 because sampling priority > 0.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2433,8 +2354,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, sctx)
 
-		// WithSpanLinks is required here: ChildOf does not transfer span links from the context.
-		// StartSpanFromPropagatedContext handles this automatically; plain StartSpan does not.
 		span := tr.StartSpan("test", ChildOf(sctx), WithSpanLinks(sctx.SpanLinks()))
 		defer span.Finish()
 
@@ -2452,12 +2371,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/unique-trace-ids", func(t *testing.T) {
-		// restart mode with unique trace IDs: a new trace is started, span link points to
-		// the Datadog context (first propagator). The W3C conflicting context is not
-		// included because restart applies before conflicting-trace span links are generated.
-		//
-		// Tracestate is empty: the W3C traceparent has a different trace ID, so
-		// propagateTracestate is never called and no p: sub-key is added to propagating tags.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2467,8 +2380,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, sctx)
 
-		// WithSpanLinks is required here: ChildOf does not transfer span links from the context.
-		// StartSpanFromPropagatedContext handles this automatically; plain StartSpan does not.
 		span := tr.StartSpan("test", ChildOf(sctx), WithSpanLinks(sctx.SpanLinks()))
 		defer span.Finish()
 
@@ -2486,12 +2397,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/extract-first/same-trace-id", func(t *testing.T) {
-		// restart + extract_first with same trace ID: extraction stops after Datadog,
-		// so the W3C propagator never runs. One span link to the Datadog context. Baggage propagated.
-		//
-		// Tracestate is empty: the W3C propagator (which would add the p: sub-key via
-		// propagateTracestate) never runs because onlyExtractFirst stops the loop early.
-		// Flags=1 because sampling priority > 0.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		t.Setenv(envPropagationExtractFirst, "true")
 		tr, err := newTracer(WithHTTPClient(c))
@@ -2502,8 +2407,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, sctx)
 
-		// WithSpanLinks is required here: ChildOf does not transfer span links from the context.
-		// StartSpanFromPropagatedContext handles this automatically; plain StartSpan does not.
 		span := tr.StartSpan("test", ChildOf(sctx), WithSpanLinks(sctx.SpanLinks()))
 		defer span.Finish()
 
@@ -2521,13 +2424,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/extract-first/unique-trace-ids", func(t *testing.T) {
-		// restart + extract_first with unique trace IDs: extraction stops after Datadog,
-		// so the W3C conflicting context is never seen. One span link to the Datadog context.
-		// Baggage is still propagated: it is extracted independently of the trace-context
-		// extractor loop.
-		//
-		// Tracestate is empty because the Datadog propagator does not carry W3C tracestate.
-		// Flags=1 because sampling priority > 0.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		t.Setenv(envPropagationExtractFirst, "true")
 		tr, err := newTracer(WithHTTPClient(c))
@@ -2538,8 +2434,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, sctx)
 
-		// WithSpanLinks is required here: ChildOf does not transfer span links from the context.
-		// StartSpanFromPropagatedContext handles this automatically; plain StartSpan does not.
 		span := tr.StartSpan("test", ChildOf(sctx), WithSpanLinks(sctx.SpanLinks()))
 		defer span.Finish()
 
@@ -2557,10 +2451,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/extract-first/ot-baggage", func(t *testing.T) {
-		// restart + extract-first with legacy OpenTracing "ot-baggage-*" items and no
-		// "baggage" header: the restart branch used to replace incomingCtx.baggage with
-		// a fresh extraction instead of using it, silently dropping ot-baggage-* items
-		// that only the Datadog propagator populates.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		t.Setenv(envPropagationExtractFirst, "true")
 		tr, err := newTracer(WithHTTPClient(c))
@@ -2582,9 +2472,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("ignore/same-trace-id", func(t *testing.T) {
-		// ignore mode: the entire incoming trace context is discarded. Returns nil, nil —
-		// no error, no context — so callers produce a fresh root span with no parent,
-		// no span links, and no baggage.
 		t.Setenv(envPropagationBehaviorExtract, "ignore")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2603,8 +2490,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("ignore/unique-trace-ids", func(t *testing.T) {
-		// ignore mode with unique trace IDs: same result as same-trace-id.
-		// All incoming context is discarded regardless of what headers are present.
 		t.Setenv(envPropagationBehaviorExtract, "ignore")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2623,10 +2508,6 @@ func TestPropagationBehaviorExtract(t *testing.T) {
 	})
 
 	t.Run("restart/w3c-only", func(t *testing.T) {
-		// restart mode where only W3C headers are present: the Datadog propagator
-		// is configured first but finds nothing, so W3C is the propagator that
-		// produces the incoming context. The span link's context_headers must
-		// reflect that — not the first configured propagator.
 		t.Setenv(envPropagationBehaviorExtract, "restart")
 		tr, err := newTracer(WithHTTPClient(c))
 		require.NoError(t, err)
@@ -2962,8 +2843,6 @@ func BenchmarkInjectW3COtel(b *testing.B) {
 	tracer, err := newTracer()
 	defer tracer.Stop()
 	assert.NoError(b, err)
-	// The span ID is also the trace ID's lower 64 bits, which the 0.5 rule hashes
-	// to decide keep or drop. Pin it so every run measures the same branch.
 	root := tracer.StartSpan("test", WithSpanID(0xfff972474538efff))
 	defer root.Finish()
 
@@ -2976,14 +2855,12 @@ func BenchmarkInjectW3COtel(b *testing.B) {
 		"othervendor=t61rcWkgMzE,dd=s:2;o:rum;t.dm:-4;t.usr.id:baz64~~")
 
 	for i := range 100 {
-		// _dd.p. prefix is needed for w3c
 		k := fmt.Sprintf("_dd.p.k%d", i)
 		v := fmt.Sprintf("v%d", i)
 		setPropagatingTag(ctx, k, v)
 	}
 	dst := map[string]string{}
 
-	// Fail instead of measuring the wrong thing if the fixture stops producing ot=.
 	require.NoError(b, tracer.Inject(ctx, TextMapCarrier(dst)))
 	require.Contains(b, dst[tracestateHeader], "ot=rv:")
 
@@ -3630,10 +3507,7 @@ func TestInjectBaggagePropagatorEncoding(t *testing.T) {
 	err = tracer.Inject(root.Context(), carrier)
 	assert.Nil(err)
 	actualBaggage := headers.Get("baggage")
-	// Instead of checking equality of the whole string, assert that both key/value pairs are present.
 	assert.Contains(actualBaggage, "userId=Am%C3%A9lie")
-	// A space encodes as %20, as system-tests test_baggage_inject_header_D004 expects.
-	// Other tracers read "+" as a literal plus sign.
 	assert.Contains(actualBaggage, "serverNode=DF%2028")
 }
 
@@ -4137,15 +4011,12 @@ func TestExtractFirstContinuesPastFailedExtractor(t *testing.T) {
 // TestSpanContextDebugLoggingSecurity verifies that debug logging of span context
 // does not expose sensitive data from baggage or other fields.
 func TestSpanContextDebugLoggingSecurity(t *testing.T) {
-	// Set up a record logger to capture debug output
 	tp := new(log.RecordLogger)
 
-	// Enable debug mode to trigger the debug logging
 	tracer, err := newTracer(WithLogger(tp), WithDebugMode(true))
 	assert.NoError(t, err)
 	defer tracer.Stop()
 
-	// Create headers with sensitive data in baggage
 	headers := TextMapCarrier(map[string]string{
 		"baggage":             "api_key=secret123,password=sensitive_password,token=bearer_token_abc",
 		DefaultTraceIDHeader:  "12345",
@@ -4153,15 +4024,12 @@ func TestSpanContextDebugLoggingSecurity(t *testing.T) {
 		DefaultPriorityHeader: "1",
 	})
 
-	// Clear any existing logs before extraction
 	tp.Reset()
 
-	// Extract span context - this should trigger the debug log
 	ctx, err := tracer.Extract(headers)
 	assert.NoError(t, err)
 	assert.NotNil(t, ctx)
 
-	// Verify that baggage was extracted
 	got := make(map[string]string)
 	ctx.ForeachBaggageItem(func(k, v string) bool {
 		got[k] = v
@@ -4172,10 +4040,8 @@ func TestSpanContextDebugLoggingSecurity(t *testing.T) {
 	assert.Equal(t, "sensitive_password", got["password"])
 	assert.Equal(t, "bearer_token_abc", got["token"])
 
-	// Check the debug logs - they should NOT contain sensitive data
 	logs := tp.Logs()
 
-	// Find the span context debug log
 	var contextLog string
 	for _, logEntry := range logs {
 		if strings.Contains(logEntry, "Extracted span context:") {
@@ -4184,22 +4050,17 @@ func TestSpanContextDebugLoggingSecurity(t *testing.T) {
 		}
 	}
 
-	// The log should exist
 	assert.NotEmpty(t, contextLog, "Expected to find span context debug log")
 
-	// The log should NOT contain sensitive baggage values
 	assert.NotContains(t, contextLog, "secret123", "Debug log should not expose API key")
 	assert.NotContains(t, contextLog, "sensitive_password", "Debug log should not expose password")
 	assert.NotContains(t, contextLog, "bearer_token_abc", "Debug log should not expose token")
 
-	// The log should still contain useful debug information (trace ID, span ID)
 	assert.Contains(t, contextLog, "67890", "Debug log should contain span ID")
 	assert.Contains(t, contextLog, "traceID=", "Debug log should contain trace ID field")
 	assert.Contains(t, contextLog, "hasBaggage=true", "Debug log should indicate baggage presence")
 	assert.Contains(t, contextLog, "baggageCount=3", "Debug log should show baggage count")
 
-	// This test ensures that the SafeDebugString() method is used instead of %#v
-	// to prevent sensitive baggage data from being exposed in debug logs.
 }
 
 // TestConcurrentInjectTraceIDHex reproduces the data race on
@@ -4267,8 +4128,6 @@ func TestConcurrentInjectTraceIDHex(t *testing.T) {
 	})
 
 	t.Run("hot cache (extracted context)", func(t *testing.T) {
-		// Round-trip through Inject/Extract so the context is built by
-		// extractTextMap, which finalizes the traceID via cacheHex.
 		headers := TextMapCarrier(map[string]string{})
 		src := tracer.StartSpan("op")
 		defer src.Finish()

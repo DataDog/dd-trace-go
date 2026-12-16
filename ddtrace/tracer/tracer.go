@@ -278,10 +278,6 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 	}
 	resetBaseHashCache()
 	if !t.config.internalConfig.TracingEnabled() {
-		// TODO: instrumentation telemetry client won't get started
-		// if tracing is disabled, but we still want to capture this
-		// telemetry information. Will be fixed when the tracer and profiler
-		// share control of the global telemetry client.
 		t.Stop()
 		return nil
 	}
@@ -295,10 +291,7 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 		t.dataStreams.Start()
 	}
 	if t.config.internalConfig.CIVisibilityAgentlessActive() {
-		// CI Visibility agentless mode doesn't require remote configuration.
 
-		// start instrumentation telemetry unless it is disabled through the
-		// DD_INSTRUMENTATION_TELEMETRY_ENABLED env var
 		t.telemetry = startTelemetry(t.config)
 
 		globalinternal.SetTracerInitialized(true)
@@ -315,15 +308,11 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 		}
 		t.config.otelMeterProviderInstalled = installed
 	} else if t.config.internalConfig.RuntimeMetricsV2Enabled() {
-		// DD statsd path — only when OTel runtime metrics are not active.
 		l := slog.New(slogHandler{})
 		opts := &runtimemetrics.Options{Logger: l}
 		if t.runtimeMetrics, err = runtimemetrics.NewEmitter(t.statsd, opts); err == nil {
 			l.Debug("Runtime metrics v2 enabled.")
 		} else if isRuntimeMetricsAlreadyStarted(err) {
-			// Another component (e.g. an application framework calling
-			// runtimemetrics.Start) owns the process-wide emitter. This is a
-			// configuration conflict rather than a tracer failure.
 			l.Warn("Failed to enable runtime metrics v2: another runtime metrics emitter is already running in this process; the tracer will not emit runtime metrics v2 (set DD_RUNTIME_METRICS_V2_ENABLED=false to silence)", "err", err.Error())
 		} else {
 			l.Error("Failed to enable runtime metrics v2", "err", err.Error()) //errtrack:ignore duplicate runtime-metrics emitter is application process state
@@ -346,13 +335,8 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 		logStartup(t)
 	}
 
-	// start instrumentation telemetry unless it is disabled through the
-	// DD_INSTRUMENTATION_TELEMETRY_ENABLED env var
 	t.telemetry = startTelemetry(t.config)
 
-	// store the configuration in an in-memory file and in a named anonymous mapping,
-	// allowing it to be read to determine if the process is instrumented with a tracer
-	// and to retrieve relevant tracing information.
 	storeConfig(t.config)
 
 	globalinternal.SetTracerInitialized(true)
@@ -470,27 +454,11 @@ func storeConfig(c *config) {
 	data, _ := metadata.MarshalMsg(nil)
 	_, err := globalinternal.CreateMemfd(name, data)
 	if err != nil {
-		// Not reported to Error Tracking: on Linux, memfd_create can fail
-		// because the runtime environment denies it (or sealing) via seccomp,
-		// kernel capabilities, or resource limits. That's a customer-environment
-		// condition, not an actionable SDK defect, and reporting it would create
-		// fleet-wide false positives for hardened deployments (e.g. gVisor,
-		// locked-down seccomp profiles).
 		log.Error("failed to store the configuration: %s", err.Error()) //errtrack:ignore runtime environment can deny memfd creation
 	}
 
 	err = otelprocesscontext.PublishProcessContext(metadata.toProcessContext())
 	if err != nil {
-		// Unlike the memfd site above, this stays reported: PublishProcessContext's
-		// error path is not exclusively an environment-hardening condition.
-		// otelcontextmapping_linux.go's updateOtelProcessContextMapping can return
-		// ErrPayloadTooLarge on a second-or-later Start() in the same process (e.g.
-		// Stop() then Start() with a longer ServiceName/Env/Version/ContainerID) if
-		// the new payload outgrows the mapping sized on the first call — a genuine
-		// dd-trace-go sizing bug across restarts within one process, not seccomp or
-		// kernel-capability denial. proto.Marshal failing in PublishProcessContext
-		// itself would likewise be our own defect. Silencing this site would also
-		// hide those, so it's kept distinct from the memfd sibling deliberately.
 		telemetrylog.LogAndReportError("failed to publish the OTEL process context", err)
 	}
 }
@@ -579,8 +547,6 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 	statsd, err := newStatsdClient(c)
 	if err != nil {
 		log.Error("Runtime and health metrics disabled: %s", err.Error()) //errtrack:ignore StatsD configuration or network failure
-		// We are not failing here because the error could be cause by
-		// a transitory issue.
 	}
 	defer func() {
 		if err != nil {
@@ -631,7 +597,6 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 	}
 	var sc statsConcentrator
 	if useOTLPSpanMetrics {
-		// OTLP span metrics: SDK computes and exports stats; agent /v0.6/stats path unused.
 		sc = newOTLPMetricsConcentrator(c, statsd)
 	} else if skipStats {
 		sc = &noopConcentrator{}
@@ -678,8 +643,6 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 // mechanism in SpanAttributes.Clone() creates a span-specific copy only when
 // a per-span override is needed.
 func buildSharedAttrs(c *config, base, mainSvc *traceinternal.SpanAttributes) {
-	// language="go" is the same for every span — pre-populating avoids a
-	// COW clone on the setMetaInit("language", "go") call in spanStart.
 	base.Set(traceinternal.AttrLanguage, "go")
 	mainSvc.Set(traceinternal.AttrLanguage, "go")
 	if env := c.internalConfig.Env(); env != "" {
@@ -690,8 +653,6 @@ func buildSharedAttrs(c *config, base, mainSvc *traceinternal.SpanAttributes) {
 		if c.internalConfig.UniversalVersion() {
 			base.Set(traceinternal.AttrVersion, ver)
 		}
-		// Always pre-populate mainSvc with version so that main-service spans
-		// in non-universal mode get a COW no-op instead of a Clone.
 		mainSvc.Set(traceinternal.AttrVersion, ver)
 	}
 	base.MarkReadOnly()
@@ -792,7 +753,6 @@ func newTracer(opts ...StartOption) (*tracer, error) {
 func (t *tracer) refreshAgentFeatures() {
 	ctx, cancel := gocontext.WithCancel(gocontext.Background())
 	defer cancel()
-	// Goroutine lifetime bounded by defer cancel() above; no wg tracking needed.
 	go func() {
 		select {
 		case <-t.stop:
@@ -811,12 +771,6 @@ func (t *tracer) refreshAgentFeatures() {
 		return
 	}
 	if err != nil {
-		// errAgentFeaturesNotSupported means the agent returned 404 on /info,
-		// i.e. it doesn't support /info at all. Unlike a generic fetch error,
-		// this IS evidence v1 is unavailable: /v1.0/traces support postdates
-		// /info support, so an agent without /info cannot serve v1 either.
-		// Leave every other dynamic field at its last-known-good value — we
-		// have no fresh snapshot to refresh them from.
 		t.config.advanceTraceProtocolState(protoV04)
 	} else {
 		if newFeatures.v1TracesAdvertised {
@@ -824,20 +778,13 @@ func (t *tracer) refreshAgentFeatures() {
 		} else {
 			t.config.advanceTraceProtocolState(protoV04)
 		}
-		// Atomically graft the startup-frozen static fields from the current
-		// snapshot onto the fresh dynamic snapshot. update() handles the CAS
-		// loop in case a concurrent store races this write. fn must be a pure
-		// transform — work on a local copy f so retries start fresh.
 		t.config.agent.update(func(current agentFeatures) agentFeatures {
-			// f is a shallow copy of newFeatures. Reference-typed fields (map, slice)
-			// must be overwritten from current or cloned below to avoid shared mutable
-			// backing storage across CAS retries.
 			f := newFeatures
 			f.StatsdPort = current.StatsdPort
 			f.evpProxyV2 = current.evpProxyV2
 			f.metaStructAvailable = current.metaStructAvailable
-			f.featureFlags = maps.Clone(current.featureFlags) // defensive copy of map
-			f.peerTags = slices.Clone(newFeatures.peerTags)   // defensive copy of slice
+			f.featureFlags = maps.Clone(current.featureFlags)
+			f.peerTags = slices.Clone(newFeatures.peerTags)
 			f.defaultEnv = current.defaultEnv
 			f.reachable = current.reachable
 			f.hasTelemetryProxy = current.hasTelemetryProxy
@@ -850,11 +797,6 @@ func (t *tracer) refreshAgentFeatures() {
 		log.Info("trace protocol changed to %s", protoStr)
 		t.statsd.Incr("datadog.tracer.trace_protocol_changed", []string{"to:" + protoStr}, 1)
 	}
-	// Outside the agent.update() graft above, whose transform must stay pure.
-	// The agent version is not grafted, so an agent upgraded or rolled back
-	// under a running tracer can engage or lift the v1.0 stats override here;
-	// surface that transition rather than letting it change behaviour
-	// silently.
 	t.config.surfaceStatsOverride(t.config.agent.load())
 }
 
@@ -1037,15 +979,12 @@ func (t *tracer) pushChunk(trace *chunk) {
 		log.Debug("payload queue full, trace dropped %d spans", len(trace.spans))
 		atomic.AddUint32(&t.totalTracesDropped, 1)
 		if !trace.filterRejected {
-			// Filter-rejected chunks are already accounted for as reason:trace_filter
-			// in emitFilterDrop; counting them again here would double-count the drop.
 			t.statsd.Count("datadog.tracer.traces_dropped", 1, []string{"reason:queue_full"}, 1)
 			t.statsd.Count("datadog.tracer.spans_dropped", int64(len(trace.spans)), []string{"reason:queue_full"}, 1)
 		}
 		// Do NOT call releaseSpans here: pushChunk is called from within
 		// finish() while s.mu is held. clear() acquires s.mu to serialize
 		// after finish(), so calling it here deadlocks the same goroutine.
-		// Dropped spans are GC'd instead.
 		trace.clear()
 	}
 	select {
@@ -1062,10 +1001,6 @@ func (t *tracer) pushChunk(trace *chunk) {
 // the service name of the parent span ("" when there is no parent).
 func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, poolEnabled bool, options ...StartSpanOption) (*Span, bool, string) {
 	var opts StartSpanConfig
-	// A caller passing N options is our best cheap signal for how many
-	// Tag-family options it might include; Tag uses this to size Tags on
-	// its first write instead of starting unsized and rehashing once the
-	// tag count grows past a small map's initial capacity.
 	opts.tagsHint = len(options)
 	for _, fn := range options {
 		if fn == nil {
@@ -1084,34 +1019,20 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 		context             *SpanContext
 		parentService       string
 		parentServiceSource string
-		// The default pprof context is taken from the start options and is
-		// not nil when using StartSpanFromContext()
-		pprofContext = opts.Context
+		pprofContext        = opts.Context
 	)
 
 	if opts.Parent != nil {
 		context = opts.Parent
-		// Batch read service and pprofContext from parent span under single lock
-		// to minimize lock contention on the parent span during child creation.
 		spanSnapshot := context.getSpanSnapshot()
 		parentService = spanSnapshot.service
 		parentServiceSource = spanSnapshot.serviceSource
 
-		// Inherit the context.Context from parent span if it was propagated
-		// using ChildOf() rather than StartSpanFromContext(), see
-		// applyPPROFLabels() below.
 		if pprofContext == nil {
 			pprofContext = spanSnapshot.pprofCtx
 		}
 	}
 	if pprofContext == nil {
-		// For root span's without context, there is no pprofContext, but we need
-		// one to avoid a panic() in pprof.WithLabels(). Using context.Background()
-		// is not ideal here, as it will cause us to remove all labels from the
-		// goroutine when the span finishes. However, the alternatives of not
-		// applying labels for such spans or to leave the endpoint/hotspot labels
-		// on the goroutine after it finishes are even less appealing. We'll have
-		// to properly document this for users.
 		pprofContext = gocontext.Background()
 	}
 	id := opts.SpanID
@@ -1121,19 +1042,16 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	needsNewTrace := context == nil || context.baggageOnly || context.trace == nil // +checklocksignore - Read-only after init.
 	span, preCtx, preTrace := acquireSpanWithContext(poolEnabled, needsNewTrace)
 	span.name = operationName
-	span.service = parentService // inherit from parent if available
+	span.service = parentService
 	span.serviceSource = parentServiceSource
 	span.resource = operationName
 	span.spanID = id
 	span.traceID = id
 	span.start = startTime
 	span.integration = "manual"
-	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
+	span.meta.SwapSharedAttrs(sharedAttrs)
 	metaHint := len(opts.Tags)
 	if needsNewTrace && metaHint > 0 {
-		// Root spans also receive trace-level tags on finish (_dd.p.dm, _dd.p.tid,
-		// _dd.sdk.otlp_export, git metadata), so include them in the map sizing hint
-		// to avoid allocating a small map and immediately rehashing it.
 		metaHint += 4
 	}
 	span.meta.ReserveIfLargeEnough(metaHint)
@@ -1141,14 +1059,12 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.spanLinks = append(span.spanLinks, opts.SpanLinks...)
 
 	if context != nil && !context.baggageOnly { // +checklocksignore - Read-only after init.
-		// this is a child span
 		span.traceID = context.traceID.Lower()
 		span.parentID = context.spanID
 		if p, ok := context.SamplingPriority(); ok {
 			span.setMetricInit(keySamplingPriority, float64(p))
 		}
 		if (context.trace == nil || context.trace.root == nil) && context.origin != "" { // +checklocksignore - Read-only after init.
-			// mark origin
 			span.setMetaInit(keyOrigin, context.origin) // +checklocksignore - Read-only after init.
 		}
 		if context.reparentID != "" {
@@ -1169,24 +1085,11 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.setMetaInit("language", "go")
 	pprofContext, span.taskEnd = startExecutionTracerTask(pprofContext, span)
 	span.pprofCtxRestore = pprofContext
-	// setTags takes s.mu internally. Tags may override the service name
-	// (ServiceName option), so the span service must not be compared with the
-	// parent service until every mutation has been applied.
 	span.setTags(opts.Tags)
-	// The span snapshot is populated by tracer.StartSpan once all
-	// env/version/service-mapping mutations have been applied, so we
-	// don't take the SpanContext lock here. setSpanSnapshotMeta calls
-	// triggered by promoted SetTag keys still keep targeted fields in
-	// sync until then.
 	if isRootSpan {
 		traceprof.SetProfilerRootTags(span)
-		// The root span of the trace is always a local root (top-level) span.
 		markTopLevel(span)
 	}
-	// The child top-level decision is deferred to StartSpan: the service name
-	// may still change there (default service, global tags, service mapping),
-	// and the span is a local root span only if its final service differs from
-	// its parent's. See https://github.com/DataDog/dd-trace-go/issues/5487.
 	return span, isRootSpan, parentService
 }
 
@@ -1222,8 +1125,6 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 	if !t.config.internalConfig.TracingEnabled() {
 		return nil
 	}
-	// Snapshot all internal config fields needed below under a single RLock to avoid
-	// reader-counter contention on Config.mu when many goroutines call StartSpan.
 	cSnap := t.config.internalConfig.SpanStartSnapshot()
 	span, isRootSpan, parentService := spanStart(operationName, &t.sharedAttrs, cSnap.SpanPoolEnabled, options...)
 	if ciVisibilityTracerType != "" {
@@ -1234,9 +1135,6 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 		span.service = cSnap.ServiceName
 	}
 
-	// For non-universal version, promote main-service spans to the version-inclusive
-	// shared attrs before applying any tags. This makes the subsequent version write
-	// (from config or global tags) a COW no-op instead of triggering a Clone.
 	if !cSnap.UniversalVersion && span.service == cSnap.ServiceName {
 		span.meta.ReplaceSharedAttrs(&t.sharedAttrs, &t.sharedAttrsForMainSvc)
 	}
@@ -1247,7 +1145,6 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 	}
 	span.supportsEvents = t.config.agent.load().spanEventsAvailable || t.otlpExportMode
 
-	// add global tags
 	span.setTags(cSnap.GlobalTags)
 
 	if newSvc, ok := t.config.internalConfig.ServiceMapping(span.service); ok {
@@ -1265,50 +1162,31 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 		delete(span.metrics, ext.Environment)
 		span.meta.Set(ext.Environment, cSnap.Env)
 	}
-	// Publish the resolved service to the context snapshot before the sampler
-	// runs. A custom Sampler may synchronously start a child span that reads
-	// this span's snapshot in spanStart; without this write the child would
-	// still see the empty, pre-default service of its parent and falsely
-	// compare services. The full snapshot is synced again at the end of
-	// StartSpan, after the pprof labels have been applied.
 	span.context.setSpanSnapshotService(span.service, span.serviceSource)
-	// Every service mutation (default service, service tags, global tags,
-	// service mapping) has been applied above, so the span service can now be
-	// compared with its parent's: a child span that ends up in a different
-	// service is the local root span (service entry point) of that service.
-	// See https://github.com/DataDog/dd-trace-go/issues/5487.
 	markChildTopLevel(span, isRootSpan, parentService)
 	// Apply the pprof labels before t.sample: a custom Sampler receives the span
 	// and may publish it to another goroutine, after which writing span fields
 	// here would race with that goroutine (e.g. SetTag or Finish).
 	t.applyPPROFLabels(span.pprofCtxRestore, span, cSnap)
 	if _, ok := span.context.SamplingPriority(); !ok {
-		// if not already sampled or a brand new trace, sample it
 		t.sample(span)
 	}
 	if log.DebugEnabled() {
-		// avoid allocating the ...interface{} argument if debug logging is disabled
 		log.Debug("Started Span: %v, Operation: %s, Resource: %s, Tags: %v, %v", //nolint:gocritic // Debug logging needs full span representation
 			span, span.name, span.resource, &span.meta, span.metrics)
 	}
 	if cSnap.DebugAbandonedSpans {
 		select {
 		case t.abandonedSpansDebugger.In <- newAbandonedSpanCandidate(span, false):
-			// ok
 		default:
 			log.Error("Abandoned spans channel full, disregarding span.") //errtrack:ignore per-span queue capacity limit
 		}
 	}
 	if span.metrics[keyTopLevel] == 1 {
-		// The span is the local root span.
 		span.setMetricInit(keySpanAttributeSchemaVersion, float64(t.config.internalConfig.SpanAttributeSchemaVersion()))
 	}
 	span.setMetricInit(ext.Pid, float64(t.pid))
 	t.spansStarted.Inc(span.integration)
-	// Re-sync the span snapshot after all tracer-level config (env, version,
-	// service mapping, pprof labels) has been applied. spanStart sets the span
-	// snapshot earlier, but tracer.StartSpan may overwrite span fields after that
-	// re-sync.
 	span.context.setSpanSnapshot(span.spanSnapshot())
 
 	return span
@@ -1325,14 +1203,9 @@ func (t *tracer) applyPPROFLabels(ctx gocontext.Context, span *Span, snap intern
 	// own labels without adding trace correlation cardinality.
 	appsecCorrelation := appsec.Enabled()
 	if !snap.ProfilerHotspotsEnabled && !snap.ProfilerEndpoints && !appsecCorrelation {
-		// No feature needs pprof labels; nothing to restore when the span finishes.
 		span.pprofCtxRestore = nil
 		return
 	}
-	// Important: The label keys are ordered alphabetically to take advantage of
-	// an upstream optimization that landed in go1.24.  This results in ~10%
-	// better performance on BenchmarkStartSpan. See
-	// https://go-review.googlesource.com/c/go/+/574516 for more information.
 	labels := make([]string, 0, 3*2)
 	if snap.ProfilerHotspotsEnabled {
 		labels = append(labels, traceprof.SpanID, strconv.FormatUint(span.spanID, 10))
@@ -1342,20 +1215,14 @@ func (t *tracer) applyPPROFLabels(ctx gocontext.Context, span *Span, snap intern
 		if piiSafe {
 			labels = append(labels, traceprof.TraceEndpoint, resource)
 			if span == root {
-				// Inform the profiler of endpoint hits. This is used for the unit of
-				// work feature. We can't use APM stats for this since the stats don't
-				// have enough cardinality (e.g. runtime-id tags are missing).
 				traceprof.GlobalEndpointCounter().Inc(resource)
 			}
 		}
 	}
 	if appsecCorrelation {
-		// newSpanContext already finalized the hex cache, so this is a pure read.
 		labels = append(labels, traceprof.TraceID, span.context.traceID.HexEncoded())
 	}
 	if len(labels) == 0 {
-		// Every enabled feature declined to label this span, so there is nothing
-		// to restore when it finishes.
 		span.pprofCtxRestore = nil
 		return
 	}
@@ -1418,8 +1285,6 @@ func (t *tracer) Stop() {
 	appsec.Stop()
 	remoteconfig.Stop()
 	// Flush telemetry before closing the log file so StopApp diagnostics still land.
-	// Interim tracer/profiler ownership handshake for the global telemetry client;
-	// to be superseded by shared client control (see TODO at newTracer, APMAPI-1771).
 	t.telemetryStopOnce.Do(func() {
 		client := t.telemetry
 		t.telemetry = nil
@@ -1428,19 +1293,10 @@ func (t *tracer) Stop() {
 		}
 		telemetry.ProductStopped(telemetry.NamespaceTracers)
 		if telemetry.GlobalClient() != client {
-			// StartApp ignored this client because another product already owns
-			// the global one. Close the leftover so its ticker does not leak.
 			client.Close()
 			return
 		}
 		if traceprof.ProfilerEnabled() {
-			// Profiler started after us and still shares this client. Mark the
-			// tracer product stopped and flush, but leave the app running.
-			// TODO: profiler.Stop() never stops telemetry, so when the profiler is
-			// the last product to stop, app-stopped is never sent and the client's
-			// ticker goroutine lives until process exit. Follow-up: profiler.Stop()
-			// should send ProductStopped(NamespaceProfilers) and StopApp() when it
-			// owns the global client.
 			client.Flush()
 			return
 		}
@@ -1450,7 +1306,6 @@ func (t *tracer) Stop() {
 	// in-flight flush can park its keep-alive connection in the idle pool after
 	// CloseIdleConnections runs, so wait for the flush first.
 	telemetry.WaitForStartAppFlush()
-	// Close log file last to account for any logs from the above calls
 	if t.logFile != nil {
 		t.logFile.Close()
 	}
@@ -1485,20 +1340,13 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 	if t.rulesSampling == nil || ctx.trace == nil || ctx.trace.root == nil {
 		return
 	}
-	// want to avoid locking the entire trace from a span for long.
-	// if SampleTrace successfully samples the trace,
-	// it will lock the span and the trace mutexes in span.setSamplingPriorityLocked
-	// and trace.setSamplingPriority respectively, so we can't rely on those mutexes.
 	if ctx.trace.isLocked() {
-		// trace sampling decision already taken and locked, no re-sampling shall occur
 		return
 	}
 
-	// the span was sampled with ManualKeep rules shouldn't override
 	if ctx.trace.propagatingTag(keyDecisionMaker) == "-4" {
 		return
 	}
-	// if sampling was successful, need to lock the trace to prevent further re-sampling
 	if t.rulesSampling.SampleTrace(ctx.trace.root) {
 		ctx.trace.setLocked(true)
 	}
@@ -1528,9 +1376,6 @@ func (t *tracer) Extract(carrier any) (*SpanContext, error) {
 
 func (t *tracer) TracerConf() TracerConf {
 	pfEnabled, pfMin := t.config.internalConfig.PartialFlushEnabled()
-	// canDropP0s is a pure alias of canComputeStats (see its doc comment);
-	// compute once so both fields, and both agent.load() calls the two
-	// methods would otherwise make, collapse into one.
 	canComputeStats := t.config.canComputeStats()
 	return TracerConf{
 		CanComputeStats:        canComputeStats,
@@ -1555,8 +1400,6 @@ func (t *tracer) TracerConf() TracerConf {
 func (t *tracer) computeSpanStats(trace *trace, span *Span) {
 	agentFeatures := t.config.agent.load()
 	span.statSpan = nil
-	// A capable agent and OTLP span metrics are independent paths to stats
-	// computation: don't let the agent-capability check gate out OTLP-only mode.
 	if !t.config.internalConfig.TracingEnabled() ||
 		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
 		if span == trace.root {
@@ -1574,14 +1417,10 @@ func (t *tracer) computeSpanStats(trace *trace, span *Span) {
 func (t *tracer) computeOversizedSpanStats(span *Span) {
 	agentFeatures := t.config.agent.load()
 	span.statSpan = nil
-	// A capable agent and OTLP span metrics are independent paths to stats
-	// computation: don't let the agent-capability check gate out OTLP-only mode.
 	if !t.config.internalConfig.TracingEnabled() ||
 		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
 		return
 	}
-	// The oversized-trace path sends the stat span immediately and never
-	// assembles a chunk, so there is no need to retain it on the span.
 	statSpan, _ := t.stats.newTracerStatSpan(span, t.obfuscator)
 	if statSpan != nil {
 		t.stats.trySendSpan(statSpan)
@@ -1658,20 +1497,10 @@ func startExecutionTracerTask(ctx gocontext.Context, span *Span) (gocontext.Cont
 		return ctx, func() {}
 	}
 	span.goExecTraced = true
-	// Task name is the resource (operationName) of the span, e.g.
-	// "POST /foo/bar" (http) or "/foo/pkg.Method" (grpc).
 	taskName := span.resource
-	// If the resource could contain PII (e.g. SQL query that's not using bind
-	// arguments), play it safe and just use the span type as the taskName,
-	// e.g. "sql".
 	if !spanResourcePIISafe(span) {
 		taskName = span.spanType
 	}
-	// The task name is an arbitrary string from the user. If it's too
-	// large, like a big SQL query, the execution tracer can crash when we
-	// create the task. Cap it at an arbirary length.  For "normal" task
-	// names this should be plenty that we can still have the task names for
-	// debugging.
 	taskName = taskName[:min(128, len(taskName))]
 	end := noopTaskEnd
 	if !globalinternal.IsExecutionTraced(ctx) {
@@ -1679,18 +1508,10 @@ func startExecutionTracerTask(ctx gocontext.Context, span *Span) (gocontext.Cont
 		ctx, task = rt.NewTask(ctx, taskName)
 		end = task.End
 	} else {
-		// We only want to skip task creation for this particular span,
-		// not necessarily for child spans which can come from different
-		// integrations. So update this context to be "not" execution
-		// traced so that derived contexts used by child spans don't get
-		// skipped.
 		ctx, end = globalinternal.ScopedExecutionNotTraced(ctx)
 	}
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], span.spanID)
-	// TODO: can we make string(b[:]) not allocate? e.g. with unsafe
-	// shenanigans? rt.Log won't retain the message string, though perhaps
-	// we can't assume that will always be the case.
 	rt.Log(ctx, "datadog.uint64_span_id", string(b[:]))
 	return ctx, end
 }

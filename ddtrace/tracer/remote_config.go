@@ -276,8 +276,6 @@ func (t *tracer) handleDynamicInstrumentationEnabledRC(val *bool) {
 		return
 	}
 
-	// The value changed; subscribe or unsubscribe from the Live Debugging RC
-	// product.
 	if cfg.Get() {
 		log.Info("Dynamic Instrumentation starting through Remote Config update")
 		if err := t.startDynamicInstrumentationRCSubscriptions(); err != nil {

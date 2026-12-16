@@ -118,8 +118,6 @@ func TestDereference(t *testing.T) {
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
 			actual := dereference(tt.value)
-			// This is a special case where we want to compare the value itself
-			// because the dereference function returns the given value.
 			if tt.expected == "itself" {
 				if actual != tt.value {
 					t.Fatalf("expected: %#v, got: %#v", tt.value, actual)

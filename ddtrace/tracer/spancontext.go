@@ -123,8 +123,6 @@ func (t *traceID) UpperHex() string {
 	if t.hexEncoded != "" {
 		return t.hexEncoded[:16]
 	}
-	// Fast path for locally-generated 128-bit trace IDs whose upper 64 bits
-	// have 32-bit unix seconds followed by 32 zero bits.
 	if t.value[4] == 0 && t.value[5] == 0 && t.value[6] == 0 && t.value[7] == 0 {
 		sec := binary.BigEndian.Uint32(t.value[:4])
 		if cached := upperHexCache.Load(); cached != nil && cached.sec == sec {
@@ -241,33 +239,6 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 		return &sc
 	}
 
-	// Translate the external sampling decision into DD trace semantics.
-	//
-	// Two separate mechanisms are at play:
-	//
-	//   - samplingDecision (decisionNone/Keep/Drop): controls whether the trace
-	//     payload is sent to the agent (willSend) and whether keep()/drop() can
-	//     modify it. Both keep() and drop() use atomic Compare-And-Swap (CAS)
-	//     from decisionNone only — they atomically check that the current value
-	//     is decisionNone before writing, so whichever goroutine calls first
-	//     wins and subsequent calls are no-ops. This lets error spans "rescue"
-	//     a trace: if keep() runs before drop(), the trace is sent.
-	//
-	//   - sampling priority (P0/P1) + lock: the numeric priority sent to the
-	//     agent. Locking prevents the DD sampler from overriding it via
-	//     resampling.
-	//
-	// For keep decisions (OTel sampled=true): propagate decisionKeep directly
-	// so the trace is guaranteed to be sent.
-	//
-	// For drop decisions (OTel sampled=false): set priority to P0 and lock it
-	// (so the DD sampler won't override the OTel decision), but leave
-	// samplingDecision as decisionNone. This preserves the CAS semantics: if
-	// an error span finishes, keep() can still CAS(decisionNone -> decisionKeep)
-	// and rescue the trace. If no span rescues it, drop() will
-	// CAS(decisionNone -> decisionDrop) and the trace is dropped normally.
-	// This matches native DD tracer behavior where P0 traces are not
-	// hard-dropped client-side.
 	if sDecision := samplingDecision(ctxSpl.SamplingDecision()); sDecision != decisionNone {
 		sc.trace = newTrace()
 		if sDecision == decisionKeep {
@@ -279,9 +250,6 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 
 		if p := ctxSpl.Priority(); p != nil {
 			sc.setSamplingPriority(int(*p), samplernames.Unknown)
-			// Restore the Datadog sampling priority, decision maker, origin and
-			// propagating tags from the dd= tracestate member, as the W3C
-			// propagator does, before locking the priority.
 			if ts, ok := c.(spanContextWithTracestate); ok {
 				parseTracestate(&sc, ts.Tracestate())
 			}
@@ -301,8 +269,6 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 	}
 	sc.trace.tags = ctx.Tags()                    // +checklocksignore - Initialization time, not shared yet.
 	if pt := ctx.PropagatingTags(); len(pt) > 0 { // +checklocksignore - Initialization time, not shared yet.
-		// Clone the map so that the atomic.Value snapshot is immutable and
-		// independent of whatever the adapter holds internally.
 		cp := maps.Clone(pt)
 		sc.trace.propagatingTags.Store(cp)
 		if dm, ok := cp[keyDecisionMaker]; ok {
@@ -346,29 +312,15 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 			return true
 		})
 	}
-	// We generate a new upper trace ID when the trace is brand new (no parent)
-	// or when the parent is baggage only, since baggage only parents should
-	// not propagate their trace IDs
 	if (parent == nil || parent.baggageOnly) && traceID128BitEnabled.Load() { // +checklocksignore - Read-only after init.
-		// add 128 bit trace id, if enabled, formatted as big-endian:
-		// <32-bit unix seconds> <32 bits of zero> <64 random bits>
 		id128 := time.Duration(span.start) / time.Second
-		// casting from int64 -> uint32 should be safe since the start time won't be
-		// negative, and the seconds should fit within 32-bits for the foreseeable future.
-		// (We only want 32 bits of time, then the rest is zero)
-		tUp := uint64(uint32(id128)) << 32 // We need the time at the upper 32 bits of the uint
+		tUp := uint64(uint32(id128)) << 32
 		context.traceID.SetUpper(tUp)
 	}
 	// Reuse a matching parent's cache so the trace pays one hex allocation.
 	if parent != nil && context.traceID.value == parent.traceID.value {
 		context.traceID.hexEncoded = parent.traceID.hexEncoded
 	}
-	// AppSec correlates security events with profiles through the "trace id"
-	// pprof label, which needs the hex form. Finalize the cache here, while the
-	// context is still private to this goroutine: StartSpan hands the span to
-	// the sampler (and any custom Sampler may publish it) before it applies the
-	// pprof labels, so a lazy write from that later point would race with
-	// readers such as TraceID and Inject.
 	if context.traceID.hexEncoded == "" && appsec.Enabled() {
 		context.traceID.cacheHex()
 	}
@@ -381,22 +333,13 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 		}
 	}
 	if context.trace.root == nil {
-		// first span in the trace can safely be assumed to be the root
 		context.trace.root = span
 	}
-	// put span in context's trace
 	context.trace.push(span)
-	// The span snapshot is populated by tracer.StartSpan after all
-	// env/version/service-mapping mutations, so we skip the intermediate
-	// write here. Direct callers of newSpanContext (tests) do not read
-	// the snapshot before populating it.
 	// setting context.updated to false here is necessary to distinguish
 	// between initializing properties of the span (priority)
 	// and updating them after extracting context through propagators
 	context.updated = false
-	// Brand-new traces outside AppSec stay uncached: caching every StartSpan
-	// would allocate for spans that are never propagated, and HexEncoded's
-	// fallback is read-only. See HexEncoded and cacheHex for the full contract.
 	return context
 }
 
@@ -788,10 +731,6 @@ func (t *trace) setOtelUpstream(rv uint64, rvOK bool, th uint64, thOK bool, unkn
 // representable threshold, so nothing is emitted).
 func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
 	if rate <= 0 {
-		// A rate-0 decision is a drop with no representable threshold. Clear any
-		// previously derived local (rv, th) so a re-sample (e.g. a trace rule with
-		// sample_rate:0 applied after an earlier agent-rate decision) can't leave a
-		// stale threshold to be injected. Upstream-decided values are preserved.
 		t.clearOtelProbability()
 		return
 	}
@@ -805,9 +744,6 @@ func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
 	rv := deriveOtelRV(traceIDLower)
 	th := deriveOtelTH(rate)
 	// DD decides keep/drop on the full 64-bit hash, but rv/th carry only 56 bits.
-	// On the rare boundary trace IDs where that truncation would flip a
-	// downstream reader's (rv >= th) decision, nudge rv (never th) so it
-	// reproduces DD's exact keep/drop. rv moves by at most one step.
 	if sampledByRate(traceIDLower, rate) {
 		if rv < th {
 			rv = th
@@ -966,10 +902,6 @@ func (t *trace) setSamplingPriorityLockedWithForce(p int, sampler samplernames.S
 		return false
 	}
 
-	// A manual or AppSec force-keep is not a probability decision, so erase the
-	// OTel threshold rather than encode a fabricated rate. An upstream rv is still
-	// forwarded (it describes upstream's randomness); a locally-derived rv has no
-	// meaning without its threshold, so it is dropped too.
 	if t.otel != nil && (sampler == samplernames.Manual || sampler == samplernames.AppSec) {
 		t.otel.th = nil
 		if !t.otel.hasUpstreamDecision {
@@ -984,13 +916,7 @@ func (t *trace) setSamplingPriorityLockedWithForce(p int, sampler samplernames.S
 	curDM := t.propagatingTag(keyDecisionMaker)
 	existed := curDM != ""
 	if p > 0 && sampler != samplernames.Unknown {
-		// We have a positive priority and the sampling mechanism isn't set.
 		// Send nothing when sampler is `Unknown` for RFC compliance.
-		// If a global sampling rate is set, it was always applied first. And this call can be
-		// triggered again by applying a rule sampler. The sampling priority will be the same, but
-		// the decision maker will be different. So we compare the decision makers as well.
-		// Note that once global rate sampling is deprecated, we no longer need to compare
-		// the DMs. Sampling priority is sufficient to distinguish a change in DM.
 		dm := sampler.DecisionMaker()
 		updatedDM := !existed || dm != curDM
 		if updatedDM {
@@ -1034,13 +960,12 @@ func (t *trace) push(sp *Span) {
 	}
 	tr := getGlobalTracer()
 	if len(t.spans) >= traceMaxSize {
-		// capacity is reached, we will not be able to complete this trace.
 		t.full = true
-		t.spans = nil // allow our spans to be collected by GC.
+		t.spans = nil
 		// Preserve initialSpans if an earlier full flush transferred its
 		// ownership to finalChunk. The worker or drop path clears it instead.
 		if !t.finalChunkUsed {
-			clear(t.initialSpans[:]) // drop inline references to spans.
+			clear(t.initialSpans[:])
 		}
 		log.Error("trace buffer full (%d spans), dropping trace", traceMaxSize) //errtrack:ignore per-span capacity limit
 		if tr != nil {
@@ -1115,12 +1040,6 @@ func (t *trace) finishedOneLocked(s *Span) {
 
 	t.mu.Lock()
 	if t.full {
-		// capacity has been reached, the buffer is no longer tracking
-		// all the spans in the trace, so the below conditions will not
-		// be accurate and would trigger a pre-mature flush, exposing us
-		// to a race condition where spans can be modified while flushing.
-		//
-		// TODO(partialFlush): should we do a partial flush in this scenario?
 		if tr, ok := concreteTracerForLockedTrace(getGlobalTracer(), t, s.spanType).(*tracer); ok {
 			tr.computeOversizedSpanStats(s)
 		}
@@ -1142,25 +1061,15 @@ func (t *trace) finishedOneLocked(s *Span) {
 	tc := tr.TracerConf()
 	setPeerService(s, tc)
 
-	// attach the _dd.base_service tag only when the globally configured service name is different from the
-	// span service name.
 	if s.service != "" && tc.ServiceTag != "" && !strings.EqualFold(s.service, tc.ServiceTag) {
 		s.setMetaLocked(keyBaseService, tc.ServiceTag)
 	}
 	priority := t.priority.Load()
 	if s == t.root && priority != nil {
-		// after the root has finished we lock down the priority;
-		// we won't be able to make changes to a span after finishing
-		// without causing a race condition.
 		s.setMetricLocked(keySamplingPriority, *priority)
 		t.locked = true
 	}
 	if len(t.spans) > 0 && s == t.spans[0] {
-		// first span in chunk finished, lock down the tags
-		//
-		// TODO(barbayar): make sure this doesn't happen in vain when switching to
-		// the new wire format. We won't need to set the tags on the first span
-		// in the chunk there.
 		t.setTraceTagsLocked(s)
 	}
 	if realTracer, ok := tr.(*tracer); ok {
@@ -1169,13 +1078,10 @@ func (t *trace) finishedOneLocked(s *Span) {
 		s.statSpan = nil
 	}
 
-	// This is here to support the mocktracer. It would be nice to be able to not do this.
-	// We need to track when any single span is finished.
 	if mtr, ok := tr.(interface{ FinishSpan(*Span) }); ok {
 		mtr.FinishSpan(s)
 	}
 
-	// Full flush: all spans finished
 	if len(t.spans) == t.finished {
 		spans := t.spans
 		spansToRelease := spans
@@ -1184,11 +1090,9 @@ func (t *trace) finishedOneLocked(s *Span) {
 			t.rootFlushed = false
 		}
 		willSend := decisionKeep == samplingDecision(atomic.LoadUint32((*uint32)(&t.samplingDecision)))
-		// t.filterReject is guarded by t.mu, so capture it before unlocking below.
-		// The root has finished by full flush, so its decision is set.
 		filterRejected := t.filterReject
 		t.spans = nil
-		t.finished = 0 // important, because a buffer can be used for several flushes
+		t.finished = 0
 		var ch *chunk
 		if !t.finalChunkUsed {
 			t.finalChunkUsed = true
@@ -1205,17 +1109,12 @@ func (t *trace) finishedOneLocked(s *Span) {
 	doPartialFlush := tc.PartialFlush && t.finished >= tc.PartialFlushMinSpans
 	if !doPartialFlush {
 		t.mu.Unlock()
-		// The trace hasn't completed and partial flushing will not occur
 		return
 	}
 
-	// --- Partial flush path ---
 	log.Debug("Partial flush triggered with %d finished spans", t.finished)
 	telemetry.Count(telemetry.NamespaceTracers, "trace_partial_flush.count", []string{"reason:large_trace"}).Submit(1)
 
-	// Partition spans in-place: finished spans go to finishedSpans, unfinished
-	// spans are compacted to the front of t.spans. This avoids a separate
-	// leftoverSpans allocation on every partial flush trigger.
 	originalFirst := t.spans[0]
 	finishedSpans := make([]*Span, 0, t.finished)
 	leftIdx := 0
@@ -1233,7 +1132,6 @@ func (t *trace) finishedOneLocked(s *Span) {
 
 	// #incident-46344 -- the first span in the chunk (fSpan) may differ from the
 	// span being finished; the chunk-level metrics and tags are set on it below.
-	// See the locking note before that update for the span.mu/fSpan.mu ordering.
 	fSpan := finishedSpans[0]
 	finishingSpanIsFirstInChunk := s == fSpan
 	needsFirstSpanTags := s != originalFirst
@@ -1248,34 +1146,16 @@ func (t *trace) finishedOneLocked(s *Span) {
 			}
 		}
 	}
-	// t.filterReject stays false until the root finishes, so this passes pre-root
-	// partial-flush chunks through unfiltered and applies the root's decision once
-	// it is known — same as the full-flush path above.
 	filterRejected := t.filterReject
 
 	t.forgetLLMObsSpans(finishedSpans)
 
 	// Update trace state and release lock BEFORE acquiring fSpan lock
-	// Clear the tail so the GC can collect the flushed spans; without this the
-	// backing array retains pointers past len(t.spans) and keeps them alive.
 	clear(t.spans[leftIdx:])
 	t.spans = t.spans[:leftIdx]
-	t.finished = 0 // important, because a buffer can be used for several flushes
+	t.finished = 0
 	t.mu.Unlock()
 
-	// Set sampling priority and trace-level tags on the first span in the chunk.
-	//
-	// When fSpan != s, fSpan is a different span of the same lock class as s.
-	// We must not hold s.mu while locking fSpan.mu: nesting two Span.mu in
-	// inconsistent order across goroutines is a deadlock cycle (and fSpan may
-	// still be inside its own finish() -> tracer.submit, reading its meta/metrics
-	// under fSpan.mu, so the lock is load-bearing, not vestigial). Release s.mu
-	// around the fSpan update, then re-lock it before submitChunkWithTracer: the
-	// re-lock is required because Span.clear() acquires s.mu to serialize after
-	// finish()'s deferred unlock, and the channel send inside the submit must
-	// happen while s.mu is still held.
-	//
-	// When fSpan == s, the caller's s.mu is already held and is the right lock.
 	if !finishingSpanIsFirstInChunk {
 		s.mu.Unlock()
 		fSpan.mu.Lock()
@@ -1287,7 +1167,6 @@ func (t *trace) finishedOneLocked(s *Span) {
 		t.mu.RLock()
 		t.setTraceTagsLocked(fSpan)
 		t.mu.RUnlock()
-		// recompute stats after trace tags propagation
 		if realTracer, ok := tr.(*tracer); ok && fSpan.statSpan != nil {
 			fSpan.statSpan, _ = realTracer.stats.newTracerStatSpan(fSpan, realTracer.obfuscator)
 		}
@@ -1315,16 +1194,12 @@ func submitChunkWithTracer(tr Tracer, c *chunk) {
 // +checklocks:s.mu
 func setPeerService(s *Span, tc TracerConf) {
 	assert.RWMutexLocked(&s.mu)
-	// val() is used: only specific non-empty values ("client", "producer") qualify as
-	// outbound requests, so an unset and an explicitly-empty spanKind are both correctly
-	// treated as non-outbound.
 	spanKind, _ := s.meta.Get(ext.SpanKind)
 	isOutboundRequest := spanKind == ext.SpanKindClient || spanKind == ext.SpanKindProducer
 
-	if s.meta.Has(ext.PeerService) { // peer.service already set on the span
+	if s.meta.Has(ext.PeerService) {
 		s.setMetaLocked(keyPeerServiceSource, ext.PeerService)
 	} else if isServerless(tc) {
-		// Set peerService only in outbound Lambda requests
 		if isOutboundRequest {
 			if ps := deriveAWSPeerService(&s.meta); ps != "" {
 				s.setMetaLocked(ext.PeerService, ps)
@@ -1333,7 +1208,7 @@ func setPeerService(s *Span, tc TracerConf) {
 				log.Debug("Unable to set peer.service tag for serverless span %q", s.name)
 			}
 		}
-	} else { // no peer.service currently set
+	} else {
 		shouldSetDefaultPeerService := isOutboundRequest && tc.PeerServiceDefaults
 		if !shouldSetDefaultPeerService {
 			return
@@ -1345,7 +1220,6 @@ func setPeerService(s *Span, tc TracerConf) {
 		}
 		s.setMetaLocked(keyPeerServiceSource, source)
 	}
-	// Overwrite existing peer.service value if remapped by the user
 	if len(tc.PeerServiceMappings) > 0 {
 		ps, _ := s.meta.Get(ext.PeerService)
 		if to, ok := tc.PeerServiceMappings[ps]; ok {

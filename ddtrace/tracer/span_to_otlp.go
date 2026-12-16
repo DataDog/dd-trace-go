@@ -91,8 +91,6 @@ func buildResource(cfg *internalconfig.Config) *otlpresource.Resource {
 		return &otlpresource.Resource{}
 	}
 	attrs := buildBaseResourceAttrs(cfg.ServiceName(), cfg.Version(), cfg.Env(), cfg.OTelSemanticsEnabled())
-	// Signal to the backend that the SDK has computed stats so it does not
-	// recompute them from the trace spans.
 	if cfg.OTLPSpanMetricsEnabled() {
 		attrs = append(attrs, otlpKeyValue("_dd.stats_computed", otlpStringValue("true")))
 	}
@@ -112,8 +110,6 @@ func buildResource(cfg *internalconfig.Config) *otlpresource.Resource {
 			if _, ok := otelIntMetricKeys[key]; ok {
 				continue
 			}
-			// Omitted from spans under OTel semantics; don't reintroduce them
-			// on the resource.
 			if _, ok := ddOnlyAttributeKeys[key]; ok {
 				continue
 			}

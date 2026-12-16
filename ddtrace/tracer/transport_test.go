@@ -127,8 +127,6 @@ func TestResolveAgentAddr(t *testing.T) {
 			if tt.envPort != "" {
 				t.Setenv("DD_TRACE_AGENT_PORT", tt.envPort)
 			}
-			// Use CreateNew directly to test URL resolution without triggering
-			// loadAgentFeatures, which would make real HTTP calls to the configured URL.
 			c := new(config)
 			c.internalConfig = internalconfig.CreateNew()
 			if tt.inOpt != nil {
@@ -655,12 +653,6 @@ func TestUDSTransportRecoversFromStaleIdleConn(t *testing.T) {
 		datadogHeaders(),
 	)
 	defer func() {
-		// Close the listener first — causes the accept goroutine to exit on
-		// the next Accept() call. Then drain serveDone so we know the goroutine
-		// has fully exited before we return. Finally, close any idle connections
-		// in the client transport so that the stdlib persistConn.readLoop
-		// goroutines are also released; without this step goleak (used by the
-		// multi-OS test matrix) reports leaked goroutines on Windows.
 		ln.Close()
 		<-serveDone
 		transport.client.CloseIdleConnections()
@@ -734,11 +726,9 @@ func TestUDSTransportRecoversFromStaleIdleConn(t *testing.T) {
 // flushed, simulating an abrupt server-side close on a keep-alive connection.
 func serveOneRequestRawHTTP(c net.Conn) {
 	br := bufio.NewReader(c)
-	// Read request line.
 	if _, err := br.ReadString('\n'); err != nil {
 		return
 	}
-	// Read headers until the blank line, tracking Content-Length.
 	var contentLen int
 	for {
 		line, err := br.ReadString('\n')
@@ -752,12 +742,6 @@ func serveOneRequestRawHTTP(c net.Conn) {
 			contentLen = cl
 		}
 	}
-	// Drain the body so the response write doesn't race with an in-flight write
-	// on the client side. This assumes the request always carries a
-	// Content-Length, which is true today because send() sets
-	// req.ContentLength = int64(stats.size) explicitly. A future send method
-	// that uses chunked encoding (ContentLength = -1) would not be drained
-	// here and could cause spurious EPIPE failures in this test.
 	if contentLen > 0 {
 		if _, err := io.CopyN(io.Discard, br, int64(contentLen)); err != nil {
 			return

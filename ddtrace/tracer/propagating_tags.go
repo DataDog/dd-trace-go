@@ -195,8 +195,6 @@ func (t *trace) setTraceSourcePropagatingTag(key string, value internal.TraceSou
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	// If there is already a TraceSource value set in the trace
-	// we need to add the new value to the bitmask.
 	if source := t.propagatingTag(key); source != "" {
 		tSource, err := internal.ParseTraceSource(source)
 		if err != nil {
@@ -241,13 +239,9 @@ func (t *trace) replacePropagatingTags(tags map[string]string) {
 	defer t.mu.Unlock()
 	t.prebuiltDM = false
 	if len(tags) == 0 {
-		// Typed nil keeps the atomic.Value type consistent across all stores
-		// (Store(nil) would panic; a typed nil is a valid same-type value).
 		t.propagatingTags.Store(map[string]string(nil))
 		t.dm = 0
 	} else {
-		// Clone so that the stored snapshot is immutable and independent of
-		// whatever the caller holds.
 		cp := maps.Clone(tags)
 		t.propagatingTags.Store(cp)
 		if dm, ok := cp[keyDecisionMaker]; ok {
@@ -289,11 +283,6 @@ func (t *trace) propagatingTagsByteLens() (xTagsLen, tracestateLen int) {
 func parseDecisionMaker(dm string) uint32 {
 	v, err := strconv.ParseInt(dm, 10, 32)
 	if err != nil {
-		// Not reported to Error Tracking: dm comes directly from an inbound
-		// propagation header (_dd.p.dm), so any upstream peer can trigger this
-		// on every request. It is invalid external input, not a dd-trace-go
-		// defect, and reporting it per-request would let a peer arbitrarily
-		// inflate an SDK Error Tracking issue.
 		log.Error("failed to convert decision maker to uint32: %s", err.Error()) //errtrack:ignore invalid propagated input on a request path
 		return 0
 	}

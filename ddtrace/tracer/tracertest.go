@@ -82,11 +82,6 @@ func handleV1Traces(r io.Reader) []*agenttest.Span {
 	if err != nil {
 		return spans
 	}
-	// Must go through newPayloadV1: decodeBuffer calls updateHeader, which
-	// reslices header to its capacity and writes header[7]. A bare
-	// &payloadV1{} leaves header nil, so decoding panicked with an
-	// index-out-of-range. This went unnoticed because the handler was
-	// unreachable — the protocol gate always selected v0.4 here.
 	p := newPayloadV1()
 	p.buf = body
 	if _, err := p.decodeBuffer(); err != nil {
@@ -112,13 +107,6 @@ func startAgentTest(tb testing.TB) (agenttest.Agent, error) {
 	agent := agenttest.New()
 	agent.HandleTraces("/v0.4/traces", handleV04Traces)
 	agent.HandleTraces("/v1.0/traces", handleV1Traces)
-	// Suites built on bootstrapInspectableTracer/startInspectableTracer already
-	// run on v0.4, but only by accident: this mock advertises no /v0.6/stats, so
-	// client-side stats are unavailable and the tracer's protocol gate downgrades
-	// v1.0 -> v0.4 as a side effect. Pin the wire format on purpose instead —
-	// v1's chunk-level attribute hoisting (env, version, sampling priority) is
-	// not something every one of those suites has been audited against, and they
-	// should not flip encoders the next time that gate is touched.
 	agent.SetInfoEndpoints([]string{"/v0.4/traces"})
 	if err := agent.Start(tb); err != nil {
 		return nil, err
@@ -147,11 +135,6 @@ func bootstrapInspectableTracer(tb testing.TB, opts ...StartOption) (Tracer, age
 
 func startInspectableTracer(tb testing.TB, agent agenttest.Agent, opts ...StartOption) (Tracer, error) {
 	tb.Helper()
-	// withAgentTransport injects the in-process round-tripper before newTracer
-	// runs so that bootstrap (e.g. /info discovery) never touches the real
-	// network. withNoopStats prevents a real DogStatsD dial during startup.
-	// Both options survive the orchestrion httpClient override because they are
-	// applied after it in finishConfig.
 	o := append([]StartOption{
 		WithAgentAddr(agent.Addr()),
 		withAgentTransport(agent.Transport()),
@@ -163,16 +146,9 @@ func startInspectableTracer(tb testing.TB, agent agenttest.Agent, opts ...StartO
 		return nil, err
 	}
 	tracer.flushHandler = func(done chan<- struct{}) {
-		// This is a stronger flush logic, as it drains `tracer.out` before flushing.
-		// The default weaker flush doesn't allow to be used in tests without
-		// introducing some timeout semantics.
-		// Flushing is ensured to be tested through other E2E tests like system-tests.
 		for {
 			select {
 			case trace := <-tracer.out:
-				// processOutChunk samples, adds, and releases the chunk like the
-				// worker, so the release does not depend on which goroutine wins
-				// the race for the chunk.
 				tracer.processOutChunk(trace)
 			default:
 				goto drained
@@ -183,24 +159,13 @@ func startInspectableTracer(tb testing.TB, agent agenttest.Agent, opts ...StartO
 		if w, ok := tracer.traceWriter.(flushWaiter); ok {
 			w.wait()
 		}
-		// Synchronously flush LLMObs so spans are guaranteed to arrive at the
-		// collector before this function returns. This eliminates the need for
-		// timeout-based WaitForSpans polling in tests.
 		llmobs.FlushSync()
 		done <- struct{}{}
 	}
-	// Start AppSec and LLMObs using the same helpers as the production Start path
-	// so that options like WithAppSecEnabled activate identically. Telemetry,
-	// runtime metrics, and storeConfig are intentionally omitted: they spawn
-	// background goroutines and process-global side effects that break the
-	// inspectable tracer's synctest/no-network guarantees.
 	tracer.startAppSec()
 	if tracer.config.internalConfig.LLMObsEnabled() {
 		cfg, resolveErr := buildLLMObsConfig(tracer.config)
 		if err := llmobs.Start(cfg, &llmobsTracerAdapter{}, resolveErr); err != nil {
-			// Stop the tracer workers that newTracer started. Without this stop,
-			// a failed start leaks the flush loop, the stats client, and the
-			// agent poller until the test process exits.
 			tracer.Stop()
 			return nil, fmt.Errorf("failed to start llmobs: %w", err)
 		}

@@ -42,13 +42,9 @@ func TestParseServiceEnvKey(t *testing.T) {
 		{"service:,env:", "", ""},
 		{"service:web,env:", "web", ""},
 		{"service:,env:prod", "", "prod"},
-		// Env value containing ",env:" token — split at first occurrence.
 		{"service:foo,env:bar,env:baz", "foo", "bar,env:baz"},
-		// Malformed: missing prefix.
 		{"web,env:prod", "", ""},
-		// Malformed: missing ,env: separator.
 		{"service:web", "", ""},
-		// Malformed: fields out of order.
 		{"env:prod,service:web", "", ""},
 	} {
 		t.Run(tt.in, func(t *testing.T) {
@@ -78,9 +74,6 @@ func TestPrioritySampler(t *testing.T) {
 		assert.Equal("my-service2", s.service)
 		v, ok := s.meta.Get(ext.Environment)
 		assert.Equal("", v)
-		// SetTag always sets the presence bit, even for empty string, so ok=true.
-		// getRate uses only the string value, so "" and absent both fall through
-		// to the default rate — the behaviour is unchanged from the old code.
 		assert.True(ok)
 	})
 
@@ -210,10 +203,6 @@ func TestPrioritySampler(t *testing.T) {
 	})
 
 	t.Run("ksr-not-set-without-agent-rates", func(t *testing.T) {
-		// When no agent rates have been received, the priority sampler uses
-		// its initial default rate (1.0). This is a client-side fallback and
-		// should NOT propagate as _dd.p.ksr to stay consistent with other
-		// Datadog tracers.
 		assert := assert.New(t)
 		ps := newPrioritySampler()
 		spn := newBasicSpan("http.request")
@@ -224,7 +213,6 @@ func TestPrioritySampler(t *testing.T) {
 		_, ok := getMeta(spn, keyKnuthSamplingRate)
 		assert.False(ok, "_dd.p.ksr must not be set when no agent rates have been received")
 
-		// Sampling priority and rate metric should still be set normally
 		priority, _ := getMetric(spn, keySamplingPriority)
 		assert.EqualValues(ext.PriorityAutoKeep, priority)
 		rate, _ := getMetric(spn, keySamplingPriorityRate)
@@ -232,9 +220,6 @@ func TestPrioritySampler(t *testing.T) {
 	})
 
 	t.Run("ksr-set-after-agent-rates-received", func(t *testing.T) {
-		// After agent rates are received via readRatesJSON, apply should
-		// set _dd.p.ksr — even when the span falls through to the default
-		// rate provided by the agent.
 		assert := assert.New(t)
 		ps := newPrioritySampler()
 		assert.NoError(ps.readRatesJSON(
@@ -248,7 +233,6 @@ func TestPrioritySampler(t *testing.T) {
 			)),
 		))
 
-		// Span matching a per-service rate
 		spn1 := newBasicSpan("http.request")
 		spn1.service = "obfuscate.http"
 		spn1.traceID = 1
@@ -258,7 +242,6 @@ func TestPrioritySampler(t *testing.T) {
 		assert.True(ok, "_dd.p.ksr must be set when agent rates have been received (per-service)")
 		assert.Equal("0.5", ksr)
 
-		// Span falling through to agent-provided default rate
 		spn2 := newBasicSpan("http.request")
 		spn2.service = "unknown-service"
 		spn2.traceID = 1
@@ -450,8 +433,6 @@ func TestRateSampler(t *testing.T) {
 	assert.False(NewRateSampler(0.99).Sample(nil))
 	assert.False(NewRateSampler(0.5).Sample(newSpan("test", "test", "test", 0, 12078589664685934330, 0)))
 	assert.True(NewRateSampler(0.5).Sample(newSpan("test", "test", "test", 0, 13794769880582338323, 0)))
-	// traceID 9223372036854775808 * knuthFactor = 9223372036854775808 (leveraging the overflow logic)
-	// which is 0.5 * MaxUint64
 	assert.True(NewRateSampler(0.5).Sample(newSpan("test", "test", "test", 0, 9223372036854775808, 0)))
 }
 
@@ -1940,9 +1921,6 @@ func TestSamplingRuleMarshallGlob(t *testing.T) {
 		{`*\/*`, `a\/123`, regexp.MustCompile("(?i)^.*/.*$"), `{"service":"*/*","sample_rate":1}`},
 	} {
 		t.Run(strconv.Itoa(i), func(t *testing.T) {
-			// the goal of this test is
-			// 1. to verify that the glob pattern is correctly converted to a regex
-			// 2. to verify that the rule is correctly marshalled
 
 			rules, _ := samplingrules.UnmarshalSamplingRules(fmt.Appendf(nil, `[{"service": "%s", "sample_rate": 1.0}]`, tt.pattern),
 				SamplingRuleTrace)
@@ -2003,22 +1981,18 @@ func TestSetGlobalSampleRate(t *testing.T) {
 	rs := newTraceRulesSampler(nil, math.NaN(), defaultRateLimit)
 	assert.True(t, math.IsNaN(rs.globalRate))
 
-	// Comparing NaN values
 	b := rs.setGlobalSampleRate(math.NaN())
 	assert.True(t, math.IsNaN(rs.globalRate))
 	assert.False(t, b)
 
-	// valid
 	b = rs.setGlobalSampleRate(0.5)
 	assert.Equal(t, 0.5, rs.globalRate)
 	assert.True(t, b)
 
-	// valid
 	b = rs.setGlobalSampleRate(0.0)
 	assert.Equal(t, 0.0, rs.globalRate)
 	assert.True(t, b)
 
-	// ignore out of bound value
 	b = rs.setGlobalSampleRate(2)
 	assert.Equal(t, 0.0, rs.globalRate)
 	assert.False(t, b)
@@ -2039,43 +2013,30 @@ func TestSampleTagsRootOnly(t *testing.T) {
 		child := tr.StartSpan("mysql.child", ChildOf(root.Context()))
 		child.SetTag("tag", 20)
 
-		// root span should be sampled with the second rule
-		// sampling decision is 0, thus "_dd.limit_psr" is not present
 		assert.Contains(root.metrics, keyRulesSamplerAppliedRate)
 		assert.Equal(0., root.metrics[keyRulesSamplerAppliedRate])
 		assert.NotContains(root.metrics, keyRulesSamplerLimiterRate)
-		// Knuth sampling rate tag should be set even when rate is 0
 		assert.True(root.meta.Has(keyKnuthSamplingRate))
 		v, _ := root.meta.Get(keyKnuthSamplingRate)
 		assert.Equal("0", v)
 
-		// neither"_dd.limit_psr", nor "_dd.rule_psr" should be present
-		// on the child span
 		assert.NotContains(child.metrics, keyRulesSamplerAppliedRate)
 		assert.NotContains(child.metrics, keyRulesSamplerLimiterRate)
 
-		// setting this tag would change the result of sampling,
-		// which will occur after the span is finished
 		root.SetTag("tag", 20)
 		child.Finish()
 
-		// first sampling rule is applied, the sampling decision is 1
-		// and the "_dd.limit_psr" is present
 		root.Finish()
 		ruleRate, _ := getMetric(root, keyRulesSamplerAppliedRate)
 		assert.Equal(1., ruleRate)
 		_, hasLimiterRate := getMetric(root, keyRulesSamplerLimiterRate)
 		assert.True(hasLimiterRate)
-		// Knuth sampling rate tag should be set with rate 1.0
 		rate, ok := getMeta(root, keyKnuthSamplingRate)
 		assert.True(ok)
 		assert.Equal("1", rate)
 
-		// neither"_dd.limit_psr", nor "_dd.rule_psr" should be present
-		// on the child span
 		assert.NotContains(child.metrics, keyRulesSamplerAppliedRate)
 		assert.NotContains(child.metrics, keyRulesSamplerLimiterRate)
-		// child span should not have Knuth sampling rate tag
 		_, ok = getMeta(child, keyKnuthSamplingRate)
 		assert.False(ok)
 	})
@@ -2093,48 +2054,36 @@ func TestSampleTagsRootOnly(t *testing.T) {
 		child := tr.StartSpan("mysql.child", ChildOf(root.Context()))
 		child.SetTag("tag", 20)
 
-		// root span should be sampled with the second rule
-		// sampling decision is 0, thus "_dd.limit_psr" is not present
 		assert.Equal(0., root.metrics[keyRulesSamplerAppliedRate])
 		assert.Contains(root.metrics, keyRulesSamplerAppliedRate)
 		assert.NotContains(root.metrics, keyRulesSamplerLimiterRate)
-		// Knuth sampling rate tag should be set even when rate is 0
 		assert.True(root.meta.Has(keyKnuthSamplingRate))
 		v, _ := root.meta.Get(keyKnuthSamplingRate)
 		assert.Equal("0", v)
 
-		// neither"_dd.limit_psr", nor "_dd.rule_psr" should be present
-		// on the child span
 		assert.NotContains(child.metrics, keyRulesSamplerAppliedRate)
 		assert.NotContains(child.metrics, keyRulesSamplerLimiterRate)
-		// child span should not have Knuth sampling rate tag
 		assert.False(child.meta.Has(keyKnuthSamplingRate))
 
-		// context propagation locks the span, so no re-sampling should occur
 		tr.Inject(root.Context(), TextMapCarrier(map[string]string{}))
 		root.SetTag("tag", 20)
 
 		child.Finish()
 
-		// re-sampling should not occur
 		root.Finish()
 
 		_, hasRulesRate := getMetric(child, keyRulesSamplerAppliedRate)
 		assert.False(hasRulesRate)
 		_, hasLimiterRate := getMetric(root, keyRulesSamplerLimiterRate)
 		assert.False(hasLimiterRate)
-		// Knuth sampling rate tag should still be "0" since no re-sampling occurred
 		rate, ok := getMeta(root, keyKnuthSamplingRate)
 		assert.True(ok)
 		assert.Equal("0", rate)
 
-		// neither"_dd.limit_psr", nor "_dd.rule_psr" should be present
-		// on the child span
 		_, hasRulesRate = getMetric(child, keyRulesSamplerAppliedRate)
 		assert.False(hasRulesRate)
 		_, hasLimiterRate = getMetric(child, keyRulesSamplerLimiterRate)
 		assert.False(hasLimiterRate)
-		// child span should not have Knuth sampling rate tag
 		_, ok = getMeta(child, keyKnuthSamplingRate)
 		assert.False(ok)
 	})
@@ -2172,17 +2121,14 @@ func TestKnuthSamplingRateWithFloatRules(t *testing.T) {
 			child.Finish()
 			root.Finish()
 
-			// Root span should have the sampling rule applied
 			rate, ok := getMetric(root, keyRulesSamplerAppliedRate)
 			assert.True(ok)
 			assert.Equal(tc.rate, rate)
 
-			// Root span should have the Knuth sampling rate tag with correctly formatted value
 			knuthRate, ok := getMeta(root, keyKnuthSamplingRate)
 			assert.True(ok)
 			assert.Equal(tc.expected, knuthRate)
 
-			// Child span should not have sampling tags
 			assert.NotContains(child.metrics, keyRulesSamplerAppliedRate)
 			_, ok = getMeta(child, keyKnuthSamplingRate)
 			assert.False(ok)
@@ -2295,31 +2241,23 @@ func TestPrioritySamplerRampCooldownNoReset(t *testing.T) {
 			return &Span{service: svc, meta: tinternal.NewSpanMeta(a)}
 		}
 
-		// Set initial low rate.
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":0.01}}`,
 		))))
 		assert.Equal(0.01, ps.getRate(mkSpan("web", "prod")))
 
-		// Wait for cooldown, apply increase: 0.01 → 0.02.
 		time.Sleep(rampUpInterval)
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":1.0}}`,
 		))))
 		assert.Equal(0.02, ps.getRate(mkSpan("web", "prod")))
 
-		// Before rampUpInterval elapses, send another increase.
-		// Rate should be held at 0.02 (cooldown) and lastCapped should
-		// NOT be reset.
 		time.Sleep(rampUpInterval / 2)
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":1.0}}`,
 		))))
 		assert.Equal(0.02, ps.getRate(mkSpan("web", "prod")))
 
-		// Wait for the remaining half of rampUpInterval from the original
-		// cap. Since lastCapped was NOT reset by the blocked increase,
-		// this should allow the next ramp-up step.
 		time.Sleep(rampUpInterval / 2)
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":1.0}}`,
@@ -2341,28 +2279,23 @@ func TestPrioritySamplerRampUp(t *testing.T) {
 			return &Span{service: svc, meta: tinternal.NewSpanMeta(a)}
 		}
 
-		// Set initial low rate (decrease from default 1.0, applied immediately).
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":0.01}}`,
 		))))
 		assert.Equal(0.01, ps.getRate(mkSpan("web", "prod")))
 
-		// Simulate agent restart: rate jumps to 1.0.
-		// First update: capped at 0.01 * 2 = 0.02.
 		time.Sleep(rampUpInterval)
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":1.0}}`,
 		))))
 		assert.Equal(0.02, ps.getRate(mkSpan("web", "prod")))
 
-		// Second update: capped at 0.02 * 2 = 0.04.
 		time.Sleep(rampUpInterval)
 		assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 			`{"rate_by_service":{"service:web,env:prod":1.0}}`,
 		))))
 		assert.Equal(0.04, ps.getRate(mkSpan("web", "prod")))
 
-		// Third: 0.08, Fourth: 0.16, Fifth: 0.32, Sixth: 0.64, Seventh: 1.0 (capped at target).
 		for _, expected := range []float64{0.08, 0.16, 0.32, 0.64, 1.0} {
 			time.Sleep(rampUpInterval)
 			assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
@@ -2374,7 +2307,6 @@ func TestPrioritySamplerRampUp(t *testing.T) {
 }
 
 func TestPrioritySamplerRampDown(t *testing.T) {
-	// Rate decreases are applied immediately (no ramp).
 	ps := newPrioritySampler()
 	assert := assert.New(t)
 
@@ -2384,12 +2316,10 @@ func TestPrioritySamplerRampDown(t *testing.T) {
 		return &Span{service: svc, meta: tinternal.NewSpanMeta(a)}
 	}
 
-	// Set initial rate (decrease from default 1.0).
 	assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 		`{"rate_by_service":{"service:web,env:prod":0.8}}`,
 	))))
 
-	// Decrease: applied immediately.
 	assert.NoError(ps.readRatesJSON(io.NopCloser(strings.NewReader(
 		`{"rate_by_service":{"service:web,env:prod":0.1}}`,
 	))))

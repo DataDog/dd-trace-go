@@ -102,7 +102,6 @@ func TestMetaStructMap_EncodeDecode(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name+"/serdes", func(t *testing.T) {
-			// Encode the metaStructMap
 			var buf bytes.Buffer
 			enc := msgp.NewWriter(&buf)
 			err := tc.input.EncodeMsg(enc)
@@ -115,7 +114,6 @@ func TestMetaStructMap_EncodeDecode(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, enc.Flush())
 
-			// Decode the encoded metaStructMap
 			dec := msgp.NewReader(bytes.NewReader(buf.Bytes()))
 			var decodedMeta metaStructMap
 			err = decodedMeta.DecodeMsg(dec)
@@ -126,7 +124,6 @@ func TestMetaStructMap_EncodeDecode(t *testing.T) {
 
 			require.NoError(t, err)
 
-			// Compare the original and decoded metaStructMap
 			compareMetaStructMaps(t, tc.output, decodedMeta)
 		})
 

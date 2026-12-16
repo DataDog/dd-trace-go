@@ -115,10 +115,6 @@ func TestOTBaggageEnforcesItemAndByteLimits(t *testing.T) {
 	})
 
 	t.Run("datadog_injector_caps_bytes_including_prefix", func(t *testing.T) {
-		// A custom, longer-than-default BaggagePrefix widens every emitted
-		// header name; the byte cap must account for it, not just the
-		// encoded key+value, or the actual emitted bytes can exceed
-		// baggageMaxBytes even though this check passes.
 		const prefix = "a-fairly-long-custom-ot-baggage-prefix-"
 		propagator := NewPropagator(&PropagatorConfig{BaggagePrefix: prefix})
 		t.Setenv(envPropagationStyle, "datadog")
@@ -145,10 +141,6 @@ func TestOTBaggageEnforcesItemAndByteLimits(t *testing.T) {
 	})
 
 	t.Run("legacy_extractor_warns_once_on_item_limit", func(t *testing.T) {
-		// addOTBaggageItem is what the ot-baggage-* extractors call per
-		// header; warned must flip on past the limit and stay on, so a
-		// carrier with thousands of headers past baggageMaxItems logs once
-		// instead of once per header.
 		var baggage map[string]string
 		var warned bool
 		for i := range baggageMaxItems {

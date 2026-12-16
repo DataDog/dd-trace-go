@@ -45,17 +45,13 @@ func TestSetOtelProbabilityRateZero(t *testing.T) {
 // pin the derivation so a given (trace ID, rate) yields an identical (rv, th)
 // in every tracer.
 func TestDeriveOtelGoldenVectors(t *testing.T) {
-	// rate 0.1 -> th, independent of the trace ID.
 	assert.Equal(t, uint64(0xe6666666666668), deriveOtelTH(0.1))
-	// rate 1.0 keeps everything -> th 0.
 	assert.Equal(t, uint64(0), deriveOtelTH(1.0))
 
-	// W3C spec example trace ID low64, rate 0.1 -> DD would drop (rv < th).
 	rvDrop := deriveOtelRV(0xa3ce929d0e0e4736)
 	assert.Equal(t, uint64(0x02724cbf2e1fcf), rvDrop)
 	assert.Less(t, rvDrop, deriveOtelTH(0.1))
 
-	// Trace ID low64 that DD keeps at rate 0.1 -> rv >= th.
 	rvKeep := deriveOtelRV(0xfff972474538efff)
 	assert.Equal(t, uint64(0xef284ace7a91e1), rvKeep)
 	assert.GreaterOrEqual(t, rvKeep, deriveOtelTH(0.1))
@@ -95,17 +91,11 @@ func TestFormatOtelValue(t *testing.T) {
 		return b.String()
 	}
 	ptr := func(v uint64) *uint64 { return &v }
-	// rv fixed at 14 digits; th trailing zeros trimmed.
 	assert.Equal(t, "rv:ef284ace7a91e1;th:e6666666666668", format(ptr(0xef284ace7a91e1), ptr(0xe6666666666668)))
-	// th of 0 renders as a single "0".
 	assert.Equal(t, "rv:00000000000001;th:0", format(ptr(1), ptr(0)))
-	// rv-only (inherited rv, erased th).
 	assert.Equal(t, "rv:0000000000000a", format(ptr(0xa), nil))
-	// th-only (inherited OTel default-sampling decision).
 	assert.Equal(t, "th:e6666666666668", format(nil, ptr(0xe6666666666668)))
 
-	// Inherited unknown sub-keys are appended after rv/th (and stand alone when
-	// rv/th are absent).
 	var b strings.Builder
 	appendOtelValue(&b, ptr(0xa), ptr(0xe6666666666668), "foo:1;bar:2")
 	assert.Equal(t, "rv:0000000000000a;th:e6666666666668;foo:1;bar:2", b.String())
@@ -122,39 +112,31 @@ func TestParseOtelTracestate(t *testing.T) {
 	assert.Equal(t, uint64(0xe6666666666668), th)
 	assert.Empty(t, unknown)
 
-	// th trailing zeros are restored on parse (round-trips with append).
 	_, _, th, thOK, _ = parseOtelTracestate("th:e6666666666668")
 	assert.True(t, thOK)
 	assert.Equal(t, uint64(0xe6666666666668), th)
 
-	// "th:0" is a valid zero threshold.
 	_, _, th, thOK, _ = parseOtelTracestate("rv:00000000000001;th:0")
 	assert.True(t, thOK)
 	assert.Equal(t, uint64(0), th)
 
-	// Sub-keys other than rv/th are captured verbatim, in arrival order, for
-	// forwarding.
 	_, _, _, _, unknown = parseOtelTracestate("rv:ef284ace7a91e1;foo:1;th:e6666666666668;bar:2")
 	assert.Equal(t, "foo:1;bar:2", unknown)
 }
 
 func TestParseOtelTracestateMalformed(t *testing.T) {
-	// rv must be exactly 14 hex digits.
 	_, rvOK, _, _, _ := parseOtelTracestate("rv:abc")
 	assert.False(t, rvOK)
 	_, rvOK, _, _, _ = parseOtelTracestate("rv:ef284ace7a91e1ff")
 	assert.False(t, rvOK)
-	// non-hex is rejected.
 	_, _, _, thOK, _ := parseOtelTracestate("th:zzzz")
 	assert.False(t, thOK)
-	// uppercase and mixed-case hex is rejected: the spec requires lowercase.
 	_, rvOK, _, _, _ = parseOtelTracestate("rv:EF284ACE7A91E1")
 	assert.False(t, rvOK)
 	_, rvOK, _, _, _ = parseOtelTracestate("rv:Ef284ace7a91e1")
 	assert.False(t, rvOK)
 	_, _, _, thOK, _ = parseOtelTracestate("th:E666")
 	assert.False(t, thOK)
-	// a bad rv doesn't poison a good th and vice versa.
 	rv, rvOK, th, thOK, _ := parseOtelTracestate("rv:nothex;th:e6666666666668")
 	assert.False(t, rvOK)
 	assert.Zero(t, rv)

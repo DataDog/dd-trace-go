@@ -94,27 +94,6 @@ func ContextWithSpan(ctx context.Context, s *Span) context.Context {
 		log.Warn("ContextWithSpan: received nil context, falling back to context.Background()") //errtrack:ignore caller passed a nil context
 		ctx = context.Background()
 	}
-	// s and its SpanContext snapshot are carried by a single spanCtx node (see
-	// above) rather than two chained context.WithValue calls. When built with
-	// orchestrion, three aspects in ddtrace/tracer/orchestrion.yml extend the
-	// span's GLS lifecycle:
-	//   - "Span GLS fields": adds two woven fields to Span — __dd_glsPop
-	//     (GLSPopperCell, an atomic pointer to the goroutine-scoped popper) and
-	//     __dd_glsDone (GLSDoneCell, an atomic pointer to the liveness cell marked
-	//     on finish so a cross-goroutine GLS entry is never handed out as the
-	//     active span and is dropped by the next push). The cell is reached through
-	//     a pointer rather than stored inline so the signal survives the span being
-	//     recycled by the span pool.
-	//   - "Span ContextWithSpan GLS push": prepends before this line:
-	//       orchestrion.GLSActivate(nil, ActiveSpanKey, s, &s.__dd_glsPop, &s.__dd_glsDone)
-	//     which pushes s onto the goroutine-local stack and records a goroutine-
-	//     scoped popper in __dd_glsPop (first push wins; no-op when disabled).
-	//   - "Span Finish GLS deactivate": prepends at the top of Span.Finish:
-	//       orchestrion.GLSDeactivate(&s.__dd_glsDone, &s.__dd_glsPop)
-	//     which pops the GLS entry exactly once, only on the goroutine that pushed.
-	// SpanFromContext is extended analogously ("Span SpanFromContext GLS read").
-	// Without orchestrion there is no GLS; ctx.Value only ever consults the
-	// spanCtx node constructed below.
 	var snapshot *SpanContext
 	if s != nil {
 		// Snapshot the SpanContext so it survives span pool recycling.
@@ -139,15 +118,12 @@ func contextWithPropagatedLLMSpan(ctx context.Context, s *Span) context.Context 
 		}
 		return ctx
 	}
-	// if there is a propagated llm span already just skip
 	if _, ok := illmobs.PropagatedLLMSpanFromContext(ctx); ok {
 		return ctx
 	}
 	if _, p := s.context.llmobsContext(); p != nil {
-		// The local root of an inbound request already decoded it.
 		return illmobs.ContextWithPropagatedLLMSpan(ctx, p)
 	}
-	// Fast path for the common span without LLMObs propagation: no baggage, and no tag.
 	if atomic.LoadUint32(&s.context.hasBaggage) == 0 && s.context.trace.propagatingTag(keyPropagatedLLMObsParentID) == "" {
 		return ctx
 	}
@@ -165,17 +141,8 @@ func SpanFromContext(ctx context.Context) (*Span, bool) {
 	if ctx == nil {
 		return nil, false
 	}
-	// Plain context lookup. Under orchestrion, "Span SpanFromContext GLS read"
-	// (ddtrace/tracer/orchestrion.yml) prepends:
-	//   ctx = orchestrion.WrapContext(ctx)
-	// so ctx.Value also consults the goroutine-local stack as a fallback when the
-	// explicit context chain carries no active span (e.g. un-instrumented callers).
-	// Without orchestrion this is a bare ctx.Value.
 	v := ctx.Value(internal.ActiveSpanKey)
 	if s, ok := v.(*Span); ok {
-		// We may have a nil *Span wrapped in an interface in the GLS context stack,
-		// in which case we need to act as if there was nothing (otherwise we'll
-		// forcefully un-do a [ChildOf] option if one was passed).
 		if s == nil {
 			return nil, false
 		}
@@ -206,21 +173,13 @@ func spanContextSnapshot(ctx context.Context) *SpanContext {
 // [Extract] returns when propagation is disabled. Such a call still gets the discovered parent.
 // +checklocksignore — Initialization time, span just created by StartSpan, not yet shared.
 func StartSpanFromContext(ctx context.Context, operationName string, opts ...StartSpanOption) (*Span, context.Context) {
-	// copy opts in case the caller reuses the slice in parallel
-	// we will add at least 1, at most 2 items
 	optsLocal := options.Expand(opts, 0, 2)
 	if ctx == nil {
-		// default to context.Background() to avoid panics on Go >= 1.15
 		ctx = context.Background()
 	} else if sc, ok := ctx.Value(activeSpanContextKey{}).(*SpanContext); ok && sc != nil {
 		// Prefer the snapshotted SpanContext to handle span pool recycling.
 		optsLocal = append(optsLocal, ChildOf(sc))
 	} else if s, ok := SpanFromContext(ctx); ok {
-		// Reached only when the context chain carries no span snapshot, i.e. the
-		// span came from somewhere other than ContextWithSpan. In practice that
-		// is Orchestrion's GLS fallback, which is an inference about the current
-		// scope rather than a parent the caller named, so it must not override an
-		// explicit ChildOf. See childOfIfUnset.
 		optsLocal = append(optsLocal, childOfIfUnset(s.Context()))
 	}
 	optsLocal = append(optsLocal, withContext(ctx))

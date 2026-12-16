@@ -111,7 +111,6 @@ func TestOTLPMetricsConcentratorRoutesToExporter(t *testing.T) {
 		name:     "http.request",
 		service:  "test-svc",
 		resource: "/api/v1",
-		// 30 seconds in the past ensures its bucket is always before the flush window.
 		start:    time.Now().UnixNano() - int64(30*time.Second),
 		duration: int64(50 * time.Millisecond),
 		metrics:  map[string]float64{keyMeasured: 1},
@@ -119,22 +118,18 @@ func TestOTLPMetricsConcentratorRoutesToExporter(t *testing.T) {
 	ss, ok := c.newTracerStatSpan(s, nil)
 	require.True(t, ok)
 
-	// Add the span and flush directly, bypassing goroutine channels to keep the
-	// test deterministic.
 	c.add(ss)
 	c.flushAndSend(time.Now(), withCurrentBucket)
 
 	bodies := otlpSrv.receivedBodies()
 	require.NotEmpty(t, bodies, "OTLP endpoint must receive at least one payload")
 
-	// Verify the payload is valid JSON with a resourceMetrics array.
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(bodies[0], &parsed), "OTLP metrics payload must be valid JSON")
 	rm, ok := parsed["resourceMetrics"].([]any)
 	require.True(t, ok, "expected resourceMetrics array in OTLP payload")
 	require.NotEmpty(t, rm)
 
-	// The native /v0.6/stats path must not have been used.
 	assert.Empty(t, dt.Stats(), "native stats path must not be used when an otlpStatsSender is set")
 }
 

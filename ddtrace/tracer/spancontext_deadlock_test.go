@@ -55,30 +55,18 @@ func TestPartialFlushSpanLockOrderingCycle(t *testing.T) {
 	require.NoError(t, err)
 	defer stop()
 
-	// Phase 1: establish ordering "childA.mu → root.mu".
-	// Three spans so the partial flush fires mid-trace, while childB is still open:
-	// that is the !finishingSpanIsFirstInChunk path where s=childA but fSpan=root.
 	root := tracer.StartSpan("root", Tag(ext.ManualKeep, true))
 	childA := tracer.StartSpan("childA", ChildOf(root.Context()))
 	childB := tracer.StartSpan("childB", ChildOf(root.Context()))
 
 	root.Finish()
-	childA.Finish() // triggers partial flush: s=childA (holds childA.mu), fSpan=root
+	childA.Finish()
 	flush(1)
 	transport.Traces()
 
-	// Phase 2: reuse the childA and root instances in swapped roles.
-	//
-	// Clear both spans before reuse so StartSpan can re-initialize them and so
-	// newChildA.Finish() does not exit early on the s.finished guard.
 	childA.clear()
 	root.clear()
 
-	// Hand the two instances back to the next two StartSpan calls, in order:
-	// newRoot := childA instance, newChildA := root instance. testAcquireSpan is
-	// consulted only on the StartSpan path, which only this goroutine drives here,
-	// so no synchronization is needed; clear it immediately afterwards so the
-	// remaining spans allocate normally.
 	reuse := []*Span{childA, root}
 	testAcquireSpan = func() *Span {
 		if len(reuse) == 0 {
@@ -98,14 +86,11 @@ func TestPartialFlushSpanLockOrderingCycle(t *testing.T) {
 
 	newChildB := tracer.StartSpan("newChildB", ChildOf(newRoot.Context()))
 
-	newRoot.Finish()   // childA instance is now finishedSpans[0] = fSpan
-	newChildA.Finish() // root instance crosses threshold: s=root, fSpan=childA
-	// Under the buggy code the detector fires here: it sees "root.mu → childA.mu"
-	// and finds the earlier "childA.mu → root.mu" entry — AB/BA cycle.
+	newRoot.Finish()
+	newChildA.Finish()
 	flush(1)
 	transport.Traces()
 
-	// Cleanup: finish the two leftover spans.
 	childB.Finish()
 	newChildB.Finish()
 	flush(2)

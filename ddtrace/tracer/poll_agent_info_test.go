@@ -75,13 +75,11 @@ func TestRefreshAgentFeaturesUpdatesTraceFilters(t *testing.T) {
 // lattice tested separately in trace_protocol_state_test.go and
 // trace_protocol_runtime_test.go.
 func TestRefreshAgentFeaturesPreservesStaticFields(t *testing.T) {
-	// callCount tracks how many times the /info endpoint is hit.
 	var callCount atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := callCount.Add(1)
 		if n == 1 {
-			// Startup response: set all static fields (v1, evpProxy, stats, etc.)
 			if err := json.NewEncoder(w).Encode(map[string]any{
 				"endpoints":           []string{"/v0.6/stats", "/evp_proxy/v2/", "/v1.0/traces", "/telemetry/proxy/"},
 				"client_drop_p0s":     true,
@@ -95,10 +93,8 @@ func TestRefreshAgentFeaturesPreservesStaticFields(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 			}
 		} else {
-			// Poll response: all static-field-related values are different —
-			// refreshAgentFeatures must not apply them.
 			if err := json.NewEncoder(w).Encode(map[string]any{
-				"endpoints":           []string{}, // no v1.0/traces, no evp_proxy, no stats
+				"endpoints":           []string{},
 				"client_drop_p0s":     false,
 				"span_events":         false,
 				"span_meta_structs":   false,
@@ -122,30 +118,24 @@ func TestRefreshAgentFeaturesPreservesStaticFields(t *testing.T) {
 
 	startup := tr.config.agent.load()
 
-	// Sanity-check startup response was applied correctly.
 	assert.True(t, startup.DropP0s)
 	assert.True(t, startup.spanEventsAvailable)
 	assert.True(t, startup.reachable)
 	assert.True(t, startup.hasTelemetryProxy)
 
-	// Trigger one manual refresh (bypassing the ticker).
 	tr.refreshAgentFeatures()
 
 	after := tr.config.agent.load()
 
-	// Dynamic fields should reflect the poll response.
 	assert.False(t, after.DropP0s, "DropP0s must update dynamically")
 	assert.False(t, after.Stats, "Stats must update dynamically")
 	assert.False(t, after.spanEventsAvailable, "spanEventsAvailable must update dynamically")
 	assert.Zero(t, after.obfuscationVersion, "obfuscationVersion must update dynamically")
 	assert.Empty(t, after.peerTags, "peerTags must update dynamically")
 
-	// v1TracesAdvertised is dynamic: the poll response advertises no
-	// /v1.0/traces.
 	require.True(t, startup.v1TracesAdvertised, "sanity check: startup snapshot must have advertised v1")
 	assert.False(t, after.v1TracesAdvertised, "v1TracesAdvertised must update dynamically")
 
-	// Static fields must be frozen at their startup values.
 	assert.Equal(t, startup.StatsdPort, after.StatsdPort, "StatsdPort must not change after startup")
 	assert.Equal(t, startup.evpProxyV2, after.evpProxyV2, "evpProxyV2 must not change after startup")
 	assert.Equal(t, startup.metaStructAvailable, after.metaStructAvailable, "metaStructAvailable must not change after startup")
@@ -343,15 +333,9 @@ func TestTraceProtocolDowngradesOn404AfterAgentRollback(t *testing.T) {
 	require.Equal(t, traceProtocolV1, tr.config.effectiveTraceProtocol(), "sanity check: startup must resolve to v1")
 	require.True(t, tr.config.agent.load().DropP0s, "sanity check: DropP0s must be set at startup")
 
-	// Simulate the agent being rolled back to a version without /info.
 	return404.Store(true)
 	tr.refreshAgentFeatures()
 
-	// A 404 gives no fresh /info payload, so agentFeatures itself (including
-	// v1TracesAdvertised, a raw observation of the last successful poll) is
-	// left at its prior value -- it's the protocol *state* that a 404
-	// conclusively downgrades, not the cached observation. See
-	// (*tracer).refreshAgentFeatures and trace_protocol_state.go.
 	assert.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "a 404 on /info must downgrade the effective protocol immediately")
 	assert.True(t, tr.config.agent.load().DropP0s, "unrelated last-known-good fields must be retained on a 404 poll")
 }
@@ -367,7 +351,7 @@ func TestTraceProtocolUpgradesAfterAgentBecomesReachable(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := ln.Addr().String()
-	require.NoError(t, ln.Close()) // agent unreachable at startup
+	require.NoError(t, ln.Close())
 
 	tr, err := newTracer(WithAgentAddr(addr), WithAgentTimeout(1))
 	require.NoError(t, err)
@@ -378,7 +362,6 @@ func TestTraceProtocolUpgradesAfterAgentBecomesReachable(t *testing.T) {
 	require.Equal(t, traceProtocolV1, tr.config.internalConfig.RequestedTraceProtocol(),
 		"the requested value must never be touched by a capability downgrade")
 
-	// Bring an agent up on the exact same address, advertising v1.
 	ln2, err := net.Listen("tcp", addr)
 	require.NoError(t, err)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -391,9 +374,6 @@ func TestTraceProtocolUpgradesAfterAgentBecomesReachable(t *testing.T) {
 	srv.Start()
 	defer srv.Close()
 
-	// A single successful poll is enough: unlike a downgrade already in
-	// effect (which is terminal, see trace_protocol_state.go), protoUnknown
-	// has no conclusive evidence yet, so the first positive poll resolves it.
 	tr.refreshAgentFeatures()
 
 	assert.True(t, tr.config.agent.load().v1TracesAdvertised, "v1 must become available once the agent is reachable")
@@ -489,17 +469,11 @@ func TestTraceProtocolStaysV04AfterRejectedSend(t *testing.T) {
 	assert.Empty(t, agent.Requests(), "the rejected v1 payload must be dropped, not redelivered")
 	assert.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "a rejected send must downgrade immediately")
 
-	// The agent still advertises v1 via /info -- only the trace-send endpoint
-	// rejects it, exactly the load-balanced-fleet scenario a poll-count
-	// hysteresis cannot see through (a poll and a send are independent
-	// requests that can land on different backends). No number of
-	// subsequent positive polls may re-upgrade.
 	for range 10 {
 		tr.refreshAgentFeatures()
 		require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol(), "the downgrade must stay sticky through repeated positive polls")
 	}
 
-	// A second span still gets through, now correctly encoded as v0.4.
 	s2 := tr.StartSpan("op2")
 	s2.Finish()
 	flushAgentTracerTest(t, tr, agent, 1)

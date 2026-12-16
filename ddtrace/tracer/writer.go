@@ -79,24 +79,7 @@ func newAgentTraceWriter(c *config, s *prioritySampler, statsdClient globalinter
 
 func (h *agentTraceWriter) add(trace []*Span) {
 	h.mu.Lock()
-	// Read the effective protocol exactly once, under the lock, and thread it
-	// through the rest of this call: reading it before acquiring h.mu (as an
-	// earlier version of this method did) lets a concurrent add() race ahead,
-	// install and populate a payload for a newer protocol, and then have this
-	// call's now-stale reading treat that newer, correct payload as
-	// mismatched — sealing it away and replacing it with a payload for the
-	// stale protocol instead. Reading it here makes this call's decision
-	// atomic with respect to h.payload, since nothing else can touch
-	// h.payload while this goroutine holds h.mu.
 	protocol := h.config.effectiveTraceProtocol()
-	// Seal a non-empty stale payload and push into its replacement within the
-	// same critical section as the mismatch check: checking and pushing under
-	// two separate lock acquisitions (as an earlier version of this method
-	// did, calling h.flush() here) leaves a window where a protocol change
-	// lands in between, so the push still reaches the old payload despite the
-	// check having just passed. rotateStalePayload only replaces an empty
-	// payload for free, so a non-empty one is sealed here for async send
-	// instead.
 	var sealed payload
 	if h.payload.itemCount() > 0 && h.payload.protocol() != protocol {
 		sealed = h.payload
@@ -113,12 +96,6 @@ func (h *agentTraceWriter) add(trace []*Span) {
 	h.mu.Unlock()
 
 	if sealed != nil {
-		// A downgrade would otherwise get every trace queued between now and
-		// the next scheduled flush rejected on the old protocol's endpoint;
-		// an upgrade just costs one harmless off-cadence flush. Sent
-		// unconditionally, even if pushErr below is set: sealed already holds
-		// valid, previously-buffered traces that must not be orphaned by an
-		// unrelated encoding error on the incoming one.
 		h.statsd.Incr("datadog.tracer.flush_triggered", []string{"reason:protocol_change"}, 1)
 		h.sendAsync(sealed)
 	}
@@ -209,12 +186,8 @@ func (h *agentTraceWriter) rotateStalePayload(protocol float64) {
 // flush will push any currently buffered traces to the server.
 func (h *agentTraceWriter) flush() {
 	h.mu.Lock()
-	// Read under the lock, same reasoning as add(): a read taken before
-	// h.mu.Lock() could go stale relative to a concurrent add()/flush() that
-	// raced ahead and already updated h.payload for a newer protocol.
 	protocol := h.config.effectiveTraceProtocol()
 	oldp := h.payload
-	// Check after acquiring lock
 	if oldp.itemCount() == 0 {
 		h.rotateStalePayload(protocol)
 		h.mu.Unlock()
@@ -255,10 +228,6 @@ func (h *agentTraceWriter) sendAsync(p payload) {
 			// may still be kept by faulty transport implementations or the
 			// standard library. See dd-trace-go#976
 			h.statsd.Count("datadog.tracer.queue.enqueued.traces", int64(atomic.SwapUint32(&h.tracesQueued, 0)), nil, 1)
-			// Must branch on p.protocol(), never on config: the effective protocol
-			// can change between the newPayload call that created p and this
-			// deferred cleanup (e.g. an agent-info poll landing mid-flush), so only
-			// the payload's own, immutable protocol is a reliable guide here.
 			h.retirePayload(p)
 			<-h.climit
 			h.statsd.Timing("datadog.tracer.flush_duration", time.Since(start), nil, 1)
@@ -284,16 +253,6 @@ func (h *agentTraceWriter) sendAsync(p payload) {
 			}
 
 			if errors.Is(err, errV1TracesNotSupported) {
-				// Authoritative: this specific backend just rejected v1 outright,
-				// unlike an /info poll, which only samples one backend behind a
-				// possibly load-balanced address. Downgrade immediately rather than
-				// retrying the same bytes against an endpoint that will keep
-				// rejecting them; the payload is dropped rather than redelivered.
-				// Under concurrent flush traffic, every other payload already
-				// committed to v1 (in flight or queued behind h.climit) independently
-				// discovers the same rejection and drops itself the same way, so a
-				// real rollback can cost up to concurrentConnectionLimit payloads,
-				// not just this one (see doc.go).
 				h.downgradeAfterRejectedSend()
 				h.statsd.Count("datadog.tracer.traces_dropped", int64(stats.itemCount), []string{"reason:v1_rejected"}, 1)
 				log.Error("agent rejected a v1 trace payload; dropping %d traces and downgrading to v0.4", stats.itemCount) //errtrack:ignore agent compatibility response already reported as a count
@@ -510,20 +469,13 @@ func (h *logTraceWriter) writeTrace(trace []*Span) (n int, err *encodingError) {
 		}
 		h.encodeSpan(s)
 		if h.buf.Len() > logBufferLimit-len(logBufferSuffix) {
-			// This span is too big to fit in the current buffer.
 			if i == 0 {
-				// This was the first span in this trace. This means we should truncate
-				// everything we wrote in writeTrace
 				h.buf.Truncate(startn)
 				if !h.hasTraces {
-					// This is the first span of the first trace in the buffer and it's too big.
-					// We will never be able to send this trace, so we will drop it.
 					return 0, &encodingError{cause: errors.New("span too large for buffer"), dropReason: "trace_too_large"}
 				}
 				return 0, nil
 			}
-			// This span was too big, but it might fit in the next buffer.
-			// We can finish this trace and try again with an empty buffer (see *logTaceWriter.add)
 			h.buf.Truncate(n)
 			break
 		}
@@ -536,7 +488,6 @@ func (h *logTraceWriter) writeTrace(trace []*Span) (n int, err *encodingError) {
 
 // add adds a trace to the writer's buffer.
 func (h *logTraceWriter) add(trace []*Span) {
-	// Try adding traces to the buffer until we flush them all or encounter an error.
 	for len(trace) > 0 {
 		n, err := h.writeTrace(trace)
 		if err != nil {
@@ -545,8 +496,6 @@ func (h *logTraceWriter) add(trace []*Span) {
 			return
 		}
 		trace = trace[n:]
-		// If there are traces left that didn't fit into the buffer, flush the buffer and loop to
-		// write the remaining spans.
 		if len(trace) > 0 {
 			h.flush()
 		}

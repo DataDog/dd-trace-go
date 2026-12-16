@@ -70,14 +70,9 @@ func TestRemoteConfigSubscriptionErrorsReportedToTelemetry(t *testing.T) {
 	require.NoError(t, err)
 	defer stop()
 
-	// The remote config client is not started, so the Dynamic Instrumentation
-	// enable path fails when its subscriptions are attempted.
 	enabled := true
 	tr.handleDynamicInstrumentationEnabledRC(&enabled)
 
-	// A stale token makes the disable path fail when it unsubscribes. The
-	// enable path left both real tokens at zero because the subscriptions
-	// never started.
 	tr.dynInstSubscriptions.mu.Lock()
 	tr.dynInstSubscriptions.ldSubscriptionToken = 1
 	tr.dynInstSubscriptions.mu.Unlock()
@@ -113,9 +108,6 @@ func TestRemoteConfigSubscriptionErrorsReportedToTelemetry(t *testing.T) {
 		}
 	}
 
-	// The error type per message: the enable path joins the two subscription
-	// errors, the disable path wraps the single unsubscribe error, and the
-	// OpenFeature site receives a plain error.
 	for message, expected := range map[string]struct {
 		callSite string
 		errType  string

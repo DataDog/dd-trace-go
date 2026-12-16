@@ -248,8 +248,7 @@ func setLLMObsTagsForInjection(ctx *SpanContext) {
 		return
 	}
 	t := ctx.trace
-	dc, _ := ctx.llmobsDistributedContext() // zero value without an LLMObs context
-	// The identity tags are validated at read: a numeric parent and a normalized trace ID.
+	dc, _ := ctx.llmobsDistributedContext()
 	for _, kv := range [...][2]string{
 		{keyPropagatedLLMObsParentID, dc.ParentID},
 		{keyPropagatedLLMObsTraceID, dc.WireTraceID},
@@ -260,11 +259,6 @@ func setLLMObsTagsForInjection(ctx *SpanContext) {
 			t.setPropagatingTag(kv[0], kv[1])
 		}
 	}
-	// The other values can come from an inbound baggage header, which nothing caps.
-	// One invalid or oversized value would make the encoder drop the whole
-	// x-datadog-tags header, so it is left out of the tags; baggage still carries it.
-	// A previous injection's values are cleared first, so they don't count against
-	// this request's budget. The agent name has the lowest priority and goes last.
 	optional := [...][2]string{
 		{keyPropagatedLLMObsMLAPP, dc.MLApp},
 		{keyPropagatedLLMObsSessionID, dc.SessionID},
@@ -302,8 +296,6 @@ func (c *SpanContext) llmobsDistributedContext() (illmobs.DistributedContext, bo
 	case p != nil:
 		return p.DistributedContext(), true
 	}
-	// An extracted context that is injected without a local span (a relay) still
-	// forwards what it received. It has no local root, so nothing decoded it yet.
 	if (c.trace == nil || c.trace.root == nil) && illmobs.Enabled() { // +checklocksignore - root is write-once at init.
 		if p, _, _ := propagatedLLMSpan(c); p != nil {
 			return p.DistributedContext(), true

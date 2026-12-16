@@ -85,19 +85,16 @@ func toSpanEventAttributeMsg(attrs map[string]any) map[string]*spanEventAttribut
 
 func toSpanEventAttributeValueMsg(v any) *spanEventAttribute {
 	switch v := v.(type) {
-	// string
 	case string:
 		return &spanEventAttribute{
 			Type:        spanEventAttributeTypeString,
 			StringValue: v,
 		}
-	// bool
 	case bool:
 		return &spanEventAttribute{
 			Type:      spanEventAttributeTypeBool,
 			BoolValue: v,
 		}
-	// int types
 	case int:
 		return intValue(v)
 	case uint:
@@ -120,18 +117,14 @@ func toSpanEventAttributeValueMsg(v any) *spanEventAttribute {
 		return intValue(v)
 	case int32:
 		return intValue(v)
-	// float types
 	case float64:
 		return floatValue(v)
 	case float32:
 		return floatValue(v)
-	// string slice
 	case []string:
 		return stringSliceValue(v)
-	// bool slice
 	case []bool:
 		return boolSliceValue(v)
-	// int slice
 	case []int:
 		return intSliceValue(v)
 	case []uint:
@@ -154,7 +147,6 @@ func toSpanEventAttributeValueMsg(v any) *spanEventAttribute {
 		return intSliceValue(v)
 	case []int32:
 		return intSliceValue(v)
-	// float slice
 	case []float64:
 		return floatSliceValue(v)
 	case []float32:

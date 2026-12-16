@@ -64,19 +64,8 @@ func TestQueueOverflowOnStalledAgent(t *testing.T) {
 		)
 		require.NoError(t, err)
 		defer stop()
-		// Unblock every stalled send before stop() waits on the worker/writer,
-		// or the cleanup itself deadlocks. Registered after defer stop() so it
-		// runs first (LIFO).
 		defer close(release)
 
-		// Saturate every outgoing connection slot: one chunk plus one flush
-		// per slot. Waiting for the worker to drain the chunk (first Wait)
-		// before ticking, and for the flush to fully land — spawn its send
-		// goroutine and block inside it — before moving to the next (second
-		// Wait), keeps slot accounting deterministic. Without the first Wait,
-		// select in the worker's loop could pick the tick case while the
-		// chunk is still sitting undrained in t.out, flushing an empty
-		// payload and skipping a connection slot.
 		for range concurrentConnectionLimit {
 			trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("queue-overflow")}, willSend: true})
 			synctest.Wait()
@@ -84,22 +73,17 @@ func TestQueueOverflowOnStalledAgent(t *testing.T) {
 			synctest.Wait()
 		}
 
-		// One more tick: the writer now tries to acquire a 101st connection
-		// slot and blocks on it — the worker goroutine can no longer reach
-		// its select loop, so it stops draining t.out entirely.
 		trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("queue-overflow")}, willSend: true})
 		synctest.Wait()
 		flush(-1)
 		synctest.Wait()
 
-		// t.out is now undrained. Fill it to capacity...
 		queueSize := cap(trc.out)
 		for range queueSize {
 			trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("queue-overflow")}})
 		}
 		require.Len(t, trc.out, queueSize)
 
-		// ...and this one is the drop this test reproduces.
 		trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("queue-overflow")}})
 
 		var queueFullDrops int64

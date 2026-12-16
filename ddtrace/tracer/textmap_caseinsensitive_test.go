@@ -23,8 +23,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 	t.Run("datadog default headers, non-canonical case", func(t *testing.T) {
 		t.Setenv(envPropagationStyleExtract, "datadog")
 		p := NewPropagator(nil)
-		// TextMapCarrier does not canonicalize keys, so the exact case below is
-		// what reaches the extractor.
 		carrier := TextMapCarrier{
 			"X-Datadog-Trace-Id":          "1234",
 			"X-DATADOG-PARENT-ID":         "5678",
@@ -36,7 +34,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		require.NotNil(t, ctx)
 		assert.Equal(t, uint64(1234), ctx.TraceIDLower())
 		assert.Equal(t, uint64(5678), ctx.SpanID())
-		// OT-baggage suffix must be lowercased regardless of incoming case.
 		assert.Equal(t, "abc", ctx.baggageItem("userid"))
 		assert.Equal(t, "", ctx.baggageItem("UserID"))
 	})
@@ -86,9 +83,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		assert.Equal(t, uint64(7), ctx.SpanID())
 	})
 
-	// The baggage propagator matches header names via a carrier-specific fast
-	// path (lookupBaggageHeader) rather than the ForeachKey scan the other
-	// propagators use, so it needs its own case-insensitivity coverage.
 	t.Run("baggage header, TextMapCarrier non-canonical case", func(t *testing.T) {
 		t.Setenv(envPropagationStyleExtract, "baggage")
 		p := NewPropagator(nil)
@@ -99,9 +93,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		assert.Equal(t, "bar", ctx.baggageItem("foo"))
 	})
 
-	// http.Header canonicalizes keys written via Set/Add, but a carrier can be
-	// built by hand with an arbitrary-case key -- lookupBaggageHeader's O(1)
-	// canonical lookup must fall back to a scan in that case.
 	t.Run("baggage header, HTTPHeadersCarrier non-canonical case", func(t *testing.T) {
 		t.Setenv(envPropagationStyleExtract, "baggage")
 		p := NewPropagator(nil)
@@ -112,8 +103,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		assert.Equal(t, "bar", ctx.baggageItem("foo"))
 	})
 
-	// Pins that a repeated "baggage" header keeps the same last-value-wins
-	// behavior as before this fast path existed.
 	t.Run("baggage header, HTTPHeadersCarrier multi-value", func(t *testing.T) {
 		t.Setenv(envPropagationStyleExtract, "baggage")
 		p := NewPropagator(nil)
@@ -126,11 +115,6 @@ func TestExtractHeaderNameCaseInsensitivity(t *testing.T) {
 		assert.Equal(t, "baz", ctx.baggageItem("foo"))
 	})
 
-	// Carriers other than TextMapCarrier/HTTPHeadersCarrier -- e.g.
-	// contrib/IBM/sarama's ProducerMessageCarrier, whose Get method documents
-	// "last occurrence wins" for a repeated key -- go through the ForeachKey
-	// fallback (foreachBaggageHeader) instead of the fast path above. That
-	// fallback must preserve the same last-value-wins contract.
 	t.Run("baggage header, ForeachKey fallback keeps last of duplicate keys", func(t *testing.T) {
 		t.Setenv(envPropagationStyleExtract, "baggage")
 		p := NewPropagator(nil)

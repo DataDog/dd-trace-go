@@ -507,7 +507,6 @@ func TestDataPointAttributesPeerTags(t *testing.T) {
 }
 
 func TestDataPointAttributesGRPCStatusCode(t *testing.T) {
-	// The concentrator stores numeric code strings; we reverse-map to canonical names.
 	for code, name := range map[string]string{
 		"0":  "OK",
 		"5":  "NOT_FOUND",
@@ -517,7 +516,6 @@ func TestDataPointAttributesGRPCStatusCode(t *testing.T) {
 		m := kvAttrsToMap(buildDataPointAttributes(gs, false))
 		assert.Equal(t, name, m["rpc.response.status_code"], "code %s", code)
 	}
-	// Unknown numeric code: keep as integer (kvAttrsToMap renders it as a decimal string).
 	gs := &pb.ClientGroupedStats{Resource: "grpc.request", GRPCStatusCode: "99"}
 	m := kvAttrsToMap(buildDataPointAttributes(gs, false))
 	assert.Equal(t, "99", m["rpc.response.status_code"])

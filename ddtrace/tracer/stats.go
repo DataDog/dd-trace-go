@@ -321,16 +321,11 @@ func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscat
 	}
 	httpEndpoint, _ := s.meta.Get(ext.HTTPEndpoint)
 	if httpEndpoint == "" && c.sender.httpRouteFallback() {
-		// http.endpoint (net/http, mux, httptreemux, httprouter) and http.route
-		// (chi, fiber, gin, echo, go-restful) are set by disjoint sets of
-		// contribs, so this never overrides an explicit http.endpoint value.
-		// Only OTLP-routed stats map http.route this way; native /v0.6/stats
-		// payloads keep their existing empty-httpEndpoint behavior.
 		httpEndpoint, _ = s.meta.Get(ext.HTTPRoute)
 	}
 
 	peerTags := c.sender.peerTags(agentInfo.peerTags)
-	spanMeta := s.meta.Map(false) // stats reads span.kind, _dd.svc_src, status codes, peer tags — no promoted keys needed
+	spanMeta := s.meta.Map(false)
 	statSpan, ok := c.spanConcentrator.NewStatSpanWithConfig(stats.StatSpanConfig{
 		Service:                 s.service,
 		Resource:                resource,
@@ -416,9 +411,6 @@ func sendWithRetry(retries int, interval time.Duration, fn func() error) error {
 // flushAndSend flushes all stats buckets and sends them; the current bucket is included only when includeCurrent is true.
 // Stats go to the OTLP metrics endpoint when an OTLP exporter is configured; otherwise to the agent's /v0.6/stats path.
 func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
-	// When flushing the current bucket (e.g. tracer.Flush()), drain any spans
-	// that have been sent to c.In but not yet processed by runIngester so they
-	// are included in the flush rather than silently dropped.
 	if includeCurrent {
 		c.drainIn()
 	}
@@ -426,13 +418,10 @@ func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
 	bc := c.spanConcentrator.DrainBlockCounts()
 	c.emitCollapseMetrics(bc)
 	if len(csps) == 0 {
-		// nothing to flush
 		return
 	}
 	c.statsd().Incr("datadog.tracer.stats.flush_payloads", nil, float64(len(csps)))
 	flushedBuckets := 0
-	// Given we use a constant PayloadAggregationKey there should only ever be 1 of these, but to be forward
-	// compatible in case this ever changes we can just iterate through all of them.
 	sendRetries := c.cfg.internalConfig.SendRetries()
 	retryInterval := c.cfg.internalConfig.RetryInterval()
 	for _, csp := range csps {
