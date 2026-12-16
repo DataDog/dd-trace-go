@@ -1434,6 +1434,42 @@ func TestSpanErrorNoStackTrace(t *testing.T) {
 	})
 }
 
+//go:noinline
+func indexPastEnd(s []int, i int) int { return s[i] }
+
+func TestSpanPanicError(t *testing.T) {
+	for _, debugStack := range []bool{true, false} {
+		t.Run(fmt.Sprintf("debug stack %t", debugStack), func(t *testing.T) {
+			tracer, _, _, stop, err := startTestTracer(t, WithDebugStack(debugStack))
+			require.NoError(t, err)
+			defer stop()
+
+			span := tracer.StartSpan("web.request")
+			func() {
+				defer func() {
+					span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+				}()
+				indexPastEnd([]int{1, 2, 3}, 5)
+			}()
+
+			errMsg, _ := getMeta(span, ext.ErrorMsg)
+			errType, _ := getMeta(span, ext.ErrorType)
+			errStack, _ := getMeta(span, ext.ErrorStack)
+			handlingStack, _ := getMeta(span, ext.ErrorHandlingStack)
+			assert.Equal(t, int32(1), span.error)
+			assert.Equal(t, "runtime error: index out of range [5] with length 3", errMsg)
+			assert.Equal(t, "runtime.boundsError", errType)
+			if !debugStack {
+				assert.Empty(t, errStack)
+				assert.Empty(t, handlingStack)
+				return
+			}
+			assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+			assert.Equal(t, errStack, handlingStack)
+		})
+	}
+}
+
 func TestSpanStatusError(t *testing.T) {
 	statusErr := sharedinternal.StatusError{Err: errors.New("500: Internal Server Error"), ErrorType: "500"}
 
