@@ -104,9 +104,16 @@ func manualSamplingEnabled(tag any) bool {
 // AppSec sampler ID as a non-boolean manual keep.
 func appSecKeep(tag any) bool {
 	const appSecSampler = 5
-	v := reflect.Indirect(reflect.ValueOf(tag))
-	number := reflect.TypeFor[float64]()
-	return v.IsValid() && v.CanConvert(number) && v.Convert(number).Float() == appSecSampler
+	// Match the built-in metric types accepted by the tracer. In
+	// particular, uintptr and user-defined numeric types are not metrics.
+	switch tag.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64,
+		*int, *int8, *int16, *int32, *int64, *uint, *uint8, *uint16, *uint32, *uint64, *float32, *float64:
+		v := reflect.Indirect(reflect.ValueOf(tag))
+		return v.IsValid() && v.Convert(reflect.TypeFor[float64]()).Float() == appSecSampler
+	default:
+		return false
+	}
 }
 
 // A snapshot for comparing propagation fields must not lock rule sampling.
@@ -353,10 +360,11 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		// Kratos excludes legacy baggage from its snapshot. A missing
-		// value here does not mean the sampling decision changed it.
-		if strings.HasPrefix(strings.ToLower(key), tracer.DefaultBaggageHeaderPrefix) ||
-			c.before == nil || slices.Contains(c.before.Get(key), value) {
+		// Older Kratos snapshots omitted legacy baggage. Require a
+		// baseline for those keys, but allow changed custom decisions.
+		old := c.before.Get(key)
+		if c.before == nil || slices.Contains(old, value) ||
+			(len(old) == 0 && strings.HasPrefix(strings.ToLower(key), tracer.DefaultBaggageHeaderPrefix)) {
 			return
 		}
 	}

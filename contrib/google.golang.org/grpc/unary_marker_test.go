@@ -436,7 +436,7 @@ func TestUnaryMarkerRuleSampling(t *testing.T) {
 			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
 			defer tracer.Stop()
-			for _, mode := range []string{"handoff", "locked", "intervening", "standalone", "disabled"} {
+			for _, mode := range []string{"handoff", "locked", "intervening", "standalone", "disabled", "uintptr", "named"} {
 				span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.client.request")
 				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, &testKratosCall{key: ext.SpanKindClient + ":" + method})
 				md := metadata.MD{}
@@ -460,9 +460,11 @@ func TestUnaryMarkerRuleSampling(t *testing.T) {
 					want = initial
 				}
 				cfg := new(config)
-				if mode == "disabled" {
+				type namedInt int
+				disabled := map[string]any{"disabled": false, "uintptr": uintptr(5), "named": namedInt(5)}
+				if tag, ok := disabled[mode]; ok {
 					span.SetTag("tenant", "special")
-					WithCustomTag(ext.ManualKeep, false).apply(cfg)
+					WithCustomTag(ext.ManualKeep, tag).apply(cfg)
 				} else {
 					WithCustomTag("tenant", "special").apply(cfg)
 				}
@@ -659,6 +661,7 @@ func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) erro
 	w := carrier.(tracer.TextMapWriter)
 	priority, _ := sc.SamplingPriority()
 	w.Set("custom-decision", "sample="+strconv.FormatBool(priority > 0))
+	w.Set("ot-baggage-priority", strconv.Itoa(priority))
 	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
 	return nil
 }
@@ -678,6 +681,7 @@ func TestUnaryMarkerCustomPropagator(t *testing.T) {
 	ctx, _ = cfg.matchKratos(ctx, ext.SpanKindClient, method)
 	md, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{"sample=true"}, md.Get("custom-decision"))
+	assert.Equal(t, []string{"2"}, md.Get("ot-baggage-priority"))
 	assert.Equal(t, []string{"456"}, md.Get("custom-parent"))
 }
 
@@ -849,6 +853,7 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 	out, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{"sample=true"}, out.Get("custom-decision"))
+	assert.Equal(t, []string{"2"}, out.Get("ot-baggage-priority"))
 	assert.Equal(t, []string{"456"}, out.Get("custom-parent"))
 }
 

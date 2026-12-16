@@ -328,7 +328,11 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 		// A retry may fail locally with the previous response still set.
 		resp := client.Response() //nolint:bodyclose // Inspect the borrowed response without consuming or closing it.
 		if resp != nil && resp != call.initialResponse && resp.StatusCode == int(e.Code) {
-			return true
+			// A defensive copy is a different pointer on every read, even
+			// without I/O. Only use identity when the accessor is stable.
+			if call.initialResponse == nil || client.Response() == resp { //nolint:bodyclose // The transport owns both reads.
+				return true
+			}
 		}
 	}
 	return call.replyChanged(tr.ReplyHeader())
@@ -452,7 +456,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	}
 	var attempt httpAttempt
-	var opaqueRequest bool
+	var beforeRequest http.Header
 	if tr.Kind() == transport.KindHTTP && carrier != nil {
 		if h, ok := carrier.(tracer.HTTPHeadersCarrier); ok {
 			attempt.raw = http.Header(h)
@@ -461,7 +465,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			// Use its deletable map so both accessors see this attempt.
 			raw := requestCarrier(httpTr.Request())
 			attempt.raw = http.Header(raw)
-			opaqueRequest = true
+			beforeRequest = maps.Clone(attempt.raw)
 			carrier = raw
 		} else if !canDeleteHeader(header) {
 			// No way to undo Set on this carrier. Give the next handler
@@ -486,8 +490,8 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", err.Error())
 		}
 	}
-	if opaqueRequest {
-		ctx = transport.NewClientContext(ctx, withRequestHeader(tr, requestView(attempt.raw, header)))
+	if beforeRequest != nil {
+		ctx = transport.NewClientContext(ctx, withRequestHeader(tr, requestView(attempt.raw, beforeRequest, header)))
 	}
 	if attempt.raw != nil || attempt.header != nil {
 		attempt.after = attempt.baggage()
@@ -509,25 +513,73 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 
 type attemptHeader struct{ http.Header }
 
-// Prefer the injected request fields. A separate carrier may also have
-// caller-only fields that should not be forwarded on the wire.
-func requestView(raw http.Header, header transport.Header) attemptHeader {
-	var local http.Header
+// Keep the request live. Only caller fields that differ from the wire
+// need an overlay, and the tracer's writes take precedence over them.
+func requestView(raw, before http.Header, header transport.Header) transport.Header {
+	var caller http.Header
 	for _, key := range header.Keys() {
-		if len(raw.Values(key)) != 0 {
+		values := header.Values(key)
+		if !slices.Equal(before.Values(key), raw.Values(key)) || slices.Equal(values, raw.Values(key)) {
 			continue
 		}
-		if local == nil {
-			local = raw.Clone()
+		if caller == nil {
+			caller = make(http.Header)
 		}
-		for _, value := range header.Values(key) {
-			local.Add(key, value)
+		for _, value := range values {
+			caller.Add(key, value)
 		}
 	}
-	if local == nil {
+	if caller == nil {
 		return attemptHeader{raw}
 	}
-	return attemptHeader{local}
+	return requestOverlay{attemptHeader{raw}, caller}
+}
+
+type requestOverlay struct {
+	attemptHeader
+	caller http.Header
+}
+
+func (h requestOverlay) Get(key string) string {
+	if values := h.Values(key); len(values) != 0 {
+		return values[0]
+	}
+	return ""
+}
+
+func (h requestOverlay) Values(key string) []string {
+	if values := h.caller.Values(key); values != nil {
+		return values
+	}
+	return h.Header.Values(key)
+}
+
+func (h requestOverlay) Keys() []string {
+	keys := h.attemptHeader.Keys()
+	for key := range h.caller {
+		if _, ok := h.Header[key]; !ok {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+func (h requestOverlay) Set(key, value string) {
+	h.caller.Del(key)
+	h.Header.Set(key, value)
+}
+
+func (h requestOverlay) Add(key, value string) {
+	// Only forward the new value, not any caller-only fields.
+	if h.caller.Values(key) != nil {
+		h.caller.Add(key, value)
+	}
+	h.Header.Add(key, value)
+}
+
+func (h requestOverlay) Del(key string) {
+	h.caller.Del(key)
+	h.Header.Del(key)
 }
 
 func (h attemptHeader) Keys() []string { return slices.Collect(maps.Keys(h.Header)) }
@@ -753,6 +805,14 @@ func (c *grpcCarrier) Set(key, value string) {
 			return
 		}
 	}
+	// Keep the staged values even for custom sampling fields whose names
+	// overlap with legacy baggage. The interceptor compares them on refresh.
+	if key != tracer.DefaultBaggageHeader {
+		if c.injected == nil {
+			c.injected = metadata.MD{}
+		}
+		c.injected.Set(key, value)
+	}
 	if key == tracer.DefaultBaggageHeader || strings.HasPrefix(key, tracer.DefaultBaggageHeaderPrefix) {
 		// Kratos reuses the transport across retries. Header has no Delete,
 		// so keep new baggage in the attempt-local metadata when possible.
@@ -765,12 +825,6 @@ func (c *grpcCarrier) Set(key, value string) {
 			return
 		}
 		c.saved = append(c.saved, savedBaggage{key: key, injected: value, original: slices.Clone(original)})
-	} else {
-		// Keep original fields separate from later middleware changes.
-		if c.injected == nil {
-			c.injected = metadata.MD{}
-		}
-		c.injected.Set(key, value)
 	}
 	c.Header.Set(key, value)
 	c.md.Delete(key)

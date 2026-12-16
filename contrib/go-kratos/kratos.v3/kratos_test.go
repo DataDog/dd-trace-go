@@ -477,6 +477,9 @@ func TestClientGRPCLegacyBaggageRetry(t *testing.T) {
 				assert.NotContains(t, header.Get("baggage"), "tenant=")
 			} else {
 				assert.Equal(t, []string{tenant}, md.Get("ot-baggage-tenant"))
+				staged := out.Value(component).(*callState).KratosGRPCHeaders()
+				assert.Equal(t, []string{tenant}, staged.Get("ot-baggage-tenant"))
+				assert.Equal(t, []string{"east"}, staged.Get("ot-baggage-region"))
 				assert.Equal(t, "east", header.Get("ot-baggage-region"))
 				assert.Equal(t, "pro", header.Get("ot-baggage-plan"))
 			}
@@ -598,7 +601,8 @@ func TestClientHTTPSeparateOpaqueHeader(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
-	header := testHeader{"X-Route": {"payments", "backup"}}
+	req.Header.Set("X-Origin", "wire")
+	header := testHeader{"X-Route": {"payments", "backup"}, "X-Origin": {"caller"}, tracer.DefaultTraceIDHeader: {"stale"}}
 	tr := opaqueTransport{&testTransport{kind: transport.KindHTTP, request: req, header: header}}
 	ctx := transport.NewClientContext(t.Context(), tr)
 	_, err := Client()(func(ctx context.Context, _ any) (any, error) {
@@ -609,6 +613,20 @@ func TestClientHTTPSeparateOpaqueHeader(t *testing.T) {
 		assert.Equal(t, header["X-Route"], h.Values("X-Route"))
 		assert.Contains(t, h.Keys(), "X-Route")
 		assert.Empty(t, req.Header.Values("X-Route"))
+		assert.Equal(t, "caller", h.Get("x-origin"))
+		assert.Equal(t, "wire", req.Header.Get("X-Origin"))
+		h.Set("Authorization", "updated")
+		h.Add("X-Extra", "one")
+		h.Add("X-Extra", "two")
+		assert.Equal(t, "updated", req.Header.Get("Authorization"))
+		assert.Equal(t, []string{"one", "two"}, req.Header.Values("X-Extra"))
+		h.Add("X-Route", "later")
+		assert.Equal(t, []string{"payments", "backup", "later"}, h.Values("X-Route"))
+		assert.Equal(t, []string{"later"}, req.Header.Values("X-Route"))
+		h.Set("X-Origin", "new")
+		assert.Equal(t, "new", h.Get("X-Origin"))
+		assert.Equal(t, "new", req.Header.Get("X-Origin"))
+		assert.Equal(t, "caller", header.Get("X-Origin"))
 		require.NotEmpty(t, req.Header.Get(tracer.DefaultTraceIDHeader))
 		assert.Equal(t, req.Header.Get(tracer.DefaultTraceIDHeader), h.Get(tracer.DefaultTraceIDHeader))
 		return nil, nil
@@ -925,10 +943,17 @@ func TestHTTPClientLocalKratosError(t *testing.T) {
 
 type responseClientTransport struct {
 	*testTransport
-	response *http.Response
+	response     *http.Response
+	copyResponse bool
 }
 
-func (tr *responseClientTransport) Response() *http.Response { return tr.response }
+func (tr *responseClientTransport) Response() *http.Response {
+	if tr.copyResponse && tr.response != nil {
+		resp := *tr.response
+		return &resp
+	}
+	return tr.response
+}
 
 func TestHTTPClientHeaderlessResponse(t *testing.T) {
 	mt := mocktracer.Start()
@@ -946,19 +971,22 @@ func TestHTTPClientHeaderlessResponse(t *testing.T) {
 		}
 		return nil, decoded
 	})
-	for _, send := range []bool{true, false, true} {
+	for i, send := range []bool{true, false, true, false} {
+		tr.copyResponse = i == 3
 		tr.reply.Set("Retry-After", "1")
 		_, err := handler(ctx, send)
 		require.Error(t, err)
 	}
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 3)
+	require.Len(t, spans, 4)
 	for _, i := range []int{0, 2} {
 		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
 		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
 	}
-	assert.Nil(t, spans[1].Tag(ext.HTTPCode))
-	assert.NotNil(t, spans[1].Tag(ext.ErrorMsg))
+	for _, i := range []int{1, 3} {
+		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
+		assert.NotNil(t, spans[i].Tag(ext.ErrorMsg))
+	}
 }
 
 func TestHTTPClientPreallocatedReply(t *testing.T) {
