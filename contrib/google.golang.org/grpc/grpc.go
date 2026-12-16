@@ -173,11 +173,19 @@ func (c *samplingSnapshot) replaced(out metadata.MD) bool {
 	// Compare a key present on both sides. Prefer a configured or
 	// standard trace ID to a pair inferred from possibly correlated IDs.
 	var traceHeader string
-	for _, key := range []string{c.traceHeader, tracer.DefaultTraceIDHeader, c.wireKey} {
-		if key != "" && len(before.Get(key)) > 0 && len(out.Get(key)) > 0 {
+	shared := func(key string) bool {
+		return key != "" && len(before.Get(key)) > 0 && len(out.Get(key)) > 0
+	}
+	for _, key := range []string{c.traceHeader, tracer.DefaultTraceIDHeader} {
+		if shared(key) {
 			traceHeader = key
 			break
 		}
+	}
+	// When middleware strips Datadog headers, prefer a surviving trace
+	// format over a correlation pair that happens to match the root IDs.
+	if traceHeader == "" && shared(c.wireKey) && !shared("traceparent") && !shared("b3") && !shared("x-b3-traceid") {
+		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
 		const tags = "x-datadog-tags"
@@ -276,7 +284,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
 	// manual tag path. Snapshot before applying it even without other tags.
 	refresh := kind == ext.SpanKindClient && (manual || (hasKeep && appSecKeep(keep)) || changed || ((override || ruleTags > 0) && span.Root() == span))
-	var before metadata.MD
+	var before, reinjected metadata.MD
 	var items map[string]string
 	var priority int
 	if refresh || (kind == ext.SpanKindClient && checkState) {
@@ -332,7 +340,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				md, _ := metadata.FromOutgoingContext(ctx)
 				updated := outgoingItems(span, md, items)
 				if !maps.Equal(updated, items) {
-					snapshot.includeReinjected(span, before, md, updated)
+					reinjected = snapshot.replaySelectors(span, updated)
 					items = updated
 				}
 			}
@@ -365,7 +373,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, items, priority, manual || changed)
+		ctx = refreshSampling(ctx, span, before, reinjected, items, priority, manual || changed)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -388,6 +396,7 @@ type samplingCarrier struct {
 	grpcutil.MDCarrier
 	outgoing     metadata.MD
 	before       metadata.MD
+	reinjected   metadata.MD
 	missing      metadata.MD
 	items        map[string]string
 	baggage      map[string]string
@@ -494,6 +503,22 @@ func (c *samplingCarrier) Set(key, value string) {
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
 		old := c.before.Get(key)
+		// Replayed values can authorize an update, never deletion of a
+		// caller field absent from the original injection. Require every
+		// outgoing copy to match a known decision.
+		if candidates, wire := c.reinjected[key], c.outgoing[key]; len(candidates) > 0 && len(wire) > 0 {
+			changed := false
+			for _, v := range wire {
+				if !slices.Contains(candidates, v) {
+					return
+				}
+				changed = changed || v != value
+			}
+			if !changed {
+				return
+			}
+			break
+		}
 		if c.before == nil || slices.Contains(old, value) {
 			return
 		}
@@ -771,31 +796,34 @@ func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string
 	return "", false
 }
 
-// A new selector can already have a decision on the wire. Replay the
-// original priority with the propagated items and claim only matching
-// values, retaining the staged fields for cleanup of the old selector.
-func (c *samplingSnapshot) includeReinjected(span *tracer.Span, before, md metadata.MD, items map[string]string) {
+// Middleware can reinject the new selector before or after changing the
+// priority. Capture both possibilities before applying interceptor tags.
+func (c *samplingSnapshot) replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 	fields := metadata.MD{}
 	replay := &samplingSnapshot{
 		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(fields)},
-		previous:      c.previous,
 		items:         items,
 	}
 	if err := tracer.Inject(span.Context(), replay); err != nil {
-		return
+		return nil
 	}
-	for key, values := range fields {
-		if len(before[key]) == 0 && slices.Equal(md[key], values) {
-			before[key] = values
+	if c.previous != nil {
+		replay.previous = c.previous
+		if err := tracer.Inject(span.Context(), replay); err != nil {
+			return nil
 		}
 	}
+	return fields
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, items map[string]string, priority int, manual bool) context.Context {
+func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected metadata.MD, items map[string]string, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: items}
+	carrier := &samplingCarrier{
+		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items,
+		before: before, reinjected: reinjected, missing: maps.Clone(before),
+	}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
