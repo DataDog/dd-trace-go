@@ -72,7 +72,7 @@ func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
 	strategy, _ := job["strategy"].(map[string]any)
 	matrix, _ := strategy["matrix"].(map[string]any)
 	include, _ := matrix["include"].([]any)
-	var got []string
+	got := make([]string, 0, len(want))
 	for _, entry := range include {
 		group, ok := entry.(map[string]any)
 		if !ok {
