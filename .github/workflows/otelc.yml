@@ -200,7 +200,10 @@ jobs:
       # "version must not be empty".
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # GitHub runs this on a candidate merge commit, so dependency updates landed
       # on main since the branch was cut can leave go.mod/go.sum stale.
@@ -386,7 +389,10 @@ jobs:
 
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # Same reason as the integration-test lane: GitHub builds a candidate merge
       # commit, so dependency updates landed on main since the branch was cut can
