@@ -136,39 +136,29 @@ type samplingSnapshot struct {
 	traceID   string
 	spanID    string
 	pending   string
-	wireKey   string
 	parentKey string
 	pairs     []idPair
 }
 
-// Writer adapters can rename the trace key, and standalone propagators
-// have no configuration to report. Track the trace/parent pair as a
-// fallback, never a lone matching value (e.g. a request ID).
+type idPair struct{ trace, parent string }
+
+// Record matching writes in order. An adapter may mirror the parent
+// before forwarding it, or delegate to multiple trace writers.
 func (c *samplingSnapshot) Set(key, value string) {
-	// A configured parent identifies the corresponding trace write even
-	// when a wrapper appends another pair of decimal correlation IDs.
 	if c.pending != "" && value == c.spanID {
-		c.wireKey = c.pending
 		c.pairs = append(c.pairs, idPair{trace: c.pending, parent: key})
+	} else {
+		c.pending = ""
 	}
-	c.pending = ""
 	if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
 		c.pending = key
 	}
 	c.MDCarrier.Set(key, value)
 }
 
-type idPair struct{ trace, parent string }
-
 func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader, parentHeader string, _ int) {
 	c.traceHeader = traceHeader
-	for _, pair := range c.pairs {
-		if strings.EqualFold(pair.parent, parentHeader) {
-			c.wireKey = pair.trace
-			c.parentKey = pair.parent
-			break
-		}
-	}
+	c.parentKey = parentHeader
 }
 
 func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
@@ -183,7 +173,9 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Check for an independent sampling field before trusting a standalone
 // propagator's inferred pair.
-func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bool {
+func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair idPair) bool {
+	name := strings.TrimPrefix(strings.ToLower(pair.trace), "x-")
+	correlation := name == "request-id" || name == "correlation-id"
 	priority, _ := span.Context().SamplingPriority()
 	if c.previous != nil {
 		priority = *c.previous
@@ -217,16 +209,25 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
-				// An exact priority transition identifies the format even
-				// when middleware stripped its header. A boolean flag alone
-				// on a W3C-only propagator does not.
-				if len(out[key]) != 0 || c.traceHeader != "" ||
-					(slices.Contains(before[key], strconv.Itoa(priority)) && slices.Contains(fields[key], strconv.Itoa(probe))) {
+				// Numeric priority also disambiguates request IDs. When
+				// stripped, require a replacement parent as corroboration:
+				// a diagnostic alone does not establish a second format.
+				numeric := before[key][len(before[key])-1] == strconv.Itoa(priority) &&
+					fields[key][len(fields[key])-1] == strconv.Itoa(probe)
+				parents := out.Get(pair.parent)
+				if numeric && (len(out[key]) > 0 || (len(parents) > 0 && parents[len(parents)-1] != c.spanID)) {
+					return true
+				}
+				if !correlation && (len(out[key]) != 0 || c.traceHeader != "") {
 					return true
 				}
 				continue
 			}
-			if !items.selectValue(values[0], candidates) {
+			if correlation {
+				continue
+			}
+			// Kratos uses the last write, even when the first was empty.
+			if !items.selectValue(values[len(values)-1], candidates) {
 				return true
 			}
 			keys = append(keys, key)
@@ -248,7 +249,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 		}
 		for _, key := range keys {
 			values := metadata.MD(side.MDCarrier)[key]
-			if len(values) > 0 && values[0] != "" && slices.Equal(varied[key], values) {
+			if len(values) > 0 && len(varied[key]) > 0 && values[len(values)-1] == varied[key][len(varied[key])-1] {
 				return true
 			}
 		}
@@ -276,15 +277,27 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			break
 		}
 	}
-	// Only trust a renamed ID without additional evidence when it was
-	// followed by the actual delegated parent, not an unrelated pair.
-	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
-	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-	name := strings.TrimPrefix(strings.ToLower(c.wireKey), "x-")
-	correlation := name == "request-id" || name == "correlation-id"
-	if traceHeader == "" && shared(c.wireKey) {
-		if !otherFormat || (!stagedID && (shared(c.parentKey) || (!correlation && c.customDecision(span, out)))) {
-			traceHeader = c.wireKey
+	// Check every trace written with the configured parent. A trailing
+	// correlation pair must not hide a replacement in an earlier writer.
+	if shared(c.parentKey) {
+		for _, pair := range c.pairs {
+			if strings.EqualFold(pair.parent, c.parentKey) && shared(pair.trace) {
+				values := out.Get(pair.trace)
+				if !strings.EqualFold(before.Get(pair.trace)[0], values[len(values)-1]) {
+					return true
+				}
+				if traceHeader == "" {
+					traceHeader = pair.trace
+				}
+			}
+		}
+	}
+	if traceHeader == "" && len(c.pairs) > 0 {
+		pair := c.pairs[len(c.pairs)-1]
+		stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
+		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
+		if shared(pair.trace) && (!otherFormat || (!stagedID && c.customDecision(span, out, pair))) {
+			traceHeader = pair.trace
 		}
 	}
 	if traceHeader != "" {
@@ -386,7 +399,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	appSec := hasKeep && appSecKeep(keep)
 	refresh := kind == ext.SpanKindClient && (manual || appSec || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before, reinjected metadata.MD
-	var items map[string]string
+	var items, stagedItems map[string]string
 	var priority int
 	if refresh || (kind == ext.SpanKindClient && checkState) {
 		if original, ok := marker.(interface{ KratosGRPCBaggage() map[string]string }); ok {
@@ -440,6 +453,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				md, _ := metadata.FromOutgoingContext(ctx)
 				updated := outgoingItems(span, md, items)
 				if !maps.Equal(updated, items) {
+					stagedItems = items
 					reinjected = replaySelectors(span, updated)
 					items = updated
 				}
@@ -473,7 +487,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		span.SetTag(k, v)
 	}
 	if refresh {
-		ctx = refreshSampling(ctx, span, before, reinjected, items, priority, manual || changed)
+		ctx = refreshSampling(ctx, span, before, reinjected, items, stagedItems, priority, manual || changed)
 	}
 	if ok {
 		call.SetGRPCErrorPolicy(func(err error, code codes.Code) bool {
@@ -499,6 +513,7 @@ type samplingCarrier struct {
 	reinjected   metadata.MD
 	missing      metadata.MD
 	items        map[string]string
+	stagedItems  map[string]string
 	baggage      map[string]string
 	maxTagsLen   int
 	priorityKey  string
@@ -943,7 +958,13 @@ func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 func variedBaggage(items map[string]string, selected baggageValues) map[string]string {
 	probe := maps.Clone(items)
 	for name, item := range items {
-		if !selected[item] || item == "" {
+		if !selected[item] {
+			continue
+		}
+		if item == "" {
+			// Use a nonempty probe to distinguish a copy from a constant
+			// presence marker. A missing replay is still inconclusive.
+			probe[name] = "x"
 			continue
 		}
 		b := []byte(item)
@@ -976,15 +997,17 @@ func indexBaggage(items map[string]string) baggageValues {
 }
 
 func (values baggageValues) selectValue(value string, selected baggageValues) bool {
-	if !values[value] {
-		decoded, err := url.PathUnescape(value)
-		if err != nil || !values[decoded] {
-			return false
-		}
-		value = decoded
+	// The same wire value may be a literal item and an escaped copy
+	// of another item. Vary both and use the same lookup on retry.
+	literal := values[value]
+	if literal {
+		selected[value] = true
 	}
-	selected[value] = true
-	return true
+	if decoded, err := url.PathUnescape(value); err == nil && values[decoded] {
+		selected[decoded] = true
+		return true
+	}
+	return literal
 }
 
 // A delegated propagator can copy baggage under any alias on keep.
@@ -996,10 +1019,18 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 			c.missing[key] = wire[:1]
 		}
 	}
-	if len(c.items) == 0 {
+	c.checkAliases(span, c.items, false)
+	if c.reinjected != nil {
+		c.checkAliases(span, c.stagedItems, true)
+	}
+}
+
+// Probe retained fields against the selector that emitted them.
+func (c *samplingCarrier) checkAliases(span *tracer.Span, baggage map[string]string, previous bool) {
+	if len(baggage) == 0 {
 		return
 	}
-	items := indexBaggage(c.items)
+	items := indexBaggage(baggage)
 	candidates := make(baggageValues)
 	var aliases []string
 	for key, values := range c.missing {
@@ -1007,32 +1038,25 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		if len(values) == 0 || len(wire) == 0 || wire[0] != values[0] || key == tracer.DefaultBaggageHeader {
 			continue
 		}
-		// A field belonging only to the previous selector cannot be
-		// explained by a newly propagated item of the same value.
-		if c.reinjected != nil && len(c.reinjected[key]) == 0 {
+		onlyStaged := c.reinjected != nil && len(c.reinjected[key]) == 0
+		if previous != onlyStaged {
 			continue
 		}
-		if !items.selectValue(wire[0], candidates) {
-			continue
+		if items.selectValue(wire[0], candidates) {
+			aliases = append(aliases, key)
 		}
-		if wire[0] == "" {
-			// Empty input cannot be varied within its original byte budget.
-			delete(c.missing, key)
-			continue
-		}
-		aliases = append(aliases, key)
 	}
 	if len(aliases) == 0 {
 		return
 	}
-	probe := variedBaggage(c.items, candidates)
+	probe := variedBaggage(baggage, candidates)
 	markers := replaySelectors(span, probe)
 	// A copy of the selector itself may have participated in the batch.
 	// Retry only missing payloads, restoring the other selectors. This
 	// keeps the number of replays independent of the baggage count.
 	retry := make(baggageValues)
 	replacements := make(map[string]string, len(candidates))
-	for name, item := range c.items {
+	for name, item := range baggage {
 		if candidates[item] {
 			replacements[item] = strings.ToLower(probe[name])
 		}
@@ -1044,9 +1068,10 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		// A selector can also equal the payload. Compare the moved
 		// field without touching a pre-existing application key.
 		value := c.outgoing[key][0]
-		if replacement := replacements[value]; replacement != "" {
+		if replacement := replacements[value]; value != "" && replacement != "" {
 			moved := strings.ReplaceAll(key, strings.ToLower(value), replacement)
-			if len(c.outgoing[moved]) == 0 && len(markers[moved]) != 0 {
+			if len(c.before[moved]) == 0 && len(c.reinjected[moved]) == 0 &&
+				len(c.outgoing[moved]) == 0 && len(markers[moved]) != 0 {
 				markers[key] = markers[moved]
 				continue
 			}
@@ -1067,9 +1092,11 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		}
 	}
 	if len(retry) > 0 && len(retry) < len(candidates) {
-		replayed := replaySelectors(span, variedBaggage(c.items, retry))
+		replayed := replaySelectors(span, variedBaggage(baggage, retry))
 		for _, key := range aliases {
-			if len(markers[key]) == 0 && retry[c.outgoing[key][0]] {
+			value := c.outgoing[key][0]
+			decoded, err := url.PathUnescape(value)
+			if len(markers[key]) == 0 && (retry[value] || (err == nil && retry[decoded])) {
 				markers[key] = replayed[key]
 			}
 		}
@@ -1079,10 +1106,12 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		if slices.Contains(markers[key], value) {
 			continue
 		}
-		// A route marker can carry the route itself. Do not treat every
-		// header with a keep prefix as such a marker.
-		name := strings.TrimPrefix(key, "x-")
-		if name == "keep-route" && value == c.items["route"] {
+		// Only treat a route copy as a separate keep signal when the
+		// writer also supplied the route itself. This includes empty
+		// presence markers, but not a lone alias named x-keep-route.
+		if route, ok := baggage["route"]; ok && value == route &&
+			strings.TrimPrefix(key, "x-") == "keep-route" &&
+			(slices.Contains(c.before["x-route"], route) || slices.Contains(c.reinjected["x-route"], route)) {
 			continue
 		}
 		delete(c.missing, key)
@@ -1090,11 +1119,11 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 }
 
 // Another interceptor may have changed the span since Kratos injected it.
-func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected metadata.MD, items map[string]string, priority int, manual bool) context.Context {
+func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected metadata.MD, items, stagedItems map[string]string, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
 	carrier := &samplingCarrier{
-		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items,
+		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items, stagedItems: stagedItems,
 		before: before, reinjected: reinjected, missing: maps.Clone(before),
 	}
 	carrier.includeReinjectedMarkers(span)
