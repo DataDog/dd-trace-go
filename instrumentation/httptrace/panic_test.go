@@ -1,0 +1,214 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package httptrace
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const pkgPath = "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
+
+type savedCart struct{ quantities map[string]int }
+
+//go:noinline
+func (c *savedCart) addItem(sku string) { c.quantities[sku]++ }
+
+//go:noinline
+func sortedColumn(columns []string, idx int) string { return columns[idx] }
+
+//go:noinline
+func seatLimit(plan string, account int) int {
+	panic(fmt.Sprintf("unknown plan %q for account %d", plan, account))
+}
+
+type charger struct{ gateway *savedCart }
+
+//go:noinline
+func (c *charger) charge() { c.gateway.addItem("fee") }
+
+func traced(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rw, rt, afterHandle, _ := BeforeHandle(&ServeConfig{}, w, r)
+		defer afterHandle()
+		h(rw, rt)
+	}
+}
+
+func serveTraced(h http.HandlerFunc) (recovered any) {
+	defer func() { recovered = recover() }()
+	traced(h)(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil))
+	return nil
+}
+
+func TestBeforeHandleRecordsPanic(t *testing.T) {
+	ResetCfg()
+	for _, tt := range []struct {
+		name      string
+		handler   http.HandlerFunc
+		errorType string
+		errorMsg  string
+		topFrame  string
+	}{
+		{
+			name:      "nil map",
+			handler:   func(http.ResponseWriter, *http.Request) { (&savedCart{}).addItem("sku_TEST01") },
+			errorType: "runtime.plainError",
+			errorMsg:  "assignment to entry in nil map",
+			topFrame:  pkgPath + ".(*savedCart).addItem",
+		},
+		{
+			name:      "index out of range",
+			handler:   func(http.ResponseWriter, *http.Request) { sortedColumn([]string{"id", "name", "total"}, 5) },
+			errorType: "runtime.boundsError",
+			errorMsg:  "runtime error: index out of range [5] with length 3",
+			topFrame:  pkgPath + ".sortedColumn",
+		},
+		{
+			name:      "string",
+			handler:   func(http.ResponseWriter, *http.Request) { seatLimit("enterprise-plus", 1001) },
+			errorType: "string",
+			errorMsg:  `unknown plan "enterprise-plus" for account 1001`,
+			topFrame:  pkgPath + ".seatLimit",
+		},
+		{
+			name:      "nil pointer",
+			handler:   func(http.ResponseWriter, *http.Request) { (&charger{}).charge() },
+			errorType: "runtime.errorString",
+			errorMsg:  "runtime error: invalid memory address or nil pointer dereference",
+			topFrame:  pkgPath + ".(*savedCart).addItem",
+		},
+		{
+			name: "after a handler error",
+			handler: func(_ http.ResponseWriter, r *http.Request) {
+				span, _ := tracer.SpanFromContext(r.Context())
+				span.SetTag(ext.Error, errors.New("cart not loaded"))
+				(&savedCart{}).addItem("sku_TEST01")
+			},
+			errorType: "runtime.plainError",
+			errorMsg:  "assignment to entry in nil map",
+			topFrame:  pkgPath + ".(*savedCart).addItem",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			recovered := serveTraced(tt.handler)
+			require.NotNil(t, recovered, "the panic must reach the caller")
+			assert.Equal(t, tt.errorMsg, fmt.Sprint(recovered))
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			span := spans[0]
+			assert.Equal(t, "500", span.Tag(ext.HTTPCode))
+			assert.Equal(t, tt.errorType, span.Tag(ext.ErrorType))
+			assert.Equal(t, tt.errorMsg, span.Tag(ext.ErrorMsg))
+			stack, _ := span.Tag(ext.ErrorStack).(string)
+			assert.True(t, strings.HasPrefix(stack, tt.topFrame+"\n"), "error.stack starts with %s:\n%s", tt.topFrame, stack)
+			assert.NotContains(t, stack, "runtime.gopanic")
+			assert.Equal(t, stack, span.Tag(ext.ErrorHandlingStack))
+		})
+	}
+
+	t.Run("http.ErrAbortHandler", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		recovered := serveTraced(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) })
+		assert.Equal(t, http.ErrAbortHandler, recovered)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+		assert.Nil(t, spans[0].Tag(ext.ErrorStack))
+	})
+
+	t.Run("status already written", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		recovered := serveTraced(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			seatLimit("starter-legacy", 1002)
+		})
+		require.NotNil(t, recovered)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "202", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, `unknown plan "starter-legacy" for account 1002`, spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("runtime.Goexit", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		done := make(chan any)
+		go func() {
+			defer func() { done <- recover() }()
+			serveTraced(func(http.ResponseWriter, *http.Request) { runtime.Goexit() })
+		}()
+		assert.Nil(t, <-done)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("raised again on the way", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		repanic := func(h http.HandlerFunc) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				defer func() { panic(recover()) }()
+				h(w, r)
+			}
+		}
+		recovered := serveTraced(repanic(traced(func(http.ResponseWriter, *http.Request) {
+			(&savedCart{}).addItem("sku_TEST01")
+		})))
+		require.NotNil(t, recovered)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		for _, s := range spans {
+			stack, _ := s.Tag(ext.ErrorHandlingStack).(string)
+			assert.True(t, strings.HasPrefix(stack, pkgPath+".(*savedCart).addItem\n"), stack)
+		}
+	})
+
+	t.Run("recover hides nil panics", func(t *testing.T) {
+		old := recoverHidesNilPanics
+		recoverHidesNilPanics = func() bool { return true }
+		defer func() { recoverHidesNilPanics = old }()
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		recovered := serveTraced(func(http.ResponseWriter, *http.Request) { seatLimit("starter-legacy", 1002) })
+		require.NotNil(t, recovered)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+	})
+}

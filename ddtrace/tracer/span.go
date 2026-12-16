@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"runtime/pprof"
 	rt "runtime/trace"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -604,6 +605,10 @@ func (s *Span) setTagLocked(key string, value any) {
 	value = dereference(value)
 	switch key {
 	case ext.Error:
+		if p, ok := value.(sharedinternal.PanicError); ok {
+			s.setTagPanicLocked(p.Value)
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: s.noDebugStack,
 		})
@@ -938,6 +943,47 @@ func takeStacktrace(depth uint, skip uint) string {
 	// of the stacktrace package's own machinery.
 	stack := stacktrace.SkipAndCaptureWithInternalFrames(int(depth), int(skip)+1)
 	return stacktrace.Format(stack)
+}
+
+// setTagPanicLocked sets the value v of a recovered panic as the span error.
+// +checklocks:s.mu
+func (s *Span) setTagPanicLocked(v any) {
+	assert.RWMutexLocked(&s.mu)
+	s.setErrorFlagLocked(true)
+	s.setMetaLocked(ext.ErrorMsg, fmt.Sprint(v))
+	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
+	if s.noDebugStack {
+		return
+	}
+	stack := panicStack()
+	s.setMetaLocked(ext.ErrorStack, stack)
+	s.setMetaLocked(ext.ErrorHandlingStack, stack)
+}
+
+// panicStack returns the stack of the panicking goroutine, starting at the
+// function that raised the first panic, or at the caller of RecordPanic
+// outside of a panic.
+func panicStack() string {
+	stack := stacktrace.SkipAndCaptureWithInternalFrames(0, 1)
+	panicking := false
+	for i, f := range slices.Backward(stack) {
+		if f.Namespace == "runtime" && f.Function == "gopanic" {
+			stack, panicking = stack[i+1:], true
+			break
+		}
+	}
+	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
+		stack = stack[1:]
+	}
+	return stacktrace.Format(stack)
+}
+
+func isPanicMachinery(pkg string, panicking bool) bool {
+	if pkg == "runtime" || strings.HasPrefix(pkg, "internal/runtime/") {
+		return true
+	}
+	return !panicking && (pkg == "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer" ||
+		pkg == "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace")
 }
 
 // setMeta sets a string tag during span initialization (before the span is published).

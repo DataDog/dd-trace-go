@@ -32,3 +32,8 @@ type StatusError struct {
 	Err       error
 	ErrorType string
 }
+
+// PanicError is the value of a recovered panic, to set under ext.Error while the panicking frames are on the stack.
+type PanicError struct {
+	Value any
+}
