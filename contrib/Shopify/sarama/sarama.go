@@ -534,7 +534,7 @@ func setConsumeCheckpoint(enabled bool, groupID string, clusterID string, msg *s
 	if groupID != "" {
 		// only track Kafka lag if a consumer group is set.
 		// since there is no ack mechanism, we consider that messages read are committed right away.
-		tracer.TrackKafkaCommitOffsetWithCluster(clusterID, groupID, msg.Topic, msg.Partition, msg.Offset)
+		tracer.TrackKafkaCommitOffsetWithCluster(clusterID, groupID, msg.Topic, msg.Partition, msg.Offset+1)
 	}
 }
 

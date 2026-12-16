@@ -25,8 +25,8 @@ meta:
 
     The aspects read the private identifiers trace.currentSpanKey and the
     delegate field of internal/global.tracer in go.opentelemetry.io/otel. They
-    are verified with otel v1.45.0, the version in go.mod. Check both when you
-    upgrade otel.
+    are verified with otel v1.47.0, the version in go.mod. Check both when you
+    upgrade otel. The otelc rules in otelc.yaml read the same identifiers.
 
     With the bridge on, the global tracer creates Datadog spans and does not
     call newSpan. So go.opentelemetry.io/auto (eBPF) does not instrument the

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2/internal/endpointhook"
+
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/httpsec"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/trace"
 
@@ -21,6 +23,9 @@ import (
 
 // withAppsec returns the handler that runs the AppSec operation of a request.
 // The handler expects the chi response writer that [Middleware] creates.
+//
+// Woven builds inspect endpoint path parameters before the handler. For manual
+// placement and opt-out behavior, see [Middleware].
 //
 // With Use before routing, chi has not selected the route when this middleware
 // starts. The WAF gets the route and the path parameters that chi knows at that
@@ -208,13 +213,23 @@ func servedMount(rctx *chi.Context, mounts *sync.Map) mountServed {
 		// The route table lists the route of an alias of a mount (/api for
 		// /api/*), but not the handlers of the alias: Mount's handler served it,
 		// as it left "/" in RoutePath.
-		if i == n-1 && (!strings.HasSuffix(pattern, "*") || isMountHandler(route.Handlers[rctx.RouteMethod])) {
+		if i == n-1 && (!strings.HasSuffix(pattern, "*") || isMountHandler(methodHandler(route, rctx.RouteMethod))) {
 			served = mountServed{mount: true, router: route.SubRoutes != nil}
 		}
 		routes = route.SubRoutes
 	}
 	mounts.Store(key, served)
 	return served
+}
+
+// methodHandler returns the handler of route for method. From chi v5.5.0, the
+// route table lists a mounted chi router with the handler of Mount for "*" only:
+// Mount panics on a pattern that has a handler, so it serves every method.
+func methodHandler(route chi.Route, method string) http.Handler {
+	if h, ok := route.Handlers[method]; ok {
+		return h
+	}
+	return route.Handlers["*"]
 }
 
 // findRoute returns the route of pattern in the route table of routes, which
@@ -261,6 +276,13 @@ func isMountHandler(h http.Handler) bool {
 
 // handlerCode returns the code of h when it is a function, or 0.
 func handlerCode(h http.Handler) uintptr {
+	for {
+		unwrapped, ok := endpointhook.Unwrap(h)
+		if !ok {
+			break
+		}
+		h = unwrapped
+	}
 	if v := reflect.ValueOf(h); v.Kind() == reflect.Func {
 		return v.Pointer()
 	}

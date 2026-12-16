@@ -17,6 +17,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // TestCaseStatusPrecedence checks that an Ok status stays in effect over a later Error status
@@ -24,16 +25,18 @@ import (
 type TestCaseStatusPrecedence struct{ bridgeEnabled }
 
 func (*TestCaseStatusPrecedence) Setup(_ context.Context, t *testing.T) {
-	if !built.WithOrchestrion {
-		t.Skip("orchestrion weaves the OpenTelemetry API bridge")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		t.Skip("orchestrion or otelc weaves the OpenTelemetry API bridge")
 	}
 }
 
 func (*TestCaseStatusPrecedence) Run(ctx context.Context, t *testing.T) {
 	span, ctx := tracer.StartSpanFromContext(ctx, "dd.status")
 	b1 := oteltrace.SpanFromContext(ctx)
+	require.True(t, b1.IsRecording(), "the bridge returned no Datadog span")
 	b1.SetStatus(otelcodes.Ok, "")
 	b2 := oteltrace.SpanFromContext(ctx)
+	require.True(t, b2.IsRecording(), "the bridge returned no Datadog span")
 	b2.SetStatus(otelcodes.Error, "boom")
 	// The mock agent merges no top-level error field into its tag view, so the
 	// error state is asserted here instead of in ExpectedTraces.

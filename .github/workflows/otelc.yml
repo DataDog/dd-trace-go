@@ -34,7 +34,7 @@ concurrency:
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.2.1-0.20261130152559-09f51c49da2e' }}
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261208161908-8843b0e94402' }}
   # Suites that also run with the buildtag tag, as the orchestrion lane does in
   # DRIVER mode.
   OTELC_BUILDTAG_TEST_PACKAGES: >-
@@ -263,6 +263,7 @@ jobs:
           esac
 
           PACKAGE_NAMES=""
+          OUTSIDE_GOTESTSUM=""
           for pkg in ${SUITES}; do
             # Some suites only build on Linux in CI (//go:build linux || !githubci),
             # and otelc fails on a package with no Go files left to build.
@@ -270,9 +271,17 @@ jobs:
               echo "Skipping ${pkg}: no Go files for this platform"
               continue
             fi
+            # These suites fail tests on purpose. They run outside gotestsum,
+            # so those failures stay out of the report uploaded to CI App.
+            case "${pkg}" in
+              civisibility | civisibility_failnow | civisibility_failnow_retry)
+                OUTSIDE_GOTESTSUM+=" ${PREFIX}/${pkg}"
+                continue
+                ;;
+            esac
             PACKAGE_NAMES+=" ${PREFIX}/${pkg}"
           done
-          if [[ -z "${PACKAGE_NAMES}" ]]; then
+          if [[ -z "${PACKAGE_NAMES}" && -z "${OUTSIDE_GOTESTSUM}" ]]; then
             echo "No otelc suites to run on this platform"
             exit 0
           fi
@@ -290,9 +299,18 @@ jobs:
           # closure once. An invocation per suite re-ran otelc's build plan
           # and rebuilt that closure every time, which made the lane take hours.
           rc=0
-          # shellcheck disable=SC2086
-          gotestsum --junitfile "${XML_PATH}" --raw-command -- \
-            otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
+          # A selection of only those suites leaves PACKAGE_NAMES empty, and go
+          # test without packages would test the current directory instead.
+          if [[ -n "${PACKAGE_NAMES}" ]]; then
+            # shellcheck disable=SC2086
+            gotestsum --junitfile "${XML_PATH}" --raw-command -- \
+              otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
+          fi
+          if [[ -n "${OUTSIDE_GOTESTSUM}" ]]; then
+            echo "Running otelc tests outside gotestsum for: ${OUTSIDE_GOTESTSUM}"
+            # shellcheck disable=SC2086
+            otelc go test -shuffle=on ${OUTSIDE_GOTESTSUM} || rc=$?
+          fi
           if [[ -n "${BUILDTAG_PACKAGE_NAMES}" ]]; then
             echo "Running otelc tests with the buildtag tag for: ${BUILDTAG_PACKAGE_NAMES}"
             # The command line -tags replaces the one in GOFLAGS, so githubci
@@ -319,17 +337,21 @@ jobs:
           cd scripts/configinverter && go run main.go -input ../../internal/env/supported_configurations.json check
 
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
+        # Also when the tests fail: the upload below needs the key to report those failures
+        if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
 

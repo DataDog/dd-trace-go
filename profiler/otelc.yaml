@@ -1,0 +1,46 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# The profiler starts at the top of main, not in a `func init()` of package
+# main, so the init functions and package variables of package main run before
+# it. Every imported package initializes before package main either way. A
+# `func init()` needs add_file, and an add_file rule that targets main also
+# applies to the main package that `otelc go test` generates, so every test
+# binary would start the profiler
+# (open-telemetry/opentelemetry-go-compile-instrumentation#1347).
+#
+# `order: 40` places this code after create_tracer (50) and before //dd:span
+# (0): profiler.Stop runs after the span of an annotated main finishes and
+# before tracer.Stop.
+#
+# internal/orchestrion/_integration/profiler-autostart guards this rule.
+start_profiler:
+  target: main
+  where:
+    func: main
+  do:
+    - inject_code:
+        order: 40
+        raw: |
+          switch __dd_env.Get("DD_PROFILING_ENABLED") {
+          case "1", "true", "auto":
+            // "auto" is set by the Datadog Admission Controller.
+            if err := __dd_profiler.Start(
+              __dd_profiler.WithProfileTypes(
+                __dd_profiler.CPUProfile,
+                __dd_profiler.HeapProfile,
+                __dd_profiler.GoroutineProfile,
+                __dd_profiler.MutexProfile,
+              ),
+              __dd_profiler.WithTags("otelc:true"),
+            ); err != nil {
+              __dd_log.Printf("failed to start profiling: %s", err.Error())
+            }
+          }
+          defer __dd_profiler.Stop()
+  imports:
+    __dd_env: github.com/DataDog/dd-trace-go/v2/instrumentation/env
+    __dd_log: log
+    __dd_profiler: github.com/DataDog/dd-trace-go/v2/profiler
