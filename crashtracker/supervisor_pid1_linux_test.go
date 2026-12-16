@@ -33,8 +33,15 @@ func TestSupervisorReapsOrphans(t *testing.T) {
 	switch os.Getenv(pid1HelperEnv) {
 	case "supervisor":
 		_, supervised := helperMarkerFD()
-		if !supervised && os.Getpid() != 1 {
-			t.Fatalf("supervisor PID = %d, want 1", os.Getpid())
+		if !supervised {
+			if os.Getpid() != 1 {
+				t.Fatalf("supervisor PID = %d, want 1", os.Getpid())
+			}
+			// The test starts this helper in a new PID namespace without
+			// Pdeathsig. Set it here so the helper dies with the test.
+			if err := crashtracker.SetSelfParentDeathSignal(); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if err := crashtracker.Start(); err != nil {
 			t.Fatal(err)
