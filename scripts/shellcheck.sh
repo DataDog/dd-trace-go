@@ -5,7 +5,7 @@ export LC_ALL=C
 
 # Keep the roots and flags in sync with .github/workflows/static-checks.yml.
 if [[ ! -d scripts || ! -d .github ]]; then
-  echo "Run shellcheck from the repository root" >&2
+  printf '%s\n' 'Run shellcheck from the repository root' >&2
   exit 2
 fi
 
@@ -21,7 +21,7 @@ if [[ $# -gt 0 ]]; then
   files=("$@")
 else
   if ! find scripts .github -type f -name '*.sh' -print0 > "$out"; then
-    echo "Cannot find shell scripts" >&2
+    printf '%s\n' 'Cannot find shell scripts' >&2
     exit 2
   fi
   while IFS= read -r -d '' file; do
@@ -30,7 +30,7 @@ else
 fi
 
 if [[ ${#files[@]} -eq 0 ]]; then
-  echo "No shell scripts found" >&2
+  printf '%s\n' 'No shell scripts found' >&2
   exit 2
 fi
 
@@ -41,7 +41,7 @@ for file in "${files[@]}"; do
     msys* | cygwin*) checked=${file//\\//} ;;
   esac
   if [[ "$file" == [a-zA-Z]:* || "$file" == \\* || "$checked" == /* || "$file" == -* || ! -f "$checked" ]]; then
-    echo "Invalid shell script: $file" >&2
+    printf 'Invalid shell script: %s\n' "$file" >&2
     exit 2
   fi
   remaining=$checked
@@ -49,12 +49,12 @@ for file in "${files[@]}"; do
   while :; do
     part=${remaining%%/*}
     if [[ "$part" == '..' ]]; then
-      echo "Invalid shell script: $file" >&2
+      printf 'Invalid shell script: %s\n' "$file" >&2
       exit 2
     fi
     current="${current:+$current/}$part"
     if [[ -L "$current" ]]; then
-      echo "Invalid shell script: $file" >&2
+      printf 'Invalid shell script: %s\n' "$file" >&2
       exit 2
     fi
     [[ "$remaining" == */* ]] || break
@@ -63,7 +63,7 @@ for file in "${files[@]}"; do
   bytes=$((bytes + ${#file} + 1))
 done
 if [[ $bytes -gt 131072 ]]; then
-  echo "Shell script paths exceed 131072 bytes" >&2
+  printf '%s\n' 'Shell script paths exceed 131072 bytes' >&2
   exit 2
 fi
 
@@ -89,7 +89,7 @@ if [[ $status -ge 2 ]]; then
 fi
 if [[ -s "$out" ]]; then
   cat "$out"
-  echo "CI fails on these shellcheck fixes" >&2
+  printf '%s\n' 'CI fails on these shellcheck fixes' >&2
   result=1
 fi
 exit "$result"

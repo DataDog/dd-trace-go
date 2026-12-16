@@ -145,7 +145,9 @@ exit "$P1"
 					invalid = strings.TrimPrefix(filepath.Join(dir, "scripts", "a file.sh"), volume)
 				}
 			}
-			if invalid != "" {
+			if tc.name == "UNC path" {
+				args = []string{"-c", `source "$1" "$UNC_FIXTURE"`, "shellcheck-test", script}
+			} else if invalid != "" {
 				args = append(args, invalid)
 			} else if tc.input != "" {
 				args = append(args, tc.input)
@@ -159,6 +161,9 @@ exit "$P1"
 			}
 			if tc.windows {
 				overrides = append(overrides, "OSTYPE=msys")
+			}
+			if tc.name == "UNC path" {
+				overrides = append(overrides, "UNC_FIXTURE="+invalid, "MSYS2_ENV_CONV_EXCL=UNC_FIXTURE")
 			}
 			for _, entry := range env {
 				key, _, _ := strings.Cut(entry, "=")
@@ -189,6 +194,9 @@ exit "$P1"
 			}
 			if invalid != "" && !strings.Contains(string(output), invalid) {
 				t.Errorf("output %q does not name %q", output, invalid)
+			}
+			if tc.name == "UNC path" && string(output) != "Invalid shell script: "+invalid+"\n" {
+				t.Errorf("UNC diagnostic = %q, want exact path %q", output, invalid)
 			}
 			if tc.p2out != "" && !strings.Contains(string(output), tc.p2out) {
 				t.Errorf("output %q lacks diff %q", output, tc.p2out)
