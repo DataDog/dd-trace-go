@@ -109,17 +109,17 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 		},
 		{
 			key:      "Linux-X64-go-1.27-tools-orchestrion-fixture-d4bfd7eb5342b83995581b2c2ce57bb146e8d0a05d9d08001b3f70c26a26cd72",
-			kind:     "tools",
+			kind:     "orchestrion_fixture",
 			workload: poolNA, osX: "linux",
 		},
 		{
 			key:      "Windows-X64-go-1.26-tools-orchestrion-fixture-d4bfd7eb5342b83995581b2c2ce57bb146e8d0a05d9d08001b3f70c26a26cd72",
-			kind:     "tools",
+			kind:     "orchestrion_fixture",
 			workload: poolNA, osX: "windows",
 		},
 		{
 			key:      "macOS-ARM64-go-1.27-tools-orchestrion-fixture-d4bfd7eb5342b83995581b2c2ce57bb146e8d0a05d9d08001b3f70c26a26cd72",
-			kind:     "tools",
+			kind:     "orchestrion_fixture",
 			workload: poolNA, osX: "macos",
 		},
 		{
