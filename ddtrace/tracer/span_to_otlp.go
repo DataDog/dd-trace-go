@@ -300,57 +300,204 @@ var ddOnlyAttributeKeys = map[string]struct{}{
 }
 
 // prioritySpanAttributes are security attributes that should not be evicted by
-// ordinary span tags when a span exceeds the 128-attribute OTLP cap.
+// other span tags (including other _dd.* keys) when a span exceeds the
+// 128-attribute OTLP cap.
 var prioritySpanAttributes = [...]string{
 	"_dd.appsec.json",
 	"_dd.iast.json",
 	"_dd.stack",
 }
 
+// prioritySpanMetrics are critical tracer metrics that should not be evicted by
+// other _dd.* tags (such as inbound _dd.p.* tracestate keys) when a span exceeds
+// the 128-attribute OTLP cap.
+var prioritySpanMetrics = [...]string{
+	keySamplingPriority,
+	sampleRateMetricKey,
+	"_dd.appsec.enabled",
+}
+
+// isDatadogIngestionKey reports whether Datadog ingestion depends on the tag.
+// The attribute limit drops user tags before these keys.
+func isDatadogIngestionKey(key string) bool {
+	if len(key) == 0 {
+		return false
+	}
+	switch key[0] {
+	case '_':
+		return strings.HasPrefix(key, "_dd.") ||
+			key == keySamplingPriority ||
+			key == sampleRateMetricKey
+	case 'a':
+		return key == "appsec.event" ||
+			key == "appsec.blocked" ||
+			strings.HasPrefix(key, "appsec.events.")
+	default:
+		return false
+	}
+}
+
+type spanAttrEncoder struct {
+	s                         *Span
+	otelSemantics             bool
+	resourceAttrs             map[string]string
+	attrs                     []*otlpcommon.KeyValue
+	encodedMetaStruct         map[string]bool
+	emittedPriority           [len(prioritySpanAttributes)]bool
+	hasEmittedPriority        bool
+	emittedPriorityMetrics    [len(prioritySpanMetrics)]bool
+	hasEmittedPriorityMetrics bool
+}
+
+func (e *spanAttrEncoder) encodeMetaStruct(key string, structured any) *otlpcommon.AnyValue {
+	av := otlpMetaStructValue(key, structured)
+	if e.encodedMetaStruct == nil {
+		e.encodedMetaStruct = make(map[string]bool)
+	}
+	e.encodedMetaStruct[key] = av != nil
+	return av
+}
+
+// add emits key/value, preferring any structured meta_struct form in the
+// ordinary attribute's slot instead of spending an extra slot.
+// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
+func (e *spanAttrEncoder) add(key string, value *otlpcommon.AnyValue) bool {
+	if e.hasEmittedPriority {
+		for i, pk := range prioritySpanAttributes {
+			if e.emittedPriority[i] && key == pk {
+				return true
+			}
+		}
+	}
+	if structured, ok := e.s.metaStruct[key]; ok {
+		if encoded, attempted := e.encodedMetaStruct[key]; attempted {
+			if encoded {
+				return true // already emitted under this key
+			}
+		} else if av := e.encodeMetaStruct(key, structured); av != nil {
+			value = av
+		}
+	}
+	return addAttribute(&e.attrs, key, value)
+}
+
+func (e *spanAttrEncoder) isEmittedPriorityMetric(key string) bool {
+	if !e.hasEmittedPriorityMetrics {
+		return false
+	}
+	for i, pk := range prioritySpanMetrics {
+		if e.emittedPriorityMetrics[i] && key == pk {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
+func (e *spanAttrEncoder) emitPass(limited, datadogPass bool) bool {
+	for key, value := range e.s.meta.All() {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if v, ok := e.resourceAttrs[key]; ok && v == value {
+			continue // already carried by the resource
+		}
+		if e.otelSemantics {
+			if _, skip := ddOnlyAttributeKeys[key]; skip {
+				continue
+			}
+		}
+		av := otlpStringValue(value)
+		if e.otelSemantics {
+			if _, isInt := otelIntMetricKeys[key]; isInt {
+				if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+					av = otlpIntValue(parsed)
+				}
+			}
+		}
+		if !e.add(key, av) {
+			return false
+		}
+	}
+	for key, value := range e.s.metrics {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if e.isEmittedPriorityMetric(key) {
+			continue
+		}
+		if e.otelSemantics {
+			if _, skip := ddOnlyAttributeKeys[key]; skip {
+				continue
+			}
+			if _, exists := e.s.meta.Get(key); exists {
+				continue
+			}
+		}
+		var av *otlpcommon.AnyValue
+		if _, isInt := otelIntMetricKeys[key]; isInt {
+			av = otlpIntValue(int64(value))
+		} else {
+			av = otlpDoubleValue(value)
+		}
+		if !e.add(key, av) {
+			return false
+		}
+	}
+	// Non-priority structured metadata uses whatever space remains in this pass.
+	for key, value := range e.s.metaStruct {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if _, attempted := e.encodedMetaStruct[key]; attempted {
+			continue
+		}
+		if av := otlpMetaStructValue(key, value); av != nil && !addAttribute(&e.attrs, key, av) {
+			return false
+		}
+	}
+	return true
+}
+
 // +checklocksignore — Post-finish: reads finished span fields during payload encoding.
 func convertSpanAttributes(s *Span, defaultServiceName string, otelSemantics bool, resourceAttrs map[string]string) []*otlpcommon.KeyValue {
-	n := s.meta.Count() + len(s.metrics) + len(s.metaStruct) + 3
+	// Upper bound on emitted attributes (+3 for operation.name, resource.name, span.type).
+	// limited relies on maxAttrs never undercounting emitted attributes.
+	maxAttrs := s.meta.Count() + len(s.metrics) + len(s.metaStruct) + 3
 	if s.service != defaultServiceName {
-		n++
+		maxAttrs++
 	}
-	attrs := make([]*otlpcommon.KeyValue, 0, min(n, maxAttributesCount))
+	e := spanAttrEncoder{
+		s:             s,
+		otelSemantics: otelSemantics,
+		resourceAttrs: resourceAttrs,
+		attrs:         make([]*otlpcommon.KeyValue, 0, min(maxAttrs, maxAttributesCount)),
+	}
 
 	if !otelSemantics {
-		if !addAttribute(&attrs, "operation.name", otlpStringValue(s.name)) {
-			return attrs
+		if !addAttribute(&e.attrs, "operation.name", otlpStringValue(s.name)) {
+			return e.attrs
 		}
-		if !addAttribute(&attrs, "resource.name", otlpStringValue(s.resource)) {
-			return attrs
+		if !addAttribute(&e.attrs, "resource.name", otlpStringValue(s.resource)) {
+			return e.attrs
 		}
-		if !addAttribute(&attrs, "span.type", otlpStringValue(s.spanType)) {
-			return attrs
+		if !addAttribute(&e.attrs, "span.type", otlpStringValue(s.spanType)) {
+			return e.attrs
 		}
 	}
 	if s.service != defaultServiceName {
-		if !addAttribute(&attrs, "service.name", otlpStringValue(s.service)) {
-			return attrs
+		if !addAttribute(&e.attrs, "service.name", otlpStringValue(s.service)) {
+			return e.attrs
 		}
-	}
-	metaStruct := s.metaStruct
-	var encodedMetaStruct map[string]bool
-	encodeMetaStruct := func(key string, structured any) *otlpcommon.AnyValue {
-		av := otlpMetaStructValue(key, structured)
-		if encodedMetaStruct == nil {
-			encodedMetaStruct = make(map[string]bool)
-		}
-		encodedMetaStruct[key] = av != nil
-		return av
 	}
 
-	var emittedPriority [len(prioritySpanAttributes)]bool
-	hasEmittedPriority := false
 	for i, key := range prioritySpanAttributes {
-		if structured, ok := metaStruct[key]; ok {
-			if av := encodeMetaStruct(key, structured); av != nil {
-				emittedPriority[i] = true
-				hasEmittedPriority = true
-				if !addAttribute(&attrs, key, av) {
-					return attrs
+		if structured, ok := s.metaStruct[key]; ok {
+			if av := e.encodeMetaStruct(key, structured); av != nil {
+				e.emittedPriority[i] = true
+				e.hasEmittedPriority = true
+				if !addAttribute(&e.attrs, key, av) {
+					return e.attrs
 				}
 				continue
 			}
@@ -362,85 +509,40 @@ func convertSpanAttributes(s *Span, defaultServiceName string, otelSemantics boo
 		if v, ok := resourceAttrs[key]; ok && v == value {
 			continue // already carried by the resource
 		}
-		emittedPriority[i] = true
-		hasEmittedPriority = true
-		if !addAttribute(&attrs, key, otlpStringValue(value)) {
-			return attrs
+		e.emittedPriority[i] = true
+		e.hasEmittedPriority = true
+		if !addAttribute(&e.attrs, key, otlpStringValue(value)) {
+			return e.attrs
 		}
 	}
 
-	// When a key exists in both forms, use its structured value in the
-	// ordinary attribute's slot instead of spending an extra slot.
-	addSpanAttribute := func(key string, value *otlpcommon.AnyValue) bool {
-		if hasEmittedPriority {
-			for i, pk := range prioritySpanAttributes {
-				if emittedPriority[i] && key == pk {
-					return true
-				}
-			}
-		}
-		if structured, ok := metaStruct[key]; ok {
-			if encoded, attempted := encodedMetaStruct[key]; attempted {
-				if encoded {
-					return true // already emitted under this key
-				}
-			} else if av := encodeMetaStruct(key, structured); av != nil {
-				value = av
-			}
-		}
-		return addAttribute(&attrs, key, value)
-	}
-
-	for key, value := range s.meta.All() {
-		if v, ok := resourceAttrs[key]; ok && v == value {
-			continue // already carried by the resource
-		}
-		if otelSemantics {
-			if _, skip := ddOnlyAttributeKeys[key]; skip {
+	// When the span may exceed the limit, emit critical tracer metrics and
+	// Datadog ingestion keys first so that the limit drops user tags instead.
+	// Otherwise one pass is enough.
+	limited := maxAttrs > maxAttributesCount
+	if limited {
+		for i, key := range prioritySpanMetrics {
+			value, ok := s.metrics[key]
+			if !ok {
 				continue
 			}
-		}
-		av := otlpStringValue(value)
-		if otelSemantics {
-			if _, isInt := otelIntMetricKeys[key]; isInt {
-				if value, err := strconv.ParseInt(value, 10, 64); err == nil {
-					av = otlpIntValue(value)
+			if otelSemantics {
+				if _, exists := s.meta.Get(key); exists {
+					continue
 				}
 			}
-		}
-		if !addSpanAttribute(key, av) {
-			return attrs
-		}
-	}
-	for key, value := range s.metrics {
-		if otelSemantics {
-			if _, skip := ddOnlyAttributeKeys[key]; skip {
-				continue
-			}
-			if _, exists := s.meta.Get(key); exists {
-				continue
+			e.emittedPriorityMetrics[i] = true
+			e.hasEmittedPriorityMetrics = true
+			if !e.add(key, otlpDoubleValue(value)) {
+				return e.attrs
 			}
 		}
-		var av *otlpcommon.AnyValue
-		if _, isInt := otelIntMetricKeys[key]; isInt {
-			av = otlpIntValue(int64(value))
-		} else {
-			av = otlpDoubleValue(value)
-		}
-		if !addSpanAttribute(key, av) {
-			return attrs
+		if !e.emitPass(true, true) {
+			return e.attrs
 		}
 	}
-	// Non-priority structured metadata uses whatever space the ordinary attributes left.
-	for key, value := range metaStruct {
-		if _, attempted := encodedMetaStruct[key]; attempted {
-			continue
-		}
-		if av := otlpMetaStructValue(key, value); av != nil && !addAttribute(&attrs, key, av) {
-			return attrs
-		}
-	}
-	return attrs
+	e.emitPass(limited, false)
+	return e.attrs
 }
 
 // otlpMetaStructValue encodes a single meta_struct entry to OTLP bytesValue,
