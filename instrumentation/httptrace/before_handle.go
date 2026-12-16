@@ -70,6 +70,8 @@ type ServeConfig struct {
 // that should be executed after the Handler runs, and a handled bool that instructs if the request has been handled
 // or not - in case it was handled, the original handler should not run.
 //
+// A deferred afterHandle records a panic of the handler with [RecordPanic] and panics again with the same value.
+//
 // The returned writer records a Flush or a Hijack as "response started", so
 // that AppSec does not write a block response after a response that is already
 // sent. This applies when the handler calls Flush or Hijack on the returned
@@ -114,10 +116,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	span, ctx, finishSpans := startRequestSpan(r, ipTags, opts...)
 	rw, ddrw := wrapResponseWriter(w)
 	rt := r.WithContext(ctx)
-	closeSpan := func() {
-		finishSpans(ddrw.Status(), cfg.IsStatusError, cfg.FinishOpts...)
-	}
-	afterHandle := closeSpan
+	var secAfterHandle func()
 	handled := false
 	if appsecEnabled {
 		appsecConfig := &httpsec.Config{
@@ -128,14 +127,28 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 			ClientIP:      clientIP,
 		}
 
-		secW, secReq, secAfterHandle, secHandled := httpsec.BeforeHandle(rw, rt, AppSecSpanTagSetter(span, otelSemanticsEnabled()), appsecConfig)
-		afterHandle = func() {
-			secAfterHandle()
-			closeSpan()
+		rw, rt, secAfterHandle, handled = httpsec.BeforeHandle(rw, rt, AppSecSpanTagSetter(span, otelSemanticsEnabled()), appsecConfig)
+	}
+	afterHandle := func() {
+		var v any
+		if !recoverHidesNilPanics() {
+			v = recover()
 		}
-		rw = secW
-		rt = secReq
-		handled = secHandled
+		panicked := v != nil && v != http.ErrAbortHandler
+		if panicked {
+			RecordPanic(span, v)
+		}
+		if secAfterHandle != nil {
+			secAfterHandle()
+		}
+		status := ddrw.Status()
+		if panicked && status == 0 {
+			status = http.StatusInternalServerError
+		}
+		finishSpans(status, cfg.IsStatusError, cfg.FinishOpts...)
+		if v != nil {
+			panic(v)
+		}
 	}
 	return rw, rt, afterHandle, handled
 }
