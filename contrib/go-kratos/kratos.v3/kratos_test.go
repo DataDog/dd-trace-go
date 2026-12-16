@@ -1045,6 +1045,7 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"json_reused_headers", false, true},
 		{"json_nil_headers", false, true},
 		{"json_buffer", false, true},
+		{"json_buffer_same_length", false, true},
 		{"json_buffer_unknown", false, true},
 		{"json_pointer", false, true},
 		{"json_noncomparable", false, true},
@@ -1068,6 +1069,12 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 			if strings.HasPrefix(tc.name, "json_") {
 				tr.response.Body = io.NopCloser(strings.NewReader("{}"))
 			}
+			const data = `{"code":503,"reason":"BUSY","message":"retry"}`
+			if tc.name == "json_buffer_same_length" {
+				tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
+				tr.response.ContentLength = int64(len(data))
+				require.Error(t, kratoshttp.DefaultErrorDecoder(t.Context(), tr.response))
+			}
 			if tc.name == "json_nil_headers" {
 				tr.response.Header = nil
 			}
@@ -1082,11 +1089,10 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					}
 					tr.response = &http.Response{StatusCode: 503, Header: h, Body: http.NoBody}
 					if strings.HasPrefix(tc.name, "json_") {
-						const data = `{"code":503,"reason":"BUSY","message":"retry"}`
 						switch tc.name {
-						case "json_buffer", "json_buffer_unknown":
+						case "json_buffer", "json_buffer_same_length", "json_buffer_unknown":
 							tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
-							if tc.name == "json_buffer" {
+							if tc.name != "json_buffer_unknown" {
 								tr.response.ContentLength = int64(len(data))
 							}
 						case "json_pointer":

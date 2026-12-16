@@ -338,12 +338,23 @@ func TestUnaryMarkerRuleHandoff(t *testing.T) {
 	}
 }
 
-type decimalPropagator struct{ tracer.Propagator }
+type decimalPropagator struct {
+	tracer.Propagator
+	correlations bool
+}
 
-func (decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
-	w.Set("custom-id", strconv.FormatUint(sc.TraceIDLower(), 10))
+	traceKey := "custom-id"
+	if p.correlations {
+		traceKey = tracer.DefaultTraceIDHeader
+	}
+	w.Set(traceKey, strconv.FormatUint(sc.TraceIDLower(), 10))
 	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
+	if p.correlations {
+		w.Set("x-request-id", strconv.FormatUint(sc.SpanID(), 10))
+		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
+	}
 	priority, _ := sc.SamplingPriority()
 	w.Set("custom-priority", strconv.Itoa(priority))
 	return nil
@@ -351,18 +362,18 @@ func (decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 
 func TestUnaryMarkerReplacementTrace(t *testing.T) {
 	const method = "/example.Service/Call"
-	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped", "standalone"} {
+	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped", "standalone", "correlations"} {
 		t.Run(style, func(t *testing.T) {
 			inject := style
-			if style == "repeated" || style == "standalone" {
+			if style == "repeated" || style == "standalone" || style == "correlations" {
 				inject = "datadog"
 				t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
 			}
 			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: inject, TraceHeader: "custom-trace"})
 			if style == "wrapped" {
 				p = writerOnlyPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", MaxTagsHeaderLen: 512})}
-			} else if style == "standalone" {
-				p = decimalPropagator{p}
+			} else if style == "standalone" || style == "correlations" {
+				p = decimalPropagator{p, style == "correlations"}
 			}
 			rules := tracer.TraceSamplingRules(tracer.Rule{Tags: map[string]string{"tenant": "drop"}, Rate: 0}, tracer.Rule{Rate: 1})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
@@ -379,6 +390,9 @@ func TestUnaryMarkerReplacementTrace(t *testing.T) {
 			require.NotEmpty(t, md)
 			if style == "repeated" {
 				md = metadata.Join(staged, md)
+			} else if style == "correlations" {
+				md.Set("x-request-id", staged.Get("x-request-id")...)
+				md.Set("x-correlation-id", staged.Get("x-correlation-id")...)
 			}
 			cfg := new(config)
 			WithCustomTag("tenant", "drop").apply(cfg)
@@ -930,6 +944,7 @@ func TestUnaryMarkerUpdatedRoute(t *testing.T) {
 	}{
 		{"legacy", "ot-baggage-route", []string{"green"}, "green"},
 		{"properties", "baggage", []string{"other=abc,route=green;prop"}, "green"},
+		{"property-only", "baggage", []string{"route=green,flag=;prop"}, "green"},
 		{"appended", "baggage", []string{"route=blue", "route=green"}, "green"},
 		{"overridden", "baggage", []string{"route=green", "route=blue"}, "blue"},
 		{"members", "baggage", []string{"route=blue,route=green"}, "green"},
@@ -1124,6 +1139,14 @@ type delegatedMarker struct{ tracer.Propagator }
 func (p delegatedMarker) Inject(sc *tracer.SpanContext, carrier any) error {
 	if priority, _ := sc.SamplingPriority(); priority > 0 {
 		carrier.(tracer.TextMapWriter).Set("ot-baggage-keep", "acme%20corp")
+		sc.ForeachBaggageItem(func(k, v string) bool {
+			if k == "tenant" {
+				for _, prefix := range []string{"ot-baggage-", "custom-"} {
+					carrier.(tracer.TextMapWriter).Set(prefix+k, strings.ReplaceAll(v, " ", "%20"))
+				}
+			}
+			return true
+		})
 	}
 	return p.Propagator.Inject(sc, carrier)
 }
@@ -1149,6 +1172,9 @@ func testEncodedMarker(t *testing.T, mode string) {
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
 			span.SetBaggageItem("keep", "acme corp")
+			if mode == "delegated" {
+				span.SetBaggageItem("tenant", "team blue")
+			}
 			if decision == ext.ManualKeep {
 				span.SetTag(ext.ManualDrop, true)
 			} else {
@@ -1159,9 +1185,13 @@ func testEncodedMarker(t *testing.T, mode string) {
 			priority, _ := span.Context().SamplingPriority()
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, priority, md.Copy()}
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			md.Set("ot-baggage-tenant", "caller")
+			md.Set("custom-tenant", "caller")
 			span.SetTag(decision, true)
 			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{"caller"}, out.Get("ot-baggage-tenant"))
+			assert.Equal(t, []string{"caller"}, out.Get("custom-tenant"))
 			require.NotEmpty(t, call.headers.Get("baggage"))
 			assert.Equal(t, call.headers.Get("baggage"), out.Get("baggage"))
 			if decision == ext.ManualKeep {

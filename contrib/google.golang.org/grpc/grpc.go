@@ -168,12 +168,16 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 
 // Compare trace IDs, not span IDs: another interceptor may have injected
 // a child of this root, or an entirely unrelated trace.
-func (c *stagedCarrier) replaced(out metadata.MD) bool {
+func (c *samplingSnapshot) replaced(out metadata.MD) bool {
 	before := metadata.MD(c.MDCarrier)
 	traceHeader := c.traceHeader
-	if traceHeader == "" && len(before.Get(tracer.DefaultTraceIDHeader)) != 0 {
-		// A writer-only adapter hides SetDatadogTraceID.
+	if len(before.Get(traceHeader)) == 0 {
+		// Correlation IDs can look like a trace/parent pair on a root
+		// span. Prefer a known staged header over an inferred key.
 		traceHeader = tracer.DefaultTraceIDHeader
+		if len(before.Get(traceHeader)) == 0 {
+			traceHeader = c.wireKey
+		}
 	}
 	if traceHeader != "" && len(out.Get(traceHeader)) > 0 {
 		const tags = "x-datadog-tags"
@@ -321,9 +325,6 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				}
 			}
 			if refresh && !manual {
-				if len(metadata.MD(snapshot.MDCarrier).Get(snapshot.traceHeader)) == 0 {
-					snapshot.traceHeader = snapshot.wireKey
-				}
 				md, _ := metadata.FromOutgoingContext(ctx)
 				refresh = !snapshot.replaced(md)
 			}
@@ -485,7 +486,12 @@ func (c *samplingCarrier) Set(key, value string) {
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
 		old := c.before.Get(key)
-		if c.before == nil || slices.Contains(old, value) || (len(old) == 0 && c.baggageField(key, value)) {
+		if c.before == nil || slices.Contains(old, value) {
+			return
+		}
+		// A field newly emitted on keep does not own an existing caller
+		// value. This also covers legacy copies with a custom prefix.
+		if len(old) == 0 && (len(c.outgoing.Get(key)) > 0 || c.baggageField(key, value)) {
 			return
 		}
 	}
@@ -726,6 +732,11 @@ func w3cItems(md metadata.MD) map[string]string {
 		members := strings.Split(line, ",")
 		for i, member := range members {
 			if pair, _, ok := strings.Cut(member, ";"); ok {
+				// The tracer accepts flag=;prop but rejects flag=. Do not
+				// invalidate unrelated selectors by removing the only value.
+				if _, v, _ := strings.Cut(pair, "="); strings.TrimSpace(v) == "" {
+					continue
+				}
 				members[i] = pair + strings.Repeat(" ", len(member)-len(pair))
 			}
 		}
