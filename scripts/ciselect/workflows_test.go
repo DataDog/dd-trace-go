@@ -6,8 +6,10 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -132,6 +134,193 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	_, on := parseWorkflow(t, filepath.Join(root, workflowDir, "main-branch-tests.yml"))
 	if _, ok := on["workflow_dispatch"]; !ok {
 		t.Error("main-branch-tests.yml lacks the workflow_dispatch trigger")
+	}
+}
+
+func TestBuildMetricsCachePolicy(t *testing.T) {
+	root, _ := workflowPaths(t)
+	path := filepath.Join(root, workflowDir, "build-metrics.yml")
+	doc, on := parseWorkflow(t, path)
+
+	conc, _ := doc["concurrency"].(map[string]any)
+	if group, _ := conc["group"].(string); !strings.Contains(group, "github.event_name") {
+		t.Errorf("build-metrics concurrency.group = %q, must include github.event_name", group)
+	}
+	dispatch, _ := on["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	cacheInput, _ := inputs["cache"].(map[string]any)
+	if got := fmt.Sprint(cacheInput["default"]); got != "cold" {
+		t.Errorf("build-metrics workflow_dispatch.inputs.cache.default = %q, want cold", got)
+	}
+	if _, ok := on["pull_request"]; !ok {
+		t.Error("build-metrics lacks the pull_request trigger")
+	}
+	push, _ := on["push"].(map[string]any)
+	if got := fmt.Sprint(push["branches"]); got != "[main]" {
+		t.Errorf("build-metrics push branches = %s, want [main]", got)
+	}
+}
+
+var (
+	ghExprQuoted   = regexp.MustCompile(`"\$\{\{[^}]*\}\}"`)
+	ghExprUnquoted = regexp.MustCompile(`\$\{\{[^}]*\}\}`)
+	jqVariantObj   = regexp.MustCompile(`(?s)jq\s+-cn\s+--arg\s+v\s+\S+\s+'(\{[^}]*\})'`)
+)
+
+func parseWorkflowVariant(t *testing.T, raw string) map[string]string {
+	t.Helper()
+	sanitized := ghExprQuoted.ReplaceAllString(raw, `"<expr>"`)
+	sanitized = ghExprUnquoted.ReplaceAllString(sanitized, `"<expr>"`)
+	var out map[string]string
+	if err := json.Unmarshal([]byte(sanitized), &out); err != nil {
+		t.Fatalf("parse workflow variant JSON %q (sanitized %q): %v", raw, sanitized, err)
+	}
+	return out
+}
+
+func parseJQVariantObjects(t *testing.T, script string) map[string]map[string]string {
+	t.Helper()
+	matches := jqVariantObj.FindAllStringSubmatch(script, -1)
+	if len(matches) == 0 {
+		t.Fatalf("no jq variant objects found in cache-variant step")
+	}
+	byInstrumentation := make(map[string]map[string]string, len(matches))
+	for _, m := range matches {
+		body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(m[1], "{"), "}"))
+		obj := make(map[string]string)
+		for entry := range strings.SplitSeq(body, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(entry, ":")
+			if !ok {
+				t.Fatalf("invalid jq variant entry %q", entry)
+			}
+			k = strings.Trim(strings.TrimSpace(k), `"`)
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			obj[k] = v
+		}
+		inst := obj["instrumentation"]
+		if inst == "" {
+			t.Fatalf("jq variant object missing instrumentation key: %v", obj)
+		}
+		byInstrumentation[inst] = obj
+	}
+	return byInstrumentation
+}
+
+func inspectBuildMetricsSteps(t *testing.T, jobs map[string]any) (cfgRun, variantRun, workloadExpr string) {
+	t.Helper()
+	localSetupGoSteps := 0
+	for jobID, value := range jobs {
+		job, _ := value.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			uses, _ := step["uses"].(string)
+			with, _ := step["with"].(map[string]any)
+			if strings.HasPrefix(uses, "./") && strings.HasSuffix(uses, "actions/setup-go") {
+				localSetupGoSteps++
+				if got := fmt.Sprint(with["seed"]); got != "false" {
+					t.Errorf("build-metrics job %s setup-go seed = %q, want explicit false", jobID, got)
+				}
+				if jobID == "build-metrics" {
+					workloadExpr, _ = with["workload"].(string)
+				}
+			} else if seed, ok := with["seed"]; ok && fmt.Sprint(seed) != "false" {
+				t.Errorf("build-metrics job %s sets seed to %v, want false", jobID, seed)
+			}
+			switch step["id"] {
+			case "cfg":
+				cfgRun, _ = step["run"].(string)
+			case "cache-variant":
+				variantRun, _ = step["run"].(string)
+			}
+		}
+	}
+	if localSetupGoSteps == 0 {
+		t.Fatal("build-metrics has no local setup-go step")
+	}
+	return cfgRun, variantRun, workloadExpr
+}
+
+func TestBuildMetricsNeverSeedsAndMatchesSeededVariants(t *testing.T) {
+	root, _ := workflowPaths(t)
+	join := func(name string) string {
+		return filepath.Join(root, workflowDir, name)
+	}
+	doc, _ := parseWorkflow(t, join("build-metrics.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	if jobs == nil {
+		t.Fatalf("build-metrics has no jobs map")
+	}
+
+	cfgRun, variantRun, workloadExpr := inspectBuildMetricsSteps(t, jobs)
+	if !strings.Contains(cfgRun, `go run ./scripts/ciselect -list-otelc-suites`) {
+		t.Error("build-metrics must discover samples via ciselect -list-otelc-suites instead of hardcoding them")
+	}
+	if !strings.Contains(cfgRun, `cache_mode = {"pull_request": "warm", "push": "cold"}.get(`) {
+		t.Error("build-metrics must select warm on pull requests and cold on main pushes")
+	}
+	if !strings.Contains(workloadExpr, "format('{0}-integration', matrix.mode)") {
+		t.Errorf("build-metrics setup-go workload = %q, must format '<mode>-integration'", workloadExpr)
+	}
+
+	jqVariants := parseJQVariantObjects(t, variantRun)
+	lanes := []struct {
+		mode       string
+		workflow   string
+		exprValues map[string]string
+	}{
+		{
+			mode:     "orchestrion",
+			workflow: "orchestrion.yml",
+			exprValues: map[string]string{
+				"runner":   "ubuntu",
+				"mode":     "DRIVER",
+				"coverage": "none",
+				"version":  "$v",
+			},
+		},
+		{
+			mode:     "otelc",
+			workflow: "otelc.yml",
+			exprValues: map[string]string{
+				"runner":  "ubuntu",
+				"version": "$v",
+			},
+		},
+	}
+
+	for _, lane := range lanes {
+		seededWith := setupGoStep(t, join(lane.workflow), "integration-test")
+		wantWorkload := lane.mode + "-integration"
+		if got := fmt.Sprint(seededWith["workload"]); got != wantWorkload {
+			t.Errorf("%s integration-test workload = %q, want %q", lane.workflow, got, wantWorkload)
+		}
+		seededVariant := parseWorkflowVariant(t, fmt.Sprint(seededWith["variant"]))
+
+		gotObj, ok := jqVariants[lane.mode]
+		if !ok {
+			t.Errorf("build-metrics cache-variant missing jq object for %q", lane.mode)
+			continue
+		}
+		gotKeys := slices.Sorted(maps.Keys(gotObj))
+		wantKeys := slices.Sorted(maps.Keys(seededVariant))
+		if !slices.Equal(gotKeys, wantKeys) {
+			t.Errorf("build-metrics %s cache-variant keys = %v, want %v from %s", lane.mode, gotKeys, wantKeys, lane.workflow)
+		}
+		for k, seededVal := range seededVariant {
+			if seededVal != "<expr>" && gotObj[k] != seededVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q from %s", lane.mode, k, gotObj[k], seededVal, lane.workflow)
+			}
+		}
+		for k, wantVal := range lane.exprValues {
+			if gotObj[k] != wantVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q", lane.mode, k, gotObj[k], wantVal)
+			}
+		}
 	}
 }
 
@@ -1040,6 +1229,27 @@ func TestCoverageUploadsRespectRetries(t *testing.T) {
 	if found != 2 {
 		t.Errorf("found %d %q steps in %s, want 2 (one per test job); a renamed or added "+
 			"upload step needs this guard too", found, stepName, workflow)
+	}
+}
+
+func TestOTelcVersionPinsMatch(t *testing.T) {
+	_, _, root := testTable(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
+	env, _ := doc["env"].(map[string]any)
+	expr, _ := env["OTELC_VERSION"].(string)
+	fallback := regexp.MustCompile(`\|\|\s*'([^']*)'\s*\}\}$`).FindStringSubmatch(expr)
+	if len(fallback) != 2 || fallback[1] == "" {
+		t.Fatalf("otelc.yml env.OTELC_VERSION = %q, want a non-empty single-quoted fallback version", expr)
+	}
+
+	doc, _ = parseWorkflow(t, filepath.Join(root, workflowDir, "build-metrics.yml"))
+	env, _ = doc["env"].(map[string]any)
+	ref, _ := env["OTELC_REF"].(string)
+	if ref == "" {
+		t.Fatal("build-metrics.yml env.OTELC_REF is empty")
+	}
+	if fallback[1] != ref {
+		t.Errorf("otelc.yml env.OTELC_VERSION fallback = %q, build-metrics.yml env.OTELC_REF = %q, want matching versions", fallback[1], ref)
 	}
 }
 
