@@ -170,16 +170,16 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // a child of this root, or an entirely unrelated trace.
 func (c *samplingSnapshot) replaced(out metadata.MD) bool {
 	before := metadata.MD(c.MDCarrier)
-	traceHeader := c.traceHeader
-	if len(before.Get(traceHeader)) == 0 {
-		// Correlation IDs can look like a trace/parent pair on a root
-		// span. Prefer a known staged header over an inferred key.
-		traceHeader = tracer.DefaultTraceIDHeader
-		if len(before.Get(traceHeader)) == 0 {
-			traceHeader = c.wireKey
+	// Compare a key present on both sides. Prefer a configured or
+	// standard trace ID to a pair inferred from possibly correlated IDs.
+	var traceHeader string
+	for _, key := range []string{c.traceHeader, tracer.DefaultTraceIDHeader, c.wireKey} {
+		if key != "" && len(before.Get(key)) > 0 && len(out.Get(key)) > 0 {
+			traceHeader = key
+			break
 		}
 	}
-	if traceHeader != "" && len(out.Get(traceHeader)) > 0 {
+	if traceHeader != "" {
 		const tags = "x-datadog-tags"
 		if traceField(before.Get(tags), ",", "_dd.p.tid=") != traceField(out.Get(tags), ",", "_dd.p.tid=") {
 			return true
@@ -327,6 +327,14 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			if refresh && !manual {
 				md, _ := metadata.FromOutgoingContext(ctx)
 				refresh = !snapshot.replaced(md)
+			}
+			if refresh {
+				md, _ := metadata.FromOutgoingContext(ctx)
+				updated := outgoingItems(span, md, items)
+				if !maps.Equal(updated, items) {
+					snapshot.includeReinjected(span, before, md, updated)
+					items = updated
+				}
 			}
 		}
 		priority, _ = span.Context().SamplingPriority()
@@ -763,11 +771,31 @@ func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string
 	return "", false
 }
 
+// A new selector can already have a decision on the wire. Replay the
+// original priority with the propagated items and claim only matching
+// values, retaining the staged fields for cleanup of the old selector.
+func (c *samplingSnapshot) includeReinjected(span *tracer.Span, before, md metadata.MD, items map[string]string) {
+	fields := metadata.MD{}
+	replay := &samplingSnapshot{
+		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(fields)},
+		previous:      c.previous,
+		items:         items,
+	}
+	if err := tracer.Inject(span.Context(), replay); err != nil {
+		return
+	}
+	for key, values := range fields {
+		if len(before[key]) == 0 && slices.Equal(md[key], values) {
+			before[key] = values
+		}
+	}
+}
+
 // Another interceptor may have changed the span since Kratos injected it.
 func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, items map[string]string, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: outgoingItems(span, md, items)}
+	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before), items: items}
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}

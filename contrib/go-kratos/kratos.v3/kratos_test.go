@@ -1047,9 +1047,12 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"json_buffer", false, true},
 		{"json_buffer_same_length", false, true},
 		{"json_buffer_unknown", false, true},
+		{"json_buffer_same_length_request", false, true},
+		{"json_buffer_unknown_request", false, true},
 		{"json_pointer", false, true},
 		{"json_noncomparable", false, true},
 		{"reset_buffer", true, false},
+		{"retained_length", false, false},
 		{"preallocated_buffer", false, false},
 		{"body_cleanup", false, false},
 		{"combined_cleanup", false, false},
@@ -1070,7 +1073,7 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 				tr.response.Body = io.NopCloser(strings.NewReader("{}"))
 			}
 			const data = `{"code":503,"reason":"BUSY","message":"retry"}`
-			if tc.name == "json_buffer_same_length" {
+			if strings.HasPrefix(tc.name, "json_buffer_same_length") || tc.name == "retained_length" {
 				tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
 				tr.response.ContentLength = int64(len(data))
 				require.Error(t, kratoshttp.DefaultErrorDecoder(t.Context(), tr.response))
@@ -1089,15 +1092,20 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					}
 					tr.response = &http.Response{StatusCode: 503, Header: h, Body: http.NoBody}
 					if strings.HasPrefix(tc.name, "json_") {
-						switch tc.name {
-						case "json_buffer", "json_buffer_same_length", "json_buffer_unknown":
+						switch {
+						case strings.HasPrefix(tc.name, "json_buffer"):
 							tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
-							if tc.name != "json_buffer_unknown" {
+							if strings.Contains(tc.name, "unknown") {
+								tr.response.ContentLength = -1
+							} else {
 								tr.response.ContentLength = int64(len(data))
 							}
-						case "json_pointer":
+							if strings.HasSuffix(tc.name, "_request") {
+								tr.response.Request = httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+							}
+						case tc.name == "json_pointer":
 							tr.response.Body = &readerBody{Reader: strings.NewReader(data)}
-						case "json_noncomparable":
+						case tc.name == "json_noncomparable":
 							tr.response.Body = readerBody{Reader: strings.NewReader(data)}
 						default:
 							tr.response.Body = io.NopCloser(strings.NewReader(data))
@@ -1109,7 +1117,7 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					tr.response.Body = io.NopCloser(strings.NewReader(""))
 				} else if tc.name == "pointer_cleanup" {
 					tr.response.Body = &struct{ io.ReadCloser }{http.NoBody}
-				} else if tc.name == "reset_buffer" || tc.name == "preallocated_buffer" {
+				} else if tc.name == "reset_buffer" || tc.name == "preallocated_buffer" || tc.name == "retained_length" {
 					buf := bytes.NewBuffer(make([]byte, 0, 128))
 					if tc.name == "reset_buffer" {
 						buf.WriteString("stale response")
@@ -1125,8 +1133,9 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 			_, err := handler(ctx, nil)
 			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 			require.Error(t, err)
-			if tc.name == "json_buffer_unknown" {
-				// A drained buffer is indistinguishable from retry cleanup.
+			if tc.name == "json_buffer_unknown" || tc.name == "json_buffer_same_length" {
+				// With no fresh request or length change, a drained buffer
+				// is indistinguishable from retry cleanup. Keep the error.
 				assert.Nil(t, span.Tag(ext.HTTPCode))
 				assert.Equal(t, err.Error(), span.Tag(ext.ErrorMsg))
 				return

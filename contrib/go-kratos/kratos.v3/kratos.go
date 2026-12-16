@@ -363,7 +363,7 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	if current.ContentLength > 0 && current.ContentLength == again.ContentLength && current.ContentLength != previous.ContentLength {
 		return true
 	}
-	if r := bodyReader(current); r != nil && r == bodyReader(again) && r != bodyReader(previous) {
+	if r := bodyReader(current.Body); r != nil && r == bodyReader(again.Body) && r != bodyReader(previous.Body) {
 		return true
 	}
 	// Retry cleanup can replace even an already empty map. Without a
@@ -378,15 +378,14 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 // Compare the underlying reader, not the (possibly non-comparable)
 // wrapper. Size survives decoding; the capacity of a drained bytes.Buffer
 // cannot distinguish a response from a reset or preallocated buffer.
-func bodyReader(resp *http.Response) io.Reader {
-	var body io.Reader = resp.Body
+func bodyReader(body io.Reader) io.Reader {
 	// Bound traversal in case a wrapper embeds itself through an interface.
 	for range 8 {
 		switch r := body.(type) {
 		case *bytes.Buffer:
-			// Equal positive lengths are common on retries. Compare buffer
-			// identity only with independent evidence of a nonempty body.
-			if r != nil && (resp.ContentLength > 0 || r.Len() > 0) {
+			// Cleanup can retain the old ContentLength. A changed
+			// length is checked separately in freshResponse.
+			if r != nil && r.Len() > 0 {
 				return r
 			}
 			return nil

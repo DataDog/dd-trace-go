@@ -340,18 +340,20 @@ func TestUnaryMarkerRuleHandoff(t *testing.T) {
 
 type decimalPropagator struct {
 	tracer.Propagator
-	correlations bool
+	mode string
 }
 
 func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
 	traceKey := "custom-id"
-	if p.correlations {
+	if p.mode == "correlations" {
 		traceKey = tracer.DefaultTraceIDHeader
+	} else if p.mode == "dual" {
+		w.Set(tracer.DefaultTraceIDHeader, strconv.FormatUint(sc.TraceIDLower(), 10))
 	}
 	w.Set(traceKey, strconv.FormatUint(sc.TraceIDLower(), 10))
 	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
-	if p.correlations {
+	if p.mode == "correlations" {
 		w.Set("x-request-id", strconv.FormatUint(sc.SpanID(), 10))
 		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
 	}
@@ -362,18 +364,19 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 
 func TestUnaryMarkerReplacementTrace(t *testing.T) {
 	const method = "/example.Service/Call"
-	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped", "standalone", "correlations"} {
+	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped", "standalone", "correlations", "dual"} {
 		t.Run(style, func(t *testing.T) {
 			inject := style
-			if style == "repeated" || style == "standalone" || style == "correlations" {
+			custom := style == "standalone" || style == "correlations" || style == "dual"
+			if style == "repeated" || custom {
 				inject = "datadog"
 				t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
 			}
 			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: inject, TraceHeader: "custom-trace"})
 			if style == "wrapped" {
 				p = writerOnlyPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", MaxTagsHeaderLen: 512})}
-			} else if style == "standalone" || style == "correlations" {
-				p = decimalPropagator{p, style == "correlations"}
+			} else if custom {
+				p = decimalPropagator{p, style}
 			}
 			rules := tracer.TraceSamplingRules(tracer.Rule{Tags: map[string]string{"tenant": "drop"}, Rate: 0}, tracer.Rule{Rate: 1})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
@@ -390,6 +393,8 @@ func TestUnaryMarkerReplacementTrace(t *testing.T) {
 			require.NotEmpty(t, md)
 			if style == "repeated" {
 				md = metadata.Join(staged, md)
+			} else if style == "dual" {
+				md.Delete(tracer.DefaultTraceIDHeader)
 			} else if style == "correlations" {
 				md.Set("x-request-id", staged.Get("x-request-id")...)
 				md.Set("x-correlation-id", staged.Get("x-correlation-id")...)
@@ -943,6 +948,7 @@ func TestUnaryMarkerUpdatedRoute(t *testing.T) {
 		want      string
 	}{
 		{"legacy", "ot-baggage-route", []string{"green"}, "green"},
+		{"reinjected", "baggage", []string{"route=green"}, "green"},
 		{"properties", "baggage", []string{"other=abc,route=green;prop"}, "green"},
 		{"property-only", "baggage", []string{"route=green,flag=;prop"}, "green"},
 		{"appended", "baggage", []string{"route=blue", "route=green"}, "green"},
@@ -963,6 +969,9 @@ func TestUnaryMarkerUpdatedRoute(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{"route": "blue"}})
 			span.SetBaggageItem("route", "green")
 			md.Set(tc.key, tc.values...)
+			if tc.name == "reinjected" {
+				md.Set("decision-green", "-1")
+			}
 			span.SetTag(ext.ManualKeep, true)
 			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(ctx)
