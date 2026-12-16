@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -97,6 +98,15 @@ func manualSamplingEnabled(tag any) bool {
 		return v != nil && *v
 	}
 	return tag == true
+}
+
+// Span.SetTag dereferences one pointer and treats only the numeric
+// AppSec sampler ID as a non-boolean manual keep.
+func appSecKeep(tag any) bool {
+	const appSecSampler = 5
+	v := reflect.Indirect(reflect.ValueOf(tag))
+	number := reflect.TypeFor[float64]()
+	return v.IsValid() && v.CanConvert(number) && v.Convert(number).Float() == appSecSampler
 }
 
 // A snapshot for comparing propagation fields must not lock rule sampling.
@@ -203,7 +213,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	}
 	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
 	// manual tag path. Snapshot before applying it even without other tags.
-	refresh := kind == ext.SpanKindClient && (manual || hasKeep || changed || ((override || ruleTags > 0) && span.Root() == span))
+	refresh := kind == ext.SpanKindClient && (manual || (hasKeep && appSecKeep(keep)) || changed || ((override || ruleTags > 0) && span.Root() == span))
 	var before metadata.MD
 	var priority int
 	if refresh {
@@ -343,7 +353,10 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		if c.before == nil || slices.Contains(c.before.Get(key), value) {
+		// Kratos excludes legacy baggage from its snapshot. A missing
+		// value here does not mean the sampling decision changed it.
+		if strings.HasPrefix(strings.ToLower(key), tracer.DefaultBaggageHeaderPrefix) ||
+			c.before == nil || slices.Contains(c.before.Get(key), value) {
 			return
 		}
 	}

@@ -594,6 +594,28 @@ func TestClientHTTPOpaqueRequest(t *testing.T) {
 	assert.Empty(t, req.Header.Values("ot-baggage-tenant"))
 }
 
+func TestClientHTTPSeparateOpaqueHeader(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	header := testHeader{"X-Route": {"payments", "backup"}}
+	tr := opaqueTransport{&testTransport{kind: transport.KindHTTP, request: req, header: header}}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	_, err := Client()(func(ctx context.Context, _ any) (any, error) {
+		current, ok := transport.FromClientContext(ctx)
+		require.True(t, ok)
+		h := current.RequestHeader()
+		assert.Equal(t, "payments", h.Get("X-Route"))
+		assert.Equal(t, header["X-Route"], h.Values("X-Route"))
+		assert.Contains(t, h.Keys(), "X-Route")
+		assert.Empty(t, req.Header.Values("X-Route"))
+		require.NotEmpty(t, req.Header.Get(tracer.DefaultTraceIDHeader))
+		assert.Equal(t, req.Header.Get(tracer.DefaultTraceIDHeader), h.Get(tracer.DefaultTraceIDHeader))
+		return nil, nil
+	})(ctx, nil)
+	require.NoError(t, err)
+}
+
 func TestClientHTTPRetryOpaqueHeader(t *testing.T) {
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
 	mt := mocktracer.Start()
@@ -899,6 +921,44 @@ func TestHTTPClientLocalKratosError(t *testing.T) {
 			assert.Equal(t, local.Error(), span.Tag(ext.ErrorMsg))
 		})
 	}
+}
+
+type responseClientTransport struct {
+	*testTransport
+	response *http.Response
+}
+
+func (tr *responseClientTransport) Response() *http.Response { return tr.response }
+
+func TestHTTPClientHeaderlessResponse(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	tr := &responseClientTransport{testTransport: &testTransport{
+		kind: transport.KindHTTP, header: testHeader{}, reply: testHeader{},
+	}}
+	ctx := transport.NewClientContext(t.Context(), tr)
+	var decoded error
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, send any) (any, error) {
+		clear(tr.reply)
+		if send == true {
+			tr.response = &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header(tr.reply), Body: http.NoBody}
+			decoded = kratoshttp.DefaultErrorDecoder(ctx, tr.response)
+		}
+		return nil, decoded
+	})
+	for _, send := range []bool{true, false, true} {
+		tr.reply.Set("Retry-After", "1")
+		_, err := handler(ctx, send)
+		require.Error(t, err)
+	}
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	for _, i := range []int{0, 2} {
+		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
+	}
+	assert.Nil(t, spans[1].Tag(ext.HTTPCode))
+	assert.NotNil(t, spans[1].Tag(ext.ErrorMsg))
 }
 
 func TestHTTPClientPreallocatedReply(t *testing.T) {

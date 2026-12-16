@@ -48,14 +48,15 @@ const component = instrumentation.PackageGoKratosV3
 
 // callState belongs to one middleware invocation, never to the shared config.
 type callState struct {
-	grpcMethod   string
-	grpcSpan     *tracer.Span
-	grpcPriority int
-	grpcHeaders  metadata.MD
-	grpcPolicy   atomic.Pointer[grpcErrorPolicy]
-	received     atomic.Bool
-	checkReply   bool
-	initialReply http.Header
+	grpcMethod      string
+	grpcSpan        *tracer.Span
+	grpcPriority    int
+	grpcHeaders     metadata.MD
+	grpcPolicy      atomic.Pointer[grpcErrorPolicy]
+	received        atomic.Bool
+	checkReply      bool
+	initialReply    http.Header
+	initialResponse *http.Response
 }
 
 type grpcErrorPolicy struct {
@@ -87,6 +88,12 @@ type httpTransporter interface {
 type httpRequest interface {
 	Request() *http.Request
 	PathTemplate() string
+}
+
+// Custom HTTP clients can expose a response even when they reuse an
+// empty reply header and do not run net/http trace hooks.
+type httpClientResponse interface {
+	Response() *http.Response
 }
 
 var instr *instrumentation.Instrumentation
@@ -218,6 +225,9 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 				// A custom transport may expose only a reply header. Do not
 				// count headers left over from a previous attempt.
 				call.checkReply = true
+				if client, ok := tr.(httpClientResponse); ok {
+					call.initialResponse = client.Response() //nolint:bodyclose // Borrowed from the transport; the decoder owns the body.
+				}
 				if h := tr.ReplyHeader(); hasHeader(h) {
 					call.initialReply = make(http.Header)
 					for _, key := range h.Keys() {
@@ -305,7 +315,23 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 			return false
 		}
 	}
-	return call != nil && (call.received.Load() || (call.checkReply && call.replyChanged(tr.ReplyHeader())))
+	if call == nil {
+		return false
+	}
+	if call.received.Load() {
+		return true
+	}
+	if !call.checkReply {
+		return false
+	}
+	if client, ok := tr.(httpClientResponse); ok {
+		// A retry may fail locally with the previous response still set.
+		resp := client.Response() //nolint:bodyclose // Inspect the borrowed response without consuming or closing it.
+		if resp != nil && resp != call.initialResponse && resp.StatusCode == int(e.Code) {
+			return true
+		}
+	}
+	return call.replyChanged(tr.ReplyHeader())
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {
@@ -426,6 +452,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 		}
 	}
 	var attempt httpAttempt
+	var opaqueRequest bool
 	if tr.Kind() == transport.KindHTTP && carrier != nil {
 		if h, ok := carrier.(tracer.HTTPHeadersCarrier); ok {
 			attempt.raw = http.Header(h)
@@ -434,7 +461,7 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			// Use its deletable map so both accessors see this attempt.
 			raw := requestCarrier(httpTr.Request())
 			attempt.raw = http.Header(raw)
-			ctx = transport.NewClientContext(ctx, withRequestHeader(tr, attemptHeader{attempt.raw}))
+			opaqueRequest = true
 			carrier = raw
 		} else if !canDeleteHeader(header) {
 			// No way to undo Set on this carrier. Give the next handler
@@ -459,6 +486,9 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 			instr.Logger().Warn("contrib/go-kratos/kratos.v3: failed to inject trace headers: %s", err.Error())
 		}
 	}
+	if opaqueRequest {
+		ctx = transport.NewClientContext(ctx, withRequestHeader(tr, requestView(attempt.raw, header)))
+	}
 	if attempt.raw != nil || attempt.header != nil {
 		attempt.after = attempt.baggage()
 		if len(attempt.before)+len(attempt.after) > 0 {
@@ -478,6 +508,27 @@ func injectContext(ctx context.Context, span *tracer.Span, tr transport.Transpor
 }
 
 type attemptHeader struct{ http.Header }
+
+// Prefer the injected request fields. A separate carrier may also have
+// caller-only fields that should not be forwarded on the wire.
+func requestView(raw http.Header, header transport.Header) attemptHeader {
+	var local http.Header
+	for _, key := range header.Keys() {
+		if len(raw.Values(key)) != 0 {
+			continue
+		}
+		if local == nil {
+			local = raw.Clone()
+		}
+		for _, value := range header.Values(key) {
+			local.Add(key, value)
+		}
+	}
+	if local == nil {
+		return attemptHeader{raw}
+	}
+	return attemptHeader{local}
+}
 
 func (h attemptHeader) Keys() []string { return slices.Collect(maps.Keys(h.Header)) }
 
