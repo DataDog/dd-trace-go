@@ -187,13 +187,21 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 	if err := tracer.Inject(span.Context(), replay); err != nil {
 		return false
 	}
-	for key, values := range metadata.MD(c.MDCarrier) {
-		switch key {
-		case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
-			continue
-		}
-		if len(out[key]) > 0 && !slices.Equal(values, fields[key]) {
-			return true
+	// A presence-only marker may exist in either replay, including only
+	// in the keep probe when both staged and outgoing decisions are drops.
+	before := metadata.MD(c.MDCarrier)
+	for _, headers := range []metadata.MD{before, fields} {
+		for key := range headers {
+			switch key {
+			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
+				continue
+			}
+			if len(before[key]) == 0 || len(fields[key]) == 0 {
+				return true
+			}
+			if len(out[key]) > 0 && !slices.Equal(before[key], fields[key]) {
+				return true
+			}
 		}
 	}
 	return false

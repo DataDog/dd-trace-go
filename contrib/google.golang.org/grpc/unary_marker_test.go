@@ -1563,8 +1563,26 @@ func TestUnaryMarkerLiveDecisionMaker(t *testing.T) {
 	}
 }
 
+type keepOnlyWriter struct{ tracer.TextMapWriter }
+
+func (w keepOnlyWriter) Set(k, v string) {
+	if k == tracer.DefaultPriorityHeader {
+		if v == "1" || v == "2" {
+			w.TextMapWriter.Set("x-keep", "yes")
+		}
+		return
+	}
+	w.TextMapWriter.Set(k, v)
+}
+
+type keepOnlyPropagator struct{ tracer.Propagator }
+
+func (p keepOnlyPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	return p.Propagator.Inject(sc, keepOnlyWriter{carrier.(tracer.TextMapWriter)})
+}
+
 func TestUnaryMarkerRenamedDatadogWithW3C(t *testing.T) {
-	for _, mode := range []string{"renamed", "standalone-w3c"} {
+	for _, mode := range []string{"renamed", "standalone-w3c", "keep-only"} {
 		t.Run(mode, func(t *testing.T) { testCustomIDWithW3C(t, mode) })
 	}
 }
@@ -1576,6 +1594,8 @@ func testCustomIDWithW3C(t *testing.T, mode string) {
 	if mode == "standalone-w3c" {
 		p = decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
 		priorityKey = "custom-priority"
+	} else if mode == "keep-only" {
+		p = keepOnlyPropagator{p}
 	}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
@@ -1593,11 +1613,21 @@ func testCustomIDWithW3C(t *testing.T, mode string) {
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(other.Context(), grpcutil.MDCarrier(md)))
 	require.NotEqual(t, staged.Get("custom-id"), md.Get("custom-id"))
-	require.Equal(t, []string{"-1"}, md.Get(priorityKey))
+	if mode == "keep-only" {
+		require.Empty(t, md.Get(priorityKey))
+		require.Empty(t, md.Get("x-keep"))
+	} else {
+		require.Equal(t, []string{"-1"}, md.Get(priorityKey))
+	}
 	require.NotEmpty(t, staged.Get("traceparent"))
 	md.Set("traceparent", staged.Get("traceparent")...)
 	md.Set("tracestate", staged.Get("tracestate")...)
 	span.SetTag(ext.ManualKeep, true)
+	if mode == "keep-only" {
+		same, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, staged.Copy()), ext.SpanKindClient, method)
+		updated, _ := metadata.FromOutgoingContext(same)
+		require.Equal(t, []string{"yes"}, updated.Get("x-keep"))
+	}
 	ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md.Copy()), ext.SpanKindClient, method)
 	out, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, md, out)
