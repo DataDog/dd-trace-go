@@ -34,7 +34,7 @@ concurrency:
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261208161908-8843b0e94402' }}
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261216103027-ba10033bdf68' }}
   # Suites that also run with the buildtag tag, as the orchestrion lane does in
   # DRIVER mode.
   OTELC_BUILDTAG_TEST_PACKAGES: >-
@@ -200,7 +200,10 @@ jobs:
       # "version must not be empty".
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # GitHub runs this on a candidate merge commit, so dependency updates landed
       # on main since the branch was cut can leave go.mod/go.sum stale.
@@ -386,7 +389,10 @@ jobs:
 
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # Same reason as the integration-test lane: GitHub builds a candidate merge
       # commit, so dependency updates landed on main since the branch was cut can
