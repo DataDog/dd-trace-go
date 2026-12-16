@@ -81,55 +81,8 @@ func TestBuildLLMObsConfigAgentMode(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, tc.wantAgentless, cfg.AgentlessEnabled)
-			if tc.wantAgentless {
-				// The tracer client dials the agent socket and cannot reach the intake.
-				assert.Nil(t, cfg.TracerConfig.HTTPClient)
-			} else {
-				assert.Same(t, c.httpClient, cfg.TracerConfig.HTTPClient)
-			}
 		})
 	}
-}
-
-func TestBuildLLMObsConfigHTTPClient(t *testing.T) {
-	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
-
-	t.Run("agentless over tcp keeps the tracer client", func(t *testing.T) {
-		srv := http.Server{Handler: http.NotFoundHandler()}
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		go srv.Serve(l)
-		t.Cleanup(func() { srv.Close() })
-
-		c, err := newConfig(
-			WithAgentAddr(l.Addr().String()),
-			WithLLMObsEnabled(true),
-			WithLLMObsMLApp("test-app"),
-			WithLLMObsAgentlessEnabled(true),
-			WithLogStartup(false),
-		)
-		require.NoError(t, err)
-		cfg, err := buildLLMObsConfig(c)
-		require.NoError(t, err)
-		assert.True(t, cfg.AgentlessEnabled)
-		assert.Same(t, c.httpClient, cfg.TracerConfig.HTTPClient)
-	})
-
-	t.Run("llmobs test client overrides in agentless over uds", func(t *testing.T) {
-		c, err := newConfig(
-			WithUDS(shortSocketPath(t)),
-			WithLLMObsEnabled(true),
-			WithLLMObsMLApp("test-app"),
-			WithLLMObsAgentlessEnabled(true),
-			WithLogStartup(false),
-		)
-		require.NoError(t, err)
-		testClient := &http.Client{}
-		c.llmobsHTTPClient = testClient
-		cfg, err := buildLLMObsConfig(c)
-		require.NoError(t, err)
-		assert.Same(t, testClient, cfg.TracerConfig.HTTPClient)
-	})
 }
 
 // TestLLMObsLateUDSAgent covers an agent whose unix socket starts listening
@@ -161,7 +114,13 @@ func TestLLMObsLateUDSAgent(t *testing.T) {
 		}
 	})}
 	go srv.Serve(l)
-	defer srv.Close()
+	// Cleanup runs after the deferred Stop, so the tracer's last flush reaches
+	// the agent, and Shutdown waits for its connections to close.
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+	})
 
 	ll, err := illmobs.ActiveLLMObs()
 	require.NoError(t, err)

@@ -409,13 +409,6 @@ func buildLLMObsConfig(c *config) (llmobsconfig.Config, error) {
 		},
 		TestBaseURL: c.llmobsTestBaseURL,
 	}
-	if resolvedAgentless {
-		if u := c.internalConfig.RawAgentURL(); u != nil && u.Scheme == "unix" {
-			// The tracer client dials the agent socket. Let LLMObs build a
-			// network client to reach the intake.
-			cfg.TracerConfig.HTTPClient = nil
-		}
-	}
 	if c.llmobsHTTPClient != nil {
 		cfg.TracerConfig.HTTPClient = c.llmobsHTTPClient
 	}
