@@ -992,26 +992,29 @@ func TestHTTPClientHeaderlessResponse(t *testing.T) {
 	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, status any) (any, error) {
 		clear(tr.reply)
 		if code := status.(int); code != 0 {
+			if tr.copyResponse && code == 503 {
+				tr.reply = testHeader{}
+			}
 			tr.response = &http.Response{StatusCode: code, Header: http.Header(tr.reply), Body: http.NoBody}
 			decoded = kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 		}
 		return nil, decoded
 	})
-	for i, code := range []int{503, 0, 503, 0, 404, 0} {
+	for i, code := range []int{503, 0, 503, 0, 404, 0, 503, 503, 0} {
 		tr.copyResponse = i >= 3
 		tr.reply.Set("Retry-After", "1")
 		_, err := handler(ctx, code)
 		require.Error(t, err)
 	}
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 6)
+	require.Len(t, spans, 9)
 	assert.Equal(t, "404", spans[4].Tag(ext.HTTPCode))
 	assert.Nil(t, spans[4].Tag(ext.ErrorMsg))
-	for _, i := range []int{0, 2} {
+	for _, i := range []int{0, 2, 6, 7} {
 		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
 		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
 	}
-	for _, i := range []int{1, 3, 5} {
+	for _, i := range []int{1, 3, 5, 8} {
 		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
 		assert.NotNil(t, spans[i].Tag(ext.ErrorMsg))
 	}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -292,11 +293,17 @@ type samplingCarrier struct {
 	grpcutil.MDCarrier
 	outgoing     metadata.MD
 	before       metadata.MD
+	missing      metadata.MD
+	baggage      map[string]bool
 	maxTagsLen   int
 	stateChanged bool
 }
 
 func (*samplingCarrier) DatadogFinalizeHeaders() {}
+
+func (c *samplingCarrier) SetDatadogBaggage(key, _ string) {
+	c.missing.Delete(key)
+}
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
 	c.maxTagsLen = limit
@@ -325,6 +332,8 @@ func (c *samplingCarrier) SetDatadogSamplingPriority(key, value string) {
 }
 
 func (c *samplingCarrier) Set(key, value string) {
+	key = strings.ToLower(key)
+	delete(c.missing, key)
 	switch key {
 	case tracer.DefaultBaggageHeader:
 		return
@@ -360,7 +369,7 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		if c.before == nil || slices.Contains(c.before.Get(key), value) {
+		if c.before == nil || c.baggage[key] || slices.Contains(c.before.Get(key), value) {
 			return
 		}
 	}
@@ -558,7 +567,16 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD, priority int, manual bool) context.Context {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
-	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before}
+	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before)}
+	// Custom propagators can write span baggage through plain Set. Collect
+	// the names outside Inject, which can hold the baggage read lock.
+	span.Context().ForeachBaggageItem(func(key, _ string) bool {
+		if carrier.baggage == nil {
+			carrier.baggage = make(map[string]bool)
+		}
+		carrier.baggage[tracer.DefaultBaggageHeaderPrefix+strings.ToLower(key)] = true
+		return true
+	})
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
@@ -568,6 +586,13 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	const tags = "x-datadog-tags"
 	if fields[tags] != nil || before[tags] != nil {
 		fields[tags] = samplingTags(md[tags], fields[tags], carrier.maxTagsLen)
+	}
+	// A custom propagator may express keep solely by a field's presence.
+	// Remove a vanished marker only if the outgoing value is still ours.
+	for key, staged := range carrier.missing {
+		if _, emitted := fields[key]; !emitted && key != tracer.DefaultBaggageHeader && !carrier.baggage[key] && slices.Equal(md[key], staged) {
+			fields[key] = nil
+		}
 	}
 	if md == nil {
 		md = metadata.MD{}

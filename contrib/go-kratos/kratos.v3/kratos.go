@@ -332,15 +332,32 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 		// A retry may fail locally with the previous response still set.
 		resp := client.Response() //nolint:bodyclose // Inspect the borrowed response without consuming or closing it.
 		if resp != nil && resp.StatusCode == int(e.Code) {
-			// A changed status also works for copies and in-place updates.
-			// For repeated statuses only trust a stable accessor's identity.
-			if call.initialResponse == nil || resp.StatusCode != call.initialStatus ||
-				(resp != call.initialResponse && client.Response() == resp) { //nolint:bodyclose // The transport owns both reads.
+			if call.initialResponse == nil || resp.StatusCode != call.initialStatus {
+				return true
+			}
+			if resp != call.initialResponse && freshResponse(call.initialResponse, resp, client.Response()) { //nolint:bodyclose // Borrowed from the transport.
 				return true
 			}
 		}
 	}
 	return call.replyChanged(tr.ReplyHeader())
+}
+
+// A shallow copy has a new address even after a local failure. Only use
+// identities that are stable across reads of the current response.
+func freshResponse(previous, current, again *http.Response) bool {
+	if again == nil {
+		return false
+	}
+	if current == again || (current.Request != nil && current.Request == again.Request && current.Request != previous.Request) {
+		return true
+	}
+	header := reflect.ValueOf(current.Header).Pointer()
+	if header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer() {
+		return true
+	}
+	body := reflect.ValueOf(current.Body)
+	return body.Kind() == reflect.Pointer && !body.IsNil() && current.Body == again.Body && current.Body != previous.Body
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {
