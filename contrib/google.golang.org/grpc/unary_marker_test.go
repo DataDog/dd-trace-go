@@ -667,6 +667,10 @@ func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) erro
 		w.Set("ot-baggage-keep", "yes")
 	}
 	sc.ForeachBaggageItem(func(k, v string) bool {
+		if k == "route" {
+			w.Set("decision-"+v, strconv.Itoa(priority))
+			return true
+		}
 		if k == "priority" {
 			w.Set(tracer.DefaultBaggageHeader, k+"="+v)
 			return true
@@ -857,8 +861,10 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	defer span.Finish()
 	span.SetTag(ext.ManualDrop, true)
 	span.SetBaggageItem("priority", "2")
+	span.SetBaggageItem("route", "blue")
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+	require.Equal(t, []string{"-1"}, md.Get("decision-blue"))
 	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, md.Copy()}
 	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 	md.Set("custom-parent", "456")
@@ -872,6 +878,7 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	assert.Equal(t, []string{"yes"}, out.Get("ot-baggage-keep"))
 	assert.Equal(t, []string{"outgoing"}, out.Get("ot-baggage-tenant"))
 	assert.Equal(t, []string{"2"}, out.Get("x-priority"))
+	assert.Equal(t, []string{"2"}, out.Get("decision-blue"))
 	assert.Equal(t, []string{"priority=2"}, out.Get("baggage"))
 	assert.Equal(t, []string{"456"}, out.Get("custom-parent"))
 }
@@ -1022,6 +1029,49 @@ func TestUnaryMarkerCustomDrop(t *testing.T) {
 				assert.NotContains(t, out, "ot-baggage-keep")
 			}
 			assert.Equal(t, []string{"yes"}, call.headers.Get("ot-baggage-keep"))
+		})
+	}
+}
+
+func TestUnaryMarkerStagedDecision(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, tc := range []struct {
+		name, want string
+		longID     bool
+	}{
+		{"budgeted_keep", "2", true},
+		{"wrapped_drop", "-1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", strconv.FormatBool(tc.longID))
+			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", MaxTagsHeaderLen: 32})
+			if !tc.longID {
+				p = writerOnlyPropagator{p}
+			}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			if !tc.longID {
+				span.SetTag(ext.ManualKeep, true)
+			}
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			initial, _ := span.Context().SamplingPriority()
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, initial, md.Copy()}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			if tc.longID {
+				require.Equal(t, 1, initial)
+				require.Empty(t, md.Get("x-datadog-tags"))
+				span.SetTag(ext.ManualKeep, true)
+			} else {
+				require.Equal(t, []string{"_dd.p.dm=-4"}, md.Get("x-datadog-tags"))
+				span.SetTag(ext.ManualDrop, true)
+			}
+			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(ctx)
+			assert.Equal(t, []string{tc.want}, out.Get(tracer.DefaultPriorityHeader))
+			assert.Empty(t, out.Get("x-datadog-tags"))
 		})
 	}
 }

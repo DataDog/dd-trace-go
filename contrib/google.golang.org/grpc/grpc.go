@@ -125,8 +125,7 @@ type stagedCarrier struct {
 
 func (stagedCarrier) DatadogStagedHeaders() {}
 
-// Unlike the original injection, neither side of a sampling comparison
-// should re-emit baggage. A writer adapter may hide carrier methods.
+// Replay the original priority with the current propagator inputs.
 type samplingSnapshot struct {
 	stagedCarrier
 	previous *int
@@ -244,21 +243,21 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		if err := tracer.Inject(span.Context(), snapshot); err != nil {
 			before = nil
 			refresh = manual
-		} else if !manual {
-			md, _ := metadata.FromOutgoingContext(ctx)
-			refresh = !snapshot.replaced(md)
-		}
-		// Keep the actual staged values, but only for fields emitted by
-		// the old decision without baggage. This includes keep-only keys.
-		if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); changed && ok {
-			if staged := original.KratosGRPCHeaders(); staged != nil {
-				for key := range before {
-					if values, found := staged[key]; found {
-						before[key] = values
-					} else {
-						delete(before, key)
-					}
+		} else {
+			// Replay cannot reproduce the original decision maker or
+			// its effect on the tags budget. Use the actual injection
+			// for identity and tag cleanup, but compare custom fields
+			// with the replay so baggage changes are not forwarded.
+			if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); ok {
+				if staged := original.KratosGRPCHeaders(); staged != nil {
+					snapshot.MDCarrier = grpcutil.MDCarrier(staged)
+					before["x-datadog-tags"] = staged.Get("x-datadog-tags")
+					before["tracestate"] = staged.Get("tracestate")
 				}
+			}
+			if !manual {
+				md, _ := metadata.FromOutgoingContext(ctx)
+				refresh = !snapshot.replaced(md)
 			}
 		}
 		priority, _ = span.Context().SamplingPriority()

@@ -157,7 +157,10 @@ type SpanContext struct {
 	// when true, indicates this context only propagates baggage items and should not be used for distributed tracing fields
 	// +checklocks:mu
 	baggageOnly bool
-	errors      atomic.Int32 // number of spans with errors in this trace
+	// Sampling views expose baggage to custom propagators without
+	// retransmitting it through the built-in propagators.
+	samplingOnly bool
+	errors       atomic.Int32 // number of spans with errors in this trace
 	// atomic int for quick checking presence of baggage. 0 indicates no baggage, otherwise baggage exists.
 	hasBaggage uint32 // +checkatomic
 	// bridgeState is the state of a borrowed OpenTelemetry view of the span: 0 open, 1 pinned,

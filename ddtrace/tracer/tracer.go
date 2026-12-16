@@ -1473,19 +1473,21 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 
 	t.updateSampling(ctx, carrier)
 	if c, ok := carrier.(interface{ DatadogSamplingHeaders() *int }); ok && ctx != nil {
-		// Re-serialize only the decision, even if a custom propagator
-		// wraps the writer and hides its optional methods. Run sampling
-		// above on the real context so root identity and locking survive.
+		// Compare decisions with the same baggage inputs. A custom
+		// propagator may use them to select a sampling header. Run
+		// sampling above on the real context to preserve root identity.
 		previous := c.DatadogSamplingHeaders()
 		if previous != nil || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
 			view := &SpanContext{
-				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace,
+				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace, samplingOnly: true,
 				origin:   ctx.origin, // +checklocksignore - Read-only after init.
 				isRemote: ctx.isRemote, reparentID: ctx.reparentID, updated: true,
 			}
+			ctx.ForeachBaggageItem(func(k, v string) bool {
+				view.setBaggageItem(k, v)
+				return true
+			})
 			if previous != nil {
-				// A middleware already changed the live priority. Recreate
-				// the old decision on a private trace, never on the caller.
 				view.trace = newTrace()
 				view.setSamplingPriority(*previous, samplernames.Unknown)
 			}

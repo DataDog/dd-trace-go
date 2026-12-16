@@ -653,6 +653,9 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	}
 	baggageItems, baggageBytes := 0, 0
 	ctx.ForeachBaggageItem(func(k, v string) bool {
+		if ctx.samplingOnly {
+			return false
+		}
 		// Cap at baggageMaxItems/baggageMaxBytes the same way
 		// propagatorBaggage.injectTextMap already does for the "baggage"
 		// header -- this prefix path had no such limit.
@@ -1980,6 +1983,9 @@ func urlEncode(input string, safeCharacters string) string {
 type propagatorBaggage struct{}
 
 func (p *propagatorBaggage) Inject(spanCtx *SpanContext, carrier any) error {
+	if spanCtx != nil && spanCtx.samplingOnly {
+		return nil
+	}
 	switch c := carrier.(type) {
 	case TextMapWriter:
 		return p.injectTextMap(spanCtx, c)

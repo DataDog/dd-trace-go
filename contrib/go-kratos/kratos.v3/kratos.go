@@ -352,8 +352,10 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	if current == again || (current.Request != nil && current.Request == again.Request && current.Request != previous.Request) {
 		return true
 	}
+	// io.NopCloser can wrap a reader in a struct, not a pointer. Check
+	// the dynamic value before comparing: readers may contain slices.
 	body := reflect.ValueOf(current.Body)
-	if body.Kind() == reflect.Pointer && !body.IsNil() && current.Body == again.Body && current.Body != previous.Body {
+	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body {
 		return true
 	}
 	// Retry cleanup can replace even an already empty map. Without a

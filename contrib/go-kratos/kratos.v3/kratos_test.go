@@ -1029,6 +1029,7 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"local_after_empty", false, false},
 		{"reply_after_populated", true, true},
 		{"reply_after_empty", false, true},
+		{"json_body", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mt := mocktracer.Start()
@@ -1041,12 +1042,18 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 				tr.reply.Set("Retry-After", "1")
 			}
 			tr.response = &http.Response{StatusCode: 503, Header: http.Header(tr.reply), Body: http.NoBody}
+			if tc.name == "json_body" {
+				tr.response.Body = io.NopCloser(strings.NewReader("{}"))
+			}
 			ctx := transport.NewClientContext(t.Context(), tr)
 			local := kratoserrors.ServiceUnavailable("LOCAL", "request not sent")
 			handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, _ any) (any, error) {
 				tr.reply = testHeader{}
 				if tc.received {
 					tr.response = &http.Response{StatusCode: 503, Header: http.Header(tr.reply), Body: http.NoBody}
+					if tc.name == "json_body" {
+						tr.response.Body = io.NopCloser(strings.NewReader(`{"code":503,"reason":"BUSY","message":"retry"}`))
+					}
 					return nil, kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 				}
 				tr.response.Header = http.Header(tr.reply)
