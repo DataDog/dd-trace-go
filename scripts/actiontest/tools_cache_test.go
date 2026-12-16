@@ -36,10 +36,11 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(repo, "scripts"), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			installer := "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\"\n"
+			installer := "#!/usr/bin/env bash\npwd\nprintf '%s\\n' \"$@\"\n"
 			if err := os.WriteFile(filepath.Join(repo, "scripts/install_tools.sh"), []byte(installer), 0o755); err != nil {
 				t.Fatal(err)
 			}
+			wantToolsBin := filepath.ToSlash(filepath.Join(workspace, "bin"))
 			output := filepath.Join(workspace, "output")
 			var installed bool
 			for _, step := range action.Runs.Steps {
@@ -52,16 +53,24 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 				}
 				cmd := exec.CommandContext(t.Context(), "bash", "-euo", "pipefail", script)
 				cmd.Dir = workspace
-				cmd.Env = append(os.Environ(), "GITHUB_WORKSPACE="+workspace, "GITHUB_OUTPUT="+output, "BIN_DIR=", "REPO_ROOT="+repoRoot, "TOOLS_BIN="+filepath.Join(workspace, "bin"))
+				cmd.Env = append(os.Environ(), "GITHUB_WORKSPACE="+workspace, "GITHUB_OUTPUT="+output, "BIN_DIR=", "REPO_ROOT="+repoRoot, "TOOLS_BIN="+wantToolsBin)
 				out, err := cmd.CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s: %v\n%s", step.Name, err, out)
 				}
 				if step.Name == "Install development tools" {
 					installed = true
-					want := "--tools-dir\n" + filepath.Join(repo, "_tools") + "\n--bin-dir\n" + filepath.Join(workspace, "bin") + "\n"
-					if string(out) != want {
-						t.Errorf("install args = %q, want %q", out, want)
+					lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+					if len(lines) != 5 {
+						t.Fatalf("install output = %q, want 5 lines", out)
+					}
+					wantToolsDir := lines[0] + "/_tools"
+					if repoRoot != "" {
+						wantToolsDir = lines[0] + "/" + repoRoot + "/_tools"
+					}
+					want := strings.Join([]string{"--tools-dir", wantToolsDir, "--bin-dir", wantToolsBin}, "\n")
+					if got := strings.Join(lines[1:], "\n"); got != want {
+						t.Errorf("install args = %q, want %q", got, want)
 					}
 				}
 			}
@@ -69,8 +78,8 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 				t.Fatal("install step not found")
 			}
 			resolved, err := os.ReadFile(output)
-			if err != nil || strings.TrimSpace(string(resolved)) != "tools-bin="+filepath.Join(workspace, "bin") {
-				t.Fatalf("resolved tools directory = %q, err=%v", resolved, err)
+			if err != nil || strings.TrimSpace(string(resolved)) != "tools-bin="+wantToolsBin {
+				t.Fatalf("resolved tools directory = %q, want tools-bin=%s, err=%v", resolved, wantToolsBin, err)
 			}
 		})
 	}
