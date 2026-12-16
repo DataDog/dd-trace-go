@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -458,6 +459,19 @@ func safeErrorMessage(err error) (msg string) {
 	return strings.Clone(err.Error())
 }
 
+// safeWrappedTracerError returns the first *errortrace.TracerError in the
+// chain of err, or nil. errors.AsType calls the Unwrap and As methods of the
+// errors in the chain, so it returns nil when one of them panics.
+func safeWrappedTracerError(err error) (traced *errortrace.TracerError) {
+	defer func() {
+		if recover() != nil {
+			traced = nil
+		}
+	}()
+	traced, _ = errors.AsType[*errortrace.TracerError](err)
+	return traced
+}
+
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
 // Format, but re-panics when rendering the panic value itself panics. In that
 // case it returns a placeholder naming the error type.
@@ -832,15 +846,17 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		if cfg.noDebugStack {
 			return
 		}
+		// A TracerError holds the stack recorded where it was created. It is
+		// not a fmt.Formatter, so %+v would print only its message.
 		switch err := v.(type) {
 		case *errortrace.TracerError:
-			// A TracerError holds the stack recorded where it was created.
-			// It is not a fmt.Formatter, so %+v would print only its message.
-			if stack := err.Format(); stack != "" {
-				s.setMetaLocked(ext.ErrorStack, stack)
-			}
+			s.setMetaLocked(ext.ErrorStack, err.Format())
 		case xerrors.Formatter, fmt.Formatter:
 			s.setMetaLocked(ext.ErrorStack, safeErrorDetails(v))
+		default:
+			if traced := safeWrappedTracerError(v); traced != nil {
+				s.setMetaLocked(ext.ErrorStack, traced.Format())
+			}
 		}
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)
 		s.setMetaLocked(ext.ErrorHandlingStack, handlingStack)
