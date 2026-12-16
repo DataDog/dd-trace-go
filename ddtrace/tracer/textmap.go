@@ -653,6 +653,12 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	}
 	baggageItems, baggageBytes := 0, 0
 	ctx.ForeachBaggageItem(func(k, v string) bool {
+		// Finalizing staged sampling must not replace outgoing baggage.
+		// Only the propagator knows which writes are actual baggage,
+		// since custom decision headers may use the same prefix.
+		if _, finalizing := writer.(interface{ DatadogFinalizeHeaders() }); finalizing {
+			return false
+		}
 		// Cap at baggageMaxItems/baggageMaxBytes the same way
 		// propagatorBaggage.injectTextMap already does for the "baggage"
 		// header -- this prefix path had no such limit.

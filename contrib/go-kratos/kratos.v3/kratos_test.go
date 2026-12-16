@@ -634,6 +634,32 @@ func TestClientHTTPSeparateOpaqueHeader(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestClientHTTPRetrySeparateOpaqueHeader(t *testing.T) {
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	parent, ctx := tracer.StartSpanFromContext(t.Context(), "parent")
+	defer parent.Finish()
+	parent.SetTag(ext.ManualKeep, true)
+	req := httptest.NewRequest(http.MethodGet, "http://example.com", nil)
+	header := testHeader{tracer.DefaultTraceIDHeader: {"stale"}, tracer.DefaultPriorityHeader: {"0"}}
+	tr := opaqueTransport{&testTransport{kind: transport.KindHTTP, request: req, header: header}}
+	ctx = transport.NewClientContext(ctx, tr)
+	handler := Client()(func(ctx context.Context, _ any) (any, error) {
+		current, ok := transport.FromClientContext(ctx)
+		require.True(t, ok)
+		for _, key := range []string{tracer.DefaultTraceIDHeader, tracer.DefaultPriorityHeader} {
+			require.NotEmpty(t, req.Header.Get(key))
+			assert.Equal(t, req.Header.Values(key), current.RequestHeader().Values(key))
+		}
+		return nil, nil
+	})
+	for range 2 {
+		_, err := handler(ctx, nil)
+		require.NoError(t, err)
+	}
+}
+
 func TestClientHTTPRetryOpaqueHeader(t *testing.T) {
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE", "datadog,baggage")
 	mt := mocktracer.Start()
@@ -963,27 +989,29 @@ func TestHTTPClientHeaderlessResponse(t *testing.T) {
 	}}
 	ctx := transport.NewClientContext(t.Context(), tr)
 	var decoded error
-	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, send any) (any, error) {
+	handler := Client(WithStatusCheck(func(int) bool { return false }))(func(ctx context.Context, status any) (any, error) {
 		clear(tr.reply)
-		if send == true {
-			tr.response = &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header(tr.reply), Body: http.NoBody}
+		if code := status.(int); code != 0 {
+			tr.response = &http.Response{StatusCode: code, Header: http.Header(tr.reply), Body: http.NoBody}
 			decoded = kratoshttp.DefaultErrorDecoder(ctx, tr.response)
 		}
 		return nil, decoded
 	})
-	for i, send := range []bool{true, false, true, false} {
-		tr.copyResponse = i == 3
+	for i, code := range []int{503, 0, 503, 0, 404, 0} {
+		tr.copyResponse = i >= 3
 		tr.reply.Set("Retry-After", "1")
-		_, err := handler(ctx, send)
+		_, err := handler(ctx, code)
 		require.Error(t, err)
 	}
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 4)
+	require.Len(t, spans, 6)
+	assert.Equal(t, "404", spans[4].Tag(ext.HTTPCode))
+	assert.Nil(t, spans[4].Tag(ext.ErrorMsg))
 	for _, i := range []int{0, 2} {
 		assert.Equal(t, "503", spans[i].Tag(ext.HTTPCode))
 		assert.Nil(t, spans[i].Tag(ext.ErrorMsg))
 	}
-	for _, i := range []int{1, 3} {
+	for _, i := range []int{1, 3, 5} {
 		assert.Nil(t, spans[i].Tag(ext.HTTPCode))
 		assert.NotNil(t, spans[i].Tag(ext.ErrorMsg))
 	}

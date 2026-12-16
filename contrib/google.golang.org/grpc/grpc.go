@@ -360,11 +360,7 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		// Older Kratos snapshots omitted legacy baggage. Require a
-		// baseline for those keys, but allow changed custom decisions.
-		old := c.before.Get(key)
-		if c.before == nil || slices.Contains(old, value) ||
-			(len(old) == 0 && strings.HasPrefix(strings.ToLower(key), tracer.DefaultBaggageHeaderPrefix)) {
+		if c.before == nil || slices.Contains(c.before.Get(key), value) {
 			return
 		}
 	}

@@ -662,6 +662,9 @@ func (customSamplingPropagator) Inject(sc *tracer.SpanContext, carrier any) erro
 	priority, _ := sc.SamplingPriority()
 	w.Set("custom-decision", "sample="+strconv.FormatBool(priority > 0))
 	w.Set("ot-baggage-priority", strconv.Itoa(priority))
+	if priority > 0 {
+		w.Set("ot-baggage-keep", "yes")
+	}
 	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
 	return nil
 }
@@ -854,6 +857,7 @@ func TestUnaryMarkerCustomMiddlewareSampling(t *testing.T) {
 	out, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{"sample=true"}, out.Get("custom-decision"))
 	assert.Equal(t, []string{"2"}, out.Get("ot-baggage-priority"))
+	assert.Equal(t, []string{"yes"}, out.Get("ot-baggage-keep"))
 	assert.Equal(t, []string{"456"}, out.Get("custom-parent"))
 }
 
@@ -872,9 +876,12 @@ func TestUnaryMarkerMiddlewareSampling(t *testing.T) {
 		md := metadata.MD{}
 		require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 		initial, _ := span.Context().SamplingPriority()
-		// Kratos snapshots propagation fields but not baggage.
 		headers := md.Copy()
-		headers.Delete("ot-baggage-tenant")
+		if mode == "drop" {
+			// Older Kratos markers omitted legacy baggage.
+			headers.Delete("ot-baggage-tenant")
+		}
+		span.SetBaggageItem("tenant", "changed")
 		md.Set("ot-baggage-tenant", "later")
 		call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, initial, headers}
 		ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)

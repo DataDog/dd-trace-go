@@ -57,6 +57,7 @@ type callState struct {
 	checkReply      bool
 	initialReply    http.Header
 	initialResponse *http.Response
+	initialStatus   int
 }
 
 type grpcErrorPolicy struct {
@@ -227,6 +228,9 @@ func (cfg *config) client(handler middleware.Handler) middleware.Handler {
 				call.checkReply = true
 				if client, ok := tr.(httpClientResponse); ok {
 					call.initialResponse = client.Response() //nolint:bodyclose // Borrowed from the transport; the decoder owns the body.
+					if call.initialResponse != nil {
+						call.initialStatus = call.initialResponse.StatusCode
+					}
 				}
 				if h := tr.ReplyHeader(); hasHeader(h) {
 					call.initialReply = make(http.Header)
@@ -327,10 +331,11 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 	if client, ok := tr.(httpClientResponse); ok {
 		// A retry may fail locally with the previous response still set.
 		resp := client.Response() //nolint:bodyclose // Inspect the borrowed response without consuming or closing it.
-		if resp != nil && resp != call.initialResponse && resp.StatusCode == int(e.Code) {
-			// A defensive copy is a different pointer on every read, even
-			// without I/O. Only use identity when the accessor is stable.
-			if call.initialResponse == nil || client.Response() == resp { //nolint:bodyclose // The transport owns both reads.
+		if resp != nil && resp.StatusCode == int(e.Code) {
+			// A changed status also works for copies and in-place updates.
+			// For repeated statuses only trust a stable accessor's identity.
+			if call.initialResponse == nil || resp.StatusCode != call.initialStatus ||
+				(resp != call.initialResponse && client.Response() == resp) { //nolint:bodyclose // The transport owns both reads.
 				return true
 			}
 		}
@@ -519,7 +524,10 @@ func requestView(raw, before http.Header, header transport.Header) transport.Hea
 	var caller http.Header
 	for _, key := range header.Keys() {
 		values := header.Values(key)
-		if !slices.Equal(before.Values(key), raw.Values(key)) || slices.Equal(values, raw.Values(key)) {
+		// HTTPHeadersCarrier.Set replaces the slice even on a same-value
+		// retry. The shallow snapshot retains the original backing array.
+		old, current := before.Values(key), raw.Values(key)
+		if len(old) != len(current) || (len(old) > 0 && &old[0] != &current[0]) || slices.Equal(values, current) {
 			continue
 		}
 		if caller == nil {
