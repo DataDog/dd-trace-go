@@ -44,7 +44,7 @@ jobs:
   # gate is enabled if the diff cannot be determined or the classifier errors,
   # and for every event other than pull_request.
   #
-  # These jobs set no `name:`, so their check-run names are the job keys, and
+  # Jobs without `name:` use their job keys as check-run names, and
   # `DataDog/ensure-ci-success` in all-green.yml counts a 'skipped' conclusion
   # as success. No join job is needed here.
   changes:
@@ -469,6 +469,7 @@ jobs:
           ./scripts/checklocks.sh
 
   cross-compile:
+    name: cross-compile (${{ matrix.group }})
     needs: [changes]
     if: github.event_name != 'pull_request' || needs.changes.outputs.cross-compile == 'true'
     runs-on: ubuntu-latest
