@@ -369,15 +369,16 @@ func (p *asyncProducer) Close() error {
 }
 
 // AsyncClose triggers a shutdown of the producer and cancels any in-flight
-// async jobs. Like Sarama's AsyncClose, it returns immediately: the shutdown
-// reaches the underlying producer in the background, after every message sent
-// on Input before the call, while the caller drains Successes and Errors.
+// async jobs. It stops the async jobs before it returns, and does not wait for
+// earlier input: the shutdown reaches the underlying producer in the
+// background, after every message sent on Input before the call, while the
+// caller drains Successes and Errors.
 func (p *asyncProducer) AsyncClose() {
+	for _, stop := range p.closeAsync {
+		stop()
+	}
 	go func() {
 		p.waitForInput()
-		for _, stop := range p.closeAsync {
-			stop()
-		}
 		p.AsyncProducer.AsyncClose()
 	}()
 }

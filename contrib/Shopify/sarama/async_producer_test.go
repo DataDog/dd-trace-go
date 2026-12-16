@@ -678,3 +678,33 @@ func TestWrapAsyncProducerCloseWhileDrainingErrors(t *testing.T) {
 		require.True(t, slices.Contains(fromChannel, err) != slices.Contains(returned, err))
 	}
 }
+
+// TestWrapAsyncProducerAsyncCloseStopsAsyncJobsFirst checks that AsyncClose
+// stops the async jobs, such as the cluster ID fetch, before it returns, even
+// while an earlier message still waits for Sarama to read it.
+func TestWrapAsyncProducerAsyncCloseStopsAsyncJobsFirst(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+	producer := WrapAsyncProducer(cfg, raw)
+	var stopped atomic.Bool
+	producer.(*asyncProducer).closeAsync = []func(){func() { stopped.Store(true) }}
+
+	// Sarama does not read this message until the test does.
+	earlier := &sarama.ProducerMessage{Topic: "earlier"}
+	producer.Input() <- earlier
+
+	producer.AsyncClose()
+	require.True(t, stopped.Load(), "AsyncClose returned before it stopped the async jobs")
+	require.False(t, raw.controlled.Load(), "AsyncClose reached Sarama before the earlier message")
+
+	select {
+	case got := <-raw.input:
+		require.Same(t, earlier, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the earlier message")
+	}
+	require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
+	for range producer.Errors() {
+	}
+}

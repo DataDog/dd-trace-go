@@ -994,6 +994,36 @@ func TestWrapAsyncProducerCloseWhileDrainingErrors(t *testing.T) {
 	}
 }
 
+// TestWrapAsyncProducerAsyncCloseCancelsAsyncJobsFirst checks that AsyncClose
+// cancels the async jobs, such as the cluster ID fetch, before it returns,
+// even while an earlier message still waits for Sarama to read it.
+func TestWrapAsyncProducerAsyncCloseCancelsAsyncJobsFirst(t *testing.T) {
+	cfg := sarama.NewConfig()
+	cfg.Version = sarama.V0_11_0_0
+	raw := &controlRecordingProducer{blockedAsyncProducer: newBlockedAsyncProducer()}
+	producer := WrapAsyncProducer(cfg, raw)
+	var cancelled atomic.Bool
+	producer.(*asyncProducer).cancelAsync = []func(){func() { cancelled.Store(true) }}
+
+	// Sarama does not read this message until the test does.
+	earlier := &sarama.ProducerMessage{Topic: "earlier"}
+	producer.Input() <- earlier
+
+	producer.AsyncClose()
+	require.True(t, cancelled.Load(), "AsyncClose returned before it cancelled the async jobs")
+	require.False(t, raw.controlled.Load(), "AsyncClose reached Sarama before the earlier message")
+
+	select {
+	case got := <-raw.input:
+		require.Same(t, earlier, got)
+	case <-time.After(time.Second):
+		t.Fatal("wrapped producer did not forward the earlier message")
+	}
+	require.Eventually(t, raw.controlled.Load, time.Second, 10*time.Millisecond)
+	for range producer.Errors() {
+	}
+}
+
 func TestSyncProducerBootstrapServers(t *testing.T) {
 	for _, tt := range []struct {
 		name     string
