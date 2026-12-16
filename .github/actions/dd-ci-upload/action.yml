@@ -37,7 +37,7 @@ runs:
 
     - name: Datadog CI CLI cache
       id: dd-ci-cli-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ./datadog-ci
         key: datadog-ci-cli-${{ env.DD_CI_CLI_BUILD }}
@@ -52,6 +52,15 @@ runs:
         curl -L --fail --retry 1 --retry-all-errors --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 "${base}/datadog-ci_${{ env.DD_CI_CLI_BUILD }}" \
           --output datadog-ci
         chmod +x datadog-ci
+
+    - name: Save Datadog CI CLI cache
+      if: >-
+        steps.dd-ci-cli-cache.outputs.cache-hit != 'true' &&
+        (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ./datadog-ci
+        key: datadog-ci-cli-${{ env.DD_CI_CLI_BUILD }}
 
     - name: Add CodeOwners to JUnit files
       shell: bash
