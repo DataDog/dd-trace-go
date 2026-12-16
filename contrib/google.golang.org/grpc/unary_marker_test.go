@@ -355,7 +355,8 @@ type decimalPropagator struct {
 func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
 	traceKey := "custom-id"
-	if p.mode == "w3c" || p.mode == "filtered" || p.mode == "duplicate" || p.mode == "flag" {
+	switch p.mode {
+	case "w3c", "filtered", "duplicate", "flag", "stripped", "copy":
 		if p.mode == "filtered" {
 			carrier = w3cOnlyWriter{w}
 		}
@@ -365,6 +366,20 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 		if p.mode == "duplicate" {
 			w.Set("x-static", "same")
 			w.Set("x-static", "same")
+		}
+		if p.mode == "stripped" || p.mode == "copy" {
+			w.Set("operation", strconv.FormatUint(sc.TraceIDLower(), 10))
+			w.Set("operation-parent", strconv.FormatUint(sc.SpanID(), 10))
+			priority, _ := sc.SamplingPriority()
+			if p.mode == "stripped" {
+				w.Set("sample", strconv.FormatBool(priority > 0))
+			} else if priority > 0 {
+				sc.ForeachBaggageItem(func(k, v string) bool {
+					w.Set("ot-baggage-"+k, v)
+					return true
+				})
+			}
+			return nil
 		}
 		w.Set("x-request-id", strconv.FormatUint(sc.TraceIDLower(), 10))
 		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
@@ -394,7 +409,7 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 }
 
 func TestUnaryMarkerW3CWithoutDatadog(t *testing.T) {
-	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate", "flag", "filtered-keep"} {
+	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate", "flag", "filtered-keep", "stripped", "copy"} {
 		t.Run(style, func(t *testing.T) {
 			testW3CWithoutDatadog(t, style)
 		})
@@ -408,7 +423,7 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	switch style {
 	case "filtered", "filtered-keep":
 		mode, style = "filtered", "datadog,tracecontext"
-	case "duplicate", "flag":
+	case "duplicate", "flag", "stripped", "copy":
 		mode, style = style, "tracecontext"
 	}
 	p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, MaxTagsHeaderLen: 512}), mode}
@@ -419,6 +434,9 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	defer tracer.Stop()
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 	defer span.Finish()
+	if mode == "copy" {
+		span.SetBaggageItem("tenant", "acme")
+	}
 	span.SetTag(ext.ManualDrop, true)
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
@@ -441,12 +459,17 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	require.Len(t, md.Get("traceparent"), 1)
 	parent := md.Get("traceparent")[0]
 	require.True(t, strings.HasSuffix(parent, "-00"))
-	md.Set("x-request-id", "456")
+	id := "x-request-id"
+	if mode == "stripped" || mode == "copy" {
+		id = "operation"
+		md.Delete("sample")
+	}
+	md.Set(id, "456")
 	span.SetTag(ext.ManualKeep, true)
 	ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 	out, _ := metadata.FromOutgoingContext(ctx)
 	assert.Equal(t, []string{strings.TrimSuffix(parent, "00") + "01"}, out.Get("traceparent"))
-	assert.Equal(t, []string{"456"}, out.Get("x-request-id"))
+	assert.Equal(t, []string{"456"}, out.Get(id))
 	if mode == "flag" {
 		assert.Equal(t, []string{"true"}, out.Get("x-sampled"))
 	}
@@ -1093,6 +1116,10 @@ func (p aliasPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 			switch k {
 			case "route":
 				w.Set("x-route", v)
+				if v == "checkout" {
+					w.Set("route-alias", v)
+				}
+				w.Set("x-keep-route", v)
 				if v == "blue" {
 					w.Set("x-keep", "yes")
 				}
@@ -1100,6 +1127,10 @@ func (p aliasPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 			case "tenant":
 				w.Set("x-tenant", v)
 				w.Set("x-fixed", v[:min(3, len(v))])
+				w.Set("x-last", v[max(0, len(v)-3):])
+				if len(v) <= 3 {
+					w.Set("x-bounded", v)
+				}
 				w.Set("ot-baggage-tenant", v)
 				w.Set("ot-baggage-tenant", v)
 			}
@@ -1114,7 +1145,7 @@ func TestUnaryMarkerAliasCleanup(t *testing.T) {
 	p := aliasPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext,baggage"})}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
-	for _, tc := range []struct{ route, tenant string }{{"blue", "yes"}, {"team green", "yes"}, {"blue", "abc"}} {
+	for _, tc := range []struct{ route, tenant string }{{"blue", "yes"}, {"team green", "yes"}, {"blue", "abc"}, {"checkout", "dd-"}} {
 		t.Run(tc.route+"/"+tc.tenant, func(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
@@ -1128,12 +1159,14 @@ func TestUnaryMarkerAliasCleanup(t *testing.T) {
 			md := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
 			md.Set("ot-baggage-tenant", tc.tenant)
+			md.Append("x-bounded", tc.tenant)
 			span.SetTag(ext.ManualDrop, true)
 			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(ctx)
 			assert.Empty(t, out.Get("x-keep"))
 			assert.Empty(t, out.Get("keep-"+strings.ReplaceAll(tc.route, " ", "-")))
-			for _, key := range []string{"x-route", "x-tenant", "x-fixed", "ot-baggage-tenant", "baggage"} {
+			assert.Empty(t, out.Get("x-keep-route"))
+			for _, key := range []string{"x-route", "x-tenant", "x-fixed", "x-last", "x-bounded", "route-alias", "ot-baggage-tenant", "baggage"} {
 				assert.Equal(t, md.Get(key), out.Get(key), key)
 			}
 			assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
@@ -1149,9 +1182,11 @@ func TestUnaryMarkerAlternateCorrelations(t *testing.T) {
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 	defer span.Finish()
 	span.SetBaggageItem("tenant", "abc")
+	span.SetBaggageItem("route", "checkout")
 	span.SetTag(ext.ManualKeep, true)
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+	require.Equal(t, []string{"checkout"}, md.Get("x-keep-route"))
 	md.Set("ot-baggage-tenant", "abc")
 	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
 	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
@@ -1162,6 +1197,8 @@ func TestUnaryMarkerAlternateCorrelations(t *testing.T) {
 	assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
 	assert.Equal(t, []string{"456"}, out.Get("request-id"))
 	assert.Equal(t, []string{"abc"}, out.Get("ot-baggage-tenant"))
+	assert.Empty(t, out.Get("x-keep-route"))
+	assert.Equal(t, []string{"checkout"}, out.Get("route-alias"))
 	assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 }
 
@@ -1204,6 +1241,13 @@ func TestUnaryMarkerBatchedCleanup(t *testing.T) {
 	c.reinjected = c.outgoing.Copy()
 	c.includeReinjectedMarkers(span)
 	assert.Equal(t, metadata.Pairs("keep-blue-dd-probe", "yes"), c.missing)
+
+	c.items = map[string]string{"route": "dd-probe-blue"}
+	c.outgoing = metadata.Pairs("route-alias-dd-probe-blue", "dd-probe-blue")
+	c.reinjected = c.outgoing.Copy()
+	c.missing = metadata.MD{}
+	c.includeReinjectedMarkers(span)
+	assert.Empty(t, c.missing)
 }
 
 func TestUnaryMarkerSelectorValueMarker(t *testing.T) {
@@ -1726,8 +1770,29 @@ func (p keepOnlyPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	return p.Propagator.Inject(sc, keepOnlyWriter{carrier.(tracer.TextMapWriter)})
 }
 
+type mappedHeader struct {
+	tracer.Propagator
+	from, to string
+}
+
+type mappedWriter struct {
+	tracer.TextMapWriter
+	from, to string
+}
+
+func (w mappedWriter) Set(k, v string) {
+	if k == w.from {
+		k = w.to
+	}
+	w.TextMapWriter.Set(k, v)
+}
+
+func (p mappedHeader) Inject(sc *tracer.SpanContext, carrier any) error {
+	return p.Propagator.Inject(sc, mappedWriter{carrier.(tracer.TextMapWriter), p.from, p.to})
+}
+
 func TestUnaryMarkerRenamedDatadogWithW3C(t *testing.T) {
-	for _, mode := range []string{"renamed", "standalone-w3c", "keep-only", "missing-priority", "legacy-priority"} {
+	for _, mode := range []string{"renamed", "standalone-w3c", "keep-only", "missing-priority", "legacy-priority", "legacy-keep", "request-id"} {
 		t.Run(mode, func(t *testing.T) { testCustomIDWithW3C(t, mode) })
 	}
 }
@@ -1736,7 +1801,13 @@ func testCustomIDWithW3C(t *testing.T, mode string) {
 	const method = "/example.Service/Call"
 	var p tracer.Propagator = renamingPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", MaxTagsHeaderLen: 512}), false}
 	priorityKey := tracer.DefaultPriorityHeader
-	if mode == "standalone-w3c" {
+	idKey := "custom-id"
+	if mode == "request-id" {
+		idKey = mode
+		p = mappedHeader{p, "custom-id", idKey}
+	} else if mode == "legacy-keep" {
+		p = mappedHeader{keepOnlyPropagator{p}, "x-keep", "ot-baggage-keep"}
+	} else if mode == "standalone-w3c" {
 		p = decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
 		priorityKey = "custom-priority"
 	} else if mode == "keep-only" {
@@ -1753,6 +1824,8 @@ func testCustomIDWithW3C(t *testing.T, mode string) {
 	defer span.Finish()
 	if mode == "legacy-priority" {
 		span.SetBaggageItem("priority", "tenant")
+	} else if mode == "legacy-keep" {
+		span.SetBaggageItem("keep", "yes")
 	}
 	span.SetTag(ext.ManualDrop, true)
 	staged := metadata.MD{}
@@ -1765,8 +1838,8 @@ func testCustomIDWithW3C(t *testing.T, mode string) {
 	other.SetTag(ext.ManualDrop, true)
 	md := metadata.MD{}
 	require.NoError(t, tracer.Inject(other.Context(), grpcutil.MDCarrier(md)))
-	require.NotEqual(t, staged.Get("custom-id"), md.Get("custom-id"))
-	if mode == "keep-only" {
+	require.NotEqual(t, staged.Get(idKey), md.Get(idKey))
+	if mode == "keep-only" || mode == "legacy-keep" {
 		require.Empty(t, md.Get(priorityKey))
 		require.Empty(t, md.Get("x-keep"))
 	} else {
