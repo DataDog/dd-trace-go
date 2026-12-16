@@ -51,7 +51,7 @@
 #   retry_on_corruption_to_file <outfile> <cmd> [args...] # <cmd>'s stdout is captured to <outfile>
 corruption_re='internal compiler error|zip: checksum error|not the start of an archive file|found pointer to free object|fatal error: fault|unexpected signal during runtime execution|signal SIGSEGV'
 # A module file cut short during download. The module cache keeps it, so the wipe must run.
-archive_corruption_re='zip: checksum error|not the start of an archive file|error reading go.mod: missing module declaration'
+archive_corruption_re='zip: checksum error|not the start of an archive file|error reading go.mod: missing module declaration|parsing go.mod: missing module line'
 # Transient module-proxy/network failures. Ordered roughly by observed frequency in this repo.
 network_re='stream error.*(INTERNAL_ERROR|PROTOCOL_ERROR|REFUSED_STREAM)|(proxy|sum)\.golang\.org[^[:space:]]*: [45][0-9][0-9]|(proxy|sum)\.golang\.org.*(i/o timeout|TLS handshake|connection reset|unexpected EOF|no such host|server misbehaving)|google\.com/sorry|dial tcp.*(i/o timeout|connection refused|connection reset)|(Get|reading) "?https://(proxy|sum)\.golang\.org|INTERNAL_ERROR|502 Bad Gateway|500 Internal Server Error|429 Too Many Requests|connection reset by peer'
 
