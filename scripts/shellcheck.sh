@@ -36,11 +36,15 @@ fi
 
 bytes=0
 for file in "${files[@]}"; do
-  if [[ "$file" == /* || "$file" == -* || ! -f "$file" ]]; then
+  checked=$file
+  case "$OSTYPE" in
+    msys* | cygwin*) checked=${file//\\//} ;;
+  esac
+  if [[ "$file" == [a-zA-Z]:* || "$file" == \\* || "$checked" == /* || "$file" == -* || ! -f "$checked" ]]; then
     echo "Invalid shell script: $file" >&2
     exit 2
   fi
-  remaining=$file
+  remaining=$checked
   current=""
   while :; do
     part=${remaining%%/*}

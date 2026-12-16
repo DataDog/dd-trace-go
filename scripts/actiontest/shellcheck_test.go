@@ -16,14 +16,26 @@ import (
 )
 
 func TestShellcheckScript(t *testing.T) {
+	startup := filepath.Join(t.TempDir(), "bash-env")
+	if err := os.WriteFile(startup, []byte("PATH=/missing\necho unexpected-startup\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BASH_ENV", startup)
+	var env []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(key, "BASH_ENV") {
+			env = append(env, entry)
+		}
+	}
 	script, err := filepath.Abs("../shellcheck.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	tests := []struct {
-		name, invalid, p1out, p2out, p2err string
-		p1, p2, want                       int
-		docker, noScripts, empty           bool
+		name, invalid, input, p1out, p2out, p2err string
+		p1, p2, want                              int
+		docker, noScripts, empty, windows         bool
 	}{
 		{name: "clean"},
 		{name: "pass 1 finding", p1: 1, want: 1},
@@ -32,7 +44,15 @@ func TestShellcheckScript(t *testing.T) {
 		{name: "pass 2 status 2 with no diff", p2: 2, p2err: "execution error", want: 2},
 		{name: "pass 1 status 3", p1: 3, want: 2},
 		{name: "absolute path", invalid: "absolute", want: 2},
+		{name: "native Windows absolute path", invalid: "native absolute", want: 2, windows: true},
+		{name: "drive relative path", invalid: `C:scripts\a file.sh`, want: 2, windows: true},
+		{name: "backslash rooted path", invalid: "rooted Windows", want: 2, windows: true},
+		{name: "UNC path", invalid: `\\server\share\a file.sh`, want: 2, windows: true},
 		{name: "parent path", invalid: "scripts/../scripts/a file.sh", want: 2},
+		{name: "Windows parent path", invalid: `scripts\..\scripts\a file.sh`, want: 2, windows: true},
+		{name: "Windows file symlink", invalid: `scripts\link.sh`, want: 2, windows: true},
+		{name: "Windows directory symlink", invalid: `scripts\linked\a file.sh`, want: 2, windows: true},
+		{name: "Windows relative path", input: `scripts\a file.sh`, windows: true},
 		{name: "leading dash", invalid: "-file.sh", want: 2},
 		{name: "missing file", invalid: "scripts/missing.sh", want: 2},
 		{name: "file symlink", invalid: "scripts/link.sh", want: 2},
@@ -51,6 +71,7 @@ func TestShellcheckScript(t *testing.T) {
 			}
 			pwd := exec.CommandContext(t.Context(), "bash", "-c", "pwd -P")
 			pwd.Dir = dir
+			pwd.Env = env
 			pwdOutput, err := pwd.Output()
 			if err != nil {
 				t.Fatal(err)
@@ -113,9 +134,21 @@ exit "$P1"
 			invalid := tc.invalid
 			if invalid == "absolute" {
 				invalid = shellDir + "/scripts/a file.sh"
+			} else if invalid == "native absolute" {
+				invalid = `C:\scripts\a file.sh`
+				if filepath.VolumeName(dir) != "" {
+					invalid = filepath.Join(dir, "scripts", "a file.sh")
+				}
+			} else if invalid == "rooted Windows" {
+				invalid = `\scripts\a file.sh`
+				if volume := filepath.VolumeName(dir); volume != "" {
+					invalid = strings.TrimPrefix(filepath.Join(dir, "scripts", "a file.sh"), volume)
+				}
 			}
 			if invalid != "" {
 				args = append(args, invalid)
+			} else if tc.input != "" {
+				args = append(args, tc.input)
 			}
 			cmd := exec.CommandContext(t.Context(), "bash", args...)
 			cmd.Dir = dir
@@ -124,7 +157,10 @@ exit "$P1"
 				fmt.Sprintf("P1=%d", tc.p1), fmt.Sprintf("P2=%d", tc.p2),
 				"P1OUT=" + tc.p1out, "P2OUT=" + tc.p2out, "P2ERR=" + tc.p2err,
 			}
-			for _, entry := range os.Environ() {
+			if tc.windows {
+				overrides = append(overrides, "OSTYPE=msys")
+			}
+			for _, entry := range env {
 				key, _, _ := strings.Cut(entry, "=")
 				overridden := false
 				for _, value := range overrides {
@@ -170,12 +206,16 @@ exit "$P1"
 			if readErr != nil {
 				t.Fatal(readErr)
 			}
-			if tc.name != "clean" && tc.name != "docker clean" {
-				return
-			}
 			passes := strings.Split(strings.TrimPrefix(string(data), "---\n"), "---\n")
-			if len(passes) != 2 {
-				t.Fatalf("runner calls = %q, want 2 passes", data)
+			wantPasses := 2
+			if tc.p1 >= 2 {
+				wantPasses = 1
+			}
+			if len(passes) != wantPasses {
+				t.Fatalf("runner calls = %q, want %d passes", data, wantPasses)
+			}
+			if tc.name != "clean" && tc.name != "docker clean" && tc.input == "" {
+				return
 			}
 			for i, pass := range passes {
 				got := strings.Split(strings.TrimSuffix(pass, "\n"), "\n")
@@ -195,8 +235,12 @@ exit "$P1"
 				}
 				files := got[len(flags):]
 				slices.Sort(files)
-				if !slices.Equal(files, []string{".github/b.sh", "scripts/a file.sh"}) {
-					t.Errorf("pass %d files = %q", i+1, files)
+				wantFiles := []string{".github/b.sh", "scripts/a file.sh"}
+				if tc.input != "" {
+					wantFiles = []string{tc.input}
+				}
+				if !slices.Equal(files, wantFiles) {
+					t.Errorf("pass %d files = %q, want %q", i+1, files, wantFiles)
 				}
 			}
 		})
