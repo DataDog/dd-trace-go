@@ -164,8 +164,9 @@ func TestSyncProducerSendMessagesPartialFailure(t *testing.T) {
 
 	// Only the messages that were sent get a produce offset backlog. The
 	// failed message must not produce one.
-	var tags []string
-	for _, b := range mt.SentDSMBacklogs() {
+	backlogs := mt.SentDSMBacklogs()
+	tags := make([]string, 0, len(backlogs))
+	for _, b := range backlogs {
 		tags = append(tags, strings.Join(b.Tags, ","))
 	}
 	assert.Contains(t, tags, "partition:0,topic:ok-topic,type:kafka_produce")
