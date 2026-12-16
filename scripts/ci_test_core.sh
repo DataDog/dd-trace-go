@@ -6,9 +6,9 @@ report_error=0
 BUILD_TAGS="${BUILD_TAGS:-}"
 CORE_SHARD="${CORE_SHARD:-all}"
 case "$CORE_SHARD" in
-  all | 0/3 | 1/3 | 2/3) ;;
+  all | gotesting | other) ;;
   *)
-    echo "Invalid CORE_SHARD: $CORE_SHARD (expected all, 0/3, 1/3, or 2/3)" >&2
+    echo "Invalid CORE_SHARD: $CORE_SHARD (expected all, gotesting, or other)" >&2
     exit 1
     ;;
 esac
@@ -29,6 +29,7 @@ github\.com/DataDog/dd-trace-go/v2/instrumentation/httptrace)$"
 # packages with a go.mod of their own are tested by ci_test_contrib.sh, and the
 # ones without, such as contrib/confluentinc/confluent-kafka-go/kafkatrace,
 # belong to the root module and are tested here.
+GOTESTING_PKG="github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting"
 ALL_PACKAGES="$($GO_CMD list ./...)"
 mapfile -t SHUFFLE_PACKAGES < <(grep -Ev "$NO_SHUFFLE_PATTERN" <<< "$ALL_PACKAGES" || true)
 mapfile -t NO_SHUFFLE_PACKAGES < <(grep -E "$NO_SHUFFLE_PATTERN" <<< "$ALL_PACKAGES" || true)
@@ -37,19 +38,22 @@ if [[ ${#SHUFFLE_PACKAGES[@]} -eq 0 || ${#NO_SHUFFLE_PACKAGES[@]} -eq 0 ]]; then
   exit 1
 fi
 
-if [[ "$CORE_SHARD" == "1/3" || "$CORE_SHARD" == "2/3" ]]; then
-  offset=0
-  [[ "$CORE_SHARD" == "2/3" ]] && offset=1
-  SELECTED_SHUFFLE_PACKAGES=()
-  for ((i = offset; i < ${#SHUFFLE_PACKAGES[@]}; i += 2)); do
-    SELECTED_SHUFFLE_PACKAGES+=("${SHUFFLE_PACKAGES[i]}")
-  done
-  SHUFFLE_PACKAGES=("${SELECTED_SHUFFLE_PACKAGES[@]}")
-  if [[ ${#SHUFFLE_PACKAGES[@]} -eq 0 ]]; then
-    echo "CORE_SHARD=$CORE_SHARD selected no packages" >&2
-    exit 1
-  fi
-fi
+case "$CORE_SHARD" in
+  gotesting)
+    SELECTED_PACKAGES="$(printf '%s\n' "${SHUFFLE_PACKAGES[@]}" | grep -Fx "$GOTESTING_PKG")" || {
+      echo "CORE_SHARD=$CORE_SHARD selected no packages: $GOTESTING_PKG not found" >&2
+      exit 1
+    }
+    mapfile -t SHUFFLE_PACKAGES <<< "$SELECTED_PACKAGES"
+    ;;
+  other)
+    SELECTED_PACKAGES="$(printf '%s\n' "${SHUFFLE_PACKAGES[@]}" | grep -Fxv "$GOTESTING_PKG")" || {
+      echo "CORE_SHARD=$CORE_SHARD selected no packages" >&2
+      exit 1
+    }
+    mapfile -t SHUFFLE_PACKAGES <<< "$SELECTED_PACKAGES"
+    ;;
+esac
 
 # Set +e so that we run all test commands even if one fails
 set +e
@@ -89,13 +93,11 @@ if [[ -n "${GO_TEST_TIMEOUT:-}" ]]; then
   echo "Raising per-binary test timeout to ${GO_TEST_TIMEOUT}"
 fi
 
-if [[ "$CORE_SHARD" != "0/3" ]]; then
-  gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -shuffle=on -coverprofile=coverage.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${SHUFFLE_PACKAGES[@]}"
-  test_exit=$?
-  [[ $test_exit -ne 0 ]] && report_error=1
-fi
+gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -shuffle=on -coverprofile=coverage.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${SHUFFLE_PACKAGES[@]}"
+test_exit=$?
+[[ $test_exit -ne 0 ]] && report_error=1
 
-if [[ "$CORE_SHARD" == "all" || "$CORE_SHARD" == "0/3" ]]; then
+if [[ "$CORE_SHARD" != "gotesting" ]]; then
   gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-noshuffle.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -coverprofile=coverage-noshuffle.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${NO_SHUFFLE_PACKAGES[@]}"
   test_exit=$?
   [[ $test_exit -ne 0 ]] && report_error=1
