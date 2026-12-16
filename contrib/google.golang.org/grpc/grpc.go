@@ -201,8 +201,12 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD) bo
 
 // Compare trace IDs, not span IDs: another interceptor may have injected
 // a child of this root, or an entirely unrelated trace.
-func (c *samplingSnapshot) replaced(span *tracer.Span, out metadata.MD) bool {
-	before := metadata.MD(c.MDCarrier)
+func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) bool {
+	// Use staged IDs for identity but keep the replay on c for customDecision:
+	// Kratos replaces repeated writes while both replay carriers append.
+	if before == nil {
+		before = metadata.MD(c.MDCarrier)
+	}
 	// Compare a key present on both sides. Prefer a configured or
 	// standard trace ID to a pair inferred from possibly correlated IDs.
 	var traceHeader string
@@ -215,13 +219,11 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, out metadata.MD) bool {
 			break
 		}
 	}
-	// If the writer renamed the Datadog key, compare it independently
-	// of W3C and B3. If a known key was stripped instead, the inferred
-	// pair could be unrelated correlation IDs.
+	// A wrapper can filter Datadog entirely while still reporting its
+	// configuration. Require a separate decision even for renamed keys.
 	stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 	otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-	renamed := c.traceHeader != "" && !stagedID
-	if traceHeader == "" && shared(c.wireKey) && (renamed || !otherFormat || (!stagedID && c.customDecision(span, out))) {
+	if traceHeader == "" && shared(c.wireKey) && (!otherFormat || (!stagedID && c.customDecision(span, out))) {
 		traceHeader = c.wireKey
 	}
 	if traceHeader != "" {
@@ -362,7 +364,6 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 						traceField(old, ";", "t.dm:") != traceField(current, ";", "t.dm:") ||
 						traceField(staged.Get("x-datadog-tags"), ",", "_dd.p.dm=") != traceField(before.Get("x-datadog-tags"), ",", "_dd.p.dm=")
 				}
-				snapshot.MDCarrier = grpcutil.MDCarrier(staged)
 				before["x-datadog-tags"] = staged.Get("x-datadog-tags")
 				before["tracestate"] = staged.Get("tracestate")
 				// The built-in baggage propagator skips sampling-only replay.
@@ -372,7 +373,7 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			}
 			if refresh && !manual {
 				md, _ := metadata.FromOutgoingContext(ctx)
-				refresh = !snapshot.replaced(span, md)
+				refresh = !snapshot.replaced(span, staged, md)
 			}
 			if refresh {
 				md, _ := metadata.FromOutgoingContext(ctx)
@@ -865,8 +866,9 @@ func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 }
 
 // A delegated propagator can copy baggage under any alias on keep.
-// Remove only matching inputs: another field's value may select this
-// marker's key. Share the resulting replay across aliases of one value.
+// Vary matching inputs rather than deleting them: a route can select
+// the marker key and also happen to equal its constant value. A baggage
+// copy follows the changed value; a marker follows only the changed key.
 func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 	for key, values := range c.reinjected {
 		wire := c.outgoing[key]
@@ -886,24 +888,33 @@ func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
 		aliases[wire[0]] = append(aliases[wire[0]], key)
 	}
 	for value, keys := range aliases {
+		const suffix = "-dd-probe"
 		decoded, err := url.PathUnescape(value)
-		var filtered map[string]string
+		var probe map[string]string
 		for name, item := range c.items {
 			if value == item || (err == nil && decoded == item) {
-				if filtered == nil {
-					filtered = maps.Clone(c.items)
+				if probe == nil {
+					probe = maps.Clone(c.items)
 				}
-				delete(filtered, name)
+				probe[name] = item + suffix
 			}
 		}
-		if filtered == nil {
+		if probe == nil {
 			continue
 		}
-		markers := replaySelectors(span, filtered)
+		markers := replaySelectors(span, probe)
+		selector := strings.ToLower(value)
 		for _, key := range keys {
-			if !slices.Contains(markers[key], value) {
-				delete(c.missing, key)
+			if slices.Contains(markers[key], value) {
+				continue
 			}
+			if selector != "" && strings.Contains(key, selector) {
+				moved := strings.ReplaceAll(key, selector, selector+suffix)
+				if slices.Contains(markers[moved], value) {
+					continue
+				}
+			}
+			delete(c.missing, key)
 		}
 	}
 }
