@@ -45,7 +45,6 @@ runs:
     # Warm the fixture module graph outside test timeouts even on a binary hit;
     # on a warm module cache this is a no-op.
     - name: Download fixture modules
-      if: steps.cache-orchestrion-restore.outputs.cache-hit == 'true'
       shell: bash
       working-directory: internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion
       run: |-
