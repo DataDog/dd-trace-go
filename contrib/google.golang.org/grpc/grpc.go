@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net/url"
 	"reflect"
 	"slices"
 	"strings"
@@ -126,6 +125,15 @@ type stagedCarrier struct {
 
 func (stagedCarrier) DatadogStagedHeaders() {}
 
+// Unlike the original injection, neither side of a sampling comparison
+// should re-emit baggage. A writer adapter may hide carrier methods.
+type samplingSnapshot struct {
+	stagedCarrier
+	previous *int
+}
+
+func (c *samplingSnapshot) DatadogSamplingHeaders() *int { return c.previous }
+
 func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 	c.traceHeader = key
 	c.Set(key, value)
@@ -216,9 +224,11 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	// Middleware can force a decision after Kratos prepared the headers,
 	// even when this interceptor has no options of its own.
 	var changed bool
+	var previous int
 	if injected, ok := marker.(interface{ KratosGRPCPriority() int }); ok && kind == ext.SpanKindClient {
 		current, _ := span.Context().SamplingPriority()
-		changed = current != injected.KratosGRPCPriority()
+		previous = injected.KratosGRPCPriority()
+		changed = current != previous
 	}
 	// A numeric AppSec keep is handled by Span.SetTag, not the boolean
 	// manual tag path. Snapshot before applying it even without other tags.
@@ -227,20 +237,28 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 	var priority int
 	if refresh {
 		before = metadata.MD{}
-		if manual {
-			if err := tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}); err != nil {
-				before = nil
-			}
-		} else {
-			snapshot := &stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}
-			md, _ := metadata.FromOutgoingContext(ctx)
-			refresh = tracer.Inject(span.Context(), snapshot) == nil && !snapshot.replaced(md)
-		}
-		// A fresh snapshot already contains a middleware's decision. For
-		// custom fields compare against what Kratos actually injected.
+		snapshot := &samplingSnapshot{stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)}}
 		if changed {
-			if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); ok && original.KratosGRPCHeaders() != nil {
-				before = original.KratosGRPCHeaders()
+			snapshot.previous = &previous
+		}
+		if err := tracer.Inject(span.Context(), snapshot); err != nil {
+			before = nil
+			refresh = manual
+		} else if !manual {
+			md, _ := metadata.FromOutgoingContext(ctx)
+			refresh = !snapshot.replaced(md)
+		}
+		// Keep the actual staged values, but only for fields emitted by
+		// the old decision without baggage. This includes keep-only keys.
+		if original, ok := marker.(interface{ KratosGRPCHeaders() metadata.MD }); changed && ok {
+			if staged := original.KratosGRPCHeaders(); staged != nil {
+				for key := range before {
+					if values, found := staged[key]; found {
+						before[key] = values
+					} else {
+						delete(before, key)
+					}
+				}
 			}
 		}
 		priority, _ = span.Context().SamplingPriority()
@@ -295,47 +313,13 @@ type samplingCarrier struct {
 	outgoing     metadata.MD
 	before       metadata.MD
 	missing      metadata.MD
-	baggage      map[string]string
 	maxTagsLen   int
 	stateChanged bool
 }
 
 func (*samplingCarrier) DatadogFinalizeHeaders() {}
 
-func (c *samplingCarrier) PreserveDatadogBaggage(prefix string) {
-	prefix = strings.ToLower(prefix)
-	for key := range c.missing {
-		if name, ok := strings.CutPrefix(key, prefix); ok {
-			// gRPC rejects percent-encoded keys, so staged names need no decoding.
-			if _, exists := c.baggage[name]; exists {
-				delete(c.missing, key)
-			}
-		}
-	}
-}
-
-// A wrapper exposing only TextMapWriter hides both the configured prefix
-// and the baggage callback. Match the item value too: the same name can
-// designate a sampling field when baggage travels separately via W3C.
-func (c *samplingCarrier) isBaggage(key, value string) bool {
-	if len(c.baggage) == 0 {
-		return false
-	}
-	decoded, err := url.PathUnescape(value)
-	matches := func(item string) bool {
-		return value == item || (err == nil && decoded == strings.TrimSpace(item))
-	}
-	if name, ok := strings.CutPrefix(key, tracer.DefaultBaggageHeaderPrefix); ok {
-		item, exists := c.baggage[name]
-		return exists && matches(item)
-	}
-	for name, item := range c.baggage {
-		if name != "" && strings.HasSuffix(key, name) && matches(item) {
-			return true
-		}
-	}
-	return false
-}
+func (*samplingCarrier) DatadogSamplingHeaders() *int { return nil }
 
 func (c *samplingCarrier) SetDatadogTraceTags(key, value string, limit int) {
 	c.maxTagsLen = limit
@@ -401,7 +385,7 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
-		if c.before == nil || slices.Contains(c.before.Get(key), value) || c.isBaggage(key, value) {
+		if c.before == nil || slices.Contains(c.before.Get(key), value) {
 			return
 		}
 	}
@@ -600,15 +584,6 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 	md, _ := metadata.FromOutgoingContext(ctx)
 	fields := metadata.MD{}
 	carrier := &samplingCarrier{MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, before: before, missing: maps.Clone(before)}
-	// Custom propagators can write span baggage through plain Set. Collect
-	// the items outside Inject, which can hold the baggage read lock.
-	span.Context().ForeachBaggageItem(func(key, value string) bool {
-		if carrier.baggage == nil {
-			carrier.baggage = make(map[string]string)
-		}
-		carrier.baggage[strings.ToLower(strings.TrimSpace(key))] = value
-		return true
-	})
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
@@ -625,7 +600,7 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before metadata.MD,
 		if _, emitted := fields[key]; emitted || key == tracer.DefaultBaggageHeader || len(staged) != 1 {
 			continue
 		}
-		if slices.Equal(md[key], staged) && !carrier.isBaggage(key, staged[0]) {
+		if slices.Equal(md[key], staged) {
 			fields[key] = nil
 		}
 	}

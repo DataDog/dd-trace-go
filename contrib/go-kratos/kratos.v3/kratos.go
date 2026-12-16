@@ -335,7 +335,7 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 			if call.initialResponse == nil || resp.StatusCode != call.initialStatus {
 				return true
 			}
-			if resp != call.initialResponse && freshResponse(call.initialResponse, resp, client.Response()) { //nolint:bodyclose // Borrowed from the transport.
+			if resp != call.initialResponse && freshResponse(call.initialResponse, resp, client.Response(), e) { //nolint:bodyclose // Borrowed from the transport.
 				return true
 			}
 		}
@@ -345,7 +345,7 @@ func hasHTTPResponse(err error, call *callState, tr transport.Transporter) bool 
 
 // A shallow copy has a new address even after a local failure. Only use
 // identities that are stable across reads of the current response.
-func freshResponse(previous, current, again *http.Response) bool {
+func freshResponse(previous, current, again *http.Response, err *kratoserrors.Error) bool {
 	if again == nil {
 		return false
 	}
@@ -356,9 +356,10 @@ func freshResponse(previous, current, again *http.Response) bool {
 	if body.Kind() == reflect.Pointer && !body.IsNil() && current.Body == again.Body && current.Body != previous.Body {
 		return true
 	}
-	// Replacing a populated map with an empty one can just be retry
-	// cleanup. Require independent response evidence in that case.
-	if len(previous.Header) != 0 && len(current.Header) == 0 {
+	// Retry cleanup can replace even an already empty map. Without a
+	// distinct request or body, only accept a new empty map for the
+	// status-only error returned by Kratos decoding an empty response.
+	if len(current.Header) == 0 && (err.Reason != kratoserrors.UnknownReason || err.Message != "" || len(err.Metadata) != 0) {
 		return false
 	}
 	header := reflect.ValueOf(current.Header).Pointer()
