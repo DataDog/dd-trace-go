@@ -360,8 +360,10 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	// empty placeholders. Inspect size without reading a borrowed body.
 	header := reflect.ValueOf(current.Header).Pointer()
 	newHeader := header != 0 && header == reflect.ValueOf(again.Header).Pointer() && header != reflect.ValueOf(previous.Header).Pointer()
-	body := reflect.ValueOf(current.Body)
-	if body.Comparable() && !body.IsZero() && current.Body == again.Body && current.Body != previous.Body && wrappedBodyHasData(body) {
+	if current.ContentLength > 0 && current.ContentLength == again.ContentLength && current.ContentLength != previous.ContentLength {
+		return true
+	}
+	if r := bodyReader(current.Body); r != nil && r == bodyReader(again.Body) && r != bodyReader(previous.Body) {
 		return true
 	}
 	// Retry cleanup can replace even an already empty map. Without a
@@ -373,27 +375,39 @@ func freshResponse(previous, current, again *http.Response, err *kratoserrors.Er
 	return newHeader
 }
 
-func wrappedBodyHasData(body reflect.Value) bool {
-	// A changed pointer by itself can also be an empty cleanup wrapper.
-	// io.NopCloser embeds the reader but hides its Size method.
-	if body.Kind() != reflect.Struct || body.Type().PkgPath() != "io" {
-		return false
+// Compare the underlying reader, not the (possibly non-comparable)
+// wrapper. Size survives decoding; the capacity of a drained bytes.Buffer
+// cannot distinguish a response from a reset or preallocated buffer.
+func bodyReader(body io.Reader) io.Reader {
+	// Bound traversal in case a wrapper embeds itself through an interface.
+	for range 8 {
+		switch r := body.(type) {
+		case *strings.Reader:
+			if r != nil && r.Size() > 0 {
+				return r
+			}
+			return nil
+		case *bytes.Reader:
+			if r != nil && r.Size() > 0 {
+				return r
+			}
+			return nil
+		}
+		v := reflect.Indirect(reflect.ValueOf(body))
+		if v.Kind() != reflect.Struct {
+			return nil
+		}
+		body = nil
+		for i := range v.NumField() {
+			if f := v.Field(i); f.CanInterface() && v.Type().Field(i).Anonymous {
+				if reader, ok := reflect.TypeAssert[io.Reader](f); ok {
+					body = reader
+					break
+				}
+			}
+		}
 	}
-	reader := body.FieldByName("Reader")
-	if !reader.CanInterface() {
-		return false
-	}
-	switch r := reader.Interface().(type) {
-	case *bytes.Buffer:
-		// ReadAll drains the buffer and resets Len, but retains its
-		// backing storage. A new zero-value buffer has no storage.
-		return r != nil && r.Cap() > 0
-	case *strings.Reader:
-		return r != nil && r.Size() > 0
-	case *bytes.Reader:
-		return r != nil && r.Size() > 0
-	}
-	return false
+	return nil
 }
 
 func (c *callState) replyChanged(h transport.Header) bool {
@@ -877,12 +891,10 @@ func (c *grpcCarrier) Set(key, value string) {
 	}
 	// Keep the staged values even for custom sampling fields whose names
 	// overlap with legacy baggage. The interceptor compares them on refresh.
-	if key != tracer.DefaultBaggageHeader {
-		if c.injected == nil {
-			c.injected = metadata.MD{}
-		}
-		c.injected.Set(key, value)
+	if c.injected == nil {
+		c.injected = metadata.MD{}
 	}
+	c.injected.Set(key, value)
 	if key == tracer.DefaultBaggageHeader || strings.HasPrefix(key, tracer.DefaultBaggageHeaderPrefix) {
 		// Kratos reuses the transport across retries. Header has no Delete,
 		// so keep new baggage in the attempt-local metadata when possible.

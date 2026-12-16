@@ -484,6 +484,7 @@ func TestClientGRPCLegacyBaggageRetry(t *testing.T) {
 				assert.Equal(t, tenant, call.KratosGRPCBaggage()["tenant"])
 				assert.Equal(t, []string{tenant}, staged.Get("ot-baggage-tenant"))
 				assert.Equal(t, []string{"east"}, staged.Get("ot-baggage-region"))
+				assert.Contains(t, strings.Join(staged.Get("baggage"), ","), "tenant="+tenant)
 				assert.Equal(t, "east", header.Get("ot-baggage-region"))
 				assert.Equal(t, "pro", header.Get("ot-baggage-plan"))
 			}
@@ -1024,6 +1025,13 @@ func TestHTTPClientHeaderlessResponse(t *testing.T) {
 	}
 }
 
+type readerBody struct {
+	*strings.Reader
+	padding []byte
+}
+
+func (readerBody) Close() error { return nil }
+
 func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
@@ -1037,6 +1045,11 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 		{"json_reused_headers", false, true},
 		{"json_nil_headers", false, true},
 		{"json_buffer", false, true},
+		{"json_buffer_unknown", false, true},
+		{"json_pointer", false, true},
+		{"json_noncomparable", false, true},
+		{"reset_buffer", true, false},
+		{"preallocated_buffer", false, false},
 		{"body_cleanup", false, false},
 		{"combined_cleanup", false, false},
 		{"pointer_cleanup", true, false},
@@ -1070,9 +1083,17 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					tr.response = &http.Response{StatusCode: 503, Header: h, Body: http.NoBody}
 					if strings.HasPrefix(tc.name, "json_") {
 						const data = `{"code":503,"reason":"BUSY","message":"retry"}`
-						if tc.name == "json_buffer" {
+						switch tc.name {
+						case "json_buffer", "json_buffer_unknown":
 							tr.response.Body = io.NopCloser(bytes.NewBufferString(data))
-						} else {
+							if tc.name == "json_buffer" {
+								tr.response.ContentLength = int64(len(data))
+							}
+						case "json_pointer":
+							tr.response.Body = &readerBody{Reader: strings.NewReader(data)}
+						case "json_noncomparable":
+							tr.response.Body = readerBody{Reader: strings.NewReader(data)}
+						default:
 							tr.response.Body = io.NopCloser(strings.NewReader(data))
 						}
 					}
@@ -1082,6 +1103,13 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 					tr.response.Body = io.NopCloser(strings.NewReader(""))
 				} else if tc.name == "pointer_cleanup" {
 					tr.response.Body = &struct{ io.ReadCloser }{http.NoBody}
+				} else if tc.name == "reset_buffer" || tc.name == "preallocated_buffer" {
+					buf := bytes.NewBuffer(make([]byte, 0, 128))
+					if tc.name == "reset_buffer" {
+						buf.WriteString("stale response")
+						buf.Reset()
+					}
+					tr.response.Body = io.NopCloser(buf)
 				}
 				if tc.name != "body_cleanup" {
 					tr.response.Header = http.Header(tr.reply)
@@ -1091,6 +1119,12 @@ func TestHTTPClientResetRetainedHeaders(t *testing.T) {
 			_, err := handler(ctx, nil)
 			span := findSpan(t, mt, "kratos.client.request", ext.SpanKindClient)
 			require.Error(t, err)
+			if tc.name == "json_buffer_unknown" {
+				// A drained buffer is indistinguishable from retry cleanup.
+				assert.Nil(t, span.Tag(ext.HTTPCode))
+				assert.Equal(t, err.Error(), span.Tag(ext.ErrorMsg))
+				return
+			}
 			if tc.received {
 				assert.Equal(t, "503", span.Tag(ext.HTTPCode))
 				assert.Nil(t, span.Tag(ext.ErrorMsg))

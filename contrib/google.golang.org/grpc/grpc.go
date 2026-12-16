@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 
@@ -131,10 +133,26 @@ type samplingSnapshot struct {
 	stagedCarrier
 	previous *int
 	items    map[string]string
+	traceID  string
+	spanID   string
+	pending  string
+	wireKey  string
 }
 
-// A root span can have identical trace, parent, and request IDs.
-// Use the configured trace key rather than inferring it from their values.
+// Writer adapters can rename the trace key, and standalone propagators
+// have no configuration to report. Track the trace/parent pair as a
+// fallback, never a lone matching value (e.g. a request ID).
+func (c *samplingSnapshot) Set(key, value string) {
+	if c.pending != "" && value == c.spanID {
+		c.wireKey = c.pending
+	}
+	c.pending = ""
+	if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
+		c.pending = key
+	}
+	c.MDCarrier.Set(key, value)
+}
+
 func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader string, _ int) {
 	c.traceHeader = traceHeader
 }
@@ -273,6 +291,8 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 		snapshot := &samplingSnapshot{
 			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(before)},
 			items:         items,
+			traceID:       strconv.FormatUint(span.Context().TraceIDLower(), 10),
+			spanID:        strconv.FormatUint(span.Context().SpanID(), 10),
 		}
 		if changed {
 			snapshot.previous = &previous
@@ -295,8 +315,15 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				snapshot.MDCarrier = grpcutil.MDCarrier(staged)
 				before["x-datadog-tags"] = staged.Get("x-datadog-tags")
 				before["tracestate"] = staged.Get("tracestate")
+				// The built-in baggage propagator skips sampling-only replay.
+				if baggage := staged.Get(tracer.DefaultBaggageHeader); len(baggage) > 0 {
+					before[tracer.DefaultBaggageHeader] = baggage
+				}
 			}
 			if refresh && !manual {
+				if len(metadata.MD(snapshot.MDCarrier).Get(snapshot.traceHeader)) == 0 {
+					snapshot.traceHeader = snapshot.wireKey
+				}
 				md, _ := metadata.FromOutgoingContext(ctx)
 				refresh = !snapshot.replaced(md)
 			}
@@ -354,6 +381,7 @@ type samplingCarrier struct {
 	before       metadata.MD
 	missing      metadata.MD
 	items        map[string]string
+	baggage      map[string]string
 	maxTagsLen   int
 	stateChanged bool
 }
@@ -380,7 +408,10 @@ func (c *samplingCarrier) baggageField(key, value string) bool {
 		if strings.EqualFold(k, name) && (v == value || (err == nil && v == decoded)) {
 			// If the propagator already serialized this item via W3C,
 			// a priority-dependent legacy field is a separate marker.
-			wire, sent := w3cItem(c.before, k)
+			if c.baggage == nil {
+				c.baggage = w3cItems(c.before)
+			}
+			wire, sent := c.baggage[k]
 			return !sent || wire != v
 		}
 	}
@@ -652,11 +683,15 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 // Replay uses the staged selector so its old marker can be removed.
 func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string) map[string]string {
 	var updated map[string]string
+	var baggage map[string]string
 	span.Context().ForeachBaggageItem(func(key, value string) bool {
 		if old, ok := staged[key]; ok && old == value {
 			return true
 		}
-		if wire, ok := outgoingItem(md, key); ok && wire == value {
+		if baggage == nil {
+			baggage = w3cItems(md)
+		}
+		if wire, ok := outgoingItem(md, baggage, key); ok && wire == value {
 			if updated == nil {
 				updated = make(map[string]string, len(staged))
 				maps.Copy(updated, staged)
@@ -671,33 +706,43 @@ func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string) 
 	return staged
 }
 
-// As in tracer extraction, the last gRPC header wins as a whole and
-// later members in that header replace earlier values of the same key.
-func w3cItem(md metadata.MD, key string) (string, bool) {
+var baggageExtractor = sync.OnceValue(func() tracer.Propagator {
+	return tracer.NewPropagator(&tracer.PropagatorConfig{
+		InjectStyle: "baggage", ExtractStyle: "baggage", BehaviorExtract: "continue",
+	})
+})
+
+// Use the tracer's validation, duplicate handling and item/byte budgets.
+func w3cItems(md metadata.MD) map[string]string {
+	items := make(map[string]string)
 	lines := md.Get(tracer.DefaultBaggageHeader)
 	if len(lines) == 0 {
-		return "", false
+		return items
 	}
-	var value string
-	for member := range strings.SplitSeq(lines[len(lines)-1], ",") {
-		pair, _, _ := strings.Cut(member, ";")
-		k, v, ok := strings.Cut(pair, "=")
-		if ok && strings.TrimSpace(k) == key {
-			value = strings.TrimSpace(v)
+	line := lines[len(lines)-1]
+	// Properties are not part of a selector. Preserve their byte cost
+	// and leave percent-encoded semicolons in the value untouched.
+	if strings.Contains(line, ";") {
+		members := strings.Split(line, ",")
+		for i, member := range members {
+			if pair, _, ok := strings.Cut(member, ";"); ok {
+				members[i] = pair + strings.Repeat(" ", len(member)-len(pair))
+			}
 		}
+		line = strings.Join(members, ",")
 	}
-	if value == "" {
-		return "", false
+	sc, err := baggageExtractor().Extract(tracer.TextMapCarrier{tracer.DefaultBaggageHeader: line})
+	if err == nil && sc != nil {
+		sc.ForeachBaggageItem(func(k, v string) bool {
+			items[k] = v
+			return true
+		})
 	}
-	decoded, err := url.PathUnescape(value)
-	if err != nil {
-		return value, true
-	}
-	return decoded, true
+	return items
 }
 
-func outgoingItem(md metadata.MD, key string) (string, bool) {
-	if value, ok := w3cItem(md, key); ok {
+func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string, bool) {
+	if value, ok := baggage[key]; ok {
 		return value, true
 	}
 	if values := md.Get(tracer.DefaultBaggageHeaderPrefix + key); len(values) > 0 {

@@ -338,18 +338,31 @@ func TestUnaryMarkerRuleHandoff(t *testing.T) {
 	}
 }
 
+type decimalPropagator struct{ tracer.Propagator }
+
+func (decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	w := carrier.(tracer.TextMapWriter)
+	w.Set("custom-id", strconv.FormatUint(sc.TraceIDLower(), 10))
+	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
+	priority, _ := sc.SamplingPriority()
+	w.Set("custom-priority", strconv.Itoa(priority))
+	return nil
+}
+
 func TestUnaryMarkerReplacementTrace(t *testing.T) {
 	const method = "/example.Service/Call"
-	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped"} {
+	for _, style := range []string{"tracecontext", "datadog", "b3", "b3 single header", "repeated", "wrapped", "standalone"} {
 		t.Run(style, func(t *testing.T) {
 			inject := style
-			if style == "repeated" {
+			if style == "repeated" || style == "standalone" {
 				inject = "datadog"
 				t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
 			}
 			p := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: inject, TraceHeader: "custom-trace"})
 			if style == "wrapped" {
 				p = writerOnlyPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", MaxTagsHeaderLen: 512})}
+			} else if style == "standalone" {
+				p = decimalPropagator{p}
 			}
 			rules := tracer.TraceSamplingRules(tracer.Rule{Tags: map[string]string{"tenant": "drop"}, Rate: 0}, tracer.Rule{Rate: 1})
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(p)))
@@ -920,6 +933,9 @@ func TestUnaryMarkerUpdatedRoute(t *testing.T) {
 		{"appended", "baggage", []string{"route=blue", "route=green"}, "green"},
 		{"overridden", "baggage", []string{"route=green", "route=blue"}, "blue"},
 		{"members", "baggage", []string{"route=blue,route=green"}, "green"},
+		{"item-limit", "baggage", []string{"route=blue," + strings.Repeat("a=b,", 63) + "route=green"}, "blue"},
+		{"byte-limit", "baggage", []string{"route=blue,pad=" + strings.Repeat("x", 8177) + ",route=green"}, "blue"},
+		{"invalid", "baggage", []string{"route=green,missing-value"}, "blue"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
@@ -1103,9 +1119,29 @@ func TestUnaryMarkerCustomDrop(t *testing.T) {
 	}
 }
 
+type delegatedMarker struct{ tracer.Propagator }
+
+func (p delegatedMarker) Inject(sc *tracer.SpanContext, carrier any) error {
+	if priority, _ := sc.SamplingPriority(); priority > 0 {
+		carrier.(tracer.TextMapWriter).Set("ot-baggage-keep", "acme%20corp")
+	}
+	return p.Propagator.Inject(sc, carrier)
+}
+
 func TestUnaryMarkerEncodedMarker(t *testing.T) {
+	for _, mode := range []string{"custom", "delegated"} {
+		t.Run(mode, func(t *testing.T) {
+			testEncodedMarker(t, mode)
+		})
+	}
+}
+
+func testEncodedMarker(t *testing.T, mode string) {
 	const method = "/example.Service/Call"
-	p := customSamplingPropagator{tracer.NewPropagator(nil)}
+	var p tracer.Propagator = customSamplingPropagator{tracer.NewPropagator(nil)}
+	if mode == "delegated" {
+		p = delegatedMarker{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "baggage"})}
+	}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
 	for _, decision := range []string{ext.ManualDrop, ext.ManualKeep} {
@@ -1126,7 +1162,8 @@ func TestUnaryMarkerEncodedMarker(t *testing.T) {
 			span.SetTag(decision, true)
 			ctx, _ = new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(ctx)
-			assert.Equal(t, []string{"keep=acme corp"}, out.Get("baggage"))
+			require.NotEmpty(t, call.headers.Get("baggage"))
+			assert.Equal(t, call.headers.Get("baggage"), out.Get("baggage"))
 			if decision == ext.ManualKeep {
 				assert.Equal(t, []string{"acme%20corp"}, out.Get("ot-baggage-keep"))
 			} else {
@@ -1143,11 +1180,26 @@ func (p requestIDPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	return p.writerOnlyPropagator.Inject(sc, carrier)
 }
 
+type renamingWriter struct{ tracer.TextMapWriter }
+
+func (w renamingWriter) Set(k, v string) {
+	if k == tracer.DefaultTraceIDHeader {
+		k = "custom-id"
+	}
+	w.TextMapWriter.Set(k, v)
+}
+
+type renamingPropagator struct{ tracer.Propagator }
+
+func (p renamingPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	return p.Propagator.Inject(sc, renamingWriter{carrier.(tracer.TextMapWriter)})
+}
+
 func TestUnaryMarkerWrappedConfig(t *testing.T) {
 	const method = "/example.Service/Call"
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "false")
 	rules := tracer.TraceSamplingRules(tracer.Rule{Rate: 1})
-	for _, mode := range []string{"replacement", "budget", "request-id", "repeated"} {
+	for _, mode := range []string{"replacement", "budget", "request-id", "repeated", "renamed"} {
 		t.Run(mode, func(t *testing.T) {
 			key, limit := "custom-id", 32
 			if mode == "request-id" {
@@ -1160,6 +1212,8 @@ func TestUnaryMarkerWrappedConfig(t *testing.T) {
 			var prop tracer.Propagator = p
 			if mode == "request-id" {
 				prop = requestIDPropagator{p}
+			} else if mode == "renamed" {
+				prop = renamingPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", MaxTagsHeaderLen: limit})}
 			}
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithSamplingRules(rules), tracer.WithPropagator(prop)))
 			defer tracer.Stop()
@@ -1170,7 +1224,7 @@ func TestUnaryMarkerWrappedConfig(t *testing.T) {
 			require.Equal(t, []string{"_dd.p.dm=-3"}, md.Get("x-datadog-tags"))
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
-			if mode == "replacement" || mode == "request-id" {
+			if mode == "replacement" || mode == "request-id" || mode == "renamed" {
 				other := tracer.StartSpan("replacement")
 				defer other.Finish()
 				md = metadata.MD{}
