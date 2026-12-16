@@ -609,6 +609,18 @@ func (s *Span) setTagLocked(key string, value any) {
 		})
 		return
 	case ext.ErrorNoStackTrace:
+		if se, ok := value.(sharedinternal.StatusError); ok {
+			if s.error != 0 {
+				return
+			}
+			s.setTagErrorLocked(se.Err, errorConfig{
+				noDebugStack: true,
+			})
+			if se.ErrorType != "" {
+				s.setMetaLocked(ext.ErrorType, se.ErrorType)
+			}
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: true,
 		})
