@@ -25,8 +25,8 @@ import (
 )
 
 // The functions in this file link the OpenTelemetry trace API to dd-trace-go when the
-// application is built with Orchestrion. The aspects in orchestrion.yml use go:linkname to
-// call them, because go.opentelemetry.io/otel cannot import this package: this package
+// application is built with Orchestrion or otelc. The aspects in orchestrion.yml and the rules
+// in otelc.yaml use go:linkname to call them, because go.opentelemetry.io/otel cannot import this package: this package
 // imports go.opentelemetry.io/otel/trace.
 
 var (
@@ -34,8 +34,8 @@ var (
 	bridgeEnabled    bool
 	bridgeTracerInst *oteltracer
 
-	// bridgeReady is true after the initialization of this package. Code that Orchestrion weaves
-	// into go.opentelemetry.io/otel calls the bridge, but that code does not import this package. So
+	// bridgeReady is true after the initialization of this package. Code that Orchestrion or otelc
+	// weaves into go.opentelemetry.io/otel calls the bridge, but that code does not import this package. So
 	// it can run during package initialization, before the packages of the tracer are ready. The
 	// bridge does nothing until then.
 	bridgeReady atomic.Bool
@@ -180,10 +180,8 @@ func (s *borrowedSpan) live() bool {
 
 // SpanContext returns the context of the Datadog span. The span is local: a Datadog
 // integration in this process started it. A finished span keeps its span context.
-// Remote is false, because the span is local. Spans that this package starts report Remote
-// true, which is a known difference.
 func (s *borrowedSpan) SpanContext() oteltrace.SpanContext {
-	return ddSpanContext(s.ddSpan).WithRemote(false)
+	return ddSpanContext(s.ddSpan)
 }
 
 // IsRecording returns false after the integration that owns the span finished it.

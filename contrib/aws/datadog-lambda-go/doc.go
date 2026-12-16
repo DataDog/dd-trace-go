@@ -22,6 +22,12 @@
 // options such as lambda.WithUseNumber and lambda.WithContext have been applied.
 // Configuration is read from DD_* environment variables.
 //
+// # otelc
+//
+// The otelc rules in github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2
+// are part of github.com/DataDog/dd-trace-go/otelc/all, and wrap the same
+// entry points in the same way.
+//
 // Continuing traces from upstream services into the function, for event
 // sources other than API Gateway, requires the Datadog Lambda Extension.
 package ddlambda

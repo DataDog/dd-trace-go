@@ -1,0 +1,62 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "SIGSEGV",
+    "message": "runtime error: invalid memory address or nil pointer dereference",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 145
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 145
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "running"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  },
+  "sig_info": {
+    "si_addr": "0x0",
+    "si_code": 1,
+    "si_signo": 11,
+    "si_signo_human_readable": "SIGSEGV"
+  }
+}

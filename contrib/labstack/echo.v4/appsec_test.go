@@ -731,3 +731,125 @@ func TestAppSecRequestLocalHandler(t *testing.T) {
 	wg.Wait()
 	assert.Len(t, mt.FinishedSpans(), 50)
 }
+
+// TestAppSecNormalizedRouteRouterMiss checks that the 405 and the OPTIONS answer
+// of the echo router, for a path whose route has another method, get the route
+// of that path, unless the routes of the path name their parameters differently.
+// A path without a route gets no normalized route. A repeated parameter name
+// keeps its name.
+func TestAppSecNormalizedRouteRouterMiss(t *testing.T) {
+	t.Setenv("DD_API_SECURITY_ENABLED", "true")
+	testutils.StartAppSec(t)
+
+	e := echo.New()
+	e.Use(Middleware())
+	ok := func(c echo.Context) error { return c.String(http.StatusOK, "ok") }
+	e.GET("/jobs/:id", ok)
+	e.GET("/tasks/:id", ok)
+	e.PUT("/tasks/:taskID", ok)
+	// Router.Add does not list its routes in Routes().
+	e.Router().Add(http.MethodGet, "/direct/:id", ok)
+	e.Router().Add(http.MethodPut, "/direct/:directID", ok)
+	// echo reads "\f" as part of the parameter name.
+	e.GET("/names/:old\\field", ok)
+	e.PUT("/names/:id", ok)
+	e.GET("/a/:id/b/:id", ok)
+	// An escaped ":" is static text, and a static route can match the text of a
+	// parameter route.
+	e.GET("/jobs\\:queue/:id", ok)
+	e.GET("/sib/:id", ok)
+	e.GET("/sib/\\:id", ok)
+	e.GET("/actions/build\\:start", ok)
+	e.GET("/t/:a\\:b:c", ok)
+	e.PUT("/t/:x\\:y:z", ok)
+	for _, tc := range []struct {
+		method, target string
+		status         int
+		want           string // empty: no tag
+	}{
+		{http.MethodGet, "/jobs/7", http.StatusOK, "/jobs/{id}"},
+		{http.MethodPost, "/jobs/7", http.StatusMethodNotAllowed, "/jobs/{id}"},
+		{http.MethodOptions, "/jobs/7", http.StatusNoContent, "/jobs/{id}"},
+		{http.MethodGet, "/nope/7", http.StatusNotFound, ""},
+		{http.MethodPost, "/tasks/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodPut, "/tasks/7", http.StatusOK, "/tasks/{taskID}"},
+		{http.MethodPost, "/direct/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodOptions, "/direct/7", http.StatusNoContent, ""},
+		{http.MethodPost, "/names/7", http.StatusMethodNotAllowed, ""},
+		{http.MethodOptions, "/names/7", http.StatusNoContent, ""},
+		{http.MethodGet, "/a/one/b/two", http.StatusOK, "/a/{id}/b/{id}"},
+		{http.MethodPost, "/jobs:queue/7", http.StatusMethodNotAllowed, "/jobs%3Aqueue/{id}"},
+		{http.MethodOptions, "/jobs:queue/7", http.StatusNoContent, "/jobs%3Aqueue/{id}"},
+		{http.MethodPost, "/sib/7", http.StatusMethodNotAllowed, "/sib/{id}"},
+		{http.MethodPost, "/actions/build:start", http.StatusMethodNotAllowed, "/actions/build%3Astart"},
+		{http.MethodPost, "/t/value", http.StatusMethodNotAllowed, ""},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		e.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, tc.status, rec.Code, tc.method+" "+tc.target)
+		require.Len(t, spans, 1, tc.method+" "+tc.target)
+		if tc.want == "" {
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
+		} else {
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
+		}
+	}
+
+	// With host routers, a middleware can change the host that selected the
+	// router: a 405 gets no normalized route.
+	hosted := echo.New()
+	hosted.Use(Middleware())
+	hosted.Host("tenant.example").GET("/h/:id", ok)
+	for _, tc := range []struct {
+		method string
+		status int
+		want   string
+	}{
+		{http.MethodGet, http.StatusOK, "/h/{id}"},
+		{http.MethodPost, http.StatusMethodNotAllowed, ""},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(tc.method, "/h/7", nil)
+		req.Host = "tenant.example"
+		hosted.ServeHTTP(rec, req)
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, tc.status, rec.Code, tc.method)
+		require.Len(t, spans, 1, tc.method)
+		if tc.want == "" {
+			assert.Nil(t, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		} else {
+			assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method)
+		}
+	}
+
+	// A middleware changes the path of the request after routing: the router
+	// checks the path of the route.
+	stripped := echo.New()
+	stripped.Use(echo.WrapMiddleware(func(next http.Handler) http.Handler { return http.StripPrefix("/api", next) }), Middleware())
+	stripped.GET("/api/jobs/:id", func(c echo.Context) error { return c.String(http.StatusOK, "ok") })
+	stripped.GET("/api/q\\:x/:id", func(c echo.Context) error { return c.String(http.StatusOK, "ok") })
+	for _, tc := range []struct {
+		method, target string
+		status         int
+		want           string
+	}{
+		{http.MethodGet, "/api/jobs/7", http.StatusOK, "/api/jobs/{id}"},
+		{http.MethodPost, "/api/jobs/7", http.StatusMethodNotAllowed, "/api/jobs/{id}"},
+		{http.MethodOptions, "/api/jobs/7", http.StatusNoContent, "/api/jobs/{id}"},
+		{http.MethodPost, "/api/q:x/7", http.StatusMethodNotAllowed, "/api/q%3Ax/{id}"},
+	} {
+		mt := mocktracer.Start()
+		rec := httptest.NewRecorder()
+		stripped.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.target, nil))
+		spans := mt.FinishedSpans()
+		mt.Stop()
+		require.Equal(t, tc.status, rec.Code, tc.method+" "+tc.target)
+		require.Len(t, spans, 1, tc.method+" "+tc.target)
+		assert.Equal(t, tc.want, spans[0].Tag("_dd.appsec.normalized_route"), tc.method+" "+tc.target)
+	}
+}

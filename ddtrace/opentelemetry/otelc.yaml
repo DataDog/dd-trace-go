@@ -1,0 +1,92 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# The OpenTelemetry packages cannot import this package, because it imports
+# them. So the code runs in-package and calls the bridge through go:linkname
+# stubs that add_file declares. This package is a rule package, so otelc links
+# it into every binary that these rules change.
+#
+# These rules read the unexported trace.currentSpanKey and the delegate field
+# of the unexported internal/global.tracer of go.opentelemetry.io/otel. They
+# are verified with otel v1.47.0. A rename breaks the build of every
+# application, so check both when you upgrade otel.
+otel_trace_bridge_links:
+  target: go.opentelemetry.io/otel/trace
+  do:
+    - add_file:
+        file: otelc_trace_link.go
+        path: github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry
+
+otel_trace_span_from_context:
+  target: go.opentelemetry.io/otel/trace
+  where:
+    func: SpanFromContext
+  do:
+    - inject_code:
+        raw: |
+          {{- $ctx := .FuncArgument 0 -}}
+          if {{ $ctx }} != nil && __dd_otel_bridgeActive() {
+            if __dd_span, __dd_ok := __dd_otel_bridgeSpanFromContext({{ $ctx }}, {{ $ctx }}.Value(currentSpanKey)); __dd_ok {
+              return __dd_span
+            }
+          }
+
+# A hook on exported functions cannot replace this rule. otel.GetTracerProvider
+# would have to return another type, and a tracer that the application got
+# before otel.SetTracerProvider must still switch to the provider of the
+# application, which only the unexported delegate field records.
+otel_global_bridge_links:
+  target: go.opentelemetry.io/otel/internal/global
+  do:
+    - add_file:
+        file: otelc_global_link.go
+        path: github.com/DataDog/dd-trace-go/v2/ddtrace/opentelemetry
+
+otel_global_tracer_start:
+  target: go.opentelemetry.io/otel/internal/global
+  where:
+    func: Start
+    recv: "*tracer"
+  do:
+    - inject_code:
+        raw: |
+          {{- $t := .Receiver -}}
+          if {{ $t }}.delegate.Load() == nil {
+            if __dd_tracer := __dd_otel_bridgeTracer(); __dd_tracer != nil {
+              return __dd_tracer.Start({{ .FuncArgument 0 }}, {{ .FuncArgument 1 }}, {{ .FuncArgument 2 }}...)
+            }
+          }
+
+# initSpanContext is called without a package qualifier, which call rules do not
+# match, so the owner is recorded in its body.
+otel_bridge_span_owner:
+  target: github.com/DataDog/dd-trace-go/v2/ddtrace/tracer
+  where:
+    func: initSpanContext
+  do:
+    - inject_code:
+        raw: |
+          {{- $sc := .FuncReturn 0 -}}
+          {{- $s := .FuncArgument 2 -}}
+          defer func() {
+            if {{ $sc }} != nil {
+              spanContextWithOwner({{ $sc }}, {{ $s }})
+            }
+          }()
+
+# A span that a borrowed OpenTelemetry view pinned must not go back to the pool.
+otel_bridge_pooled_release:
+  target: github.com/DataDog/dd-trace-go/v2/ddtrace/tracer
+  where:
+    func: releaseSpans
+  do:
+    - inject_code:
+        raw: |
+          if {{ .FuncArgument 0 }} {
+            for _, __dd_s := range {{ .FuncArgument 1 }} {
+              releaseUnlessPinned(__dd_s)
+            }
+            return
+          }
