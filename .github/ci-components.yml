@@ -363,13 +363,14 @@ components:
       The reference-bump script executed only by the scheduled
       update-system-tests.yml workflow. It feeds no PR gate; static-actions
       keeps the ciselect invariants that validate its own registration.
+      static-lint runs shellcheck on the script.
     paths: [ .github/scripts/update_reference.sh ]
-    gates: [ static-actions ]
+    gates: [ static-actions, static-lint ]
 
   - id: github-meta
     paths:
-      - .github/ISSUE_TEMPLATE/**
-      - .github/DISCUSSION_TEMPLATE/**
+      - .github/ISSUE_TEMPLATE/*.yml
+      - .github/DISCUSSION_TEMPLATE/*.yml
       - .github/pull_request_template.md
       - .github/dependabot.yml
       - .github/release.yml

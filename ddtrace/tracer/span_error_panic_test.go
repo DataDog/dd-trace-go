@@ -17,6 +17,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -87,6 +88,7 @@ func waitFor(fn func(), d time.Duration) bool {
 }
 
 func TestSpanFinishWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			srv, received := newFakeAgent(t)
@@ -124,6 +126,7 @@ func TestSpanFinishWithPanickingError(t *testing.T) {
 // SetTag uses a deferred unlock, so it releases the lock even when Error
 // panics. It still panics, which it should not.
 func TestSpanSetTagWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			s := newBasicSpan("op")
@@ -150,6 +153,7 @@ func TestSpanSetTagWithPanickingPanicValue(t *testing.T) {
 
 // StartSpan applies Tag options through setTags, which unlocks without defer.
 func TestStartSpanTagWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			tr, _, _, stop, err := startTestTracer(t)
@@ -169,6 +173,7 @@ func TestStartSpanTagWithPanickingError(t *testing.T) {
 // existing span makes the lock leak observable even though StartSpan itself
 // never returns the span when it panics.
 func TestSpanSetTagsWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			s := newBasicSpan("op")
