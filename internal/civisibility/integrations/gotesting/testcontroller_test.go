@@ -2033,9 +2033,11 @@ func TestProcessRetryControllerSubprocessArgs(t *testing.T) {
 	} {
 		for _, inline := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/inline=%t", name, inline), func(t *testing.T) {
-				original := []string{"-test.v=true", name, "shared.out"}
+				original := make([]string, 0, 7)
 				if inline {
-					original = []string{"-test.v=true", name + "=shared.out"}
+					original = append(original, "-test.v=true", name+"=shared.out")
+				} else {
+					original = append(original, "-test.v=true", name, "shared.out")
 				}
 				original = append(original, "-test.run=^TestOld$", "-test.count=1", "--", name+"=positional")
 				args := buildTestControllerSubprocessArgs(original, "^TestOne$", "-test.parallel=1")
@@ -2077,7 +2079,7 @@ func TestProcessRetryControllerMergeCoverprofiles(t *testing.T) {
 	for _, mode := range []string{"count", "atomic", "set"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
-			var paths []string
+			paths := make([]string, 0, 4)
 			for i, body := range []string{"file.go:1.1,2.2 1 1\n", "file.go:1.1,2.2 1 1\nfile.go:3.1,4.2 2 0\n", ""} {
 				path := filepath.Join(dir, fmt.Sprintf("%d.out", i))
 				content := ""
