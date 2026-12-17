@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,7 @@ func (formatPanicError) Format(fmt.State, rune) { panic(panicValue{}) }
 // point that records an error: no panic, the span lock is released, and a
 // placeholder naming the error type is recorded.
 func TestSpanErrorPanicPlaceholders(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	tr, _, _, stop, err := startTestTracer(t)
 	require.NoError(t, err)
 	defer stop()
