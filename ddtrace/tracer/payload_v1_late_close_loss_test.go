@@ -158,7 +158,7 @@ func TestV1LateCloseSpanLoss(t *testing.T) {
 		// Send new spans over several flushes. The bodies stay unread until
 		// all flushes finish, as a transport may read them late.
 		trip.deferRead = true
-		for i := 0; i < 5; i++ {
+		for range 5 {
 			add()
 			add()
 			writer.flush()
@@ -189,4 +189,3 @@ func TestV1LateCloseSpanLoss(t *testing.T) {
 		t.Logf("sent=%d received=%d missing=%d", len(sent), len(trip.received), len(missing))
 	})
 }
-
