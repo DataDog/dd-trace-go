@@ -169,6 +169,11 @@ func correlationID(key string) bool {
 	return name == "request-id" || name == "correlation-id"
 }
 
+func (p idPair) requestParent() bool {
+	parent, ok := strings.CutPrefix(strings.TrimPrefix(strings.ToLower(p.parent), "x-"), "parent-")
+	return ok && correlationID(parent)
+}
+
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
@@ -251,9 +256,9 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 			}
 			old, next := before[len(before)-1], after[len(after)-1]
 			numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)
-			// A matching request prefix alone does not distinguish a
-			// diagnostic flag or a stripped field from a trace decision.
-			if correlationID(pair.trace) && (!numeric || len(out[key]) == 0) {
+			// A matching numeric priority and an explicit parent request
+			// ID still identify the pair if middleware strips the priority.
+			if correlationID(pair.trace) && (!numeric || (len(out[key]) == 0 && !pair.requestParent())) {
 				continue
 			}
 			if numeric || (old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
@@ -287,7 +292,11 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			if claimed[key] || len(values) == 0 || slices.Equal(before[key], fields[key]) {
 				continue
 			}
-			if pair.correlation && strings.HasPrefix(strings.TrimPrefix(key, "x-"), "log-") {
+			// A diagnostic can follow the probe without sampling a
+			// second trace. Do not lend it to another pair.
+			name := strings.TrimPrefix(key, "x-")
+			if (pair.correlation || len(c.pairs) > 1) &&
+				(strings.HasPrefix(name, "log-") || name == "diagnostic" || strings.HasPrefix(name, "diagnostic-")) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -423,44 +432,67 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
 		var replay *samplingSnapshot
 		var priority int
+		rootCopy := func(p idPair) bool { return c.traceID == c.spanID && p.isCopy() }
 		hasTracePair := slices.ContainsFunc(c.pairs, func(p idPair) bool {
-			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) &&
-				(c.traceID != c.spanID || !p.isCopy())
+			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) && !rootCopy(p)
 		})
+		eligible := func(p idPair) bool {
+			return shared(p.trace) && !(hasTracePair && rootCopy(p))
+		}
 		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
-			// A lone request-priority can belong to the surviving trace,
-			// not its logging mirror. Check trace pairs first, regardless
-			// of the order in which the propagator wrote them.
-			for _, correlation := range []bool{false, true} {
-				if correlation && hasTracePair && len(claimed) == 0 {
-					break
+			// Reserve request fields separately: a lone request-priority
+			// may be a renamed field of the surviving non-request pair.
+			requestFields := make(map[string]bool)
+			var requestTrace string
+			var requestChanged bool
+			for _, pair := range c.pairs {
+				if !eligible(pair) {
+					continue
 				}
-				for _, pair := range c.pairs {
-					if correlationID(pair.trace) != correlation || !shared(pair.trace) ||
-						!c.claimDecision(pair, replay, priority, out, claimed) {
+				if correlationID(pair.trace) {
+					// A request/correlation pair by itself can be just
+					// logging metadata alongside W3C. Use the fallback.
+					if !hasTracePair && correlationID(pair.parent) {
 						continue
 					}
+					if c.claimDecision(pair, replay, priority, out, requestFields) {
+						requestTrace = pair.trace
+						requestChanged = requestChanged || changed(pair.trace)
+					}
+					continue
+				}
+				if c.claimDecision(pair, replay, priority, out, claimed) {
 					if changed(pair.trace) {
 						return true
 					}
 					traceHeader = pair.trace
 				}
 			}
+			// The other pair can have an opaque decision key. Probe the
+			// remaining fields once, independent of header write order.
+			if requestTrace != "" && (!hasTracePair || len(claimed) > 0 ||
+				c.customDecision(span, out, pairEvidence{}, replay, priority, requestFields)) {
+				if requestChanged {
+					return true
+				}
+				traceHeader = requestTrace
+				maps.Copy(claimed, requestFields)
+			}
 		}
 		// Independently sampled opaque formats may still have decisions
 		// left over. Never borrow a field already matched to another ID.
 		decisions := make(map[pairEvidence]bool)
 		for _, pair := range c.pairs {
-			if !shared(pair.trace) || (otherFormat && stagedID) {
+			if !eligible(pair) || (otherFormat && stagedID) {
 				continue
 			}
 			if len(claimed) != 0 && !changed(pair.trace) {
 				continue
 			}
 			parent := strings.TrimPrefix(strings.ToLower(pair.parent), "x-")
-			requestParent := strings.HasPrefix(parent, "parent-") && correlationID(strings.TrimPrefix(parent, "parent-"))
+			requestParent := pair.requestParent()
 			logParent := requestParent || correlationID(parent) || strings.HasPrefix(parent, "log-")
 			if hasTracePair && correlationID(pair.trace) && logParent {
 				continue

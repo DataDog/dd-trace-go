@@ -2331,6 +2331,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"logging", "x-request-id", "x-parent-request-id", "log-priority", true, false, true},
 		{"diagnostic", "x-request-id", "x-correlation-id", "x-request-sampled", true, false, true},
 		{"stripped", "x-request-id", "x-correlation-id", "x-request-priority", true, false, true},
+		{"numeric-log", "request-id", "correlation-id", "request-priority", true, false, true},
+		{"stripped-request", "request-id", "x-parent-request-id", "request-priority", true, false, false},
+		{"stripped-composed", "request-id", "x-parent-request-id", "request-priority", false, false, false},
+		{"sample-decision", "request-id", "correlation-id", "request-priority", false, false, false},
+		{"transport-decision", "request-id", "x-parent-request-id", "request-priority", false, true, false},
+		{"root-copy", "audit-id", "audit-copy", "log-priority", false, false, true},
+		{"audit-log", "audit-id", "audit-parent", "log-priority", false, false, true},
+		{"audit-diagnostic", "audit-id", "audit-parent", "diagnostic", false, false, true},
 		{"opaque", "beta-id", "beta-parent", "sample-decision", false, false, false},
 		{"no-w3c", "beta-id", "beta-parent", "sample-decision", false, false, false},
 		{"operation", "operation", "operation-parent", "sample", false, false, false},
@@ -2346,7 +2354,11 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			if tc.name == "no-w3c" {
 				p.Propagator = nil
 			}
-			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			var writer tracer.Propagator = p
+			if tc.name == "sample-decision" || tc.name == "transport-decision" {
+				writer = mappedHeader{p, "custom-priority", tc.name}
+			}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
@@ -2358,7 +2370,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			md := staged.Copy()
 			md.Set(tc.trace, "456")
-			if tc.name == "stripped" {
+			if strings.HasPrefix(tc.name, "stripped") {
 				md.Delete(tc.priority)
 			}
 			if tc.replaceParent {
