@@ -75,6 +75,7 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		handler   http.HandlerFunc
 		errorType string
 		errorMsg  string
+		recovered string
 		topFrame  string
 	}{
 		{
@@ -95,8 +96,22 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 			name:      "string",
 			handler:   func(http.ResponseWriter, *http.Request) { seatLimit("enterprise-plus", 1001) },
 			errorType: "string",
-			errorMsg:  `unknown plan "enterprise-plus" for account 1001`,
+			errorMsg:  "handler panicked",
+			recovered: `unknown plan "enterprise-plus" for account 1001`,
 			topFrame:  pkgPath + ".seatLimit",
+		},
+		{
+			name:      "secret string",
+			handler:   func(http.ResponseWriter, *http.Request) { panic("secret-token-123") },
+			errorType: "string",
+			errorMsg:  "handler panicked",
+			recovered: "secret-token-123",
+		},
+		{
+			name:      "error",
+			handler:   func(http.ResponseWriter, *http.Request) { panic(errors.New("cart not loaded")) },
+			errorType: "*errors.errorString",
+			errorMsg:  "cart not loaded",
 		},
 		{
 			name:      "nil pointer",
@@ -121,9 +136,13 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 			mt := mocktracer.Start()
 			defer mt.Stop()
 
+			wantRecovered := tt.recovered
+			if wantRecovered == "" {
+				wantRecovered = tt.errorMsg
+			}
 			recovered := serveTraced(tt.handler)
 			require.NotNil(t, recovered, "the panic must reach the caller")
-			assert.Equal(t, tt.errorMsg, fmt.Sprint(recovered))
+			assert.Equal(t, wantRecovered, fmt.Sprint(recovered))
 
 			spans := mt.FinishedSpans()
 			require.Len(t, spans, 1)
@@ -131,8 +150,15 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 			assert.Equal(t, "500", span.Tag(ext.HTTPCode))
 			assert.Equal(t, tt.errorType, span.Tag(ext.ErrorType))
 			assert.Equal(t, tt.errorMsg, span.Tag(ext.ErrorMsg))
+			for key, v := range span.Tags() {
+				if s, ok := v.(string); ok {
+					assert.NotContains(t, s, "secret-token-123", "tag %s", key)
+				}
+			}
 			stack, _ := span.Tag(ext.ErrorStack).(string)
-			assert.True(t, strings.HasPrefix(stack, tt.topFrame+"\n"), "error.stack starts with %s:\n%s", tt.topFrame, stack)
+			if tt.topFrame != "" {
+				assert.True(t, strings.HasPrefix(stack, tt.topFrame+"\n"), "error.stack starts with %s:\n%s", tt.topFrame, stack)
+			}
 			assert.NotContains(t, stack, "runtime.gopanic")
 			assert.Equal(t, stack, span.Tag(ext.ErrorHandlingStack))
 		})
@@ -165,7 +191,7 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "202", spans[0].Tag(ext.HTTPCode))
-		assert.Equal(t, `unknown plan "starter-legacy" for account 1002`, spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("runtime.Goexit", func(t *testing.T) {
@@ -242,7 +268,7 @@ func TestBeforeHandlePanicNoDebugStack(t *testing.T) {
 	span := spans[0]
 	assert.Equal(t, "500", span.Tag(ext.HTTPCode))
 	assert.Equal(t, "string", span.Tag(ext.ErrorType))
-	assert.Equal(t, `unknown plan "starter-legacy" for account 1002`, span.Tag(ext.ErrorMsg))
+	assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
 	assert.Empty(t, span.Tag(ext.ErrorStack))
 	assert.Empty(t, span.Tag(ext.ErrorHandlingStack))
 }
