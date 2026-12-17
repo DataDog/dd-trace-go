@@ -358,7 +358,7 @@ func TestSpanCtxValue(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, span, gotSpan)
 
-		gotSnapshot, ok := ctx.Value(activeSpanContextKey{}).(*SpanContext)
+		gotSnapshot, ok := ctx.Value(internal.ActiveSpanContextKey).(*SpanContext)
 		assert.True(t, ok)
 		assert.NotNil(t, gotSnapshot)
 	})
@@ -380,7 +380,7 @@ func TestSpanCtxValue(t *testing.T) {
 		assert.Nil(t, gotSpan)
 
 		// Same two-part check for the snapshotted SpanContext.
-		sv := detachedCtx.Value(activeSpanContextKey{})
+		sv := detachedCtx.Value(internal.ActiveSpanContextKey)
 		assert.True(t, sv != nil, "interface value must be non-nil (a typed nil *SpanContext)")
 		gotSnapshot, ok := sv.(*SpanContext)
 		assert.True(t, ok)
