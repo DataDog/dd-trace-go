@@ -138,7 +138,7 @@ type samplingSnapshot struct {
 	pending    string
 	traceWrite func() (string, uint64)
 	delegated  []traceFieldWrite
-	pair       idPair
+	pairs      []idPair
 }
 
 type traceFieldWrite struct {
@@ -146,6 +146,12 @@ type traceFieldWrite struct {
 	sequence        uint64
 }
 type idPair struct{ trace, parent string }
+
+// Pairs with the same evidence can share a sampling replay, regardless
+// of the number of aliases emitted by a propagator.
+type pairEvidence struct {
+	correlation, parentCorrelation, changedParent bool
+}
 
 func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
 	c.traceWrite = header
@@ -162,15 +168,16 @@ func (c *samplingSnapshot) Set(key, value string) {
 	if c.traceWrite != nil && value == c.traceID {
 		if configured, sequence := c.traceWrite(); configured != "" {
 			c.delegated = append(c.delegated, traceFieldWrite{key, configured, sequence})
+			c.pending = ""
+			c.MDCarrier.Set(key, value)
+			return
 		}
 	}
-	// Consume complete pairs even when root IDs coincide. A logging
-	// pair must not displace a trace pair, in either write order.
+	// A composed writer can emit several independent pairs. Defer
+	// selection until we know which headers survived middleware.
 	switch {
 	case c.pending != "" && value == c.spanID:
-		if c.pair.trace == "" || (correlationID(c.pair.parent) && !correlationID(key)) {
-			c.pair = idPair{trace: c.pending, parent: key}
-		}
+		c.pairs = append(c.pairs, idPair{trace: c.pending, parent: key})
 		c.pending = ""
 	case value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) &&
 		!strings.EqualFold(key, tracer.DefaultTraceIDHeader):
@@ -201,8 +208,7 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Check for an independent sampling field before trusting a standalone
 // propagator's inferred pair.
-func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair idPair) bool {
-	correlation := correlationID(pair.trace)
+func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence) bool {
 	priority, _ := span.Context().SamplingPriority()
 	if c.previous != nil {
 		priority = *c.previous
@@ -242,21 +248,19 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				old, next := before[key][len(before[key])-1], fields[key][len(fields[key])-1]
 				numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(probe)
 				boolean := old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(probe > 0)
-				parents := out.Get(pair.parent)
-				changedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
-				// A request ID followed by a real parent can be a trace
-				// even when its decision has a nonstandard name. A pair
-				// of correlation IDs alone does not establish this.
+				// A retained boolean can just be a sampled flag for logs.
+				// Unlike a numeric priority it carries no decision level.
 				priorityKey := key == "priority" || strings.HasSuffix(key, "-priority")
-				if (numeric || boolean) && (changedParent || (!correlationID(pair.parent) && (priorityKey || len(out[key]) != 0))) {
+				decision := priorityKey || (numeric && len(out[key]) != 0)
+				if (numeric || boolean) && (pair.changedParent || (!pair.parentCorrelation && decision)) {
 					return true
 				}
-				if !correlation && (len(out[key]) != 0 || c.traceHeader != "") {
+				if !pair.correlation && (len(out[key]) != 0 || c.traceHeader != "") {
 					return true
 				}
 				continue
 			}
-			if correlation {
+			if pair.correlation {
 				continue
 			}
 			// Kratos uses the last write, even when the first was empty.
@@ -310,37 +314,70 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			break
 		}
 	}
-	// Rank fields within one write only. A different delegation can
-	// emit the same configured key without owning this writer's aliases.
+	changed := func(key string) bool {
+		values := out.Get(key)
+		return !strings.EqualFold(before.Get(key)[0], values[len(values)-1])
+	}
+	// Prefer a surviving canonical field within its own delegation.
+	// Otherwise check every alias: the first may just be a logging copy.
 	for writes := c.delegated; len(writes) > 0; {
-		var key string
 		first := writes[0]
-		for len(writes) > 0 && writes[0].sequence == first.sequence {
-			candidate := writes[0].key
-			writes = writes[1:]
-			if !shared(candidate) {
-				continue
-			}
-			if key == "" || strings.EqualFold(candidate, first.configured) ||
-				(!strings.EqualFold(key, first.configured) && correlationID(key) && !correlationID(candidate)) {
-				key = candidate
+		n := 1
+		for n < len(writes) && writes[n].sequence == first.sequence {
+			n++
+		}
+		group := writes[:n]
+		writes = writes[n:]
+		if shared(first.configured) {
+			for i, field := range group {
+				if strings.EqualFold(field.key, first.configured) {
+					group = group[i : i+1]
+					break
+				}
 			}
 		}
-		if key != "" {
-			values := out.Get(key)
-			if !strings.EqualFold(before.Get(key)[0], values[len(values)-1]) {
+		for _, field := range group {
+			// A request ID can be the only renamed trace field. When
+			// mirrored alongside another field it stays a mirror even
+			// if middleware later strips that other field.
+			if !shared(field.key) || (len(group) > 1 && correlationID(field.key)) {
+				continue
+			}
+			if changed(field.key) {
 				return true
 			}
 			if traceHeader == "" {
-				traceHeader = key
+				traceHeader = field.key
 			}
 		}
 	}
-	if traceHeader == "" && c.pair.trace != "" {
-		pair := c.pair
+	if traceHeader == "" && len(c.pairs) != 0 {
 		stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-		if shared(pair.trace) && (!otherFormat || (!stagedID && c.customDecision(span, out, pair))) {
+		decisions := make(map[pairEvidence]bool)
+		for _, pair := range c.pairs {
+			if !shared(pair.trace) || (otherFormat && stagedID) {
+				continue
+			}
+			if otherFormat {
+				parents := out.Get(pair.parent)
+				evidence := pairEvidence{
+					correlation:       correlationID(pair.trace),
+					parentCorrelation: correlationID(pair.parent),
+					changedParent:     len(parents) > 0 && parents[len(parents)-1] != c.spanID,
+				}
+				valid, seen := decisions[evidence]
+				if !seen {
+					valid = c.customDecision(span, out, evidence)
+					decisions[evidence] = valid
+				}
+				if !valid {
+					continue
+				}
+			}
+			if changed(pair.trace) {
+				return true
+			}
 			traceHeader = pair.trace
 		}
 	}
