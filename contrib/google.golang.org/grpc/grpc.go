@@ -136,33 +136,42 @@ type samplingSnapshot struct {
 	traceID    string
 	spanID     string
 	pending    string
-	traceWrite func() string
+	traceWrite func() (string, uint64)
 	delegated  []traceFieldWrite
 	pair       idPair
 }
 
-type traceFieldWrite struct{ key, configured string }
+type traceFieldWrite struct {
+	key, configured string
+	sequence        uint64
+}
 type idPair struct{ trace, parent string }
 
-func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() string) {
+func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
 	c.traceWrite = header
+}
+
+func correlationID(key string) bool {
+	name := strings.TrimPrefix(strings.ToLower(key), "x-")
+	return name == "request-id" || name == "correlation-id"
 }
 
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
 	if c.traceWrite != nil && value == c.traceID {
-		if configured := c.traceWrite(); configured != "" {
-			c.delegated = append(c.delegated, traceFieldWrite{key, configured})
+		if configured, sequence := c.traceWrite(); configured != "" {
+			c.delegated = append(c.delegated, traceFieldWrite{key, configured, sequence})
 		}
 	}
-	// Standalone writers have no configuration. Keep the first pair
-	// in each run of matching IDs, ignoring subsequent logging copies.
+	// Consume complete pairs even when root IDs coincide. A logging
+	// pair must not displace a trace pair, in either write order.
 	switch {
 	case c.pending != "" && value == c.spanID:
-		if c.pair.trace != c.pending {
+		if c.pair.trace == "" || (correlationID(c.pair.parent) && !correlationID(key)) {
 			c.pair = idPair{trace: c.pending, parent: key}
 		}
+		c.pending = ""
 	case value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) &&
 		!strings.EqualFold(key, tracer.DefaultTraceIDHeader):
 		c.pending = key
@@ -193,8 +202,7 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // Check for an independent sampling field before trusting a standalone
 // propagator's inferred pair.
 func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair idPair) bool {
-	name := strings.TrimPrefix(strings.ToLower(pair.trace), "x-")
-	correlation := name == "request-id" || name == "correlation-id"
+	correlation := correlationID(pair.trace)
 	priority, _ := span.Context().SamplingPriority()
 	if c.previous != nil {
 		priority = *c.previous
@@ -236,7 +244,11 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				boolean := old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(probe > 0)
 				parents := out.Get(pair.parent)
 				changedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
-				if (numeric || boolean) && (changedParent || key == "priority" || strings.HasSuffix(key, "-priority")) {
+				// A request ID followed by a real parent can be a trace
+				// even when its decision has a nonstandard name. A pair
+				// of correlation IDs alone does not establish this.
+				priorityKey := key == "priority" || strings.HasSuffix(key, "-priority")
+				if (numeric || boolean) && (changedParent || (!correlationID(pair.parent) && (priorityKey || len(out[key]) != 0))) {
 					return true
 				}
 				if !correlation && (len(out[key]) != 0 || c.traceHeader != "") {
@@ -298,22 +310,30 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			break
 		}
 	}
-	// Prefer each writer's canonical key when emitted, otherwise
-	// compare its renamed output. A writer may also mirror the ID.
-	for _, field := range c.delegated {
-		key := field.key
-		if len(before.Get(field.configured)) > 0 {
-			key = field.configured
+	// Rank fields within one write only. A different delegation can
+	// emit the same configured key without owning this writer's aliases.
+	for writes := c.delegated; len(writes) > 0; {
+		var key string
+		first := writes[0]
+		for len(writes) > 0 && writes[0].sequence == first.sequence {
+			candidate := writes[0].key
+			writes = writes[1:]
+			if !shared(candidate) {
+				continue
+			}
+			if key == "" || strings.EqualFold(candidate, first.configured) ||
+				(!strings.EqualFold(key, first.configured) && correlationID(key) && !correlationID(candidate)) {
+				key = candidate
+			}
 		}
-		if !shared(key) {
-			continue
-		}
-		values := out.Get(key)
-		if !strings.EqualFold(before.Get(key)[0], values[len(values)-1]) {
-			return true
-		}
-		if traceHeader == "" {
-			traceHeader = key
+		if key != "" {
+			values := out.Get(key)
+			if !strings.EqualFold(before.Get(key)[0], values[len(values)-1]) {
+				return true
+			}
+			if traceHeader == "" {
+				traceHeader = key
+			}
 		}
 	}
 	if traceHeader == "" && c.pair.trace != "" {
@@ -532,16 +552,17 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 // the configured priority key, which can look like a baggage header.
 type samplingCarrier struct {
 	grpcutil.MDCarrier
-	outgoing     metadata.MD
-	before       metadata.MD
-	reinjected   metadata.MD
-	missing      metadata.MD
-	items        map[string]string
-	stagedItems  map[string]string
-	baggage      map[string]string
-	maxTagsLen   int
-	priorityKey  string
-	stateChanged bool
+	outgoing      metadata.MD
+	before        metadata.MD
+	reinjected    metadata.MD
+	missing       metadata.MD
+	items         map[string]string
+	stagedItems   map[string]string
+	baggage       map[string]string
+	maxTagsLen    int
+	priorityKey   string
+	stateChanged  bool
+	routeRetained bool
 }
 
 func (*samplingCarrier) DatadogFinalizeHeaders() {}
@@ -615,6 +636,9 @@ func (c *samplingCarrier) SetDatadogSamplingPriority(key, value string) {
 
 func (c *samplingCarrier) Set(key, value string) {
 	key = strings.ToLower(key)
+	if key == "x-route" {
+		c.routeRetained = slices.Contains(c.outgoing[key], value)
+	}
 	delete(c.missing, key)
 	switch key {
 	case tracer.DefaultBaggageHeader:
@@ -1034,15 +1058,18 @@ func (values baggageValues) selectValue(value string, selected baggageValues) bo
 	return literal
 }
 
-// A delegated propagator can copy baggage under any alias on keep.
-// Probe all candidates together, regardless of the number of items.
-func (c *samplingCarrier) includeReinjectedMarkers(span *tracer.Span) {
+func (c *samplingCarrier) includeReinjectedMarkers() {
 	for key, values := range c.reinjected {
 		wire := c.outgoing[key]
 		if len(c.before[key]) == 0 && len(wire) > 0 && slices.Contains(values, wire[0]) {
 			c.missing[key] = wire[:1]
 		}
 	}
+}
+
+// A delegated propagator can copy baggage under any alias on keep.
+// Probe all candidates together, regardless of the number of items.
+func (c *samplingCarrier) preserveAliases(span *tracer.Span) {
 	c.checkAliases(span, c.items, false)
 	if c.reinjected != nil {
 		c.checkAliases(span, c.stagedItems, true)
@@ -1130,11 +1157,17 @@ func (c *samplingCarrier) checkAliases(span *tracer.Span, baggage map[string]str
 		if slices.Contains(markers[key], value) {
 			continue
 		}
-		// Two ordinary route copies are not sufficient evidence of a
-		// keep signal. Require a separate route-specific keep marker.
+		// A lone alias cannot corroborate itself. Require a companion
+		// route that survives the drop, or a companion plus a distinct
+		// route-specific marker when both copies disappear together.
 		if route, ok := baggage["route"]; ok && value == route && strings.TrimPrefix(key, "x-") == "keep-route" {
+			source := c.before
+			if !previous && c.reinjected != nil {
+				source = c.reinjected
+			}
 			marker := "keep-" + strings.ToLower(strings.ReplaceAll(route, " ", "-"))
-			if len(c.before[marker]) != 0 || len(c.reinjected[marker]) != 0 {
+			if slices.Contains(source["x-route"], route) && ((c.routeRetained && slices.Contains(c.outgoing["x-route"], route)) ||
+				(marker != key && len(source[marker]) != 0)) {
 				continue
 			}
 		}
@@ -1150,10 +1183,11 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items, stagedItems: stagedItems,
 		before: before, reinjected: reinjected, missing: maps.Clone(before),
 	}
-	carrier.includeReinjectedMarkers(span)
+	carrier.includeReinjectedMarkers()
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
 	}
+	carrier.preserveAliases(span)
 	const tags = "x-datadog-tags"
 	if fields[tags] != nil || before[tags] != nil {
 		// Custom propagators without a Datadog configuration may still

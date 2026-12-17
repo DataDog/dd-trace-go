@@ -1463,15 +1463,16 @@ func (t *tracer) Stop() {
 var samplingConfigs sync.Map // *SpanContext -> *samplingConfig
 
 type samplingConfig struct {
-	last    atomic.Pointer[PropagatorConfig]
-	writing atomic.Pointer[PropagatorConfig]
+	last     atomic.Pointer[PropagatorConfig]
+	writing  atomic.Pointer[PropagatorConfig]
+	sequence atomic.Uint64
 }
 
-func (c *samplingConfig) traceHeader() string {
+func (c *samplingConfig) traceHeader() (string, uint64) {
 	if cfg := c.writing.Load(); cfg != nil {
-		return cfg.TraceHeader
+		return cfg.TraceHeader, c.sequence.Load()
 	}
-	return ""
+	return "", 0
 }
 
 // Inject uses the configured or default TextMap Propagator.
@@ -1514,7 +1515,7 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 				var config samplingConfig
 				// Let the snapshot distinguish a delegated trace write from
 				// a parent or correlation mirror, even through writer adapters.
-				if snapshot, ok := carrier.(interface{ ObserveDatadogTraceWrites(func() string) }); ok {
+				if snapshot, ok := carrier.(interface{ ObserveDatadogTraceWrites(func() (string, uint64)) }); ok {
 					snapshot.ObserveDatadogTraceWrites(config.traceHeader)
 				}
 				samplingConfigs.Store(view, &config)

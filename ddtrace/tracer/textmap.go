@@ -636,6 +636,9 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		if slot, ok := samplingConfigs.Load(ctx); ok {
 			config = slot.(*samplingConfig)
 			config.last.Store(p.cfg)
+			// Even the same propagator can be delegated to twice with
+			// different writer adapters during one snapshot.
+			config.sequence.Add(1)
 			config.writing.Store(p.cfg)
 		}
 	}

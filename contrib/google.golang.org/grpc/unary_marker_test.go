@@ -356,7 +356,7 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
 	traceKey := "custom-id"
 	switch p.mode {
-	case "w3c", "filtered", "duplicate", "flag", "stripped", "copy", "empty", "diagnostic", "numeric":
+	case "w3c", "filtered", "duplicate", "flag", "stripped", "copy", "empty", "diagnostic", "numeric", "log":
 		if p.mode == "filtered" {
 			carrier = w3cOnlyWriter{w}
 		}
@@ -385,7 +385,10 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 		}
 		w.Set("x-request-id", strconv.FormatUint(sc.TraceIDLower(), 10))
 		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
-		if p.mode == "numeric" {
+		if p.mode == "log" {
+			priority, _ := sc.SamplingPriority()
+			w.Set("log-priority", strconv.Itoa(priority))
+		} else if p.mode == "numeric" {
 			priority, _ := sc.SamplingPriority()
 			w.Set("diagnostic", strconv.Itoa(priority))
 		} else if p.mode == "flag" {
@@ -393,6 +396,10 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 			w.Set("x-sampled", strconv.FormatBool(priority > 0))
 		}
 		return nil
+	}
+	if p.mode == "prefix" {
+		w.Set("x-request-id", strconv.FormatUint(sc.TraceIDLower(), 10))
+		w.Set("x-correlation-id", strconv.FormatUint(sc.SpanID(), 10))
 	}
 	if p.mode == "correlations" {
 		traceKey = tracer.DefaultTraceIDHeader
@@ -426,14 +433,14 @@ func (p decimalPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 		return p.Propagator.Inject(sc, carrier)
 	}
 	w.Set("custom-priority", strconv.Itoa(priority))
-	if p.mode == "standalone-w3c" {
+	if p.mode == "standalone-w3c" || p.mode == "prefix" {
 		return p.Propagator.Inject(sc, carrier)
 	}
 	return nil
 }
 
 func TestUnaryMarkerW3CWithoutDatadog(t *testing.T) {
-	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate", "flag", "filtered-keep", "stripped", "copy", "empty", "diagnostic", "numeric"} {
+	for _, style := range []string{"datadog,tracecontext", "tracecontext", "filtered", "duplicate", "flag", "filtered-keep", "stripped", "copy", "empty", "diagnostic", "numeric", "log"} {
 		t.Run(style, func(t *testing.T) {
 			testW3CWithoutDatadog(t, style)
 		})
@@ -447,7 +454,7 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	switch style {
 	case "filtered", "filtered-keep":
 		mode, style = "filtered", "datadog,tracecontext"
-	case "duplicate", "flag", "stripped", "copy", "empty", "diagnostic", "numeric":
+	case "duplicate", "flag", "stripped", "copy", "empty", "diagnostic", "numeric", "log":
 		mode, style = style, "tracecontext"
 	}
 	p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: style, MaxTagsHeaderLen: 512}), mode}
@@ -486,6 +493,9 @@ func testW3CWithoutDatadog(t *testing.T, style string) {
 	parent := md.Get("traceparent")[0]
 	require.True(t, strings.HasSuffix(parent, "-00"))
 	id := "x-request-id"
+	if mode == "log" {
+		md.Delete("log-priority")
+	}
 	if mode == "stripped" || mode == "copy" || mode == "empty" || mode == "diagnostic" {
 		id = "operation"
 		md.Delete("sample")
@@ -1206,6 +1216,74 @@ func TestUnaryMarkerAliasCleanup(t *testing.T) {
 	}
 }
 
+type routePropagator struct {
+	tracer.Propagator
+	mode string
+}
+
+func (p routePropagator) Inject(sc *tracer.SpanContext, carrier any) error {
+	if err := p.Propagator.Inject(sc, carrier); err != nil {
+		return err
+	}
+	w := carrier.(tracer.TextMapWriter)
+	priority, _ := sc.SamplingPriority()
+	sc.ForeachBaggageItem(func(k, v string) bool {
+		if k != "route" {
+			return true
+		}
+		if p.mode == "stable" {
+			w.Set("x-route", v)
+		}
+		if priority > 0 {
+			if p.mode == "self" {
+				w.Set("keep-route", v)
+			} else {
+				w.Set("x-keep-route", v)
+			}
+			if p.mode == "independent" {
+				w.Set("keep-blue", "yes")
+			}
+		}
+		return true
+	})
+	return nil
+}
+
+func TestUnaryMarkerRouteOwnership(t *testing.T) {
+	for _, mode := range []string{"stable", "independent", "self"} {
+		t.Run(mode, func(t *testing.T) {
+			p := routePropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			route, key := "blue", "x-keep-route"
+			if mode == "self" {
+				route, key = "route", "keep-route"
+			}
+			span.SetBaggageItem("route", route)
+			span.SetTag(ext.ManualKeep, true)
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			require.Equal(t, []string{route}, md.Get(key))
+			const method = "/example.Service/Call"
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			span.SetTag(ext.ManualDrop, true)
+			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(got)
+			assert.NotContains(t, out, "keep-blue")
+			assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
+			if mode == "stable" {
+				assert.Equal(t, []string{route}, out.Get("x-route"))
+				assert.NotContains(t, out, key)
+			} else {
+				assert.Equal(t, []string{route}, out.Get(key))
+			}
+		})
+	}
+}
+
 type mixedAliasPropagator struct{ tracer.Propagator }
 
 func (p mixedAliasPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
@@ -1356,7 +1434,8 @@ func TestUnaryMarkerBatchedCleanup(t *testing.T) {
 		c.outgoing.Set("alias-"+name, value)
 	}
 	c.reinjected = c.outgoing.Copy()
-	c.includeReinjectedMarkers(span)
+	c.includeReinjectedMarkers()
+	c.preserveAliases(span)
 	assert.Empty(t, c.missing)
 	assert.LessOrEqual(t, p.calls, 5)
 
@@ -1364,14 +1443,16 @@ func TestUnaryMarkerBatchedCleanup(t *testing.T) {
 	c.items = map[string]string{"route": "blue-dd-probe", "tenant": "yes", "copy": "yes"}
 	c.outgoing = metadata.Pairs("keep-blue-dd-probe", "yes", "route-alias-blue-dd-probe", "blue-dd-probe")
 	c.reinjected = c.outgoing.Copy()
-	c.includeReinjectedMarkers(span)
+	c.includeReinjectedMarkers()
+	c.preserveAliases(span)
 	assert.Equal(t, metadata.Pairs("keep-blue-dd-probe", "yes"), c.missing)
 
 	c.items = map[string]string{"route": "dd-probe-blue"}
 	c.outgoing = metadata.Pairs("route-alias-dd-probe-blue", "dd-probe-blue")
 	c.reinjected = c.outgoing.Copy()
 	c.missing = metadata.MD{}
-	c.includeReinjectedMarkers(span)
+	c.includeReinjectedMarkers()
+	c.preserveAliases(span)
 	assert.Empty(t, c.missing)
 }
 
@@ -1962,7 +2043,8 @@ func (w mirroredParent) Set(k, v string) {
 
 type multiWriterPropagator struct {
 	tracer.Propagator
-	first tracer.Propagator
+	first     tracer.Propagator
+	canonical bool
 }
 
 func (p multiWriterPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
@@ -1970,11 +2052,14 @@ func (p multiWriterPropagator) Inject(sc *tracer.SpanContext, carrier any) error
 	if err := p.first.Inject(sc, mappedWriter{w, tracer.DefaultTraceIDHeader, "first-id"}); err != nil {
 		return err
 	}
+	if p.canonical {
+		return p.Propagator.Inject(sc, carrier)
+	}
 	return p.Propagator.Inject(sc, mappedWriter{mirroredParent{w}, tracer.DefaultTraceIDHeader, "request-id"})
 }
 
 func TestUnaryMarkerSharedParent(t *testing.T) {
-	for _, parent := range []string{tracer.DefaultParentIDHeader, "first-parent"} {
+	for _, parent := range []string{tracer.DefaultParentIDHeader, "first-parent", "canonical"} {
 		t.Run(parent, func(t *testing.T) {
 			testDelegatedParents(t, parent)
 		})
@@ -1982,7 +2067,12 @@ func TestUnaryMarkerSharedParent(t *testing.T) {
 }
 
 func testDelegatedParents(t *testing.T, parent string) {
+	second := "request-id"
+	if parent == "canonical" {
+		second, parent = tracer.DefaultTraceIDHeader, tracer.DefaultParentIDHeader
+	}
 	p := multiWriterPropagator{
+		canonical:  second == tracer.DefaultTraceIDHeader,
 		first:      tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog", ParentHeader: parent}),
 		Propagator: tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}),
 	}
@@ -2002,7 +2092,7 @@ func testDelegatedParents(t *testing.T, parent string) {
 	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
 	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 	span.SetTag(ext.ManualKeep, true)
-	for _, key := range []string{"first-id", "request-id"} {
+	for _, key := range []string{"first-id", second} {
 		md := staged.Copy()
 		md.Set(key, "456")
 		got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
@@ -2013,32 +2103,47 @@ func testDelegatedParents(t *testing.T, parent string) {
 
 type mirrorPropagator struct {
 	tracer.Propagator
-	request bool
+	mode string
 }
 
-type requestMirror struct{ tracer.TextMapWriter }
+type requestMirror struct {
+	tracer.TextMapWriter
+	mode string
+}
 
 func (w requestMirror) Set(k, v string) {
-	w.TextMapWriter.Set(k, v)
-	if k == tracer.DefaultTraceIDHeader {
+	if k == tracer.DefaultTraceIDHeader && w.mode == "request" {
+		w.TextMapWriter.Set(k, v)
 		w.TextMapWriter.Set("x-request-id", v)
+		return
 	}
+	if k == tracer.DefaultTraceIDHeader {
+		if w.mode == "alias" {
+			w.TextMapWriter.Set("alias-id", v)
+		}
+		w.TextMapWriter.Set("x-request-id", v)
+		if w.mode == "renamed" {
+			k = "renamed-id"
+		}
+	}
+	w.TextMapWriter.Set(k, v)
 }
 
 func (p mirrorPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
-	if p.request {
-		return p.Propagator.Inject(sc, requestMirror{carrier.(tracer.TextMapWriter)})
+	if p.mode != "parent" {
+		return p.Propagator.Inject(sc, requestMirror{carrier.(tracer.TextMapWriter), p.mode})
 	}
 	return p.Propagator.Inject(sc, mirroredParent{carrier.(tracer.TextMapWriter)})
 }
 
 func TestUnaryMarkerRootMirrors(t *testing.T) {
-	t.Run("request", func(t *testing.T) { testRootMirror(t, true) })
-	t.Run("parent", func(t *testing.T) { testRootMirror(t, false) })
+	for _, mode := range []string{"request", "parent", "renamed", "alias"} {
+		t.Run(mode, func(t *testing.T) { testRootMirror(t, mode) })
+	}
 }
 
-func testRootMirror(t *testing.T, requestMirror bool) {
-	p := mirrorPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), requestMirror}
+func testRootMirror(t *testing.T, mode string) {
+	p := mirrorPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 	defer tracer.Stop()
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
@@ -2053,12 +2158,20 @@ func testRootMirror(t *testing.T, requestMirror bool) {
 	defer child.Finish()
 	childMD := metadata.MD{}
 	require.NoError(t, tracer.Inject(child.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(childMD)}))
-	if !requestMirror {
+	if mode == "parent" {
 		require.NotEqual(t, staged.Get("parent-copy"), childMD.Get("parent-copy"))
 	}
 	request := staged.Copy()
 	request.Set("x-request-id", "456")
 	span.SetTag(ext.ManualKeep, true)
+	if mode == "alias" {
+		md := staged.Copy()
+		md.Delete(tracer.DefaultTraceIDHeader)
+		md.Set("alias-id", "456")
+		got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+		out, _ := metadata.FromOutgoingContext(got)
+		assert.Equal(t, md, out)
+	}
 	for _, md := range []metadata.MD{request, childMD} {
 		got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 		out, _ := metadata.FromOutgoingContext(got)
@@ -2070,19 +2183,27 @@ func testRootMirror(t *testing.T, requestMirror bool) {
 }
 
 func TestUnaryMarkerStandaloneMirror(t *testing.T) {
-	for _, mode := range []string{"mirror", "boolean"} {
+	for _, mode := range []string{"mirror", "boolean", "decision", "prefix"} {
 		t.Run(mode, func(t *testing.T) {
 			p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
 			var writer tracer.Propagator = p
 			key := "custom-id"
-			if mode == "boolean" {
+			if mode == "decision" {
+				key = "request-id"
+				p.mode = "standalone-w3c"
+				writer = mappedHeader{mappedHeader{p, "custom-id", key}, "custom-priority", "sample-decision"}
+			} else if mode == "boolean" {
 				key = "request-id"
 				writer = mappedHeader{p, "custom-id", key}
 			}
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
 			defer tracer.Stop()
-			root, ctx := tracer.StartSpanFromContext(t.Context(), "parent")
-			defer root.Finish()
+			ctx := t.Context()
+			if mode != "prefix" {
+				var root *tracer.Span
+				root, ctx = tracer.StartSpanFromContext(ctx, "parent")
+				defer root.Finish()
+			}
 			span, ctx := tracer.StartSpanFromContext(ctx, "kratos.request")
 			defer span.Finish()
 			span.SetTag(ext.ManualDrop, true)
