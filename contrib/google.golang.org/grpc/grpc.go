@@ -145,12 +145,19 @@ type traceFieldWrite struct {
 	key, configured string
 	sequence        uint64
 }
-type idPair struct{ trace, parent, following string }
+type idPair struct{ trace, parent string }
+
+// A root span and its trace can have equal IDs, so two copies of the
+// same ID can look like a trace/parent pair. Distinct values rule this out.
+func (p idPair) isCopy() bool {
+	id, parent := strings.ToLower(p.trace), strings.ToLower(p.parent)
+	return strings.TrimSuffix(id, "-id")+"-copy" == parent || strings.TrimSuffix(parent, "-id")+"-copy" == id
+}
 
 // Pairs with the same evidence can share a sampling replay, regardless
 // of the number of aliases emitted by a propagator.
 type pairEvidence struct {
-	correlation, parentCorrelation, changedParent bool
+	correlation, parentCorrelation, requestParent, changedParent bool
 }
 
 func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
@@ -165,11 +172,6 @@ func correlationID(key string) bool {
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
-	// Remember which field immediately follows each pair. Only the
-	// sampling replay can establish whether it is a decision field.
-	if n := len(c.pairs); n > 0 && c.pairs[n-1].following == "" {
-		c.pairs[n-1].following = strings.ToLower(key)
-	}
 	if c.traceWrite != nil && value == c.traceID {
 		if configured, sequence := c.traceWrite(); configured != "" {
 			c.delegated = append(c.delegated, traceFieldWrite{key, configured, sequence})
@@ -213,7 +215,7 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Check for an independent sampling field before trusting a standalone
 // propagator's inferred pair.
-func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence, claimed map[string]bool) bool {
+func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence) bool {
 	priority, _ := span.Context().SamplingPriority()
 	if c.previous != nil {
 		priority = *c.previous
@@ -246,10 +248,6 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			if len(values) == 0 || slices.Equal(before[key], fields[key]) {
 				continue
 			}
-			if pair.correlation && pair.parentCorrelation && claimed[key] {
-				// A logging pair cannot borrow another pair's decision.
-				continue
-			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
 				// A priority field is evidence even when stripped. A
 				// diagnostic alongside a correlation ID needs corroboration
@@ -260,6 +258,11 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				// A retained decision can be boolean or numeric. Only an
 				// explicit priority is evidence after the field is stripped.
 				priorityKey := key == "priority" || strings.HasSuffix(key, "-priority")
+				// A parent request ID can accompany a real numeric priority
+				// or just a boolean flag for logging.
+				if pair.requestParent && priorityKey && numeric && len(out[key]) != 0 {
+					return true
+				}
 				decision := priorityKey || len(out[key]) != 0
 				if (numeric || boolean) && (pair.changedParent || (!pair.parentCorrelation && decision)) {
 					return true
@@ -376,38 +379,35 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 	if traceHeader == "" && len(c.pairs) != 0 {
 		stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
-		// A lone ID or a pair of span mirrors is not evidence of an
-		// independent trace. Reserve only the next field of a complete
-		// pair, and still require the replay to confirm a sampling change.
-		claimed := make(map[string]bool)
-		for _, p := range c.pairs {
-			// At the root, an ID and its own copy have the same
-			// values as a trace/parent pair, in either write order.
-			id, parent := strings.ToLower(p.trace), strings.ToLower(p.parent)
-			if strings.TrimSuffix(id, "-id")+"-copy" == parent || strings.TrimSuffix(parent, "-id")+"-copy" == id {
-				continue
-			}
-			if p.following != "" && !correlationID(p.trace) && shared(p.trace) && shared(p.parent) {
-				claimed[p.following] = true
-			}
-		}
+		// Sampling fields may precede the IDs or be interleaved with
+		// logging metadata. Prefer a complete trace pair over correlation
+		// mirrors, irrespective of where the decision was written.
+		hasTracePair := slices.ContainsFunc(c.pairs, func(p idPair) bool {
+			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) &&
+				(c.traceID != c.spanID || !p.isCopy())
+		})
 		decisions := make(map[pairEvidence]bool)
 		for _, pair := range c.pairs {
 			if !shared(pair.trace) || (otherFormat && stagedID) {
 				continue
 			}
 			parent := strings.TrimPrefix(strings.ToLower(pair.parent), "x-")
-			logParent := correlationID(strings.TrimPrefix(parent, "parent-")) || strings.HasPrefix(parent, "log-")
-			if otherFormat || (len(claimed) > 0 && correlationID(pair.trace) && logParent) {
+			requestParent := strings.HasPrefix(parent, "parent-") && correlationID(strings.TrimPrefix(parent, "parent-"))
+			logParent := requestParent || correlationID(parent) || strings.HasPrefix(parent, "log-")
+			if hasTracePair && correlationID(pair.trace) && logParent {
+				continue
+			}
+			if otherFormat {
 				parents := out.Get(pair.parent)
 				evidence := pairEvidence{
 					correlation:       correlationID(pair.trace),
 					parentCorrelation: logParent,
+					requestParent:     requestParent,
 					changedParent:     len(parents) > 0 && parents[len(parents)-1] != c.spanID,
 				}
 				valid, seen := decisions[evidence]
 				if !seen {
-					valid = c.customDecision(span, out, evidence, claimed)
+					valid = c.customDecision(span, out, evidence)
 					decisions[evidence] = valid
 				}
 				if !valid {
