@@ -2122,6 +2122,11 @@ type requestMirror struct {
 }
 
 func (w requestMirror) Set(k, v string) {
+	if k == tracer.DefaultTraceIDHeader && w.mode == "audit" {
+		w.TextMapWriter.Set("renamed-id", v)
+		w.TextMapWriter.Set("audit-copy", v)
+		return
+	}
 	if k == tracer.DefaultTraceIDHeader && w.mode == "logging" {
 		w.TextMapWriter.Set("audit-copy", v)
 		w.TextMapWriter.Set("renamed-id", v)
@@ -2152,14 +2157,23 @@ func (p mirrorPropagator) Inject(sc *tracer.SpanContext, carrier any) error {
 }
 
 func TestUnaryMarkerRootMirrors(t *testing.T) {
-	for _, mode := range []string{"request", "parent", "renamed", "alias", "logging", "stripped"} {
+	for _, mode := range []string{"request", "parent", "renamed", "alias", "logging", "audit", "stripped", "stripped-alias", "duplicate", "request-copy"} {
 		t.Run(mode, func(t *testing.T) { testRootMirror(t, mode) })
 	}
 }
 
 func testRootMirror(t *testing.T, mode string) {
 	p := mirrorPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
-	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	var writer tracer.Propagator = p
+	switch mode {
+	case "duplicate":
+		writer = mappedHeader{p, tracer.DefaultTraceIDHeader, "X-Request-ID"}
+	case "stripped-alias":
+		writer = mappedHeader{p, tracer.DefaultTraceIDHeader, "other-id"}
+	case "request-copy":
+		writer = mappedHeader{p, tracer.DefaultTraceIDHeader, "audit-copy"}
+	}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
 	defer tracer.Stop()
 	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 	defer span.Finish()
@@ -2178,11 +2192,22 @@ func testRootMirror(t *testing.T, mode string) {
 	}
 	request := staged.Copy()
 	request.Set("x-request-id", "456")
+	if mode == "audit" || mode == "logging" {
+		request = staged.Copy()
+		request.Set("audit-copy", "456")
+	}
 	if mode == "stripped" {
 		request.Delete(tracer.DefaultTraceIDHeader)
 	}
 	span.SetTag(ext.ManualKeep, true)
-	if mode == "logging" {
+	if mode == "duplicate" || mode == "stripped-alias" || mode == "request-copy" {
+		request.Delete("other-id")
+		got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, request), ext.SpanKindClient, method)
+		out, _ := metadata.FromOutgoingContext(got)
+		assert.Equal(t, request, out)
+		return
+	}
+	if mode == "logging" || mode == "audit" {
 		md := staged.Copy()
 		md.Set("renamed-id", "456")
 		got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
@@ -2204,11 +2229,12 @@ func testRootMirror(t *testing.T, mode string) {
 		assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 		assert.Equal(t, md.Get("parent-copy"), out.Get("parent-copy"))
 		assert.Equal(t, md.Get("x-request-id"), out.Get("x-request-id"))
+		assert.Equal(t, md.Get("audit-copy"), out.Get("audit-copy"))
 	}
 }
 
 func TestUnaryMarkerStandaloneMirror(t *testing.T) {
-	for _, mode := range []string{"mirror", "boolean", "decision", "prefix", "pairs", "stripped-pair"} {
+	for _, mode := range []string{"mirror", "boolean", "sampled", "decision", "prefix", "pairs", "stripped-pair"} {
 		t.Run(mode, func(t *testing.T) {
 			p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
 			var writer tracer.Propagator = p
@@ -2220,6 +2246,10 @@ func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 				key = "request-id"
 				p.mode = "standalone-w3c"
 				writer = mappedHeader{mappedHeader{p, "custom-id", key}, "custom-priority", "sample-decision"}
+			} else if mode == "sampled" {
+				key = "request-id"
+				p.mode = "boolean"
+				writer = mappedHeader{mappedHeader{p, "custom-id", key}, "custom-priority", "x-sampled"}
 			} else if mode == "boolean" {
 				key = "request-id"
 				writer = mappedHeader{p, "custom-id", key}
@@ -2241,6 +2271,15 @@ func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			span.SetTag(ext.ManualKeep, true)
+			if mode == "prefix" {
+				md := staged.Copy()
+				md.Set("x-request-id", "456")
+				md.Set("x-correlation-id", "123")
+				got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+				out, _ := metadata.FromOutgoingContext(got)
+				assert.Equal(t, []string{"2"}, out.Get("custom-priority"))
+				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
+			}
 			for _, changeParent := range []bool{true, false} {
 				md := staged.Copy()
 				if mode == "stripped-pair" {

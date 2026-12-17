@@ -248,10 +248,10 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				old, next := before[key][len(before[key])-1], fields[key][len(fields[key])-1]
 				numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(probe)
 				boolean := old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(probe > 0)
-				// A retained boolean can just be a sampled flag for logs.
-				// Unlike a numeric priority it carries no decision level.
+				// A retained decision can be boolean or numeric. Only an
+				// explicit priority is evidence after the field is stripped.
 				priorityKey := key == "priority" || strings.HasSuffix(key, "-priority")
-				decision := priorityKey || (numeric && len(out[key]) != 0)
+				decision := priorityKey || len(out[key]) != 0
 				if (numeric || boolean) && (pair.changedParent || (!pair.parentCorrelation && decision)) {
 					return true
 				}
@@ -328,42 +328,61 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		}
 		group := writes[:n]
 		writes = writes[n:]
-		if shared(first.configured) {
-			for i, field := range group {
-				if strings.EqualFold(field.key, first.configured) {
-					group = group[i : i+1]
-					break
-				}
+		// Classify distinct wire keys, not calls to Set. A stripped
+		// canonical ID still identifies its request mirror, but a
+		// stripped alias cannot disqualify the sole renamed field.
+		keys := make(map[string]bool)
+		canonical := strings.ToLower(first.configured)
+		wroteCanonical, primary := false, false
+		for _, field := range group {
+			key := strings.ToLower(field.key)
+			wroteCanonical = wroteCanonical || key == canonical
+			if shared(key) {
+				keys[key] = true
+				primary = primary || !strings.HasSuffix(key, "-copy")
 			}
 		}
-		for _, field := range group {
-			// A request ID can be the only renamed trace field. When
-			// mirrored alongside another field it stays a mirror even
-			// if middleware later strips that other field.
-			if !shared(field.key) || (len(group) > 1 && correlationID(field.key)) {
+		// Discard explicit copies before deciding if a request ID is
+		// the only remaining alias. Do not rely on adapter write order.
+		if wroteCanonical || primary {
+			maps.DeleteFunc(keys, func(key string, _ bool) bool {
+				return key != canonical && strings.HasSuffix(key, "-copy")
+			})
+		}
+		for key := range keys {
+			if key != canonical && (keys[canonical] || (correlationID(key) && (wroteCanonical || len(keys) > 1))) {
 				continue
 			}
-			if changed(field.key) {
+			if changed(key) {
 				return true
 			}
 			if traceHeader == "" {
-				traceHeader = field.key
+				traceHeader = key
 			}
 		}
 	}
 	if traceHeader == "" && len(c.pairs) != 0 {
 		stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
+		// Logging IDs cannot borrow the decision of a separate trace pair.
+		hasTrace := slices.ContainsFunc(c.pairs, func(p idPair) bool {
+			return !correlationID(p.trace) && shared(p.trace)
+		})
 		decisions := make(map[pairEvidence]bool)
 		for _, pair := range c.pairs {
 			if !shared(pair.trace) || (otherFormat && stagedID) {
+				continue
+			}
+			parent := strings.TrimPrefix(strings.ToLower(pair.parent), "x-")
+			logParent := correlationID(pair.parent) || strings.HasPrefix(parent, "log-")
+			if hasTrace && correlationID(pair.trace) && logParent {
 				continue
 			}
 			if otherFormat {
 				parents := out.Get(pair.parent)
 				evidence := pairEvidence{
 					correlation:       correlationID(pair.trace),
-					parentCorrelation: correlationID(pair.parent),
+					parentCorrelation: logParent,
 					changedParent:     len(parents) > 0 && parents[len(parents)-1] != c.spanID,
 				}
 				valid, seen := decisions[evidence]
