@@ -235,6 +235,16 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 		return true
 	})
 
+	// A context without a trace ID (for example the v1 shim's NoopSpanContext,
+	// returned when SpanFromContext finds no span) has no trace to continue.
+	// Treat it like an extracted baggage-only context: keep the baggage, but
+	// start a new trace instead of creating children with trace ID 0, which
+	// the Agent drops.
+	if sc.traceID.Empty() {
+		sc.baggageOnly = true // +checklocksignore - Initialization time, not shared yet.
+		return &sc
+	}
+
 	ctxSpl, ok := c.(spanContextWithSamplingDecision)
 	if !ok {
 		sc.traceID.cacheHex()
