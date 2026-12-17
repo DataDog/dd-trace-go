@@ -548,6 +548,20 @@ func safeErrorDetails(err error) (details string) {
 	return fmt.Sprintf("%+v", err)
 }
 
+// safePanicMessage returns fmt.Sprint(v) for a recovered panic value v. fmt
+// recovers panics in the String and Error methods of v, but re-panics when
+// rendering the panic value itself panics. In that case it returns a
+// placeholder naming the type, so the re-raised panic does not escape
+// RecordPanic, skip finishing the span and replace the original panic value.
+func safePanicMessage(v any) (msg string) {
+	defer func() {
+		if recover() != nil {
+			msg = fmt.Sprintf("<panic value unavailable: %T formatting panicked>", v)
+		}
+	}()
+	return fmt.Sprint(v)
+}
+
 // SetTag adds a set of key/value metadata to the span.
 //
 // String keys and values are retained and encoded after SetTag returns, so
@@ -972,7 +986,7 @@ func takeStacktrace(depth uint, skip uint) string {
 func (s *Span) setTagPanicLocked(v any) {
 	assert.RWMutexLocked(&s.mu)
 	s.setErrorFlagLocked(true)
-	s.setMetaLocked(ext.ErrorMsg, fmt.Sprint(v))
+	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(v))
 	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
 	if s.noDebugStack {
 		return
