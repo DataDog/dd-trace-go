@@ -7,6 +7,7 @@ package httptrace
 
 import (
 	"net/http"
+	"os"
 	"runtime"
 	"sync"
 
@@ -27,8 +28,34 @@ func RecordPanic(span *tracer.Span, v any) {
 	span.SetTag(ext.Error, internal.PanicError{Value: v})
 }
 
-var recoverHidesNilPanics = sync.OnceValue(func() (hidden bool) {
+// recoverHidesNilPanics reports whether recover returns nil for a panic(nil),
+// as GODEBUG=panicnil=1 makes it. Cached per GODEBUG value, re-probed on
+// change, because os.Setenv updates the runtime setting live.
+var recoverHidesNilPanics = cachedPerGodebug(hidesNilPanics)
+
+// hidesNilPanics probes whether the runtime keeps a panic(nil) hidden.
+func hidesNilPanics() (hidden bool) {
 	defer func() { hidden = recover() == nil }()
 	var v any
-	panic(v)
-})
+	panic(v) //nolint:govet // the nil panic is the point of the probe
+}
+
+// cachedPerGodebug caches probe's result per GODEBUG value.
+func cachedPerGodebug(probe func() bool) func() bool {
+	var (
+		mu      sync.Mutex
+		godebug string
+		probed  bool
+		hidden  bool
+	)
+	return func() bool {
+		g := os.Getenv("GODEBUG") //nolint:forbidigo // a runtime setting, not a tracer configuration variable
+		mu.Lock()
+		defer mu.Unlock()
+		if !probed || g != godebug {
+			godebug, probed = g, true
+			hidden = probe()
+		}
+		return hidden
+	}
+}
