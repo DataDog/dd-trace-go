@@ -2293,6 +2293,77 @@ func testRootMirror(t *testing.T, mode string) {
 	}
 }
 
+type composedDecisions struct {
+	tracer.Propagator
+	trace, parent, priority string
+	standalone              bool
+}
+
+func (p composedDecisions) Inject(sc *tracer.SpanContext, carrier any) error {
+	w := carrier.(tracer.TextMapWriter)
+	id, parent := strconv.FormatUint(sc.TraceIDLower(), 10), strconv.FormatUint(sc.SpanID(), 10)
+	priority, _ := sc.SamplingPriority()
+	if !p.standalone {
+		w.Set("custom-id", id)
+		w.Set("custom-parent", parent)
+		w.Set("custom-priority", strconv.Itoa(priority))
+	}
+	w.Set(p.trace, id)
+	w.Set(p.parent, parent)
+	if p.priority == "audit-priority" {
+		w.Set(p.priority, "-1")
+	} else if p.priority != "" {
+		w.Set(p.priority, strconv.Itoa(priority))
+	}
+	return p.Propagator.Inject(sc, carrier)
+}
+
+func TestUnaryMarkerDecisionOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, trace, parent, priority      string
+		standalone, replaceParent, refresh bool
+	}{
+		{"logging", "x-request-id", "x-parent-request-id", "log-priority", true, false, true},
+		{"correlation", "request-id", "correlation-id", "request-priority", false, true, false},
+		{"audit", "audit-id", "audit-parent", "", false, false, true},
+		{"static", "audit-id", "audit-parent", "audit-priority", false, true, true},
+		{"prefixed", "X-Request-ID", "x-parent-request-id", "X-Request-Sampling-Priority", false, false, false},
+		{"request", "request-id", "x-parent-request-id", "request-priority", false, false, false},
+		{"request-both", "request-id", "x-parent-request-id", "request-priority", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := composedDecisions{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), tc.trace, tc.parent, tc.priority, tc.standalone}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			span.SetTag(ext.ManualDrop, true)
+			staged := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+			const method = "/example.Service/Call"
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			md := staged.Copy()
+			md.Set(tc.trace, "456")
+			if tc.replaceParent {
+				md.Set(tc.parent, "123")
+			}
+			span.SetTag(ext.ManualKeep, true)
+			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(got)
+			if !tc.refresh {
+				assert.Equal(t, md, out)
+				return
+			}
+			assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
+			assert.Equal(t, md.Get(tc.trace), out.Get(tc.trace))
+			if !tc.standalone {
+				assert.Equal(t, []string{"2"}, out.Get("custom-priority"))
+			}
+		})
+	}
+}
+
 func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 	for _, mode := range []string{"mirror", "boolean", "sampled", "decision", "prefix", "pairs", "stripped-pair", "span-mirrors", "partial-logs", "late-priority",
 		"priority-first", "separated", "interleaved", "child-copy", "request-priority"} {
