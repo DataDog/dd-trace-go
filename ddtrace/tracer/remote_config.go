@@ -20,6 +20,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/samplingrules"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
 
 	"github.com/DataDog/datadog-agent/pkg/remoteconfig/state"
 )
@@ -317,6 +318,7 @@ func (t *tracer) dynamicInstrumentationRCUpdate(u remoteconfig.ProductUpdate) ma
 // APM_TRACING product unconditionally and it registers the LIVE_DEBUGGING and
 // LIVE_DEBUGGING_SYMBOL_DB products with a shared callback if the tracer is
 // configured to use the dynamic instrumentation product.
+// It registers the APM_PROFILING product if the profiler package is linked into the program.
 func (t *tracer) startRemoteConfig(rcConfig remoteconfig.ClientConfig) error {
 	err := remoteconfig.Start(rcConfig)
 	if err != nil {
@@ -345,6 +347,10 @@ func (t *tracer) startRemoteConfig(rcConfig remoteconfig.ClientConfig) error {
 		if err := internalffe.SubscribeRC(); err != nil {
 			reportOpenFeatureSubscriptionError(err)
 		}
+	}
+
+	if err := traceprof.SubscribeRC(); err != nil {
+		log.Warn("Failed to subscribe to the %s Remote Config product: %s", traceprof.ProductAPMProfiling, err.Error())
 	}
 
 	if apmTracingError != nil || dynamicInstrumentationError != nil {
