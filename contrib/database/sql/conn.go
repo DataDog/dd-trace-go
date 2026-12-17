@@ -336,10 +336,7 @@ func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tra
 	// when a driver returns driver.ErrSkip. In order to work with those constraints, a new span id is generated and
 	// used during SQL comment injection and returned for the sql span to be used later when/if the span
 	// gets created.
-	var spanCtx *tracer.SpanContext
-	if span, ok := tracer.SpanFromContext(ctx); ok {
-		spanCtx = span.Context()
-	}
+	spanCtx, _ := instr.SpanContextFromContext(ctx)
 
 	carrier := tracer.SQLCommentCarrier{Query: query, Mode: mode, DBServiceName: tc.cfg.serviceName, PeerDBHostname: tc.meta[ext.TargetHost], PeerDBName: tc.meta[ext.DBName], PeerService: tc.providedPeerService(ctx)}
 	if err := carrier.Inject(spanCtx); err != nil {
@@ -378,7 +375,7 @@ func (tp *traceParams) tryTrace(ctx context.Context, qtype QueryType, query stri
 			return
 		}
 	}
-	if _, exists := tracer.SpanFromContext(ctx); tp.cfg.childSpansOnly && !exists {
+	if _, exists := instr.SpanContextFromContext(ctx); tp.cfg.childSpansOnly && !exists {
 		return
 	}
 	opts := options.Expand(spanOpts, 0, 2)
