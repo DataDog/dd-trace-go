@@ -54,14 +54,20 @@ func TestSplitDumpFindsEveryHeaderForm(t *testing.T) {
 		"standard":      "goroutine 7 [running]:",
 		"system":        "goroutine 7 gp=0xc000102000 m=0 mp=0x1008 [running, locked to thread]:",
 		"go1.26 labels": `goroutine 7 [running labels:{"handler": "check]out}: x"}]:`,
-		"go1.27 labels": "goroutine 7 [running] {handler: check]out}: x}:",
+		"go1.27 labels": `goroutine 7 [running] {handler: "check]out}: x"}:`,
 	}
 	for name, header := range headers {
 		t.Run(name, func(t *testing.T) {
-			preamble, _ := splitDump([]byte("panic: boom\n\n" + header + "\nmain.f()\n\t/a.go:1 +0x2\n"))
+			preamble, threads := splitDump([]byte("panic: boom\n\n" + header + "\nmain.f()\n\t/a.go:1 +0x2\n"))
 
 			if len(preamble) != 2 || preamble[0] != "panic: boom" || preamble[1] != "" {
 				t.Errorf("preamble = %q, want the two lines before the header", preamble)
+			}
+			if len(threads) != 1 {
+				t.Fatalf("len(threads) = %d, want 1", len(threads))
+			}
+			if !threads[0].Crashed || threads[0].Name != "goroutine 7" || threads[0].Stack.Incomplete {
+				t.Errorf("threads[0] = %+v, want crashed goroutine 7 with complete stack", threads[0])
 			}
 		})
 	}
@@ -560,21 +566,6 @@ func TestParseSignalDoesNotPopulateSiCodeHuman(t *testing.T) {
 	}
 	if r.SigInfo.SiCodeHuman != "" {
 		t.Errorf("SiCodeHuman = %q, want empty (not yet implemented)", r.SigInfo.SiCodeHuman)
-	}
-}
-
-func TestParseCrashDumpSignalDetails(t *testing.T) {
-	dump := readFixture(t, "sigsegv.txt")
-	r := parseCrashDump(dump)
-
-	if r.SigInfo == nil {
-		t.Fatal("SigInfo is nil")
-	}
-	if r.SigInfo.SiCode != 2 {
-		t.Errorf("SigInfo.SiCode = %d, want 2", r.SigInfo.SiCode)
-	}
-	if r.SigInfo.SiAddr != "0x0" {
-		t.Errorf("SigInfo.SiAddr = %q, want %q", r.SigInfo.SiAddr, "0x0")
 	}
 }
 

@@ -182,17 +182,25 @@ func splitDump(dump []byte) (preamble []string, threads []Thread) {
 		return preamble, nil
 	}
 
-	// The returned errors are not used. Goroutine.Incomplete marks a goroutine
-	// that was cut. A goroutine with an invalid header is dropped, and a line
-	// over MaxLineSize ends the parse; neither can mark a goroutine.
 	// MaxLineSize keeps lines up to the dump cap parseable.
 	// Known gap: on 32-bit builds, a goroutine ID above 2^31-1 also makes the
 	// header invalid, because gostackparse parses the ID as an int. This needs
 	// more than 2^31 goroutines in one process.
-	goroutines, _ := gostackparse.ParseWithOptions(bytes.NewReader(dump[off:]), gostackparse.ParseOptions{
+	goroutines, errs := gostackparse.ParseWithOptions(bytes.NewReader(dump[off:]), gostackparse.ParseOptions{
 		KeepIncomplete: true,
 		MaxLineSize:    maxCrashDumpSize,
 	})
+	if len(errs) > 0 {
+		incomplete := 0
+		for _, g := range goroutines {
+			if g.Incomplete {
+				incomplete++
+			}
+		}
+		if unkept := len(errs) - incomplete; unkept > 0 {
+			log.Warn("crashtracker: gostackparse returned %d unkept parse errors", unkept)
+		}
+	}
 	return preamble, reportThreads(goroutines)
 }
 
@@ -433,8 +441,27 @@ func runtimeFatalMessage(preamble []string, threads []Thread, crashed *Thread) s
 // has the frame format of a goroutine block, so gostackparse parses it under
 // a synthetic goroutine header.
 func runtimeStackFrames(lines []string) []Frame {
-	block := "goroutine 0 [running]:\n" + strings.Join(lines, "\n")
-	goroutines, _ := gostackparse.ParseWithOptions(strings.NewReader(block), gostackparse.ParseOptions{
+	const header = "goroutine 0 [running]:\n"
+	n := len(header)
+	end := len(lines)
+	for i, line := range lines {
+		if line == "" {
+			end = i
+			break
+		}
+		n += len(line) + 1
+	}
+	if end == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString(header)
+	for _, line := range lines[:end] {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	goroutines, _ := gostackparse.ParseWithOptions(strings.NewReader(b.String()), gostackparse.ParseOptions{
 		KeepIncomplete: true,
 		MaxLineSize:    maxCrashDumpSize,
 	})
