@@ -2251,6 +2251,48 @@ func TestSubmitEvaluation(t *testing.T) {
 	}
 }
 
+func TestSubmitLLMObsSpanDoesNotHangAfterStop(t *testing.T) {
+	_, _, ll := testTracer(t)
+
+	span, _ := ll.StartSpan(context.Background(), llmobs.SpanKindLLM, "after-stop", llmobs.StartSpanConfig{})
+	ll.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		span.Finish(llmobs.FinishSpanConfig{})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("span.Finish hung after LLMObs.Stop")
+	}
+}
+
+func TestSubmitEvaluationDoesNotHangAfterStop(t *testing.T) {
+	_, _, ll := testTracer(t)
+	ll.Stop()
+
+	score := 1.0
+	done := make(chan struct{})
+	go func() {
+		_ = ll.SubmitEvaluation(llmobs.EvaluationConfig{
+			SpanID:     "test-span-id",
+			TraceID:    "test-trace-id",
+			Label:      "after-stop",
+			ScoreValue: &score,
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitEvaluation hung after LLMObs.Stop")
+	}
+}
+
 func TestSubmitEvaluationDefaultsTimestamp(t *testing.T) {
 	_, coll, ll := testTracer(t)
 	before := time.Now().UnixMilli()
