@@ -1000,7 +1000,10 @@ func (s *Span) setTagPanicLocked(v any) {
 // function that raised the first panic, or at the caller of RecordPanic
 // outside of a panic.
 func panicStack() string {
-	stack := stacktrace.SkipAndCaptureWithInternalFrames(0, 1)
+	// A capture keeps only the innermost and outermost frames of a stack
+	// deeper than its depth, so the first runtime.gopanic boundary is located
+	// before the reported stack is limited.
+	stack := stacktrace.SkipAndCaptureWithInternalFrames(1024, 1)
 	panicking := false
 	for i, f := range slices.Backward(stack) {
 		if f.Namespace == "runtime" && f.Function == "gopanic" {
@@ -1010,6 +1013,10 @@ func panicStack() string {
 	}
 	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
 		stack = stack[1:]
+	}
+	// Cap the reported stack at the default depth, like takeStacktrace.
+	if len(stack) > 32 {
+		stack = stack[:32]
 	}
 	return stacktrace.Format(stack)
 }

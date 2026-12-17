@@ -1470,6 +1470,36 @@ func TestSpanPanicError(t *testing.T) {
 	}
 }
 
+// A panic that enough middleware layers recover and raise again pushes the
+// first runtime.gopanic boundary past what a depth-limited capture keeps, so
+// the recorded stack must still be attributed to the original panic site.
+func TestSpanPanicErrorDeepRepanic(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	func() {
+		defer func() {
+			span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+		}()
+		repanicThroughLayers(12)
+	}()
+
+	errStack, _ := getMeta(span, ext.ErrorStack)
+	assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+}
+
+//go:noinline
+func repanicThroughLayers(depth int) {
+	if depth == 0 {
+		indexPastEnd([]int{1, 2, 3}, 5)
+		return
+	}
+	defer func() { panic(recover()) }()
+	repanicThroughLayers(depth - 1)
+}
+
 func TestSpanStatusError(t *testing.T) {
 	statusErr := sharedinternal.StatusError{Err: errors.New("500: Internal Server Error"), ErrorType: "500"}
 
