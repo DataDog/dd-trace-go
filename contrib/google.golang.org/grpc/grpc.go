@@ -256,10 +256,14 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 			}
 			old, next := before[len(before)-1], after[len(after)-1]
 			numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)
-			// A matching numeric priority and an explicit parent request
-			// ID still identify the pair if middleware strips the priority.
-			if correlationID(pair.trace) && (!numeric || (len(out[key]) == 0 && !pair.requestParent())) {
-				continue
+			if correlationID(pair.trace) {
+				// When a priority is stripped, an explicit parent request
+				// ID or a replacement of both IDs still identifies the pair.
+				parents := out.Get(pair.parent)
+				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
+				if !numeric || (len(out[key]) == 0 && !pair.requestParent() && !replacedParent) {
+					continue
+				}
 			}
 			if numeric || (old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
 				claimed[key] = true
@@ -294,9 +298,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			}
 			// A diagnostic can follow the probe without sampling a
 			// second trace. Do not lend it to another pair.
-			name := strings.TrimPrefix(key, "x-")
-			if (pair.correlation || len(c.pairs) > 1) &&
-				(strings.HasPrefix(name, "log-") || name == "diagnostic" || strings.HasPrefix(name, "diagnostic-")) {
+			if (pair.correlation || len(c.pairs) > 1) && diagnosticField(key) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -352,6 +354,15 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			if len(values) > 0 && len(varied[key]) > 0 && values[len(values)-1] == varied[key][len(varied[key])-1] {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func diagnosticField(key string) bool {
+	for part := range strings.SplitSeq(key, "-") {
+		if part == "log" || part == "diagnostic" {
+			return true
 		}
 	}
 	return false
@@ -436,9 +447,6 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		hasTracePair := slices.ContainsFunc(c.pairs, func(p idPair) bool {
 			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) && !rootCopy(p)
 		})
-		eligible := func(p idPair) bool {
-			return shared(p.trace) && !(hasTracePair && rootCopy(p))
-		}
 		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
@@ -448,7 +456,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			var requestTrace string
 			var requestChanged bool
 			for _, pair := range c.pairs {
-				if !eligible(pair) {
+				if !shared(pair.trace) {
 					continue
 				}
 				if correlationID(pair.trace) {
@@ -470,6 +478,11 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 					traceHeader = pair.trace
 				}
 			}
+			// A delegated writer can filter both Datadog IDs but keep
+			// the priority. It cannot corroborate an unrelated pair.
+			if requestTrace != "" && hasTracePair && len(claimed) == 0 {
+				requestFields[tracer.DefaultPriorityHeader] = true
+			}
 			// The other pair can have an opaque decision key. Probe the
 			// remaining fields once, independent of header write order.
 			if requestTrace != "" && (!hasTracePair || len(claimed) > 0 ||
@@ -485,7 +498,9 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		// left over. Never borrow a field already matched to another ID.
 		decisions := make(map[pairEvidence]bool)
 		for _, pair := range c.pairs {
-			if !eligible(pair) || (otherFormat && stagedID) {
+			// A copy-shaped parent only disqualifies inferred ownership,
+			// not a pair with its own confirmed decision above.
+			if !shared(pair.trace) || (hasTracePair && rootCopy(pair)) || (otherFormat && stagedID) {
 				continue
 			}
 			if len(claimed) != 0 && !changed(pair.trace) {

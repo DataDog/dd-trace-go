@@ -2334,9 +2334,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"numeric-log", "request-id", "correlation-id", "request-priority", true, false, true},
 		{"stripped-request", "request-id", "x-parent-request-id", "request-priority", true, false, false},
 		{"stripped-composed", "request-id", "x-parent-request-id", "request-priority", false, false, false},
+		{"stripped-correlation", "request-id", "correlation-id", "request-priority", false, true, false},
+		{"orphan-priority", "request-id", "correlation-id", "", false, false, true},
 		{"sample-decision", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"transport-decision", "request-id", "x-parent-request-id", "request-priority", false, true, false},
 		{"root-copy", "audit-id", "audit-copy", "log-priority", false, false, true},
+		{"sampled-copy", "audit-id", "audit-copy", "audit-sampling-priority", false, true, false},
+		{"sampled-copy-id", "audit-id", "audit-copy", "audit-sampling-priority", false, false, false},
+		{"audit-suffix", "audit-id", "audit-parent", "audit-decision-log", false, false, true},
 		{"audit-log", "audit-id", "audit-parent", "log-priority", false, false, true},
 		{"audit-diagnostic", "audit-id", "audit-parent", "diagnostic", false, false, true},
 		{"opaque", "beta-id", "beta-parent", "sample-decision", false, false, false},
@@ -2355,6 +2360,13 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 				p.Propagator = nil
 			}
 			var writer tracer.Propagator = p
+			customPriority := "custom-priority"
+			if tc.name == "orphan-priority" {
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				customPriority = "request-priority"
+				writer = mappedHeader{p, "custom-priority", customPriority}
+			}
 			if tc.name == "sample-decision" || tc.name == "transport-decision" {
 				writer = mappedHeader{p, "custom-priority", tc.name}
 			}
@@ -2386,7 +2398,11 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 			assert.Equal(t, md.Get(tc.trace), out.Get(tc.trace))
 			if !tc.standalone {
-				assert.Equal(t, []string{"2"}, out.Get("custom-priority"))
+				assert.Equal(t, []string{"2"}, out.Get(customPriority))
+			}
+			if tc.name == "orphan-priority" {
+				assert.Empty(t, staged.Get(tracer.DefaultTraceIDHeader))
+				assert.Equal(t, []string{"2"}, out.Get(tracer.DefaultPriorityHeader))
 			}
 		})
 	}
