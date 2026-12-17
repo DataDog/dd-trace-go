@@ -519,7 +519,13 @@ var wrapErrorType = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
 // fmt.Errorf did not create with a single %w verb.
 func errorType(err error) string {
 	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
 	for t == wrapErrorType {
+		if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
 		inner := errors.Unwrap(err)
 		if inner == nil {
 			break
