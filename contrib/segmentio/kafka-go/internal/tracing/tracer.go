@@ -6,6 +6,7 @@
 package tracing
 
 import (
+	"context"
 	"math"
 	"sync/atomic"
 
@@ -17,6 +18,11 @@ var instr *instrumentation.Instrumentation
 
 func init() {
 	instr = instrumentation.Load(instrumentation.PackageSegmentioKafkaGo)
+}
+
+// SpanContextFromContext returns the pool-safe SpanContext for ctx.
+func SpanContextFromContext(ctx context.Context) (*tracer.SpanContext, bool) {
+	return instr.SpanContextFromContext(ctx)
 }
 
 type Tracer struct {
