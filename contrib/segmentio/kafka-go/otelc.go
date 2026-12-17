@@ -96,8 +96,8 @@ func NewWriterTracer(w *kafka.Writer, opts ...Option) *WriterTracer {
 // local storage.
 func (wt *WriterTracer) StartProduceSpans(ctx context.Context, w *kafka.Writer, msgs []kafka.Message) func(err error) {
 	var opts []tracer.StartSpanOption
-	if parent, ok := tracer.SpanFromContext(ctx); ok {
-		opts = append(opts, tracer.ChildOf(parent.Context()))
+	if parent, ok := tracing.SpanContextFromContext(ctx); ok {
+		opts = append(opts, tracer.ChildOf(parent))
 	}
 	tWriter := wrapTracingWriter(w)
 	spans := make([]*tracer.Span, len(msgs))
