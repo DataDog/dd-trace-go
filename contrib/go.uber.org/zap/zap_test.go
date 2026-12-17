@@ -19,6 +19,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
 func fieldsToMap(fields []zap.Field) map[string]string {
@@ -84,15 +85,32 @@ func newBenchLogger() *zap.Logger {
 // BenchmarkTraceFields measures the cost of extracting the trace and span IDs
 // from a context into zap.Field values.
 func BenchmarkTraceFields(b *testing.B) {
-	tracer.Start()
-	defer tracer.Stop()
+	tracer.Start(
+		tracer.WithTraceEnabled(true),
+		tracer.WithLogger(testutils.DiscardLogger()),
+	)
+	b.Cleanup(tracer.Stop)
 	sp, ctx := tracer.StartSpanFromContext(context.Background(), "bench")
-	defer sp.Finish()
+	b.Cleanup(func() { sp.Finish() })
 
-	b.ReportAllocs()
-	for b.Loop() {
-		_ = TraceFields(ctx)
-	}
+	origLog128 := cfg.log128bits
+	b.Cleanup(func() { cfg.log128bits = origLog128 })
+
+	b.Run("128bit", func(b *testing.B) {
+		cfg.log128bits = true
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = TraceFields(ctx)
+		}
+	})
+
+	b.Run("64bit", func(b *testing.B) {
+		cfg.log128bits = false
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = TraceFields(ctx)
+		}
+	})
 }
 
 // BenchmarkLogger compares a plain log call against the form Orchestrion
