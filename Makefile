@@ -90,6 +90,11 @@ lint/errlog: ## Run SDK logging safety analyzers — constant messages, SafeErro
 	# the root one (e.g. tools/v2fix, internal/orchestrion/_integration).
 	env -u GOROOT go run ./scripts/lint_errlog_workspaces.go
 
+.PHONY: lint/spanfromcontext
+lint/spanfromcontext: ## Run spanfromcontext analyzer to flag direct tracer.SpanFromContext calls
+	env -u GOROOT go run ./internal/spanfromcontext/analyzer/cmd ./...
+	env -u GOROOT go run ./scripts/lint_spanfromcontext_workspaces.go
+
 .PHONY: format
 format: tools-install ## Format code
 	$(BIN_PATH) ./scripts/format.sh --all

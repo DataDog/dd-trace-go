@@ -98,3 +98,7 @@ Only the **first** error type seen per `(message, level, tags)` per flush window
 ### Telemetry Errors
 
 [`apps/telemetry-errors`](./apps/telemetry-errors/) is a manual-only harness (not wired into `test-apps.cue`) for dogfooding `ReportError`/`ReportPanic`/`LogAndReportError`/`LogAndReportPanic` adoptions (see [Telemetry](#telemetry) above) against a real Datadog org before they ship. It documents and partly automates a three-tier verification process — offline wire-shape assertion, real intake acceptance, and product-landing confirmation — for any call site that adopts this API, not just the ones already covered. See its [README](./apps/telemetry-errors/README.md) for the process and the known pitfalls it surfaces.
+
+### SpanFromContext Analyzer
+
+[`spanfromcontext/analyzer`](./spanfromcontext/analyzer/) is a `go/analysis` pass that flags direct calls to `tracer.SpanFromContext` in non-test Go files. Integrations that only read the span context must use `instr.SpanContextFromContext(ctx)` so they stay safe with `WithSpanPool(true)`. Run it locally with `make lint/spanfromcontext`.
