@@ -411,8 +411,37 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		span := spans[0]
 		assert.Equal(t, "500", span.Tag(ext.HTTPCode))
 		assert.Equal(t, "string", span.Tag(ext.ErrorType))
-		assert.Equal(t, "boom", span.Tag(ext.ErrorMsg))
+		assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
 		assert.Equal(t, "GET /boom", span.Tag(ext.ResourceName))
+	})
+
+	// The #5920 policy: a panic value can carry request data or credentials,
+	// so a non-error value never reaches a span tag.
+	t.Run("secret string value is not recorded", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		const secret = "secret-token-123"
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/secret", func(*gin.Context) {
+			panic(secret)
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/secret", nil))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+		for key, v := range spans[0].Tags() {
+			if sv, ok := v.(string); ok {
+				assert.NotContains(t, sv, secret, "tag %s", key)
+			}
+		}
 	})
 
 	t.Run("panic with an error value", func(t *testing.T) {
@@ -566,7 +595,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Nil(t, spans[0].Tag("gin.errors"))
-		assert.Equal(t, "boom", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("nil panic is propagated with panicnil=1", func(t *testing.T) {
@@ -699,7 +728,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "202", spans[0].Tag(ext.HTTPCode))
-		assert.Equal(t, "late", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
 	})
 
 	t.Run("panic is propagated", func(t *testing.T) {
