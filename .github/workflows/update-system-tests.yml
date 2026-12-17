@@ -22,7 +22,7 @@ on: # yamllint disable-line rule:truthy
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 # Default permissions for all jobs
