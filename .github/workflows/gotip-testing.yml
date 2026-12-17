@@ -76,7 +76,9 @@ jobs:
             TEST_RESULTS=${{ env.TEST_RESULTS }}
           run: |-
             mkdir -p "${GITHUB_WORKSPACE}/bin"
-            GOBIN="${GITHUB_WORKSPACE}/bin" go install golang.org/dl/gotip@latest
+            source .github/workflows/apps/go-retry.sh
+            # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+            retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} GOBIN="${GITHUB_WORKSPACE}/bin" go install golang.org/dl/gotip@latest
             export PATH="${GITHUB_WORKSPACE}/bin:${PATH}"
             ./scripts/install_tools.sh --bin-dir "${GITHUB_WORKSPACE}/bin"
             gotip download
