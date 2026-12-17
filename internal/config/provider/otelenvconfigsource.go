@@ -276,7 +276,7 @@ func parseResourceAttributes(ot string) ([][2]string, error) {
 		problems = append(problems, fmt.Sprintf("malformed member(s) %q, expected key=value", malformed))
 	}
 	if len(undecodable) > 0 {
-		problems = append(problems, fmt.Sprintf("member(s) %q with an invalid percent-encoding", undecodable))
+		problems = append(problems, fmt.Sprintf("member(s) %q that cannot be decoded (invalid percent-encoding, invalid UTF-8, or empty key)", undecodable))
 	}
 	return nil, fmt.Errorf("invalid OTEL_RESOURCE_ATTRIBUTES, the entire value is discarded: %s", strings.Join(problems, "; "))
 }
