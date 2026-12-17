@@ -135,7 +135,7 @@
             }
           ]
         },
-        "state": "chan receive (durable), synctest bubble 1"
+        "state": "chan receive (durable)"
       }
     ],
     "thread_name": "goroutine 7",

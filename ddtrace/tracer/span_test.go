@@ -1367,6 +1367,38 @@ func TestSpanErrorNoStackTrace(t *testing.T) {
 	})
 }
 
+func TestSpanStatusError(t *testing.T) {
+	statusErr := sharedinternal.StatusError{Err: errors.New("500: Internal Server Error"), ErrorType: "500"}
+
+	t.Run("no error yet", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		_, hasStack := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "500: Internal Server Error", errMsg)
+		assert.Equal(t, "500", errType)
+		assert.False(t, hasStack)
+	})
+
+	t.Run("keeps the existing error", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.Error, errors.New("charge declined"))
+		wantStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		errStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "charge declined", errMsg)
+		assert.Equal(t, "*errors.errorString", errType)
+		assert.Equal(t, wantStack, errStack)
+	})
+}
+
 func TestUniqueTagKeys(t *testing.T) {
 	assert := assert.New(t)
 	span := newBasicSpan("web.request")
