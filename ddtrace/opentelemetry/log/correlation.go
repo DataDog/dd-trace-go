@@ -10,15 +10,15 @@ import (
 	"encoding/binary"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 
 	oteltrace "go.opentelemetry.io/otel/trace"
 )
 
-// ddSpanWrapper wraps a Datadog span to implement the OTel Span interface minimally.
+// ddSpanWrapper wraps a Datadog span context to implement the OTel Span interface minimally.
 // This allows DD spans to be visible to OTel APIs like trace.SpanFromContext.
 type ddSpanWrapper struct {
 	oteltrace.Span // Embed noop span for unimplemented methods
-	dd             *tracer.Span
 	spanContext    oteltrace.SpanContext
 }
 
@@ -100,14 +100,14 @@ func contextWithDDSpan(ctx context.Context) context.Context {
 	}
 
 	// Check if there's a DD span in the context
-	ddSpan, ok := tracer.SpanFromContext(ctx)
+	ddSpanCtx, ok := (*instrumentation.Instrumentation)(nil).SpanContextFromContext(ctx)
 	if !ok {
 		// No DD span, return original context
 		return ctx
 	}
 
-	// Create an OTel span wrapper for the DD span
-	otelSpanCtx := ddSpanContextToOtel(ddSpan.Context())
+	// Create an OTel span wrapper for the DD span context
+	otelSpanCtx := ddSpanContextToOtel(ddSpanCtx)
 
 	// Verify the span context is valid
 	if !otelSpanCtx.IsValid() {
@@ -117,7 +117,6 @@ func contextWithDDSpan(ctx context.Context) context.Context {
 
 	wrapper := &ddSpanWrapper{
 		Span:        oteltrace.SpanFromContext(ctx), // Use existing (noop) span
-		dd:          ddSpan,
 		spanContext: otelSpanCtx,
 	}
 
