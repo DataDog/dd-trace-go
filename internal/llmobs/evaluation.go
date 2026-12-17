@@ -100,7 +100,10 @@ func (l *LLMObs) SubmitEvaluation(cfg EvaluationConfig) (err error) {
 		return validation
 	}
 
-	l.evalMetricsCh <- metric
+	select {
+	case l.evalMetricsCh <- metric:
+	case <-l.stopCh:
+	}
 	return nil
 }
 
