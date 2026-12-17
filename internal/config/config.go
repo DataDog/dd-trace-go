@@ -120,6 +120,9 @@ type Config struct {
 	profilerEndpoints          bool
 	spanAttributeSchemaVersion int
 	peerServiceDefaultsEnabled bool
+
+	removeIntegrationServiceNames bool
+
 	// maxTagsHeaderLen is the size cap on the x-datadog-tags header value
 	maxTagsHeaderLen    int
 	peerServiceMappings map[string]string
@@ -182,15 +185,20 @@ type Config struct {
 	// explicitly set to false (as opposed to starting as false by default), then
 	// it is frozen -- it cannot be overwritten by Remote Config.
 	dynamicInstrumentationEnabled *DynamicConfig[bool]
-	// globalSampleRate holds the sample rate for the tracer.
+	// globalSampleRate is applied by the rule sampler and can be updated remotely.
 	globalSampleRate *DynamicConfig[float64]
+	// codeSamplerRate is selected by WithSamplerRate for the sampler that runs before the rules.
+	codeSamplerRate       float64
+	codeSamplerRateOrigin telemetry.Origin
 	// globalTags holds a set of tags applied to all spans.
 	globalTags *DynamicConfig[map[string]any]
 	// headerAsTags holds the header as tags configuration.
 	headerAsTags *DynamicConfig[[]string]
 	// tracingEnabled controls whether tracing is active. RC can only disable it,
 	// never re-enable it once disabled by a local source.
-	tracingEnabled *DynamicConfig[bool]
+	tracingEnabled   *DynamicConfig[bool]
+	appSecEnablement AppSecEnablement
+
 	// ciVisibilityEnabled controls if the tracer is loaded with CI Visibility mode. default false
 	ciVisibilityEnabled    bool
 	ciVisibilityAgentless  bool
@@ -305,11 +313,8 @@ type Config struct {
 	// httpClientTimeout is the timeout for HTTP requests to the Datadog Agent.
 	httpClientTimeout time.Duration
 	// sendRetries is the number of times a trace or CI Visibility payload send is retried upon failure.
-	sendRetries int
-	// propagationStyleInject specifies the propagation style for injection.
-	propagationStyleInject string
-	// propagationStyleExtract specifies the propagation style for extraction.
-	propagationStyleExtract string
+	sendRetries       int
+	propagationStyles PropagationStyles
 	// propagationBehaviorExtract controls what happens when an incoming trace context is found.
 	propagationBehaviorExtract string
 	// propagationExtractFirst, when true, stops extraction after the first successful extractor.
@@ -415,57 +420,60 @@ func (c *Config) checkProductConflict(field string, origin telemetry.Origin, val
 // This function is NOT thread-safe and should only be called once through Get's sync.Once.
 func loadConfig() *Config {
 	cfg := &Config{
-		overrides: make(map[string]programmaticOverride),
+		overrides:             make(map[string]programmaticOverride),
+		appSecEnablement:      AppSecEnablement{Enabled: defaultAppSecEnabled, Origin: telemetry.OriginDefault},
+		codeSamplerRate:       defaultCodeSamplerRate,
+		codeSamplerRateOrigin: telemetry.OriginDefault,
 	}
 	p := provider.New()
 
 	// Resolve agent URL from DD_TRACE_AGENT_URL, DD_AGENT_HOST, DD_TRACE_AGENT_PORT.
 	// All three are read through the provider so telemetry is reported for each.
-	agentURLStr := p.GetString("DD_TRACE_AGENT_URL", "")
-	agentHost := p.GetString("DD_AGENT_HOST", "")
-	agentPort := p.GetString("DD_TRACE_AGENT_PORT", "")
+	agentURLStr := readAgentURL(p)
+	agentHost := readAgentHost(p)
+	agentPort := readAgentPort(p)
 	cfg.agentURL = resolveAgentURL(agentURLStr, agentHost, agentPort)
 	cfg.agentHost = agentHost
 
-	dogstatsdURL := p.GetString("DD_DOGSTATSD_URL", "")
-	dogstatsdHost := p.GetString("DD_DOGSTATSD_HOST", "")
-	dogstatsdPort := p.GetString("DD_DOGSTATSD_PORT", "")
+	dogstatsdURL := readDogstatsdURL(p)
+	dogstatsdHost := readDogstatsdHost(p)
+	dogstatsdPort := readDogstatsdPort(p)
 	if dogstatsdPort != "" || dogstatsdURL != "" {
 		cfg.dogstatsdAddrExplicit = true
 	}
 	cfg.dogstatsdAddr = initialDogstatsdURL(dogstatsdURL, dogstatsdHost, dogstatsdPort, agentHost, DefaultSocketDSDPath)
 
-	cfg.debug = p.GetBool("DD_TRACE_DEBUG", false)
+	cfg.loadDebug(p)
 	// OTEL_LOG_LEVEL=debug already reaches debug mode through DD_TRACE_DEBUG, which
 	// keeps DD_TRACE_DEBUG precedence; only the higher levels set a threshold here.
 	cfg.logLevel = log.LevelInfo
 	if lvl, ok := log.ParseLevel(p.GetString("OTEL_LOG_LEVEL", "")); ok && lvl != log.LevelDebug {
 		cfg.logLevel = lvl
 	}
-	cfg.logStartup = p.GetBool("DD_TRACE_STARTUP_LOGS", true)
-	cfg.serviceName = p.GetString("DD_SERVICE", "")
-	cfg.version = p.GetString("DD_VERSION", "")
-	cfg.universalVersion = p.GetBool("DD_TRACE_UNIVERSAL_VERSION_ENABLED", false)
-	cfg.env = p.GetString("DD_ENV", "")
-	cfg.site = p.GetString("DD_SITE", "datadoghq.com")
-	cfg.serviceMappings = p.GetMap("DD_SERVICE_MAPPING", nil, provider.ParseDDMap)
-	cfg.runtimeMetrics = p.GetBool("DD_RUNTIME_METRICS_ENABLED", false)
-	cfg.runtimeMetricsV2 = p.GetBool("DD_RUNTIME_METRICS_V2_ENABLED", true)
-	cfg.otelSDKDisabled = p.GetBool("OTEL_SDK_DISABLED", false)
-	cfg.runtimeMetricsOtel = resolveOTelSignalEnabled("DD_METRICS_OTEL_ENABLED", p.GetBool("DD_METRICS_OTEL_ENABLED", false), cfg.otelSDKDisabled)
-	cfg.profilerHotspots = p.GetBool("DD_PROFILING_CODE_HOTSPOTS_COLLECTION_ENABLED", true)
-	cfg.profilerEndpoints = p.GetBool("DD_PROFILING_ENDPOINT_COLLECTION_ENABLED", true)
-	cfg.peerServiceDefaultsEnabled = p.GetBool("DD_TRACE_PEER_SERVICE_DEFAULTS_ENABLED", false)
-	cfg.peerServiceMappings = p.GetMap("DD_TRACE_PEER_SERVICE_MAPPING", nil, provider.ParseDDMap)
-	cfg.debugAbandonedSpans = p.GetBool("DD_TRACE_DEBUG_ABANDONED_SPANS", false)
-	cfg.spanTimeout = p.GetDuration("DD_TRACE_ABANDONED_SPAN_TIMEOUT", 10*time.Minute)
-	cfg.partialFlushMinSpans = p.GetIntWithValidator("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", 1000, validatePartialFlushMinSpans)
-	cfg.partialFlushEnabled = p.GetBool("DD_TRACE_PARTIAL_FLUSH_ENABLED", false)
-	cfg.payloadQueueSize = p.GetIntWithValidator("DD_TRACE_PAYLOAD_QUEUE_SIZE", DefaultPayloadQueueSize, validatePayloadQueueSize)
-	cfg.statsComputationEnabled = p.GetBool("DD_TRACE_STATS_COMPUTATION_ENABLED", true)
-	cfg.traceAnalyticsEnabled = p.GetBool("DD_TRACE_ANALYTICS_ENABLED", false)
+	cfg.loadLogStartup(p)
+	cfg.loadServiceName(p)
+	cfg.loadVersion(p)
+	cfg.loadUniversalVersion(p)
+	cfg.loadEnv(p)
+	cfg.loadSite(p)
+	cfg.serviceMappings = readServiceMappings(p)
+	cfg.loadRuntimeMetrics(p)
+	cfg.loadRuntimeMetricsV2(p)
+	cfg.loadOtelSDKDisabled(p)
+	cfg.runtimeMetricsOtel = resolveOTelSignalEnabled(metricsOTelEnabledKey, p.GetBool(metricsOTelEnabledKey, defaultMetricsOTelEnabled), cfg.otelSDKDisabled)
+	cfg.loadProfilerHotspots(p)
+	cfg.loadProfilerEndpoints(p)
+	cfg.loadPeerServiceDefaultsEnabled(p)
+	cfg.peerServiceMappings = readPeerServiceMappings(p)
+	cfg.loadDebugAbandonedSpans(p)
+	cfg.spanTimeout = readSpanTimeout(p)
+	cfg.partialFlushMinSpans = readPartialFlushMinSpans(p, validatePartialFlushMinSpans)
+	cfg.loadPartialFlushEnabled(p)
+	cfg.payloadQueueSize = readPayloadQueueSize(p, validatePayloadQueueSize)
+	statsOrigin := cfg.loadStatsComputationEnabled(p)
+	cfg.loadTraceAnalyticsEnabled(p)
 	cfg.experimentalFeaturesEnabled = p.GetBool("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", false)
-	if v := p.GetString("DD_TRACE_STATS_ADDITIONAL_TAGS", ""); v != "" {
+	if v := p.GetString(statsAdditionalTagsKey, ""); v != "" {
 		var tags []string
 		for t := range strings.SplitSeq(v, ",") {
 			if t := strings.TrimSpace(t); t != "" {
@@ -474,179 +482,182 @@ func loadConfig() *Config {
 		}
 		cfg.statsAdditionalTags = capAdditionalTagKeys(tags)
 	}
-	cfg.statsAdditionalTagsCardinalityLimit = p.GetInt("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", defaultStatsAdditionalTagsCardinalityLimit)
+	cfg.statsAdditionalTagsCardinalityLimit = p.GetInt(statsAdditionalTagsCardinalityLimitKey, int(defaultStatsAdditionalTagsCardinalityLimit))
 	if cfg.statsAdditionalTagsCardinalityLimit <= 0 {
 		log.Warn("ignoring DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT: non-positive value %d", cfg.statsAdditionalTagsCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsAdditionalTagsCardinalityLimit = defaultStatsAdditionalTagsCardinalityLimit
+		cfg.statsAdditionalTagsCardinalityLimit = int(defaultStatsAdditionalTagsCardinalityLimit)
 	}
-	cfg.statsWholeKeyCardinalityLimit = p.GetInt("DD_TRACE_STATS_CARDINALITY_LIMIT", defaultStatsWholeKeyCardinalityLimit)
+	cfg.statsWholeKeyCardinalityLimit = p.GetInt(statsWholeKeyCardinalityLimitKey, int(defaultStatsWholeKeyCardinalityLimit))
 	if cfg.statsWholeKeyCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsWholeKeyCardinalityLimit, defaultStatsWholeKeyCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsWholeKeyCardinalityLimit = defaultStatsWholeKeyCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsWholeKeyCardinalityLimit, int(defaultStatsWholeKeyCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsWholeKeyCardinalityLimit = int(defaultStatsWholeKeyCardinalityLimit)
 	}
-	cfg.statsResourceCardinalityLimit = p.GetInt("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", defaultStatsResourceCardinalityLimit)
+	cfg.statsResourceCardinalityLimit = p.GetInt(statsResourceCardinalityLimitKey, int(defaultStatsResourceCardinalityLimit))
 	if cfg.statsResourceCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsResourceCardinalityLimit, defaultStatsResourceCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsResourceCardinalityLimit = defaultStatsResourceCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsResourceCardinalityLimit, int(defaultStatsResourceCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsResourceCardinalityLimit = int(defaultStatsResourceCardinalityLimit)
 	}
-	cfg.statsHTTPEndpointCardinalityLimit = p.GetInt("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", defaultStatsHTTPEndpointCardinalityLimit)
+	cfg.statsHTTPEndpointCardinalityLimit = p.GetInt(statsHTTPEndpointCardinalityLimitKey, int(defaultStatsHTTPEndpointCardinalityLimit))
 	if cfg.statsHTTPEndpointCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsHTTPEndpointCardinalityLimit, defaultStatsHTTPEndpointCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsHTTPEndpointCardinalityLimit = defaultStatsHTTPEndpointCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsHTTPEndpointCardinalityLimit, int(defaultStatsHTTPEndpointCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsHTTPEndpointCardinalityLimit = int(defaultStatsHTTPEndpointCardinalityLimit)
 	}
-	cfg.statsPeerTagsCardinalityLimit = p.GetInt("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", defaultStatsPeerTagsCardinalityLimit)
+	cfg.statsPeerTagsCardinalityLimit = p.GetInt(statsPeerTagsCardinalityLimitKey, int(defaultStatsPeerTagsCardinalityLimit))
 	if cfg.statsPeerTagsCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsPeerTagsCardinalityLimit, defaultStatsPeerTagsCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsPeerTagsCardinalityLimit = defaultStatsPeerTagsCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsPeerTagsCardinalityLimit, int(defaultStatsPeerTagsCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsPeerTagsCardinalityLimit = int(defaultStatsPeerTagsCardinalityLimit)
 	}
-	cfg.statsOriginCardinalityLimit = p.GetInt("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", defaultStatsOriginCardinalityLimit)
+	cfg.statsOriginCardinalityLimit = p.GetInt(statsOriginCardinalityLimitKey, int(defaultStatsOriginCardinalityLimit))
 	if cfg.statsOriginCardinalityLimit <= 0 {
-		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsOriginCardinalityLimit, defaultStatsOriginCardinalityLimit) //errtrack:ignore invalid user configuration
-		cfg.statsOriginCardinalityLimit = defaultStatsOriginCardinalityLimit
+		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d, using default %d", cfg.statsOriginCardinalityLimit, int(defaultStatsOriginCardinalityLimit)) //errtrack:ignore invalid user configuration
+		cfg.statsOriginCardinalityLimit = int(defaultStatsOriginCardinalityLimit)
 	}
-	cfg.dataStreamsMonitoringEnabled = p.GetBool("DD_DATA_STREAMS_ENABLED", false)
-	cfg.dataStreamsIntakeBufferSize = p.GetIntWithValidator("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", defaultDataStreamsIntakeBufferSize, validateDataStreamsIntakeBufferSize)
-	cfg.injectKinesis = p.GetBool("DD_TRACE_KINESIS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
-	cfg.injectEventBridge = p.GetBool("DD_TRACE_EVENTBRIDGE_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
-	cfg.injectSQS = p.GetBool("DD_TRACE_SQS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
-	cfg.injectSNS = p.GetBool("DD_TRACE_SNS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
-	cfg.injectSFN = p.GetBool("DD_TRACE_SFN_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
+	cfg.loadDataStreamsMonitoringEnabled(p)
+	cfg.dataStreamsIntakeBufferSize = readDataStreamsIntakeBufferSize(p, validateDataStreamsIntakeBufferSize)
+	cfg.loadInjectKinesis(p)
+	cfg.loadInjectEventBridge(p)
+	cfg.loadInjectSQS(p)
+	cfg.loadInjectSNS(p)
+	cfg.loadInjectSFN(p)
 	cfg.ciVisibilityEnabled = p.GetBool(constants.CIVisibilityEnabledEnvironmentVariable, false)
 	cfg.ciVisibilityAgentless = p.GetBool(constants.CIVisibilityAgentlessEnabledEnvironmentVariable, false)
 	cfg.ciVisibilityNoopTracer = p.GetBool(constants.CIVisibilityUseNoopTracer, false)
-	cfg.logDirectory = p.GetString("DD_TRACE_LOG_DIRECTORY", "")
-	cfg.traceRateLimitPerSecond = p.GetFloatWithValidator("DD_TRACE_RATE_LIMIT", DefaultRateLimit, validateRateLimit)
-	cfg.debugStack = p.GetBool("DD_TRACE_DEBUG_STACK", true)
-	cfg.retryInterval = p.GetDuration("DD_TRACE_RETRY_INTERVAL", time.Millisecond)
-	cfg.sendRetries = p.GetIntWithValidator("DD_TRACE_SEND_RETRIES", 0, validateSendRetries)
-	cfg.logsOTelEnabled = resolveOTelSignalEnabled("DD_LOGS_OTEL_ENABLED", p.GetBool("DD_LOGS_OTEL_ENABLED", false), cfg.otelSDKDisabled)
-	cfg.blrpMaxQueueSize = p.GetIntWithValidator("OTEL_BLRP_MAX_QUEUE_SIZE", defaultBLRPMaxQueueSize, func(v int) bool { return v > 0 })
-	cfg.blrpScheduleDelay = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_SCHEDULE_DELAY", defaultBLRPScheduleDelay.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
-	cfg.blrpExportTimeout = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_EXPORT_TIMEOUT", defaultBLRPExportTimeout.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
-	cfg.blrpMaxExportBatchSize = p.GetIntWithValidator("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", defaultBLRPMaxExportBatchSize, func(v int) bool { return v > 0 })
-	cfg.otelSemanticsEnabled = p.GetBool("DD_TRACE_OTEL_SEMANTICS_ENABLED", false)
-	cfg.traceOTelEnabled = p.GetBool("DD_TRACE_OTEL_ENABLED", false)
-	if v := p.GetString("OTEL_LOGS_EXPORTER", ""); v != "" {
+	cfg.loadLogDirectory(p)
+	cfg.traceRateLimitPerSecond, _ = readTraceRateLimit(p, validateRateLimit)
+	cfg.loadDebugStack(p)
+	cfg.retryInterval = readRetryInterval(p)
+	cfg.sendRetries = readSendRetries(p, validateSendRetries)
+	cfg.logsOTelEnabled = resolveOTelSignalEnabled(logsOTelEnabledKey, p.GetBool(logsOTelEnabledKey, defaultLogsOTelEnabled), cfg.otelSDKDisabled)
+	cfg.loadBlrpMaxQueueSize(p)
+	cfg.blrpScheduleDelay = time.Duration(p.GetInt64WithValidator(blrpScheduleDelayMillisKey, defaultBlrpScheduleDelayMillis, func(v int64) bool { return v > 0 })) * time.Millisecond
+	cfg.blrpExportTimeout = time.Duration(p.GetInt64WithValidator(blrpExportTimeoutMillisKey, defaultBlrpExportTimeoutMillis, func(v int64) bool { return v > 0 })) * time.Millisecond
+	cfg.loadBlrpMaxExportBatchSize(p)
+	cfg.loadOtelSemanticsEnabled(p)
+	cfg.loadTraceOTelEnabled(p)
+	if v := p.GetString(otelLogsExporterKey, ""); v != "" {
 		log.Warn("OTEL_LOGS_EXPORTER is not supported") //errtrack:ignore unsupported user configuration
 	}
-	cfg.otlpExportMetricsMode = p.GetString("OTEL_METRICS_EXPORTER", "otlp") == "otlp"
-	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator("DD_TRACE_AGENT_PROTOCOL_VERSION", TraceProtocolVersionStringV1, validateTraceProtocolVersion))
-	cfg.otlpExportMode = p.GetString("OTEL_TRACES_EXPORTER", "") == "otlp"
+	cfg.otlpExportMetricsMode = p.GetString(otelMetricsExporterKey, "otlp") == "otlp"
+	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator(traceAgentProtocolVersionKey, defaultTraceAgentProtocolVersion, validateTraceProtocolVersion))
+	cfg.otlpExportMode = p.GetString(otelTracesExporterKey, "") == "otlp"
 	// DD_TRACE_AGENT_PROTOCOL_VERSION overrides OTEL_TRACES_EXPORTER
-	if p.IsSet("DD_TRACE_AGENT_PROTOCOL_VERSION") {
+	if p.IsSet(traceAgentProtocolVersionKey) {
 		cfg.otlpExportMode = false
 		cfg.traceProtocolOverridesOTLP = true
 	}
-	otlpGenericEndpoints := []string{p.GetStringWithValidator("OTEL_EXPORTER_OTLP_ENDPOINT", "", isURL)}
-	otlpGenericHeaders := p.GetMap("OTEL_EXPORTER_OTLP_HEADERS", nil, parseOTLPHeaders)
-	otlpGenericProtocols := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_PROTOCOL")
+	otlpGenericEndpoints := []string{p.GetStringWithValidator(otlpEndpointKey, "", isURL)}
+	otlpGenericHeaders := p.GetMap(otlpHeadersKey, nil, parseOTLPHeaders)
+	otlpGenericProtocols := getOTLPGenericValues(p, genericOTLPProtocolKey)
 	for _, v := range otlpGenericProtocols {
 		if v != "" && !supportsOTLPProtocol(otlpMetricsProtocols)(v) && !supportsOTLPProtocol(otlpLogsProtocols)(v) {
 			log.Warn("Unsupported OTEL_EXPORTER_OTLP_PROTOCOL value; falling back to default.") //errtrack:ignore invalid user configuration
 		}
 	}
-	tracesEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isOTLPHTTPURL, cfg.otlpExportMode)
+	tracesEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpTracesEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isOTLPHTTPURL, cfg.otlpExportMode)
 	cfg.otlpEndpoint = resolveOTLPEndpoint(cfg.agentURL, genericEndpoint)
 	cfg.otlpTraceURL = resolveOTLPSignalURL(tracesEndpoint, cfg.otlpEndpoint, otlpTracesPath, false)
 	cfg.otlpTraceURLDerivedFromAgent = tracesEndpoint == "" && genericEndpoint == ""
-	cfg.otlpTraceHeaders = buildOTLPTraceHeaders(resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_TRACES_HEADERS", nil, parseOTLPHeaders)))
-	v, origin := p.GetBoolWithOrigin("OTEL_TRACES_SPAN_METRICS_ENABLED", false)
+	cfg.otlpTraceHeaders = buildOTLPTraceHeaders(resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpTracesHeadersKey, nil, parseOTLPHeaders)))
+	v, origin := readSpanMetricsEnabled(p)
 	if origin != telemetry.OriginDefault {
 		cfg.otlpSpanMetricsEnabled = &v
 		// When OTEL_TRACES_SPAN_METRICS_ENABLED is explicitly set to false and
-		// DD_TRACE_STATS_COMPUTATION_ENABLED was not explicitly configured,
+		// DD_TRACE_STATS_COMPUTATION_ENABLED has no valid override,
 		// disable native stats too: the user has signalled they want no SDK-side
 		// span metrics, and the Datadog-Client-Computed-Stats header should
 		// therefore be absent.
-		if !v {
-			if _, statsOrigin := p.GetBoolWithOrigin("DD_TRACE_STATS_COMPUTATION_ENABLED", true); statsOrigin == telemetry.OriginDefault {
-				cfg.SetStatsComputationEnabled(false, telemetry.OriginCalculated)
-			}
+		if !v && statsOrigin == telemetry.OriginDefault {
+			cfg.SetStatsComputationEnabled(false, telemetry.OriginCalculated)
 		}
 	}
 	// Only warn about OTLP metrics values the span metrics exporter is going to use.
 	warnOTLPMetrics := cfg.OTLPSpanMetricsEnabled()
-	metricsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isOTLPHTTPURL, warnOTLPMetrics)
+	metricsEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpMetricsEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isOTLPHTTPURL, warnOTLPMetrics)
 	cfg.otlpMetricsURL = resolveOTLPSignalURL(metricsEndpoint, resolveOTLPEndpoint(cfg.agentURL, genericEndpoint), otlpMetricsPath, false)
-	cfg.otlpMetricsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_METRICS_HEADERS", nil, parseOTLPHeaders))
-	cfg.otlpMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpMetricsProtocols), warnOTLPMetrics))
+	cfg.otlpMetricsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpMetricsHeadersKey, nil, parseOTLPHeaders))
+	cfg.otlpMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpMetricsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpMetricsProtocols), warnOTLPMetrics))
 	cfg.otlpMetricsFlushInterval = resolveOTLPMetricsFlushInterval(env.Get("_DD_TRACE_STATS_INTERVAL"))
 	envP := provider.NewEnvironment()
-	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
+	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpMetricsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
 	otlpGenericCompressions := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_COMPRESSION")
 	cfg.runtimeMetricsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.runtimeMetricsOtel))
 	cfg.runtimeMetricsHTTPEndpoint, cfg.runtimeMetricsHTTPPath, cfg.runtimeMetricsGRPCEndpoint, cfg.runtimeMetricsInsecure = resolveRuntimeMetricsEndpoint(
-		envP.GetString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
-		envP.GetString("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", ""),
-		cmp.Or(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_INSECURE", "")), strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_INSECURE", ""))),
+		envP.GetString(otlpEndpointKey, ""),
+		envP.GetString(otlpMetricsEndpointKey, ""),
+		cmp.Or(strings.TrimSpace(envP.GetString(otlpMetricsInsecureKey, "")), strings.TrimSpace(envP.GetString(otlpInsecureKey, ""))),
 		cfg.agentURL,
 	)
-	cfg.runtimeMetricsHeaders = resolveRuntimeMetricsHeaders(envP.GetString("OTEL_EXPORTER_OTLP_HEADERS", ""), envP.GetString("OTEL_EXPORTER_OTLP_METRICS_HEADERS", ""))
-	cfg.runtimeMetricsExportInterval = time.Duration(envP.GetIntWithValidator("OTEL_METRIC_EXPORT_INTERVAL", int(defaultRuntimeMetricsExportInterval.Milliseconds()), func(v int) bool { return v > 0 })) * time.Millisecond
-	cfg.runtimeMetricsExportTimeout = time.Duration(envP.GetIntWithValidator("OTEL_METRIC_EXPORT_TIMEOUT", int(defaultRuntimeMetricsExportTimeout.Milliseconds()), func(v int) bool { return v > 0 })) * time.Millisecond
-	cfg.runtimeMetricsTemporality = strings.ToLower(strings.TrimSpace(envP.GetStringWithValidator("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta", func(v string) bool {
+	cfg.runtimeMetricsHeaders = resolveRuntimeMetricsHeaders(envP.GetString(otlpHeadersKey, ""), envP.GetString(otlpMetricsHeadersKey, ""))
+	cfg.runtimeMetricsExportInterval = time.Duration(readRuntimeMetricsExportIntervalMillis(envP, func(v int) bool { return v > 0 })) * time.Millisecond
+	cfg.runtimeMetricsExportTimeout = time.Duration(readRuntimeMetricsExportTimeoutMillis(envP, func(v int) bool { return v > 0 })) * time.Millisecond
+	cfg.runtimeMetricsTemporality = strings.ToLower(strings.TrimSpace(envP.GetStringWithValidator(runtimeMetricsTemporalityKey, defaultRuntimeMetricsTemporality, func(v string) bool {
 		return validateRuntimeMetricsTemporality(v, cfg.runtimeMetricsOtel)
 	})))
 	cfg.runtimeMetricsHistogramAggregation = strings.ToLower(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "explicit_bucket_histogram")))
-	logsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isURL, cfg.logsOTelEnabled)
+	logsEndpoint, genericEndpoint := resolveOTLPSetting(p, otlpLogsEndpointKey, otlpEndpointKey, otlpGenericEndpoints, isURL, cfg.logsOTelEnabled)
 	cfg.otlpLogsEndpoint = cmp.Or(logsEndpoint, genericEndpoint)
 	if cfg.otlpLogsEndpoint != "" {
 		cfg.otlpLogsHTTPURL = resolveOTLPSignalURL(logsEndpoint, genericEndpoint, otlpLogsPath, true)
 	}
-	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_LOGS_HEADERS", nil, parseOTLPHeaders))
-	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
+	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap(otlpLogsHeadersKey, nil, parseOTLPHeaders))
+	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, otlpLogsProtocolKey, genericOTLPProtocolKey, otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
 	cfg.otlpLogsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.logsOTelEnabled))
-	logsTimeout := p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds(), func(v int64) bool { return v >= 0 })
-	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
-	cfg.traceID128BitEnabled = p.GetBool("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", true)
-	cfg.httpClientTimeout = time.Duration(p.GetIntWithValidator("DD_TRACE_AGENT_TIMEOUT", 10, validateAgentTimeout)) * time.Second
-	cfg.propagationStyleInject = p.GetString("DD_TRACE_PROPAGATION_STYLE_INJECT", "")
-	cfg.propagationStyleExtract = p.GetString("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "")
-	cfg.propagationBehaviorExtract = p.GetString("DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT", "continue")
-	cfg.propagationExtractFirst = p.GetBool("DD_TRACE_PROPAGATION_EXTRACT_FIRST", false)
-	cfg.appKey = p.GetString("DD_APP_KEY", "")
+	logsTimeout := p.GetInt64WithValidator(genericOTLPTimeoutMillisKey, defaultGenericOTLPTimeoutMillis, func(v int64) bool { return v >= 0 })
+	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator(otlpLogsTimeoutKey, logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
+	cfg.loadTraceID128BitEnabled(p)
+	cfg.httpClientTimeout = time.Duration(readAgentTimeout(p, validateAgentTimeout)) * time.Second
+	injectStyle := p.GetString(propagationStyleInjectKey, "")
+	extractStyle := p.GetString(propagationStyleExtractKey, "")
+	var sharedStyle string
+	if injectStyle == "" || extractStyle == "" {
+		sharedStyle = p.GetString(propagationStyleKey, "")
+	}
+	cfg.propagationStyles = ResolvePropagationStyles(injectStyle, extractStyle, sharedStyle)
+	cfg.loadPropagationBehaviorExtract(p)
+	cfg.loadPropagationExtractFirst(p)
+	cfg.loadAppKey(p)
 	cfg.llmObsPromptsCacheTTL = time.Duration(p.GetFloatWithValidator("DD_LLMOBS_PROMPTS_CACHE_TTL", 60, func(value float64) bool {
 		return !math.IsNaN(value) && !math.IsInf(value, 0) && (value <= 0 || value <= maxDurationSeconds)
 	}) * float64(time.Second))
-	cfg.llmObsPromptsFileCacheEnabled = p.GetBool("DD_LLMOBS_PROMPTS_FILE_CACHE_ENABLED", false)
-	cfg.llmObsPromptsCacheDir = p.GetString("DD_LLMOBS_PROMPTS_CACHE_DIR", "")
+	cfg.loadLlmObsPromptsFileCacheEnabled(p)
+	cfg.loadLlmObsPromptsCacheDir(p)
 	cfg.llmObsPromptsTimeout = time.Duration(p.GetFloatWithValidator("DD_LLMOBS_PROMPTS_TIMEOUT", 5, func(value float64) bool {
 		return value >= 0 && !math.IsNaN(value) && !math.IsInf(value, 0) && value <= maxDurationSeconds
 	}) * float64(time.Second))
-	cfg.ciVisibilityAgentlessURL = p.GetString("DD_CIVISIBILITY_AGENTLESS_URL", "")
+	cfg.loadCiVisibilityAgentlessURL(p)
 	legacyFlaggingProviderEnabled, legacyFlaggingProviderOrigin := p.GetBoolWithOrigin("DD_EXPERIMENTAL_FLAGGING_PROVIDER_ENABLED", false)
 	cfg.experimentalFlaggingProviderEnabled = legacyFlaggingProviderEnabled
 	cfg.experimentalFlaggingProviderEnabledSet = legacyFlaggingProviderOrigin != telemetry.OriginDefault
-	cfg.spanPoolEnabled = p.GetBool("DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED", false)
+	cfg.loadSpanPoolEnabled(p)
 
 	featureFlagsEnabled, featureFlagsEnabledOrigin := p.GetBoolWithOrigin("DD_FEATURE_FLAGS_ENABLED", true)
 	if featureFlagsEnabledOrigin != telemetry.OriginDefault {
 		cfg.featureFlagsEnabled = &featureFlagsEnabled
 	}
-	cfg.flagEvalTelemetryOptOutEnabled = p.GetBool("DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED", false)
-	cfg.featureFlagsExposuresDatadogLoggingEnabled = p.GetBool("DD_FEATURE_FLAGS_EXPOSURES_DATADOG_LOGGING_ENABLED", true)
-	cfg.featureFlagsExperimentationOptOutMode = p.GetString("DD_FEATURE_FLAGS_EXPERIMENTATION_OPT_OUT_MODE", "disabled")
+	cfg.loadFlagEvalTelemetryOptOutEnabled(p)
+	cfg.loadFeatureFlagsExposuresDatadogLoggingEnabled(p)
+	cfg.loadFeatureFlagsExperimentationOptOutMode(p)
 	featureFlagsSource, featureFlagsSourceOrigin := p.GetStringWithOrigin("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE", "agentless")
 	cfg.featureFlagsConfigurationSource = featureFlagsSource
 	cfg.featureFlagsConfigurationSourceSet = featureFlagsSourceOrigin != telemetry.OriginDefault
-	cfg.featureFlagsAgentlessBaseURL = p.GetString("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL", "")
+	cfg.loadFeatureFlagsAgentlessBaseURL(p)
 	cfg.featureFlagsAgentlessPollInterval = time.Duration(p.GetIntWithValidator("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_POLL_INTERVAL_SECONDS", 30, validateFeatureFlagsAgentlessPollInterval)) * time.Second
 	cfg.featureFlagsAgentlessRequestTimeout = time.Duration(p.GetIntWithValidator("DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_REQUEST_TIMEOUT_SECONDS", 5, validateFeatureFlagsAgentlessRequestTimeout)) * time.Second
 	cfg.flaggingProviderInitTimeout = time.Duration(p.GetIntWithValidator("DD_EXPERIMENTAL_FLAGGING_PROVIDER_INITIALIZATION_TIMEOUT_MS", 10000, validateFlaggingProviderInitTimeout)) * time.Millisecond
 
-	sampleRate, sampleRateOrigin := p.GetFloatWithValidatorOrigin("DD_TRACE_SAMPLE_RATE", math.NaN(), validateSampleRate)
+	sampleRate, sampleRateOrigin := readGlobalSampleRate(p, validateSampleRate)
 	cfg.globalSampleRate = newDynamicConfig("trace_sample_rate", sampleRate, sampleRateOrigin, equalFloat, nil)
 
-	tracingEnabled, tracingEnabledOrigin := p.GetBoolWithOrigin("DD_TRACE_ENABLED", true)
+	tracingEnabled, tracingEnabledOrigin := readTracingEnabled(p)
 	cfg.tracingEnabled = newDynamicConfig("tracing_enabled", tracingEnabled, tracingEnabledOrigin, equal[bool], nil)
 
-	enabled, origin := p.GetBoolWithOrigin("DD_DYNAMIC_INSTRUMENTATION_ENABLED", false)
+	enabled, origin := readDynamicInstrumentationEnabled(p)
 	cfg.dynamicInstrumentationEnabled = newDynamicConfig("dynamic_instrumentation_enabled", enabled, origin, equal[bool], nil)
 
-	headerTags, headerTagsOrigin := parseHeaderAsTagsFromEnv(p)
-	cfg.headerAsTags = newDynamicConfig("trace_header_tags", headerTags, headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
+	rawHeaderTags, headerTagsOrigin := readHeaderAsTags(p)
+	cfg.headerAsTags = newDynamicConfig("trace_header_tags", parseHeaderAsTags(rawHeaderTags), headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
 
-	rawTags, globalTagsOrigin := p.GetStringWithOrigin("DD_TAGS", "")
+	rawTags, globalTagsOrigin := readGlobalTags(p)
 	cfg.globalTags = newDynamicConfig("trace_tags", parseGlobalTags(rawTags), globalTagsOrigin, equalMap[string], nil)
 	for k, v := range cfg.globalTags.Get() {
 		reportGlobalTagTelemetry(k, v, globalTagsOrigin)
@@ -667,6 +678,7 @@ func loadConfig() *Config {
 			cfg.spanAttributeSchemaVersion = v
 		}
 	}
+	cfg.removeIntegrationServiceNames = p.GetBool(removeIntegrationServiceNamesKey, defaultRemoveIntegrationServiceNames)
 	if cfg.spanAttributeSchemaVersion >= 1 {
 		cfg.peerServiceDefaultsEnabled = true
 	}
@@ -708,20 +720,24 @@ func loadConfig() *Config {
 		cfg.reportHostname = true
 	}
 
-	cfg.apiKey = p.GetString("DD_API_KEY", "")
+	cfg.loadApiKey(p)
 
-	traceRules, traceOrigin := samplingRulesFromSource(p, "DD_TRACE_SAMPLING_RULES", samplingrules.SamplingRuleTrace)
+	traceRules, traceOrigin := samplingRulesFromSource(
+		p, samplingRulesKey, samplingRulesFileKey, defaultSamplingRules, samplingrules.SamplingRuleTrace,
+	)
 	cfg.traceSamplingRules = newDynamicConfig("trace_sample_rules", traceRules, traceOrigin, samplingrules.EqualsFalseNegative, nil)
 	configtelemetry.ReportDefault("trace_sample_rules", traceRules)
 
-	spanRules, spanOrigin := samplingRulesFromSource(p, "DD_SPAN_SAMPLING_RULES", samplingrules.SamplingRuleSpan)
+	spanRules, spanOrigin := samplingRulesFromSource(
+		p, spanSamplingRulesKey, spanSamplingRulesFileKey, defaultSpanSamplingRules, samplingrules.SamplingRuleSpan,
+	)
 	cfg.spanSamplingRules = spanRules
 	cfg.spanSamplingRulesOrigin = spanOrigin
 	configtelemetry.ReportDefault("span_sample_rules", spanRules)
 
-	cfg.llmObsEnabled = p.GetBool("DD_LLMOBS_ENABLED", false)
-	cfg.llmObsMLApp = p.GetString("DD_LLMOBS_ML_APP", "")
-	cfg.llmObsProjectName = p.GetString("DD_LLMOBS_PROJECT_NAME", "")
+	cfg.loadLlmObsEnabled(p)
+	cfg.loadLlmObsMLApp(p)
+	cfg.loadLlmObsProjectName(p)
 	if v, origin := p.GetBoolWithOrigin("DD_LLMOBS_AGENTLESS_ENABLED", false); origin != telemetry.OriginDefault {
 		cfg.llmObsAgentlessEnabled = &v
 	}
@@ -917,16 +933,6 @@ func (c *Config) RuntimeMetricsEnabled() bool {
 	return c.runtimeMetrics
 }
 
-func (c *Config) SetRuntimeMetricsEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_RUNTIME_METRICS_ENABLED", origin, enabled, product...) {
-		return
-	}
-	c.runtimeMetrics = enabled
-	configtelemetry.Report("DD_RUNTIME_METRICS_ENABLED", enabled, origin)
-}
-
 func (c *Config) RuntimeMetricsV2Enabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1040,16 +1046,6 @@ func (c *Config) LogStartup() bool {
 	return c.logStartup
 }
 
-func (c *Config) SetLogStartup(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STARTUP_LOGS", origin, enabled, product...) {
-		return
-	}
-	c.logStartup = enabled
-	configtelemetry.Report("DD_TRACE_STARTUP_LOGS", enabled, origin)
-}
-
 func (c *Config) LogToStdout() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1078,6 +1074,30 @@ func (c *Config) SetIsLambdaFunction(enabled bool, origin telemetry.Origin, prod
 		return
 	}
 	c.isLambdaFunction = enabled
+}
+
+// CodeSamplerRate returns the rate for the sampler that runs before trace sampling rules.
+func (c *Config) CodeSamplerRate() (float64, telemetry.Origin) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.codeSamplerRate, c.codeSamplerRateOrigin
+}
+
+// SetCodeSamplerRate stores the final programmatic rate selected by the tracer.
+func (c *Config) SetCodeSamplerRate(rate float64, origin telemetry.Origin, product ...Product) {
+	rate = ClampSamplerRate(rate)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(codeSamplerRateKey, origin, rate, product...) {
+		return
+	}
+	c.codeSamplerRate = rate
+	c.codeSamplerRateOrigin = origin
+	if math.IsNaN(rate) {
+		configtelemetry.Report(codeSamplerRateKey, "NaN", origin)
+		return
+	}
+	configtelemetry.Report(codeSamplerRateKey, rate, origin)
 }
 
 func (c *Config) GlobalSampleRate() float64 {
@@ -1331,16 +1351,6 @@ func (c *Config) StatsComputationEnabled() bool {
 	return c.statsComputationEnabled
 }
 
-func (c *Config) SetStatsComputationEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STATS_COMPUTATION_ENABLED", origin, enabled, product...) {
-		return
-	}
-	c.statsComputationEnabled = enabled
-	configtelemetry.Report("DD_TRACE_STATS_COMPUTATION_ENABLED", enabled, origin)
-}
-
 func (c *Config) TraceAnalyticsEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1366,11 +1376,11 @@ func (c *Config) SetStatsAdditionalTags(tags []string, origin telemetry.Origin, 
 	tags = capAdditionalTagKeys(tags)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_TRACE_STATS_ADDITIONAL_TAGS", origin, tags, product...) {
+	if c.checkProductConflict(statsAdditionalTagsKey, origin, tags, product...) {
 		return
 	}
 	c.statsAdditionalTags = tags
-	configtelemetry.Report("DD_TRACE_STATS_ADDITIONAL_TAGS", tags, origin)
+	configtelemetry.Report(statsAdditionalTagsKey, tags, origin)
 }
 
 func (c *Config) StatsAdditionalTagsCardinalityLimit() int {
@@ -1392,11 +1402,11 @@ func (c *Config) SetStatsWholeKeyCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsWholeKeyCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsWholeKeyCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsWholeKeyCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsResourceCardinalityLimit() int {
@@ -1412,11 +1422,11 @@ func (c *Config) SetStatsResourceCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsResourceCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsResourceCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsResourceCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsHTTPEndpointCardinalityLimit() int {
@@ -1432,11 +1442,11 @@ func (c *Config) SetStatsHTTPEndpointCardinalityLimit(limit int, origin telemetr
 		log.Warn("ignoring DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsHTTPEndpointCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsHTTPEndpointCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsHTTPEndpointCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsPeerTagsCardinalityLimit() int {
@@ -1452,11 +1462,11 @@ func (c *Config) SetStatsPeerTagsCardinalityLimit(limit int, origin telemetry.Or
 		log.Warn("ignoring DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsPeerTagsCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsPeerTagsCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsPeerTagsCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) StatsOriginCardinalityLimit() int {
@@ -1472,11 +1482,11 @@ func (c *Config) SetStatsOriginCardinalityLimit(limit int, origin telemetry.Orig
 		log.Warn("ignoring DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT: non-positive value %d", limit) //errtrack:ignore invalid programmatic configuration
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", origin, limit, product...) {
+	if c.checkProductConflict(statsOriginCardinalityLimitKey, origin, limit, product...) {
 		return
 	}
 	c.statsOriginCardinalityLimit = limit
-	configtelemetry.Report("DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", limit, origin)
+	configtelemetry.Report(statsOriginCardinalityLimitKey, limit, origin)
 }
 
 func (c *Config) LogDirectory() string {
@@ -1530,16 +1540,6 @@ func (c *Config) Version() string {
 	return c.version
 }
 
-func (c *Config) SetVersion(version string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_VERSION", origin, version, product...) {
-		return
-	}
-	c.version = version
-	configtelemetry.Report("DD_VERSION", version, origin)
-}
-
 func (c *Config) UniversalVersion() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1560,16 +1560,6 @@ func (c *Config) Env() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.env
-}
-
-func (c *Config) SetEnv(env string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_ENV", origin, env, product...) {
-		return
-	}
-	c.env = env
-	configtelemetry.Report("DD_ENV", env, origin)
 }
 
 func (c *Config) Site() string {
@@ -1660,20 +1650,19 @@ func (c *Config) ServiceMapping(from string) (to string, ok bool) {
 	return to, ok
 }
 
-// SetServiceMapping adds a single service mapping entry. No cross-product gate because this is additive, not a replacement.
-func (c *Config) SetServiceMapping(from, to string, origin telemetry.Origin, product ...Product) {
+func (c *Config) setServiceMapping(mappings *map[string]string, key, from, to string, origin telemetry.Origin) {
 	c.mu.Lock()
-	if c.serviceMappings == nil {
-		c.serviceMappings = make(map[string]string)
+	if *mappings == nil {
+		*mappings = make(map[string]string)
 	}
-	c.serviceMappings[from] = to
-	all := make([]string, 0, len(c.serviceMappings))
-	for k, v := range c.serviceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
+	(*mappings)[from] = to
+	entries := make([]string, 0, len(*mappings))
+	for from, to := range *mappings {
+		entries = append(entries, fmt.Sprintf("%s:%s", from, to))
 	}
 	c.mu.Unlock()
 
-	configtelemetry.Report("DD_SERVICE_MAPPING", strings.Join(all, ","), origin)
+	configtelemetry.Report(key, strings.Join(entries, ","), origin)
 }
 
 // SpanAttributeSchemaVersion returns the configured DD_TRACE_SPAN_ATTRIBUTE_SCHEMA version.
@@ -1683,6 +1672,68 @@ func (c *Config) SpanAttributeSchemaVersion() int {
 	v := c.spanAttributeSchemaVersion
 	c.mu.RUnlock()
 	return v
+}
+
+// RemoveIntegrationServiceNames returns the effective naming setting.
+func (c *Config) RemoveIntegrationServiceNames() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.removeIntegrationServiceNames
+}
+
+// SetRemoveIntegrationServiceNames updates the naming setting for this configuration.
+func (c *Config) SetRemoveIntegrationServiceNames(enabled bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(removeIntegrationServiceNamesKey, origin, enabled, product...) {
+		return
+	}
+	c.removeIntegrationServiceNames = enabled
+	configtelemetry.Report(removeIntegrationServiceNamesKey, enabled, origin)
+}
+
+const (
+	// AppSecEnabledKey is the configuration key for AppSec enablement.
+	AppSecEnabledKey = appSecEnabledKey
+	// DefaultAppSecEnabled is the compiled boolean default for the source reader.
+	DefaultAppSecEnabled = defaultAppSecEnabled
+)
+
+// AppSecEnablement holds the startup selection and the source that supplied it.
+type AppSecEnablement struct {
+	Enabled  bool
+	Explicit bool
+	Origin   telemetry.Origin
+	ConfigID string
+	Err      error
+}
+
+// AppSecEnablement returns the startup setting for AppSec.
+func (c *Config) AppSecEnablement() AppSecEnablement {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.appSecEnablement
+}
+
+// SetAppSecEnabled sets the explicit AppSec enablement option.
+func (c *Config) SetAppSecEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.checkProductConflict(appSecEnabledKey, origin, enabled, product...) {
+		return
+	}
+	c.appSecEnablement = AppSecEnablement{Enabled: enabled, Explicit: true, Origin: origin}
+	configtelemetry.Report(telemetry.EnvToTelemetryName(appSecEnabledKey), enabled, origin)
+}
+
+// ApplyAppSecEnablement stores the selection already reported by Stable Config.
+func (c *Config) ApplyAppSecEnablement(setting AppSecEnablement) AppSecEnablement {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.appSecEnablement.Origin != telemetry.OriginCode {
+		c.appSecEnablement = setting
+	}
+	return c.appSecEnablement
 }
 
 // MaxTagsHeaderLen returns the configured cap on the x-datadog-tags header value
@@ -1734,34 +1785,6 @@ func (c *Config) PeerServiceMapping(from string) (to string, ok bool) {
 	return to, ok
 }
 
-func (c *Config) SetPeerServiceMappings(mappings map[string]string, origin telemetry.Origin) {
-	c.mu.Lock()
-	c.peerServiceMappings = make(map[string]string, len(mappings))
-	maps.Copy(c.peerServiceMappings, mappings)
-	all := make([]string, 0, len(c.peerServiceMappings))
-	for k, v := range c.peerServiceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
-	}
-	c.mu.Unlock()
-
-	configtelemetry.Report("DD_TRACE_PEER_SERVICE_MAPPING", strings.Join(all, ","), origin)
-}
-
-func (c *Config) SetPeerServiceMapping(from, to string, origin telemetry.Origin) {
-	c.mu.Lock()
-	if c.peerServiceMappings == nil {
-		c.peerServiceMappings = make(map[string]string)
-	}
-	c.peerServiceMappings[from] = to
-	all := make([]string, 0, len(c.peerServiceMappings))
-	for k, v := range c.peerServiceMappings {
-		all = append(all, fmt.Sprintf("%s:%s", k, v))
-	}
-	c.mu.Unlock()
-
-	configtelemetry.Report("DD_TRACE_PEER_SERVICE_MAPPING", strings.Join(all, ","), origin)
-}
-
 func (c *Config) RetryInterval() time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1782,16 +1805,6 @@ func (c *Config) ServiceName() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.serviceName
-}
-
-func (c *Config) SetServiceName(name string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_SERVICE", origin, name, product...) {
-		return
-	}
-	c.serviceName = name
-	configtelemetry.Report("DD_SERVICE", name, origin)
 }
 
 func (c *Config) CIVisibilityEnabled() bool {
@@ -2345,16 +2358,10 @@ func (c *Config) SetSendRetries(retries int, origin telemetry.Origin, product ..
 	configtelemetry.Report("DD_TRACE_SEND_RETRIES", retries, origin)
 }
 
-func (c *Config) PropagationStyleInject() string {
+func (c *Config) PropagationStyles() PropagationStyles {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.propagationStyleInject
-}
-
-func (c *Config) PropagationStyleExtract() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.propagationStyleExtract
+	return c.propagationStyles
 }
 
 func (c *Config) PropagationBehaviorExtract() string {
@@ -2383,10 +2390,10 @@ func (c *Config) SetTraceSamplingRules(rules []samplingrules.SamplingRule, origi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, baselineOrigin := c.traceSamplingRules.Baseline()
-	if samplingRulesBlockedByPrecedence("DD_TRACE_SAMPLING_RULES", baselineOrigin, origin) {
+	if samplingRulesBlockedByPrecedence(samplingRulesKey, baselineOrigin, origin) {
 		return
 	}
-	if c.checkProductConflict("DD_TRACE_SAMPLING_RULES", origin, rules, product...) {
+	if c.checkProductConflict(samplingRulesKey, origin, rules, product...) {
 		return
 	}
 	c.traceSamplingRules.setBaseline(rules, origin)
@@ -2402,10 +2409,10 @@ func (c *Config) SpanSamplingRules() []samplingrules.SamplingRule {
 func (c *Config) SetSpanSamplingRules(rules []samplingrules.SamplingRule, origin telemetry.Origin, product ...Product) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if samplingRulesBlockedByPrecedence("DD_SPAN_SAMPLING_RULES", c.spanSamplingRulesOrigin, origin) {
+	if samplingRulesBlockedByPrecedence(spanSamplingRulesKey, c.spanSamplingRulesOrigin, origin) {
 		return
 	}
-	if c.checkProductConflict("DD_SPAN_SAMPLING_RULES", origin, rules, product...) {
+	if c.checkProductConflict(spanSamplingRulesKey, origin, rules, product...) {
 		return
 	}
 	c.spanSamplingRules = rules
@@ -2574,33 +2581,11 @@ func (c *Config) LLMObsMLApp() string {
 	return c.llmObsMLApp
 }
 
-// SetLLMObsMLApp sets DD_LLMOBS_ML_APP.
-func (c *Config) SetLLMObsMLApp(mlApp string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_LLMOBS_ML_APP", origin, mlApp, product...) {
-		return
-	}
-	c.llmObsMLApp = mlApp
-	configtelemetry.Report("DD_LLMOBS_ML_APP", mlApp, origin)
-}
-
 // LLMObsProjectName returns DD_LLMOBS_PROJECT_NAME.
 func (c *Config) LLMObsProjectName() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.llmObsProjectName
-}
-
-// SetLLMObsProjectName sets DD_LLMOBS_PROJECT_NAME.
-func (c *Config) SetLLMObsProjectName(name string, origin telemetry.Origin, product ...Product) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.checkProductConflict("DD_LLMOBS_PROJECT_NAME", origin, name, product...) {
-		return
-	}
-	c.llmObsProjectName = name
-	configtelemetry.Report("DD_LLMOBS_PROJECT_NAME", name, origin)
 }
 
 // LLMObsAgentlessEnabled returns DD_LLMOBS_AGENTLESS_ENABLED. It returns nil

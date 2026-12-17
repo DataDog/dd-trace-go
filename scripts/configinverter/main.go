@@ -8,12 +8,22 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"go/token"
 	"log/slog"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dave/jennifer/jen"
 
@@ -21,12 +31,15 @@ import (
 )
 
 func main() {
+	const defaultRegistryOutput = "./internal/env"
 	var (
-		input  string
-		output string
+		input        string
+		output       string
+		configOutput string
 	)
 	flag.StringVar(&input, "input", "./internal/env/supported_configurations.json", "Path to the input file")
-	flag.StringVar(&output, "output", "./internal/env", "Path to the output directory")
+	flag.StringVar(&output, "output", defaultRegistryOutput, "Path to the registry output directory")
+	flag.StringVar(&configOutput, "config-output", "", "Path to the singleton output directory for generate-core (./internal/config with the default registry output)")
 	flag.Parse()
 
 	// Get command and keys from positional arguments
@@ -41,7 +54,12 @@ func main() {
 	var err error
 	switch command {
 	case "generate":
-		err = generate(input, output)
+		err = generate(input, output, false, "")
+	case "generate-core":
+		if configOutput == "" && output == defaultRegistryOutput {
+			configOutput = "./internal/config"
+		}
+		err = generate(input, output, true, configOutput)
 	case "check":
 		err = check(input)
 	case "add":
@@ -57,31 +75,47 @@ func main() {
 	slog.Info("success executing command", "command", command)
 }
 
-type supportedConfiguration struct {
-	Version                 string                                   `json:"version"`
-	SupportedConfigurations map[string][]configurationImplementation `json:"supportedConfigurations"`
-}
-
-type configurationImplementation struct {
-	Implementation string   `json:"implementation"`
-	Type           string   `json:"type"`
-	Default        *string  `json:"default"`
-	Aliases        []string `json:"aliases,omitempty"`
-	// Sensitive marks a configuration whose value must not be reported in
-	// configuration telemetry. When set on any implementation of a key, that key
-	// is emitted in the generated SensitiveConfigurations set.
-	Sensitive bool `json:"sensitive,omitempty"`
-}
+type supportedConfiguration = env.SupportedConfiguration
+type configurationImplementation = env.ConfigurationImplementation
 
 // generate generates the supported configurations map from the supported configurations
 // JSON file.
-func generate(input, output string) error {
+func generate(input, output string, compileSchema bool, configOutput string) error {
 	cfg, err := getSupportedConfigurations(input)
 	if err != nil {
 		return fmt.Errorf("error getting supported configuration keys: %w", err)
 	}
-
-	keys := sortSupportedConfigurationsKeys(cfg)
+	var (
+		keys         []string
+		initializers *jen.File
+	)
+	if compileSchema {
+		settings, err := compileConfigSchema(input)
+		if err != nil {
+			return err
+		}
+		keys = make([]string, 0, len(settings))
+		for key := range settings {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		if configOutput != "" {
+			initializers, err = configInitializers(cfg, settings, keys)
+			if err != nil {
+				return err
+			}
+		}
+		keys = slices.DeleteFunc(keys, func(key string) bool {
+			_, exists := cfg.SupportedConfigurations[key]
+			return !exists
+		})
+	} else {
+		keys = sortSupportedConfigurationsKeys(cfg)
+	}
+	patterns, err := allowedPatterns(cfg)
+	if err != nil {
+		return err
+	}
 
 	slog.Info("supported configuration keys count", "count", len(keys))
 
@@ -136,19 +170,416 @@ func generate(input, output string) error {
 		}
 		g.Line()
 	})
+	f.Line()
+	f.Comment("AllowedConfigurationValues matches the complete parsed value for a configuration.")
+	f.Var().Id("AllowedConfigurationValues").Op("=").Map(jen.String()).Op("*").Qual("regexp", "Regexp").
+		ValuesFunc(func(g *jen.Group) {
+			for _, key := range keys {
+				if pattern, ok := patterns[key]; ok {
+					g.Add(jen.Line(), jen.Lit(key), jen.Op(":"), jen.Qual("regexp", "MustCompile").Call(jen.Lit(pattern)))
+				}
+			}
+			g.Line()
+		})
 
-	if err := f.Save(output + "/supported_configurations.gen.go"); err != nil {
+	if initializers != nil {
+		if err := initializers.Save(filepath.Join(configOutput, "manifest_config.gen.go")); err != nil {
+			return fmt.Errorf("save configuration initializers: %w", err)
+		}
+	}
+	if err := f.Save(filepath.Join(output, "supported_configurations.gen.go")); err != nil {
 		return fmt.Errorf("error saving file: %w", err)
 	}
 
 	return nil
 }
 
+type compiledSetting struct {
+	Name     string `json:"name"`
+	Property string `json:"property"`
+	Resolved *struct {
+		Value struct {
+			Value json.RawMessage `json:"value"`
+		} `json:"value"`
+	} `json:"resolved"`
+}
+
+func compileConfigSchema(input string) (map[string]compiledSetting, error) {
+	compiler := exec.Command("cargo", "run", "--locked", "--quiet",
+		"--manifest-path", "scripts/configinverter/core-schema/Cargo.toml", "--", input)
+	compiler.Stderr = os.Stderr
+	output, err := compiler.Output()
+	if err != nil {
+		return nil, fmt.Errorf("compile configuration schema: %w", err)
+	}
+
+	var compiled []compiledSetting
+	if err := json.Unmarshal(output, &compiled); err != nil {
+		return nil, fmt.Errorf("read compiled configuration settings: %w", err)
+	}
+	settings := make(map[string]compiledSetting, len(compiled))
+	for _, setting := range compiled {
+		settings[setting.Name] = setting
+	}
+	return settings, nil
+}
+
+const (
+	configTelemetryPath = "github.com/DataDog/dd-trace-go/v2/internal/config/configtelemetry"
+	providerPath        = "github.com/DataDog/dd-trace-go/v2/internal/config/provider"
+	telemetryPath       = "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+)
+
+func configInitializers(cfg *supportedConfiguration, settings map[string]compiledSetting, keys []string) (*jen.File, error) {
+	f := jen.NewFile("config")
+	f.HeaderComment("Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/")
+	f.HeaderComment("SPDX-License-Identifier: Apache-2.0")
+	f.HeaderComment("Code generated by configinverter generate-core. DO NOT EDIT.")
+	f.ImportName(providerPath, "provider")
+
+	names := make(map[string]string)
+	for _, key := range keys {
+		setting := settings[key]
+		implementations, programmatic := cfg.ProgrammaticConfigurations[key]
+		if !programmatic {
+			implementations = cfg.SupportedConfigurations[key]
+		}
+		for _, implementation := range implementations {
+			if implementation.InternalSetterName != "" {
+				if err := addConfigSetter(f, names, setting.Name, implementation); err != nil {
+					return nil, fmt.Errorf("generate Config setter for %q: %w", key, err)
+				}
+			}
+			field, input := implementation.InternalPropertyName, implementation.InternalInputName
+			declaration := implementation.InternalInputType == "key" || implementation.InternalInputType == "key-and-default"
+			if programmatic && !declaration {
+				return nil, fmt.Errorf("programmatic setting %q requires a key or key-and-default binding", key)
+			}
+			if declaration && input == "" && len(implementation.ConfigurationNames) > 0 {
+				input = implementation.ConfigurationNames[0]
+			}
+			if implementation.InternalInputType != "" && input == "" {
+				return nil, fmt.Errorf("%q declares an input type without an input name", key)
+			}
+			if field == "" && input == "" {
+				continue
+			}
+			name, prefix := field, "load"
+			if input != "" {
+				if field != "" {
+					return nil, fmt.Errorf("%q declares both a Config field and an input", key)
+				}
+				name, prefix = input, "read"
+			} else if field != setting.Property {
+				return nil, fmt.Errorf("invalid Config field %q for %q", field, key)
+			}
+			first, size := utf8.DecodeRuneInString(name)
+			if !token.IsIdentifier(name) || !unicode.IsLower(first) {
+				return nil, fmt.Errorf("invalid Config binding %q for %q", name, key)
+			}
+			stem := string(unicode.ToUpper(first)) + name[size:]
+			if declaration {
+				name += "Key"
+			} else {
+				name = prefix + stem
+			}
+			if err := reserveConfigBinding(names, name, key); err != nil {
+				return nil, err
+			}
+			value := json.RawMessage("null")
+			if setting.Resolved != nil {
+				value = setting.Resolved.Value.Value
+			}
+			if declaration {
+				f.Const().Id(name).Op("=").Lit(setting.Name)
+				if implementation.InternalInputType == "key-and-default" {
+					defaultName := "default" + stem
+					if err := reserveConfigBinding(names, defaultName, key); err != nil {
+						return nil, err
+					}
+					literal, err := configDefaultLiteral(implementation.Type, value)
+					if err != nil {
+						return nil, fmt.Errorf("declare Config default %s from %q: %w", defaultName, key, err)
+					}
+					if implementation.Type == "array" {
+						f.Var().Id(defaultName).Op("=").Add(literal)
+					} else {
+						f.Const().Id(defaultName).Op("=").Add(literal)
+					}
+				}
+				f.Line()
+				continue
+			}
+			if input != "" {
+				if err := addConfigInputReader(f, names, name, setting.Name, implementation, value); err != nil {
+					return nil, fmt.Errorf("read Config input %s from %q: %w", input, key, err)
+				}
+				f.Line()
+				continue
+			}
+			read, err := configRead(setting.Name, implementation.Type, value)
+			if err != nil {
+				return nil, fmt.Errorf("initialize Config.%s from %q: %w", field, key, err)
+			}
+			initializer := f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).
+				Params(jen.Id("p").Op("*").Qual(providerPath, "Provider"))
+			target := jen.Id("c").Dot(field)
+			if implementation.Type == "boolean" {
+				initializer.Params(jen.Id("origin").Qual(telemetryPath, "Origin")).Block(
+					jen.List(target, jen.Id("origin")).Op("=").Add(read),
+					jen.Return(jen.Id("origin")),
+				)
+			} else {
+				initializer.Block(target.Op("=").Add(read))
+			}
+			f.Line()
+		}
+	}
+	return f, nil
+}
+
+func addConfigSetter(f *jen.File, names map[string]string, key string, implementation configurationImplementation) error {
+	name := implementation.InternalSetterName
+	if len(name) <= len("Set") || !strings.HasPrefix(name, "Set") || !token.IsIdentifier(name) {
+		return fmt.Errorf("invalid setter name %q", name)
+	}
+	field := implementation.InternalPropertyName
+	mapping := implementation.InternalInputType == "dd-map"
+	if mapping {
+		field = implementation.InternalInputName
+	}
+	if field == "" || len(implementation.ConfigurationNames) == 0 {
+		return errors.New("setter requires a Config field and a programmatic name")
+	}
+	if implementation.Allowed != "" || implementation.Transform != "" {
+		return errors.New("setter requires an untransformed field without an allowed pattern")
+	}
+	if err := reserveConfigBinding(names, name, key); err != nil {
+		return err
+	}
+	if mapping {
+		f.Comment(name + " adds or replaces an entry in " + key + ".")
+		f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).Params(
+			jen.List(jen.Id("from"), jen.Id("to")).String(),
+			jen.Id("origin").Qual(telemetryPath, "Origin"),
+			jen.Id("_").Op("...").Id("Product"),
+		).Block(jen.Id("c").Dot("setServiceMapping").Call(
+			jen.Op("&").Id("c").Dot(field), jen.Id(implementation.ConfigurationNames[0]+"Key"),
+			jen.Id("from"), jen.Id("to"), jen.Id("origin"),
+		))
+		f.Line()
+		return nil
+	}
+	var valueType string
+	switch implementation.Type {
+	case "string":
+		valueType = "string"
+	case "boolean":
+		valueType = "bool"
+	default:
+		return fmt.Errorf("unsupported setter type %q", implementation.Type)
+	}
+	f.Comment(name + " sets " + key + ".")
+	f.Func().Params(jen.Id("c").Op("*").Id("Config")).Id(name).Params(
+		jen.Id("value").Id(valueType),
+		jen.Id("origin").Qual(telemetryPath, "Origin"),
+		jen.Id("product").Op("...").Id("Product"),
+	).Block(
+		jen.Id("c").Dot("mu").Dot("Lock").Call(),
+		jen.Defer().Id("c").Dot("mu").Dot("Unlock").Call(),
+		jen.If(jen.Id("c").Dot("checkProductConflict").Call(
+			jen.Lit(key), jen.Id("origin"), jen.Id("value"), jen.Id("product").Op("..."),
+		)).Block(jen.Return()),
+		jen.Id("c").Dot(field).Op("=").Id("value"),
+		jen.Qual(configTelemetryPath, "Report").Call(jen.Lit(key), jen.Id("value"), jen.Id("origin")),
+	)
+	f.Line()
+	return nil
+}
+
+func reserveConfigBinding(names map[string]string, name, key string) error {
+	if previous, exists := names[name]; exists {
+		return fmt.Errorf("Config binding %s is bound to both %q and %q", name, previous, key)
+	}
+	names[name] = key
+	return nil
+}
+
+func configDefaultLiteral(kind string, value json.RawMessage) (*jen.Statement, error) {
+	if string(value) == "null" && kind != "json" {
+		return nil, errors.New("missing compiled default")
+	}
+	switch kind {
+	case "string", "json":
+		var fallback string
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "boolean":
+		var fallback bool
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "int":
+		var fallback int64
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "decimal":
+		var fallback float64
+		err := json.Unmarshal(value, &fallback)
+		return jen.Lit(fallback), err
+	case "array":
+		var fallback []struct {
+			Value string `json:"value"`
+		}
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return nil, err
+		}
+		items := make([]jen.Code, 0, len(fallback))
+		for _, item := range fallback {
+			items = append(items, jen.Lit(item.Value))
+		}
+		return jen.Index().String().Values(items...), nil
+	default:
+		return nil, fmt.Errorf("unsupported Config default type %q", kind)
+	}
+}
+
+func addConfigInputReader(f *jen.File, names map[string]string, name, key string, implementation configurationImplementation, value json.RawMessage) error {
+	params := []jen.Code{jen.Id("p").Op("*").Qual(providerPath, "Provider")}
+	kind := implementation.Type
+	if implementation.InternalInputType != "" {
+		kind = implementation.InternalInputType
+	}
+	var read *jen.Statement
+	var returnType *jen.Statement
+	withOrigin := true
+	switch kind {
+	case "boolean":
+		returnType = jen.Bool()
+		var err error
+		read, err = configRead(key, kind, value)
+		if err != nil {
+			return err
+		}
+	case "array", "map":
+		returnType = jen.String()
+		var fallback string
+		if implementation.Default != nil {
+			fallback = *implementation.Default
+		}
+		read = jen.Id("p").Dot("GetStringWithOrigin").Call(jen.Lit(key), jen.Lit(fallback))
+	case "dd-map":
+		optionNames := implementation.ConfigurationNames
+		if implementation.Type != "map" || len(optionNames) == 0 || !token.IsIdentifier(optionNames[0]) {
+			return errors.New("dd-map requires a map with a programmatic name that is a Go identifier")
+		}
+		keyName := optionNames[0] + "Key"
+		if err := reserveConfigBinding(names, keyName, key); err != nil {
+			return err
+		}
+		var fallback map[string]string
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return err
+		}
+		defaultValue := jen.Nil()
+		if len(fallback) > 0 {
+			entries := make(jen.Dict, len(fallback))
+			for key, value := range fallback {
+				entries[jen.Lit(key)] = jen.Lit(value)
+			}
+			defaultValue = jen.Map(jen.String()).String().Values(entries)
+		}
+		f.Const().Id(keyName).Op("=").Lit(key)
+		f.Line()
+		returnType = jen.Map(jen.String()).String()
+		withOrigin = false
+		read = jen.Id("p").Dot("GetMap").Call(jen.Id(keyName), defaultValue, jen.Qual(providerPath, "ParseDDMap"))
+	case "raw":
+		returnType = jen.String()
+		withOrigin = false
+		read = jen.Id("p").Dot("GetString").Call(jen.Lit(key), jen.Lit(""))
+	case "duration":
+		returnType = jen.Qual("time", "Duration")
+		withOrigin = false
+		var fallback string
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return err
+		}
+		duration, err := time.ParseDuration(fallback)
+		if err != nil {
+			return fmt.Errorf("invalid duration default %q: %w", fallback, err)
+		}
+		read = jen.Id("p").Dot("GetDuration").Call(jen.Lit(key), jen.Id(strconv.FormatInt(int64(duration), 10)))
+	case "int":
+		returnType = jen.Int()
+		withOrigin = false
+		fallback, err := compiledIntDefault(value)
+		if err != nil {
+			return err
+		}
+		defaultName := "default" + strings.TrimPrefix(name, "read")
+		if err := reserveConfigBinding(names, defaultName, key); err != nil {
+			return err
+		}
+		f.Const().Id(defaultName).Op("=").Lit(fallback)
+		f.Line()
+		params = append(params, jen.Id("validate").Func().Params(jen.Int()).Bool())
+		read = jen.Id("p").Dot("GetIntWithValidator").Call(jen.Lit(key), jen.Id(defaultName), jen.Id("validate"))
+	case "decimal":
+		returnType = jen.Float64()
+		var fallback *float64
+		if err := json.Unmarshal(value, &fallback); err != nil {
+			return err
+		}
+		defaultValue := jen.Qual("math", "NaN").Call()
+		if fallback != nil {
+			defaultValue = jen.Lit(*fallback)
+		}
+		params = append(params, jen.Id("validate").Func().Params(jen.Float64()).Bool())
+		read = jen.Id("p").Dot("GetFloatWithValidatorOrigin").Call(jen.Lit(key), defaultValue, jen.Id("validate"))
+	default:
+		return fmt.Errorf("unsupported Config input type %q", kind)
+	}
+	result := f.Func().Id(name).Params(params...)
+	if withOrigin {
+		result.Params(returnType, jen.Qual(telemetryPath, "Origin"))
+	} else {
+		result.Add(returnType)
+	}
+	result.Block(jen.Return(read))
+	return nil
+}
+
+func configRead(key, kind string, value json.RawMessage) (*jen.Statement, error) {
+	read := jen.Id("p")
+	switch kind {
+	case "string":
+		var fallback string
+		err := json.Unmarshal(value, &fallback)
+		return read.Dot("GetString").Call(jen.Lit(key), jen.Lit(fallback)), err
+	case "boolean":
+		var fallback bool
+		err := json.Unmarshal(value, &fallback)
+		return read.Dot("GetBoolWithOrigin").Call(jen.Lit(key), jen.Lit(fallback)), err
+	case "int":
+		fallback, err := compiledIntDefault(value)
+		return read.Dot("GetIntWithValidator").Call(jen.Lit(key), jen.Lit(fallback), jen.Nil()), err
+	default:
+		return nil, fmt.Errorf("unsupported singleton field type %q", kind)
+	}
+}
+
+func compiledIntDefault(value json.RawMessage) (int, error) {
+	var fallback int32
+	err := json.Unmarshal(value, &fallback)
+	return int(fallback), err
+}
+
 // check verifies that there is no difference between the supported configurations
-// JSON file and the generated Go code. It validates four things:
+// JSON file and the generated Go code. It validates:
 //   - SupportedConfigurations: exact key-set match (no missing, no extra)
 //   - SensitiveConfigurations: exact key-set match (no missing, no extra)
 //   - keyAliases: exact alias-set match per key (no missing, no extra)
+//   - AllowedConfigurationValues: exact match of the anchored regexps
 //   - JSON sort order: the JSON file must be byte-identical to its canonical form
 func check(input string) error {
 	rawJSON, err := os.ReadFile(input)
@@ -160,8 +591,22 @@ func check(input string) error {
 	if err != nil {
 		return fmt.Errorf("error getting supported configuration keys: %w", err)
 	}
-
 	var failures []string
+	patterns, err := allowedPatterns(cfg)
+	if err != nil {
+		return err
+	}
+	for key, pattern := range patterns {
+		compiled := env.AllowedConfigurationValues[key]
+		if compiled == nil || compiled.String() != pattern {
+			failures = append(failures, fmt.Sprintf("AllowedConfigurationValues: %q differs from JSON", key))
+		}
+	}
+	for key := range env.AllowedConfigurationValues {
+		if _, ok := patterns[key]; !ok {
+			failures = append(failures, fmt.Sprintf("AllowedConfigurationValues: %q is missing from JSON", key))
+		}
+	}
 
 	// --- SupportedConfigurations: JSON ↔ generated ---
 	jsonKeys := sortSupportedConfigurationsKeys(cfg)
@@ -302,7 +747,7 @@ func add(input, output string, newKeys []string) error {
 		return fmt.Errorf("error adding supported configuration keys to file: %w", err)
 	}
 
-	if err := generate(input, output); err != nil {
+	if err := generate(input, output, false, ""); err != nil {
 		return fmt.Errorf("error running generate command after adding supported configuration keys: %w", err)
 	}
 
@@ -321,7 +766,7 @@ func getSupportedConfigurationsKeys(input string) ([]string, error) {
 }
 
 func sortSupportedConfigurationsKeys(cfg *supportedConfiguration) []string {
-	keys := []string{}
+	keys := make([]string, 0, len(cfg.SupportedConfigurations))
 	for k := range cfg.SupportedConfigurations {
 		keys = append(keys, k)
 	}
@@ -345,15 +790,42 @@ func collectAliasMap(cfg *supportedConfiguration) map[string][]string {
 	return result
 }
 
+func allowedPatterns(cfg *supportedConfiguration) (map[string]string, error) {
+	patterns := make(map[string]string)
+	for name, implementations := range cfg.SupportedConfigurations {
+		for _, implementation := range implementations {
+			if implementation.Allowed == "" {
+				continue
+			}
+			switch implementation.Type {
+			case "string", "boolean", "int", "decimal":
+			default:
+				return nil, fmt.Errorf("allowed regexp requires a scalar setting for %q", name)
+			}
+			pattern := `\A(?:` + implementation.Allowed + `)\z`
+			if _, err := regexp.Compile(pattern); err != nil {
+				return nil, fmt.Errorf("invalid allowed regexp for %q: %w", name, err)
+			}
+			if previous, exists := patterns[name]; exists && previous != pattern {
+				return nil, fmt.Errorf("multiple allowed regexps for %q", name)
+			}
+			patterns[name] = pattern
+		}
+	}
+	return patterns, nil
+}
+
 // sensitiveConfigurationKeys returns the sorted list of configuration keys that have
 // at least one implementation marked "sensitive": true.
 func sensitiveConfigurationKeys(cfg *supportedConfiguration) []string {
 	keys := []string{}
-	for k, impls := range cfg.SupportedConfigurations {
-		for _, impl := range impls {
-			if impl.Sensitive {
-				keys = append(keys, k)
-				break
+	for _, catalog := range []map[string][]configurationImplementation{cfg.SupportedConfigurations, cfg.ProgrammaticConfigurations} {
+		for key, implementations := range catalog {
+			for _, implementation := range implementations {
+				if implementation.Sensitive {
+					keys = append(keys, key)
+					break
+				}
 			}
 		}
 	}

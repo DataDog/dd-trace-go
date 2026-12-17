@@ -48,10 +48,11 @@ func defaultRecognizers() recognizers {
 				"DurationEnvWithUnit": true,
 			},
 			"github.com/DataDog/dd-trace-go/v2/internal/stableconfig": {
-				"Bool":   true,
-				"String": true,
-				"Int":    true,
-				"Float":  true,
+				"Bool":           true,
+				"BoolWithSource": true,
+				"String":         true,
+				"Int":            true,
+				"Float":          true,
 			},
 		},
 	}

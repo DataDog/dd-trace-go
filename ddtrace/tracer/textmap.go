@@ -18,6 +18,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -173,6 +174,10 @@ type PropagatorConfig struct {
 // and extract values. It propagates trace and span IDs and baggage.
 // To use the defaults, nil may be provided in place of the config.
 func NewPropagator(cfg *PropagatorConfig, propagators ...Propagator) Propagator {
+	return newPropagator(cfg, nil, propagators...)
+}
+
+func newPropagator(cfg *PropagatorConfig, styles *internalconfig.PropagationStyles, propagators ...Propagator) Propagator {
 	if cfg == nil {
 		cfg = new(PropagatorConfig)
 	}
@@ -220,14 +225,22 @@ func NewPropagator(cfg *PropagatorConfig, propagators ...Propagator) Propagator 
 		cp.extractors = propagators
 		return cp
 	}
-	if cfg.InjectStyle == "" {
-		cfg.InjectStyle = env.Get(envPropagationStyleInject)
+	if styles == nil {
+		if cfg.InjectStyle == "" {
+			cfg.InjectStyle = env.Get(envPropagationStyleInject)
+		}
+		if cfg.ExtractStyle == "" {
+			cfg.ExtractStyle = env.Get(envPropagationStyleExtract)
+		}
+		var shared string
+		if cfg.InjectStyle == "" || cfg.ExtractStyle == "" {
+			shared = getDDorOtelConfig("propagationStyle")
+		}
+		resolved := internalconfig.ResolvePropagationStyles(cfg.InjectStyle, cfg.ExtractStyle, shared)
+		styles = &resolved
 	}
-	if cfg.ExtractStyle == "" {
-		cfg.ExtractStyle = env.Get(envPropagationStyleExtract)
-	}
-	cp.injectors, cp.injectorNames = getPropagators(cfg, cfg.InjectStyle)
-	cp.extractors, cp.extractorsNames = getPropagators(cfg, cfg.ExtractStyle)
+	cp.injectors, cp.injectorNames = getPropagators(cfg, styles.Inject)
+	cp.extractors, cp.extractorsNames = getPropagators(cfg, styles.Extract)
 	return cp
 }
 
@@ -243,64 +256,61 @@ type chainedPropagator struct {
 	propagationBehaviorExtract string // value of DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT
 }
 
-// getPropagators returns a list of propagators based on ps, which is a comma seperated
-// list of propagators. If the list doesn't contain any valid values, the
-// default propagator will be returned. Any invalid values in the list will log
-// a warning and be ignored.
-func getPropagators(cfg *PropagatorConfig, ps string) ([]Propagator, string) {
-	dd := &propagator{cfg}
-	defaultPs := []Propagator{dd, &propagatorW3c{}, &propagatorBaggage{}}
-	defaultPsName := "datadog,tracecontext,baggage"
-	if cfg.B3 {
-		defaultPs = append(defaultPs, &propagatorB3{})
-		defaultPsName += ",b3"
+// getPropagators uses the manifest default when there are no valid styles.
+func getPropagators(cfg *PropagatorConfig, style internalconfig.PropagationStyle) ([]Propagator, string) {
+	names := style.Configured
+	configured := len(names) > 0
+	if !configured {
+		names = style.Default
 	}
-	if ps == "" {
-		if prop := getDDorOtelConfig("propagationStyle"); prop != "" {
-			ps = prop // use the generic DD_TRACE_PROPAGATION_STYLE if set
-		} else {
-			return defaultPs, defaultPsName // no env set, so use default from configuration
-		}
-	}
-	ps = strings.ToLower(ps)
-	if ps == "none" {
+	if len(names) == 1 && names[0] == "none" {
 		return nil, ""
 	}
-	var list []Propagator
-	var listNames []string
+	capacity := len(names)
 	if cfg.B3 {
+		capacity++
+	}
+	list := make([]Propagator, 0, capacity)
+	listNames := make([]string, 0, capacity)
+	// The legacy B3 option leads an explicit list and follows the default list.
+	if cfg.B3 && configured {
 		list = append(list, &propagatorB3{})
 		listNames = append(listNames, "b3")
 	}
-	for v := range strings.SplitSeq(ps, ",") {
-		switch v := strings.ToLower(v); v {
+	dd := &propagator{cfg}
+	for _, name := range names {
+		var instance Propagator
+		switch name {
 		case "datadog":
-			list = append(list, dd)
-			listNames = append(listNames, v)
+			instance = dd
 		case "tracecontext":
-			list = append(list, &propagatorW3c{})
-			listNames = append(listNames, v)
+			instance = &propagatorW3c{}
 		case "baggage":
-			list = append(list, &propagatorBaggage{})
-			listNames = append(listNames, v)
+			instance = &propagatorBaggage{}
 		case "b3", "b3multi":
-			if !cfg.B3 {
-				// propagatorB3 hasn't already been added, add a new one.
-				list = append(list, &propagatorB3{})
-				listNames = append(listNames, v)
+			if cfg.B3 && configured {
+				continue
 			}
+			instance = &propagatorB3{}
 		case "b3 single header":
-			list = append(list, &propagatorB3SingleHeader{})
-			listNames = append(listNames, v)
+			instance = &propagatorB3SingleHeader{}
 		case "none":
 			log.Warn("Propagator \"none\" has no effect when combined with other propagators. " +
 				"To disable the propagator, set to `none`") //errtrack:ignore conflicting user configuration
+			continue
 		default:
-			log.Warn("unrecognized propagator: %s\n", v) //errtrack:ignore invalid user configuration
+			log.Warn("unrecognized propagator: %s\n", name) //errtrack:ignore invalid user configuration
+			continue
 		}
+		list = append(list, instance)
+		listNames = append(listNames, name)
 	}
-	if len(list) == 0 {
-		return defaultPs, defaultPsName // no valid propagators, so return default
+	if cfg.B3 && !configured {
+		list = append(list, &propagatorB3{})
+		listNames = append(listNames, "b3")
+	}
+	if configured && len(list) == 0 {
+		return getPropagators(cfg, internalconfig.PropagationStyle{Default: style.Default})
 	}
 	return list, strings.Join(listNames, ",")
 }

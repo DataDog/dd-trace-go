@@ -6,6 +6,8 @@
 package env
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -86,7 +88,7 @@ func TestVerifySupportedConfiguration(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, cfg.SupportedConfigurations, "DD_UNKNOWN_CONFIGURATION_KEY")
 		defaultValue := "FIX_ME"
-		require.EqualValues(t, []configurationImplementation{{
+		require.EqualValues(t, []ConfigurationImplementation{{
 			Implementation: "A",
 			Type:           defaultValue,
 			Default:        &defaultValue,
@@ -97,4 +99,26 @@ func TestVerifySupportedConfiguration(t *testing.T) {
 		err = writeSupportedConfigurations(getConfigFilePath(), cfg)
 		require.NoError(t, err)
 	})
+}
+
+func TestSupportedConfigurationRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "supported_configurations.json")
+	const manifest = `{
+		"version":"2",
+		"supportedConfigurations":{
+			"DD_ENV":[{"implementation":"A","type":"string","configurationNames":["env"],
+				"internalPropertyName":"env","internalSetterName":"SetEnv","default":""}]
+		},
+		"programmaticConfigurations":{
+			"sampleRate":[{"implementation":"A","type":"decimal","default":"1",
+				"configurationNames":["sampleRate","ingestion.sampleRate"],"transform":"sampleRate"}]
+		}
+	}`
+	require.NoError(t, os.WriteFile(path, []byte(manifest), 0600))
+	config, err := readSupportedConfigurations(path)
+	require.NoError(t, err)
+	require.NoError(t, writeSupportedConfigurations(path, config))
+	actual, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.JSONEq(t, manifest, string(actual))
 }

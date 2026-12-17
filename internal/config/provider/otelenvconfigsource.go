@@ -100,7 +100,7 @@ var otelConfigs = map[string][]*otelDDEnv{
 	}},
 	"DD_TRACE_PROPAGATION_STYLE": {{
 		ot:       "OTEL_PROPAGATORS",
-		remapper: mapPropagationStyle,
+		remapper: MapOTelPropagationStyle,
 	}},
 	"DD_TAGS": {{
 		ot:       "OTEL_RESOURCE_ATTRIBUTES",
@@ -214,8 +214,8 @@ func mapSampleRate(ot string) (string, error) {
 	return "", fmt.Errorf("unknown sampling configuration %v", ot)
 }
 
-// mapPropagationStyle maps OTEL_PROPAGATORS to DD_TRACE_PROPAGATION_STYLE
-func mapPropagationStyle(ot string) (string, error) {
+// MapOTelPropagationStyle maps OTEL_PROPAGATORS to DD_TRACE_PROPAGATION_STYLE.
+func MapOTelPropagationStyle(ot string) (string, error) {
 	ot = strings.TrimSpace(strings.ToLower(ot))
 	supportedStyles := make([]string, 0)
 	for otStyle := range strings.SplitSeq(ot, ",") {

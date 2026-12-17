@@ -431,10 +431,11 @@ func (t *tracer) startAppSec() {
 			}
 		}
 	}
-	appsecopts := make([]appsecConfig.StartOption, 0, len(t.config.appsecStartOptions)+2)
-	appsecopts = append(appsecopts, t.config.appsecStartOptions...)
-	appsecopts = append(appsecopts, appsecConfig.WithRCConfig(cfg), appsecConfig.WithMetaStructAvailable(t.metaStructAvailable()))
-	appsec.Start(appsecopts...)
+	appsec.Start(
+		appsecConfig.WithTracerEnablement(t.config.internalConfig),
+		appsecConfig.WithRCConfig(cfg),
+		appsecConfig.WithMetaStructAvailable(t.metaStructAvailable()),
+	)
 }
 
 // metaStructAvailable reports whether callers with a JSON fallback

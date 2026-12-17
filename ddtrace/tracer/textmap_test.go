@@ -21,6 +21,8 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
 	"github.com/stretchr/testify/assert"
@@ -2854,6 +2856,26 @@ func TestOtelPropagator(t *testing.T) {
 			assert.Equal(test.result, cp.extractorsNames)
 		})
 	}
+	t.Run("dedicated injection with shared extraction", func(t *testing.T) {
+		t.Setenv(envPropagationStyle, "")
+		t.Setenv(envPropagationStyleInject, "datadog")
+		t.Setenv(envPropagationStyleExtract, "")
+		t.Setenv(otelHeaderPropagationStyle, "tracecontext")
+		record := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(record)()
+
+		c, err := newTestConfig()
+		require.NoError(t, err)
+		ctx, err := c.propagator.Extract(TextMapCarrier{
+			traceparentHeader: "00-00000000000000000000000000000004-2222222222222222-01",
+		})
+		require.NoError(t, err)
+		headers := TextMapCarrier{}
+		require.NoError(t, c.propagator.Inject(ctx, headers))
+		assert.Equal(t, "4", headers[DefaultTraceIDHeader])
+		assert.NotContains(t, headers, traceparentHeader)
+		telemetrytest.CheckConfig(t, record.Configuration, envPropagationStyle, "tracecontext")
+	})
 }
 
 // Assert that extraction returns a ErrSpanContextNotFound error when no trace context headers are found

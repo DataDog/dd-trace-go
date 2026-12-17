@@ -29,6 +29,18 @@ type testConfigSource struct {
 	originValue telemetry.Origin
 }
 
+func TestAllowedConfigurationValuePreservesLowerPriority(t *testing.T) {
+	for _, key := range []string{"OTEL_BLRP_MAX_QUEUE_SIZE", "OTEL_BLRP_MAX_EXPORT_BATCH_SIZE"} {
+		t.Run(key, func(t *testing.T) {
+			provider := newTestProvider(
+				newTestConfigSource(map[string]string{key: "0"}, telemetry.OriginEnvVar),
+				newTestConfigSource(map[string]string{key: "+0008"}, telemetry.OriginLocalStableConfig),
+			)
+			require.Equal(t, 8, provider.GetInt(key, 10))
+		})
+	}
+}
+
 func newTestConfigSource(entries map[string]string, origin telemetry.Origin) *testConfigSource {
 	if entries == nil {
 		entries = make(map[string]string)
@@ -577,6 +589,16 @@ func TestGetMap(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"k": "good"}, p.GetMap("OTEL_EXPORTER_OTLP_HEADERS", nil, parse))
 	assert.ElementsMatch(t, []string{"bad", "good"}, parsed, "each source is parsed exactly once")
+}
+
+func TestGetMapReturnsACopyOfTheDefault(t *testing.T) {
+	p := newTestProvider()
+	defaultMappings := map[string]string{"api": "default"}
+	mappings := p.GetMap("DD_SERVICE_MAPPING", defaultMappings, ParseDDMap)
+	assert.Equal(t, defaultMappings, mappings)
+
+	mappings["api"] = "programmatic"
+	assert.Equal(t, "default", defaultMappings["api"])
 }
 
 func TestGetInt64WithValidator(t *testing.T) {

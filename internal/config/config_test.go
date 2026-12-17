@@ -262,9 +262,6 @@ var specialCaseSetters = map[string]func(*Config, telemetry.Origin){
 	"SetServiceMapping": func(c *Config, origin telemetry.Origin) {
 		c.SetServiceMapping("from-service", "to-service", origin)
 	},
-	"SetPeerServiceMappings": func(c *Config, origin telemetry.Origin) {
-		c.SetPeerServiceMappings(map[string]string{"old": "new"}, origin)
-	},
 	"SetPeerServiceMapping": func(c *Config, origin telemetry.Origin) {
 		c.SetPeerServiceMapping("old-peer", "new-peer", origin)
 	},
@@ -500,37 +497,50 @@ func TestStatsAdditionalTagsKeyCap(t *testing.T) {
 	})
 }
 
-func TestStatsAdditionalTagsCardinalityLimit(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		envValue string
-		want     int
-		wantWarn bool
+func TestStatsCardinalityLimits(t *testing.T) {
+	for _, limit := range []struct {
+		key      string
+		fallback int
+		read     func(*Config) int
 	}{
-		{name: "default", want: defaultStatsAdditionalTagsCardinalityLimit},
-		{name: "valid", envValue: "42", want: 42},
-		{name: "zero", envValue: "0", want: defaultStatsAdditionalTagsCardinalityLimit, wantWarn: true},
-		{name: "negative", envValue: "-1", want: defaultStatsAdditionalTagsCardinalityLimit, wantWarn: true},
+		{"DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", 100, (*Config).StatsAdditionalTagsCardinalityLimit},
+		{"DD_TRACE_STATS_CARDINALITY_LIMIT", 2048, (*Config).StatsWholeKeyCardinalityLimit},
+		{"DD_TRACE_STATS_RESOURCE_CARDINALITY_LIMIT", 1024, (*Config).StatsResourceCardinalityLimit},
+		{"DD_TRACE_STATS_HTTP_ENDPOINT_CARDINALITY_LIMIT", 512, (*Config).StatsHTTPEndpointCardinalityLimit},
+		{"DD_TRACE_STATS_PEER_TAGS_CARDINALITY_LIMIT", 512, (*Config).StatsPeerTagsCardinalityLimit},
+		{"DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT", 20, (*Config).StatsOriginCardinalityLimit},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			resetGlobalState()
-			defer resetGlobalState()
+		t.Run(limit.key, func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				envValue    string
+				want        int
+				wantWarning bool
+			}{
+				{name: "default", want: limit.fallback},
+				{name: "positive", envValue: "+1", want: 1},
+				{name: "zero", envValue: "0", want: limit.fallback, wantWarning: true},
+				{name: "negative", envValue: "-1", want: limit.fallback, wantWarning: true},
+				{name: "malformed", envValue: "1.5", want: limit.fallback},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					resetGlobalState()
+					defer resetGlobalState()
+					t.Setenv(limit.key, tc.envValue)
+					tp := new(log.RecordLogger)
+					defer log.UseLogger(tp)()
 
-			if tc.envValue != "" {
-				t.Setenv("DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT", tc.envValue)
+					cfg := Get()
+					require.NotNil(t, cfg)
+					assert.Equal(t, tc.want, limit.read(cfg))
+					logs := strings.Join(tp.Logs(), "\n")
+					if tc.wantWarning {
+						assert.Contains(t, logs, "ignoring "+limit.key+": non-positive value "+tc.envValue)
+						return
+					}
+					assert.Empty(t, logs)
+				})
 			}
-			tp := new(log.RecordLogger)
-			defer log.UseLogger(tp)()
-
-			cfg := Get()
-			require.NotNil(t, cfg)
-			assert.Equal(t, tc.want, cfg.StatsAdditionalTagsCardinalityLimit())
-			logs := strings.Join(tp.Logs(), "\n")
-			if tc.wantWarn {
-				assert.Contains(t, logs, "ignoring DD_TRACE_STATS_ADDITIONAL_TAGS_CARDINALITY_LIMIT: non-positive value")
-				return
-			}
-			assert.Empty(t, logs)
 		})
 	}
 }
@@ -630,36 +640,44 @@ func TestSetFeatureFlagsReportsFullList(t *testing.T) {
 	assert.Equal(t, []string{"a", "b", "c"}, parts)
 }
 
-func TestSetServiceMappingReportsFullList(t *testing.T) {
-	resetGlobalState()
-	defer resetGlobalState()
+func TestMappingSettersReportFullList(t *testing.T) {
+	for _, test := range []struct {
+		key string
+		set func(*Config, string, string, telemetry.Origin, ...Product)
+	}{
+		{"DD_SERVICE_MAPPING", (*Config).SetServiceMapping},
+		{"DD_TRACE_PEER_SERVICE_MAPPING", (*Config).SetPeerServiceMapping},
+	} {
+		t.Run(test.key, func(t *testing.T) {
+			resetGlobalState()
+			defer resetGlobalState()
+			t.Setenv(test.key, "b:before")
 
-	rec := new(telemetrytest.RecordClient)
-	defer telemetry.MockClient(rec)()
+			rec := new(telemetrytest.RecordClient)
+			defer telemetry.MockClient(rec)()
 
-	cfg := Get()
-	require.NotNil(t, cfg)
+			cfg := Get()
+			test.set(cfg, "a", "1", telemetry.OriginCode)
+			test.set(cfg, "a", "3", telemetry.OriginCode)
 
-	cfg.SetServiceMapping("b", "2", telemetry.OriginCode)
-	cfg.SetServiceMapping("a", "1", telemetry.OriginCode)
-	cfg.SetServiceMapping("a", "3", telemetry.OriginCode) // update existing
-
-	var (
-		found bool
-		got   telemetry.Configuration
-	)
-	for _, c := range slices.Backward(rec.Configuration) {
-		if c.Name == "DD_SERVICE_MAPPING" && c.Origin == telemetry.OriginCode {
-			found = true
-			got = c
-			break
-		}
+			var (
+				found bool
+				got   telemetry.Configuration
+			)
+			for _, c := range slices.Backward(rec.Configuration) {
+				if c.Name == test.key && c.Origin == telemetry.OriginCode {
+					found = true
+					got = c
+					break
+				}
+			}
+			require.True(t, found, "expected mapping telemetry with OriginCode")
+			require.IsType(t, "", got.Value)
+			parts := strings.Split(got.Value.(string), ",")
+			sort.Strings(parts)
+			assert.Equal(t, []string{"a:3", "b:before"}, parts)
+		})
 	}
-	require.True(t, found, "expected telemetry to include DD_SERVICE_MAPPING with OriginCode")
-	require.IsType(t, "", got.Value)
-	parts := strings.Split(got.Value.(string), ",")
-	sort.Strings(parts)
-	assert.Equal(t, []string{"a:3", "b:2"}, parts)
 }
 
 func TestOTLPTraceURLResolution(t *testing.T) {
@@ -1403,6 +1421,29 @@ func TestOTLPSpanMetricsConfig(t *testing.T) {
 		assert.Equal(t, TraceProtocolV1, cfg.RequestedTraceProtocol())
 	})
 
+	t.Run("span metrics fallback reads the stats source once", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		rec := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(rec)()
+
+		const stats = "DD_TRACE_STATS_COMPUTATION_ENABLED"
+		t.Setenv(stats, "invalid")
+		t.Setenv("OTEL_TRACES_SPAN_METRICS_ENABLED", "false")
+
+		assert.False(t, Get().StatsComputationEnabled())
+
+		var attempts int
+		for _, c := range rec.Configuration {
+			if c.Name == stats && c.Origin == telemetry.OriginEnvVar {
+				assert.Equal(t, "invalid", c.Value)
+				attempts++
+			}
+		}
+		assert.Equal(t, 1, attempts)
+	})
+
 	t.Run("OTelSemanticsEnabled disabled by default", func(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
@@ -1989,8 +2030,8 @@ func TestOTLPLogsConfigTelemetry(t *testing.T) {
 
 		loadConfig()
 
-		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds())
-		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", defaultOTLPTimeout.Milliseconds())
+		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_TIMEOUT", int64(10000))
+		telemetrytest.CheckConfig(t, recorder.Configuration, "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", int64(10000))
 		for _, cfg := range recorder.Configuration {
 			if cfg.Name == "OTEL_EXPORTER_OTLP_TIMEOUT" || cfg.Name == "OTEL_EXPORTER_OTLP_LOGS_TIMEOUT" {
 				assert.Equal(t, telemetry.OriginDefault, cfg.Origin)
@@ -2104,6 +2145,19 @@ func TestHostnameConfiguration(t *testing.T) {
 }
 
 func TestProductConflict(t *testing.T) {
+	t.Run("integration service names", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		cfg := Get()
+		cfg.SetRemoveIntegrationServiceNames(true, OriginCode, ProductTracer)
+		cfg.SetRemoveIntegrationServiceNames(false, OriginCode, ProductProfiler)
+		assert.True(t, cfg.RemoveIntegrationServiceNames())
+
+		cfg.SetRemoveIntegrationServiceNames(false, OriginCode, ProductTracer)
+		assert.False(t, cfg.RemoveIntegrationServiceNames())
+	})
+
 	t.Run("first-in-wins", func(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
@@ -2375,6 +2429,43 @@ func TestLogLevel(t *testing.T) {
 	})
 }
 
+func TestDeliveryStartupInputs(t *testing.T) {
+	t.Cleanup(resetGlobalState)
+	t.Setenv("DD_TRACE_AGENT_URL", "")
+	t.Setenv("DD_AGENT_HOST", "::1")
+	t.Setenv("DD_TRACE_AGENT_PORT", "08126")
+	t.Setenv("DD_DOGSTATSD_URL", "")
+	t.Setenv("DD_DOGSTATSD_HOST", "metrics.example")
+	t.Setenv("DD_DOGSTATSD_PORT", "08125")
+	t.Setenv("DD_TRACE_AGENT_TIMEOUT", "0")
+	t.Setenv("DD_TRACE_ABANDONED_SPAN_TIMEOUT", "1m2.5s")
+	t.Setenv("DD_TRACE_RETRY_INTERVAL", "750us")
+	t.Setenv("DD_TRACE_SEND_RETRIES", "4")
+	t.Setenv("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", "27")
+	t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "50")
+	t.Setenv("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", "37")
+	t.Setenv("DD_TRACE_RATE_LIMIT", "2.75")
+
+	cfg := CreateNew()
+	assert.Equal(t, "http://[::1]:08126", cfg.AgentURL().String())
+	assert.Equal(t, "metrics.example:08125", cfg.DogstatsdAddr())
+	assert.Zero(t, cfg.AgentTimeout())
+	assert.Equal(t, 62500*time.Millisecond, cfg.SpanTimeout())
+	assert.Equal(t, 750*time.Microsecond, cfg.RetryInterval())
+	assert.Equal(t, 4, cfg.SendRetries())
+	_, minSpans := cfg.PartialFlushEnabled()
+	assert.Equal(t, 27, minSpans)
+	assert.Equal(t, 50, cfg.PayloadQueueSize())
+	assert.Equal(t, 37, cfg.DataStreamsIntakeBufferSize())
+	assert.Equal(t, 2.75, cfg.TraceRateLimitPerSecond())
+
+	t.Setenv("DD_TRACE_ABANDONED_SPAN_TIMEOUT", "1m2")
+	t.Setenv("DD_TRACE_RETRY_INTERVAL", "750")
+	cfg = CreateNew()
+	assert.Equal(t, 10*time.Minute, cfg.SpanTimeout())
+	assert.Equal(t, time.Millisecond, cfg.RetryInterval())
+}
+
 func TestAgentTimeout(t *testing.T) {
 	t.Run("default is 10s when unset", func(t *testing.T) {
 		resetGlobalState()
@@ -2445,6 +2536,23 @@ func TestSamplingRulesFileFallback(t *testing.T) {
 		return f.Name()
 	}
 
+	t.Run("no configured rules keep nil defaults", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		for _, name := range []string{
+			"DD_TRACE_SAMPLING_RULES", "DD_TRACE_SAMPLING_RULES_FILE",
+			"DD_SPAN_SAMPLING_RULES", "DD_SPAN_SAMPLING_RULES_FILE",
+		} {
+			t.Setenv(name, "")
+		}
+		cfg := Get()
+		rules, origin := cfg.TraceSamplingRulesConfig().Baseline()
+		assert.Nil(t, rules)
+		assert.Equal(t, telemetry.OriginDefault, origin)
+		assert.Nil(t, cfg.SpanSamplingRules())
+	})
+
 	t.Run("DD_TRACE_SAMPLING_RULES_FILE is used when inline is unset", func(t *testing.T) {
 		resetGlobalState()
 		defer resetGlobalState()
@@ -2469,6 +2577,24 @@ func TestSamplingRulesFileFallback(t *testing.T) {
 		require.NotNil(t, cfg)
 		require.Len(t, cfg.TraceSamplingRules(), 1)
 		assert.True(t, cfg.TraceSamplingRules()[0].Name.MatchString("web.request"))
+	})
+
+	t.Run("an explicitly empty list suppresses file and code rules", func(t *testing.T) {
+		resetGlobalState()
+		defer resetGlobalState()
+
+		path := writeRulesFile(t, `[{"name": "from-file", "sample_rate": 1.0}]`)
+		t.Setenv("DD_TRACE_SAMPLING_RULES_FILE", path)
+		t.Setenv("DD_TRACE_SAMPLING_RULES", "[]")
+
+		cfg := Get()
+		rules, origin := cfg.TraceSamplingRulesConfig().Baseline()
+		require.NotNil(t, rules)
+		assert.Empty(t, rules)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+
+		cfg.SetTraceSamplingRules(samplingrules.TraceSamplingRules(samplingrules.Rule{Rate: 0.9}), telemetry.OriginCode, ProductTracer)
+		assert.Empty(t, cfg.TraceSamplingRules())
 	})
 
 	t.Run("DD_SPAN_SAMPLING_RULES_FILE is used when inline is unset", func(t *testing.T) {
@@ -3022,6 +3148,20 @@ func TestResolveBLRPMaxExportBatchSize(t *testing.T) {
 	})
 }
 
+func TestMalformedBLRPSizesWarn(t *testing.T) {
+	logger := new(log.RecordLogger)
+	defer log.UseLogger(logger)()
+	t.Setenv("OTEL_BLRP_MAX_QUEUE_SIZE", "invalid")
+	t.Setenv("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", "999999999999999999999")
+
+	cfg := loadConfig()
+	assert.Equal(t, 2048, cfg.BLRPMaxQueueSize())
+	assert.Equal(t, 512, cfg.BLRPMaxExportBatchSize())
+	logs := strings.Join(logger.Logs(), "\n")
+	assert.Contains(t, logs, `ignoring OTEL_BLRP_MAX_QUEUE_SIZE: value "invalid" is not a valid integer`)
+	assert.Contains(t, logs, `ignoring OTEL_BLRP_MAX_EXPORT_BATCH_SIZE: value "999999999999999999999" is not a valid integer`)
+}
+
 func TestRuntimeMetricsProtocol(t *testing.T) {
 	for _, tc := range []struct{ name, generic, signal, expected string }{
 		{"signal over generic", "http/protobuf", "grpc", "grpc"},
@@ -3187,8 +3327,8 @@ func TestRuntimeMetricsReaderOverflow(t *testing.T) {
 		assert.Equal(t, -time.Millisecond, cfg.RuntimeMetricsExportInterval())
 		assert.Equal(t, -time.Millisecond, cfg.RuntimeMetricsExportTimeout())
 	} else {
-		assert.Equal(t, defaultRuntimeMetricsExportInterval, cfg.RuntimeMetricsExportInterval())
-		assert.Equal(t, defaultRuntimeMetricsExportTimeout, cfg.RuntimeMetricsExportTimeout())
+		assert.Equal(t, 10*time.Second, cfg.RuntimeMetricsExportInterval())
+		assert.Equal(t, 7500*time.Millisecond, cfg.RuntimeMetricsExportTimeout())
 	}
 }
 

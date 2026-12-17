@@ -10,7 +10,6 @@ package namingschema
 import (
 	"sync/atomic"
 
-	"github.com/DataDog/dd-trace-go/v2/internal"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 )
@@ -36,17 +35,12 @@ var (
 	removeIntegrationServiceNames atomic.Bool
 )
 
-func LoadFromEnv() {
-	LoadFromConfig(internalconfig.Get())
-}
-
-// LoadFromConfig loads the naming schema from cfg and the remaining naming
-// options from the environment.
+// LoadFromConfig loads the naming settings from cfg.
 func LoadFromConfig(cfg *internalconfig.Config) {
 	setVersion(Version(cfg.SpanAttributeSchemaVersion()))
 	// Allow DD_TRACE_SPAN_ATTRIBUTE_SCHEMA=v0 users to disable default integration (contrib AKA v0) service names.
 	// These default service names are always disabled for v1 onwards.
-	SetRemoveIntegrationServiceNames(internal.BoolEnv("DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED", false))
+	removeIntegrationServiceNames.Store(cfg.RemoveIntegrationServiceNames())
 }
 
 // GetConfig returns the naming schema config.
@@ -70,9 +64,4 @@ func setVersion(v Version) {
 
 func getRemoveIntegrationServiceNames() bool {
 	return removeIntegrationServiceNames.Load()
-}
-
-// SetRemoveIntegrationServiceNames sets the value of the RemoveIntegrationServiceNames setting for this application.
-func SetRemoveIntegrationServiceNames(v bool) {
-	removeIntegrationServiceNames.Store(v)
 }

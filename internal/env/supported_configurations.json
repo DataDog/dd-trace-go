@@ -12,6 +12,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "hostname"
+        ],
+        "internalInputName": "agentHost",
+        "internalInputType": "raw",
         "default": "localhost"
       }
     ],
@@ -68,6 +73,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalPropertyName": "apiKey",
         "default": null,
         "aliases": [
           "DD-API-KEY"
@@ -163,6 +169,14 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "appsec.enabled",
+          "appsec",
+          "experimental.appsec.enabled",
+          "experimental.appsec"
+        ],
+        "internalInputName": "appSecEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -250,6 +264,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "appKey",
         "default": null,
         "sensitive": true
       }
@@ -265,6 +280,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "ciVisibilityAgentlessURL",
         "default": null
       }
     ],
@@ -468,6 +484,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "dataStreamsMonitoringEnabled",
         "default": "false"
       }
     ],
@@ -475,6 +492,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "dataStreamsIntakeBufferSize",
         "default": "10000"
       }
     ],
@@ -489,6 +507,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "dogstatsd.hostname"
+        ],
+        "internalInputName": "dogstatsdHost",
+        "internalInputType": "raw",
         "default": "localhost"
       }
     ],
@@ -496,6 +519,11 @@
       {
         "implementation": "A",
         "type": "int",
+        "configurationNames": [
+          "dogstatsd.port"
+        ],
+        "internalInputName": "dogstatsdPort",
+        "internalInputType": "raw",
         "default": "8125"
       }
     ],
@@ -503,6 +531,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "dogstatsdURL",
+        "internalInputType": "raw",
         "default": "http://localhost:8125"
       }
     ],
@@ -510,6 +540,10 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "dynamicInstrumentation.enabled"
+        ],
+        "internalInputName": "dynamicInstrumentationEnabled",
         "default": "false"
       }
     ],
@@ -517,6 +551,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "env"
+        ],
+        "internalPropertyName": "env",
+        "internalSetterName": "SetEnv",
         "default": ""
       }
     ],
@@ -566,6 +605,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "featureFlagsAgentlessBaseURL",
         "default": null,
         "sensitive": true
       }
@@ -595,6 +635,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "flagEvalTelemetryOptOutEnabled",
         "default": "false"
       }
     ],
@@ -602,6 +643,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "featureFlagsExperimentationOptOutMode",
         "default": "disabled"
       }
     ],
@@ -609,6 +651,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "featureFlagsExposuresDatadogLoggingEnabled",
         "default": "true"
       }
     ],
@@ -798,13 +841,14 @@
       {
         "implementation": "C",
         "type": "boolean",
-        "default": ""
+        "default": null
       }
     ],
     "DD_LLMOBS_ENABLED": [
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "llmObsEnabled",
         "default": "false"
       }
     ],
@@ -812,6 +856,11 @@
       {
         "implementation": "B",
         "type": "string",
+        "configurationNames": [
+          "llmobs.mlApp"
+        ],
+        "internalPropertyName": "llmObsMLApp",
+        "internalSetterName": "SetLLMObsMLApp",
         "default": null
       }
     ],
@@ -819,6 +868,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "llmobs.projectName"
+        ],
+        "internalPropertyName": "llmObsProjectName",
+        "internalSetterName": "SetLLMObsProjectName",
         "default": null
       }
     ],
@@ -826,6 +880,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "llmObsPromptsCacheDir",
         "default": null
       }
     ],
@@ -843,6 +898,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "llmObsPromptsFileCacheEnabled",
         "default": "false"
       }
     ],
@@ -867,6 +923,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "logsOTelEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -881,6 +939,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "metricsOTelEnabled",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -902,6 +962,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "profilerHotspots",
         "default": "true"
       }
     ],
@@ -930,6 +991,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "profilerEndpoints",
         "default": "true"
       }
     ],
@@ -1042,6 +1104,12 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "runtimeMetrics.enabled",
+          "runtimeMetrics"
+        ],
+        "internalPropertyName": "runtimeMetrics",
+        "internalSetterName": "SetRuntimeMetricsEnabled",
         "default": "false"
       }
     ],
@@ -1049,6 +1117,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "runtimeMetricsV2",
         "default": "true"
       }
     ],
@@ -1056,6 +1125,11 @@
       {
         "implementation": "E",
         "type": "string",
+        "configurationNames": [
+          "service"
+        ],
+        "internalPropertyName": "serviceName",
+        "internalSetterName": "SetServiceName",
         "default": null
       }
     ],
@@ -1126,6 +1200,12 @@
       {
         "implementation": "B",
         "type": "map",
+        "configurationNames": [
+          "serviceMapping"
+        ],
+        "internalSetterName": "SetServiceMapping",
+        "internalInputName": "serviceMappings",
+        "internalInputType": "dd-map",
         "default": null
       }
     ],
@@ -1133,20 +1213,27 @@
       {
         "implementation": "C",
         "type": "string",
+        "internalPropertyName": "site",
         "default": "datadoghq.com"
       }
     ],
     "DD_SPAN_SAMPLING_RULES": [
       {
         "implementation": "A",
-        "type": "array",
-        "default": "[]"
+        "type": "json",
+        "configurationNames": [
+          "spanSamplingRules"
+        ],
+        "internalInputType": "key-and-default",
+        "default": null
       }
     ],
     "DD_SPAN_SAMPLING_RULES_FILE": [
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "spanSamplingRulesFile",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -1154,6 +1241,10 @@
       {
         "implementation": "A",
         "type": "map",
+        "configurationNames": [
+          "tags"
+        ],
+        "internalInputName": "globalTags",
         "default": ""
       }
     ],
@@ -1266,6 +1357,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "spanPoolEnabled",
         "default": "false"
       }
     ],
@@ -1273,6 +1365,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "traceID128BitEnabled",
         "default": "true"
       }
     ],
@@ -1287,6 +1380,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "spanTimeout",
+        "internalInputType": "duration",
         "default": "10m"
       }
     ],
@@ -1301,6 +1396,11 @@
       {
         "implementation": "A",
         "type": "int",
+        "configurationNames": [
+          "port"
+        ],
+        "internalInputName": "agentPort",
+        "internalInputType": "raw",
         "default": "8126"
       }
     ],
@@ -1308,6 +1408,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "traceAgentProtocolVersion",
+        "internalInputType": "key-and-default",
         "default": "1.0"
       }
     ],
@@ -1315,6 +1417,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "agentTimeout",
         "default": "10"
       }
     ],
@@ -1322,6 +1425,11 @@
       {
         "implementation": "C",
         "type": "string",
+        "configurationNames": [
+          "url"
+        ],
+        "internalInputName": "agentURL",
+        "internalInputType": "raw",
         "default": "http://localhost:8126"
       }
     ],
@@ -1329,6 +1437,7 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "internalPropertyName": "traceAnalyticsEnabled",
         "default": "false"
       }
     ],
@@ -1406,6 +1515,7 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "internalPropertyName": "debug",
         "default": "false"
       }
     ],
@@ -1413,6 +1523,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "debugAbandonedSpans",
         "default": "false"
       }
     ],
@@ -1420,6 +1531,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "debugStack",
         "default": "true"
       }
     ],
@@ -1448,6 +1560,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "tracingEnabled",
         "default": "true"
       }
     ],
@@ -1455,6 +1568,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "injectEventBridge",
         "default": "true"
       }
     ],
@@ -1574,6 +1688,10 @@
       {
         "implementation": "A",
         "type": "array",
+        "configurationNames": [
+          "headerTags"
+        ],
+        "internalInputName": "headerAsTags",
         "default": ""
       }
     ],
@@ -1686,6 +1804,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "injectKinesis",
         "default": "true"
       }
     ],
@@ -1707,6 +1826,7 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalPropertyName": "logDirectory",
         "default": null
       }
     ],
@@ -1770,6 +1890,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "traceOTelEnabled",
         "default": "false"
       }
     ],
@@ -1777,6 +1898,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "otelSemanticsEnabled",
         "default": "false"
       }
     ],
@@ -1784,6 +1906,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "partialFlushEnabled",
         "default": "false"
       }
     ],
@@ -1791,6 +1914,10 @@
       {
         "implementation": "B",
         "type": "int",
+        "configurationNames": [
+          "flushMinSpans"
+        ],
+        "internalInputName": "partialFlushMinSpans",
         "default": "1000"
       }
     ],
@@ -1798,6 +1925,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "payloadQueueSize",
         "default": "1000"
       }
     ],
@@ -1805,6 +1933,10 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "spanComputePeerService"
+        ],
+        "internalPropertyName": "peerServiceDefaultsEnabled",
         "default": "false"
       }
     ],
@@ -1812,6 +1944,12 @@
       {
         "implementation": "A",
         "type": "map",
+        "configurationNames": [
+          "peerServiceMapping"
+        ],
+        "internalSetterName": "SetPeerServiceMapping",
+        "internalInputName": "peerServiceMappings",
+        "internalInputType": "dd-map",
         "default": ""
       }
     ],
@@ -1819,6 +1957,7 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalPropertyName": "propagationBehaviorExtract",
         "default": "continue"
       }
     ],
@@ -1826,6 +1965,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "propagationExtractFirst",
         "default": "false"
       }
     ],
@@ -1833,6 +1973,8 @@
       {
         "implementation": "D",
         "type": "array",
+        "internalInputName": "propagationStyle",
+        "internalInputType": "key",
         "default": "datadog,tracecontext,baggage"
       }
     ],
@@ -1840,6 +1982,11 @@
       {
         "implementation": "B",
         "type": "array",
+        "configurationNames": [
+          "tracePropagationStyle.extract"
+        ],
+        "internalInputName": "propagationStyleExtract",
+        "internalInputType": "key-and-default",
         "default": "datadog, tracecontext, baggage"
       }
     ],
@@ -1847,13 +1994,23 @@
       {
         "implementation": "B",
         "type": "array",
+        "configurationNames": [
+          "tracePropagationStyle.inject"
+        ],
+        "internalInputName": "propagationStyleInject",
+        "internalInputType": "key-and-default",
         "default": "datadog, tracecontext, baggage"
       }
     ],
     "DD_TRACE_RATE_LIMIT": [
       {
         "implementation": "A",
-        "type": "int",
+        "type": "decimal",
+        "configurationNames": [
+          "rateLimit",
+          "ingestion.rateLimit"
+        ],
+        "internalInputName": "traceRateLimit",
         "default": "100"
       }
     ],
@@ -1882,6 +2039,11 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "configurationNames": [
+          "spanRemoveIntegrationFromService"
+        ],
+        "internalInputName": "removeIntegrationServiceNames",
+        "internalInputType": "key-and-default",
         "default": "false"
       }
     ],
@@ -1917,6 +2079,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "retryInterval",
+        "internalInputType": "duration",
         "default": "1ms"
       }
     ],
@@ -1924,20 +2088,27 @@
       {
         "implementation": "C",
         "type": "decimal",
-        "default": "1"
+        "internalInputName": "globalSampleRate",
+        "default": null
       }
     ],
     "DD_TRACE_SAMPLING_RULES": [
       {
         "implementation": "C",
-        "type": "string",
-        "default": ""
+        "type": "json",
+        "configurationNames": [
+          "samplingRules"
+        ],
+        "internalInputType": "key-and-default",
+        "default": "[]"
       }
     ],
     "DD_TRACE_SAMPLING_RULES_FILE": [
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "samplingRulesFile",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -1952,6 +2123,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "sendRetries",
         "default": "0"
       }
     ],
@@ -1959,6 +2131,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "injectSFN",
         "default": "true"
       }
     ],
@@ -1966,6 +2139,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "injectSNS",
         "default": "true"
       }
     ],
@@ -2001,6 +2175,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "injectSQS",
         "default": "true"
       }
     ],
@@ -2008,6 +2183,11 @@
       {
         "implementation": "C",
         "type": "boolean",
+        "configurationNames": [
+          "startupLogs"
+        ],
+        "internalPropertyName": "logStartup",
+        "internalSetterName": "SetLogStartup",
         "default": "true"
       }
     ],
@@ -2015,6 +2195,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "statsAdditionalTags",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2022,6 +2204,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsAdditionalTagsCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "100"
       }
     ],
@@ -2029,6 +2213,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsWholeKeyCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "2048"
       }
     ],
@@ -2036,6 +2222,11 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "configurationNames": [
+          "stats"
+        ],
+        "internalPropertyName": "statsComputationEnabled",
+        "internalSetterName": "SetStatsComputationEnabled",
         "default": "true"
       }
     ],
@@ -2043,6 +2234,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsHTTPEndpointCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "512"
       }
     ],
@@ -2050,6 +2243,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsOriginCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "20"
       }
     ],
@@ -2057,6 +2252,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsPeerTagsCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "512"
       }
     ],
@@ -2064,6 +2261,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "statsResourceCardinalityLimit",
+        "internalInputType": "key-and-default",
         "default": "1024"
       }
     ],
@@ -2078,6 +2277,7 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalPropertyName": "universalVersion",
         "default": "false"
       }
     ],
@@ -2134,6 +2334,11 @@
       {
         "implementation": "A",
         "type": "string",
+        "configurationNames": [
+          "version"
+        ],
+        "internalPropertyName": "version",
+        "internalSetterName": "SetVersion",
         "default": ""
       }
     ],
@@ -2141,6 +2346,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "blrpExportTimeoutMillis",
+        "internalInputType": "key-and-default",
         "default": "30000"
       }
     ],
@@ -2148,20 +2355,26 @@
       {
         "implementation": "A",
         "type": "int",
-        "default": "512"
+        "internalPropertyName": "blrpMaxExportBatchSize",
+        "default": "512",
+        "allowed": "[1-9][0-9]*"
       }
     ],
     "OTEL_BLRP_MAX_QUEUE_SIZE": [
       {
         "implementation": "A",
         "type": "int",
-        "default": "2048"
+        "internalPropertyName": "blrpMaxQueueSize",
+        "default": "2048",
+        "allowed": "[1-9][0-9]*"
       }
     ],
     "OTEL_BLRP_SCHEDULE_DELAY": [
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "blrpScheduleDelayMillis",
+        "internalInputType": "key-and-default",
         "default": "1000"
       }
     ],
@@ -2176,6 +2389,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpEndpoint",
+        "internalInputType": "key",
         "default": "http://localhost:4318"
       }
     ],
@@ -2183,6 +2398,8 @@
       {
         "implementation": "A",
         "type": "map",
+        "internalInputName": "otlpHeaders",
+        "internalInputType": "key",
         "default": "",
         "sensitive": true
       }
@@ -2191,6 +2408,8 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "otlpInsecure",
+        "internalInputType": "key",
         "default": "false"
       }
     ],
@@ -2205,6 +2424,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otlpLogsEndpoint",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2212,6 +2433,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otlpLogsHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2220,6 +2443,8 @@
       {
         "implementation": "D",
         "type": "string",
+        "internalInputName": "otlpLogsProtocol",
+        "internalInputType": "key",
         "default": "http/protobuf"
       }
     ],
@@ -2227,6 +2452,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "otlpLogsTimeout",
+        "internalInputType": "key",
         "default": "10000"
       }
     ],
@@ -2248,6 +2475,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsEndpoint",
+        "internalInputType": "key",
         "default": "http://localhost:4318"
       }
     ],
@@ -2255,6 +2484,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2263,6 +2494,8 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "internalInputName": "otlpMetricsInsecure",
+        "internalInputType": "key",
         "default": "false"
       }
     ],
@@ -2270,6 +2503,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpMetricsProtocol",
+        "internalInputType": "key",
         "default": "http/protobuf"
       }
     ],
@@ -2277,6 +2512,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "runtimeMetricsTemporality",
+        "internalInputType": "key-and-default",
         "default": "delta"
       }
     ],
@@ -2291,6 +2528,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "genericOTLPProtocol",
+        "internalInputType": "key-and-default",
         "default": "http/protobuf"
       }
     ],
@@ -2298,6 +2537,8 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "genericOTLPTimeoutMillis",
+        "internalInputType": "key-and-default",
         "default": "10000"
       }
     ],
@@ -2305,6 +2546,8 @@
       {
         "implementation": "B",
         "type": "string",
+        "internalInputName": "otlpTracesEndpoint",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2312,6 +2555,8 @@
       {
         "implementation": "B",
         "type": "map",
+        "internalInputName": "otlpTracesHeaders",
+        "internalInputType": "key",
         "default": null,
         "sensitive": true
       }
@@ -2320,6 +2565,8 @@
       {
         "implementation": "A",
         "type": "string",
+        "internalInputName": "otelLogsExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2334,6 +2581,8 @@
       {
         "implementation": "C",
         "type": "string",
+        "internalInputName": "otelMetricsExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2341,6 +2590,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "runtimeMetricsExportIntervalMillis",
         "default": "10000"
       }
     ],
@@ -2348,6 +2598,7 @@
       {
         "implementation": "A",
         "type": "int",
+        "internalInputName": "runtimeMetricsExportTimeoutMillis",
         "default": "7500"
       }
     ],
@@ -2369,6 +2620,7 @@
       {
         "implementation": "B",
         "type": "boolean",
+        "internalPropertyName": "otelSDKDisabled",
         "default": null
       }
     ],
@@ -2383,6 +2635,8 @@
       {
         "implementation": "D",
         "type": "string",
+        "internalInputName": "otelTracesExporter",
+        "internalInputType": "key",
         "default": null
       }
     ],
@@ -2404,7 +2658,23 @@
       {
         "implementation": "A",
         "type": "boolean",
+        "internalInputName": "spanMetricsEnabled",
         "default": null
+      }
+    ]
+  },
+  "programmaticConfigurations": {
+    "sampleRate": [
+      {
+        "implementation": "C",
+        "type": "decimal",
+        "configurationNames": [
+          "sampleRate",
+          "ingestion.sampleRate"
+        ],
+        "internalInputName": "codeSamplerRate",
+        "internalInputType": "key-and-default",
+        "default": "1"
       }
     ]
   }

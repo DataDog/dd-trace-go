@@ -775,6 +775,7 @@ func TestSpanDoesNotDerivePeerServiceWithOTelSemantics(t *testing.T) {
 }
 
 func TestSpanPeerService(t *testing.T) {
+	t.Setenv("DD_TRACE_PEER_SERVICE_MAPPING", "")
 	testCases := []struct {
 		name                        string
 		spanOpts                    []StartSpanOption
@@ -1124,12 +1125,13 @@ func TestSpanPeerService(t *testing.T) {
 				t.Setenv("AWS_LAMBDA_FUNCTION_NAME", "test_name")
 			}
 
-			tracer, transport, flush, stop, err := startTestTracer(t, WithLambdaMode(false))
-			assert.Nil(t, err)
+			startOptions := []StartOption{WithLambdaMode(false), WithPeerServiceDefaults(tc.peerServiceDefaultsEnabled)}
+			for from, to := range tc.peerServiceMappings {
+				startOptions = append(startOptions, WithPeerServiceMapping(from, to))
+			}
+			tracer, transport, flush, stop, err := startTestTracer(t, startOptions...)
+			require.NoError(t, err)
 			defer stop()
-
-			tracer.config.internalConfig.SetPeerServiceDefaultsEnabled(tc.peerServiceDefaultsEnabled, telemetry.OriginCode)
-			tracer.config.internalConfig.SetPeerServiceMappings(tc.peerServiceMappings, telemetry.OriginCode)
 
 			p := tracer.StartSpan("parent-span", tc.spanOpts...)
 			opts := append([]StartSpanOption{ChildOf(p.Context())}, tc.spanOpts...)

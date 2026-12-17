@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking/assert"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
@@ -68,13 +69,7 @@ func NewAllSampler() RateSampler { return NewRateSampler(1) }
 
 // NewRateSampler returns an initialized RateSampler with a given sample rate.
 func NewRateSampler(rate float64) RateSampler {
-	if rate > 1.0 {
-		rate = 1.0
-	}
-	if rate < 0.0 {
-		rate = 0.0
-	}
-	return &rateSampler{rate: rate}
+	return &rateSampler{rate: internalconfig.ClampSamplerRate(rate)}
 }
 
 // Rate returns the current rate of the sampler.

@@ -8,21 +8,16 @@ package config
 import (
 	"strings"
 
-	"github.com/DataDog/dd-trace-go/v2/internal/config/provider"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/normalizer"
-	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
 
-// parseHeaderAsTagsFromEnv reads DD_TRACE_HEADER_TAGS, splits it on commas, and
-// returns the resulting list with the origin reported by the provider.
-func parseHeaderAsTagsFromEnv(p *provider.Provider) ([]string, telemetry.Origin) {
-	v, origin := p.GetStringWithOrigin("DD_TRACE_HEADER_TAGS", "")
-	if v == "" {
-		return nil, origin
+func parseHeaderAsTags(raw string) []string {
+	if raw == "" {
+		return nil
 	}
-	return strings.Split(v, ","), origin
+	return strings.Split(raw, ",")
 }
 
 // propagateHeaderAsTagsToGlobalConfig is the apply callback for headerAsTags.

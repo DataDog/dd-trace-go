@@ -20,6 +20,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,8 +36,10 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/namingschema"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 )
@@ -405,6 +408,7 @@ func TestLoadAgentFeatures(t *testing.T) {
 
 func TestOTelSemanticsConfigResolvesStartOptions(t *testing.T) {
 	t.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", "true")
+	t.Setenv("DD_TRACE_AGENT_URL", "http://environment.example:8126")
 
 	tests := []struct {
 		name string
@@ -1055,6 +1059,20 @@ func TestTracerOptionsDefaults(t *testing.T) {
 		assert.Equal("", serviceMappings["noval"])
 	})
 
+	t.Run("programmatic mappings override matching environment entries", func(t *testing.T) {
+		t.Setenv("DD_SERVICE_MAPPING", "keep:service-env,override:env")
+		t.Setenv("DD_TRACE_PEER_SERVICE_MAPPING", "keep:peer-env,override:env")
+		c, err := newTestConfig(WithServiceMapping("override", "service-code"), WithPeerServiceMapping("override", "peer-code"))
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"keep": "service-env", "override": "service-code"}, c.internalConfig.ServiceMappings())
+		assert.Equal(t, map[string]string{"keep": "peer-env", "override": "peer-code"}, c.internalConfig.PeerServiceMappings())
+
+		c, err = newTestConfig()
+		require.NoError(t, err)
+		assert.Equal(t, map[string]string{"keep": "service-env", "override": "env"}, c.internalConfig.ServiceMappings())
+		assert.Equal(t, map[string]string{"keep": "peer-env", "override": "env"}, c.internalConfig.PeerServiceMappings())
+	})
+
 	t.Run("datadog-tags", func(t *testing.T) {
 		t.Run("can-set-value", func(t *testing.T) {
 			t.Setenv("DD_TRACE_X_DATADOG_TAGS_MAX_LENGTH", "200")
@@ -1188,11 +1206,13 @@ func TestTracerOptionsDefaults(t *testing.T) {
 
 func TestTraceRetry(t *testing.T) {
 	t.Run("sendRetries", func(t *testing.T) {
+		t.Setenv("DD_TRACE_SEND_RETRIES", "3")
 		c, err := newTestConfig(WithSendRetries(10))
 		assert.NoError(t, err)
 		assert.Equal(t, 10, c.internalConfig.SendRetries())
 	})
 	t.Run("retryInterval", func(t *testing.T) {
+		t.Setenv("DD_TRACE_RETRY_INTERVAL", "750us")
 		c, err := newTestConfig(WithRetryInterval(10))
 		assert.NoError(t, err)
 		assert.Equal(t, 10*time.Second, c.internalConfig.RetryInterval())
@@ -1704,6 +1724,88 @@ func TestVersionConfig(t *testing.T) {
 		assert.NoError(err)
 		assert.Equal("1.1.4", c.internalConfig.Version())
 	})
+}
+
+func TestCodeSamplerRateConfig(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLE_RATE", "0.75")
+
+	custom := NewRateSampler(0.25)
+	negativeZero := math.Copysign(0, -1)
+	for _, tc := range []struct {
+		name   string
+		opts   []StartOption
+		rate   float64
+		code   bool
+		custom bool
+	}{
+		{name: "implicit rate", rate: 1},
+		{name: "explicit default", opts: []StartOption{WithSamplerRate(1)}, rate: 1, code: true},
+		{name: "explicit zero", opts: []StartOption{WithSamplerRate(0)}, rate: 0, code: true},
+		{name: "clamp low", opts: []StartOption{WithSamplerRate(math.Inf(-1))}, rate: 0, code: true},
+		{name: "clamp high", opts: []StartOption{WithSamplerRate(math.Inf(1))}, rate: 1, code: true},
+		{name: "signed zero", opts: []StartOption{WithSamplerRate(negativeZero)}, rate: negativeZero, code: true},
+		{name: "NaN", opts: []StartOption{WithSamplerRate(math.NaN())}, rate: math.NaN(), code: true},
+		{name: "last rate wins", opts: []StartOption{WithSamplerRate(0.1), WithSamplerRate(0.5)}, rate: 0.5, code: true},
+		{name: "custom sampler wins", opts: []StartOption{WithSamplerRate(0.5), WithSampler(custom)}, custom: true},
+		{name: "code sampler wins", opts: []StartOption{WithSampler(custom), WithSamplerRate(0.5)}, rate: 0.5, code: true},
+		{name: "new config uses the default", rate: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := newConfig(tc.opts...)
+			require.NoError(t, err)
+			wrapped, isCustom := cfg.sampler.(*customSampler)
+			require.Equal(t, tc.custom, isCustom)
+			if isCustom {
+				assert.Same(t, custom, wrapped.s)
+			} else {
+				assert.Equal(t, math.Float64bits(tc.rate), math.Float64bits(cfg.sampler.Rate()))
+			}
+
+			codeRate, origin := cfg.internalConfig.CodeSamplerRate()
+			if tc.code {
+				assert.Equal(t, telemetry.OriginCode, origin)
+				assert.Equal(t, math.Float64bits(tc.rate), math.Float64bits(codeRate))
+			} else {
+				assert.Equal(t, telemetry.OriginDefault, origin)
+				assert.Equal(t, 1.0, codeRate)
+			}
+			ruleRate, ruleOrigin := cfg.internalConfig.GlobalSampleRateConfig().Baseline()
+			assert.Equal(t, 0.75, ruleRate)
+			assert.Equal(t, telemetry.OriginEnvVar, ruleOrigin)
+		})
+	}
+}
+
+func TestAppSecCodeConfig(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	client := new(telemetrytest.RecordClient)
+	defer telemetry.MockClient(client)()
+
+	cfg, err := newTestConfig(WithAppSecEnabled(false), WithAppSecEnabled(true))
+	require.NoError(t, err)
+	require.True(t, cfg.internalConfig.AppSecEnablement().Enabled)
+	require.Equal(t, telemetry.OriginCode, cfg.internalConfig.AppSecEnablement().Origin)
+	require.True(t, slices.ContainsFunc(client.Configuration, func(config telemetry.Configuration) bool {
+		return config.Name == "appsec_enabled" && config.Origin == telemetry.OriginCode &&
+			config.Value == true && config.SeqID > 0
+	}), "AppSec code option must be recorded by the startup configuration")
+}
+
+func TestGlobalServiceNameConfig(t *testing.T) {
+	t.Cleanup(func() {
+		namingschema.LoadFromConfig(internalconfig.CreateNew())
+	})
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			t.Setenv("DD_TRACE_REMOVE_INTEGRATION_SERVICE_NAMES_ENABLED", strconv.FormatBool(!enabled))
+			cfg, err := newTestConfig(WithGlobalServiceName(enabled))
+			require.NoError(t, err)
+			require.Equal(t, enabled, namingschema.GetConfig().RemoveIntegrationServiceNames)
+
+			namingschema.LoadFromConfig(cfg.internalConfig)
+			assert.Equal(t, enabled, namingschema.GetConfig().RemoveIntegrationServiceNames)
+		})
+	}
 }
 
 func TestEnvConfig(t *testing.T) {
