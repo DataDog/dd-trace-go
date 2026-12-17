@@ -1460,7 +1460,19 @@ func (t *tracer) Stop() {
 // A propagator adapter may forward only TextMapWriter.Set. Associate the
 // actual Datadog configuration with the private view for this injection
 // only, without growing every SpanContext or modifying a shared trace.
-var samplingConfigs sync.Map // *SpanContext -> *atomic.Pointer[PropagatorConfig]
+var samplingConfigs sync.Map // *SpanContext -> *samplingConfig
+
+type samplingConfig struct {
+	last    atomic.Pointer[PropagatorConfig]
+	writing atomic.Pointer[PropagatorConfig]
+}
+
+func (c *samplingConfig) traceHeader() string {
+	if cfg := c.writing.Load(); cfg != nil {
+		return cfg.TraceHeader
+	}
+	return ""
+}
 
 // Inject uses the configured or default TextMap Propagator.
 func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
@@ -1499,11 +1511,16 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 				view.setSamplingPriority(*previous, samplernames.Unknown)
 			}
 			if observe {
-				var config atomic.Pointer[PropagatorConfig]
+				var config samplingConfig
+				// Let the snapshot distinguish a delegated trace write from
+				// a parent or correlation mirror, even through writer adapters.
+				if snapshot, ok := carrier.(interface{ ObserveDatadogTraceWrites(func() string) }); ok {
+					snapshot.ObserveDatadogTraceWrites(config.traceHeader)
+				}
 				samplingConfigs.Store(view, &config)
 				defer samplingConfigs.Delete(view)
 				err := t.config.propagator.Inject(view, carrier)
-				if cfg := config.Load(); cfg != nil {
+				if cfg := config.last.Load(); cfg != nil {
 					observer.SetDatadogSamplingConfig(cfg.TraceHeader, cfg.ParentHeader, cfg.MaxTagsHeaderLen)
 				}
 				return err

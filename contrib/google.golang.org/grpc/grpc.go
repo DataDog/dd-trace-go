@@ -131,34 +131,53 @@ func (stagedCarrier) DatadogStagedHeaders() {}
 // Replay the original priority with the current propagator inputs.
 type samplingSnapshot struct {
 	stagedCarrier
-	previous  *int
-	items     map[string]string
-	traceID   string
-	spanID    string
-	pending   string
-	parentKey string
-	pairs     []idPair
+	previous   *int
+	items      map[string]string
+	traceID    string
+	spanID     string
+	pending    string
+	traceWrite func() string
+	delegated  []traceFieldWrite
+	pair       idPair
 }
 
+type traceFieldWrite struct{ key, configured string }
 type idPair struct{ trace, parent string }
 
-// Record matching writes in order. An adapter may mirror the parent
-// before forwarding it, or delegate to multiple trace writers.
+func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() string) {
+	c.traceWrite = header
+}
+
+// Track each delegated writer separately. A root span has equal trace
+// and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
-	if c.pending != "" && value == c.spanID {
-		c.pairs = append(c.pairs, idPair{trace: c.pending, parent: key})
-	} else {
-		c.pending = ""
+	if c.traceWrite != nil && value == c.traceID {
+		if configured := c.traceWrite(); configured != "" {
+			c.delegated = append(c.delegated, traceFieldWrite{key, configured})
+		}
 	}
-	if value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) {
+	// Standalone writers have no configuration. Keep the first pair
+	// in each run of matching IDs, ignoring subsequent logging copies.
+	switch {
+	case c.pending != "" && value == c.spanID:
+		if c.pair.trace != c.pending {
+			c.pair = idPair{trace: c.pending, parent: key}
+		}
+	case value == c.traceID && !strings.EqualFold(key, tracer.DefaultParentIDHeader) &&
+		!strings.EqualFold(key, tracer.DefaultTraceIDHeader):
 		c.pending = key
+	default:
+		c.pending = ""
 	}
 	c.MDCarrier.Set(key, value)
 }
 
-func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader, parentHeader string, _ int) {
+func (c *samplingSnapshot) SetDatadogTraceID(key, value string) {
+	c.Set(key, value)
+}
+
+func (c *samplingSnapshot) SetDatadogSamplingConfig(traceHeader, _ string, _ int) {
 	c.traceHeader = traceHeader
-	c.parentKey = parentHeader
 }
 
 func (c *samplingSnapshot) DatadogSamplingHeaders() (*int, map[string]string) {
@@ -209,13 +228,15 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
-				// Numeric priority also disambiguates request IDs. When
-				// stripped, require a replacement parent as corroboration:
-				// a diagnostic alone does not establish a second format.
-				numeric := before[key][len(before[key])-1] == strconv.Itoa(priority) &&
-					fields[key][len(fields[key])-1] == strconv.Itoa(probe)
+				// A priority field is evidence even when stripped. A
+				// diagnostic alongside a correlation ID needs corroboration
+				// from the actual parent, not a later logging mirror.
+				old, next := before[key][len(before[key])-1], fields[key][len(fields[key])-1]
+				numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(probe)
+				boolean := old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(probe > 0)
 				parents := out.Get(pair.parent)
-				if numeric && (len(out[key]) > 0 || (len(parents) > 0 && parents[len(parents)-1] != c.spanID)) {
+				changedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
+				if (numeric || boolean) && (changedParent || key == "priority" || strings.HasSuffix(key, "-priority")) {
 					return true
 				}
 				if !correlation && (len(out[key]) != 0 || c.traceHeader != "") {
@@ -277,23 +298,26 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			break
 		}
 	}
-	// Check every trace written with the configured parent. A trailing
-	// correlation pair must not hide a replacement in an earlier writer.
-	if shared(c.parentKey) {
-		for _, pair := range c.pairs {
-			if strings.EqualFold(pair.parent, c.parentKey) && shared(pair.trace) {
-				values := out.Get(pair.trace)
-				if !strings.EqualFold(before.Get(pair.trace)[0], values[len(values)-1]) {
-					return true
-				}
-				if traceHeader == "" {
-					traceHeader = pair.trace
-				}
-			}
+	// Prefer each writer's canonical key when emitted, otherwise
+	// compare its renamed output. A writer may also mirror the ID.
+	for _, field := range c.delegated {
+		key := field.key
+		if len(before.Get(field.configured)) > 0 {
+			key = field.configured
+		}
+		if !shared(key) {
+			continue
+		}
+		values := out.Get(key)
+		if !strings.EqualFold(before.Get(key)[0], values[len(values)-1]) {
+			return true
+		}
+		if traceHeader == "" {
+			traceHeader = key
 		}
 	}
-	if traceHeader == "" && len(c.pairs) > 0 {
-		pair := c.pairs[len(c.pairs)-1]
+	if traceHeader == "" && c.pair.trace != "" {
+		pair := c.pair
 		stagedID := len(before.Get(c.traceHeader)) > 0 || len(before.Get(tracer.DefaultTraceIDHeader)) > 0
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
 		if shared(pair.trace) && (!otherFormat || (!stagedID && c.customDecision(span, out, pair))) {
@@ -964,7 +988,7 @@ func variedBaggage(items map[string]string, selected baggageValues) map[string]s
 		if item == "" {
 			// Use a nonempty probe to distinguish a copy from a constant
 			// presence marker. A missing replay is still inconclusive.
-			probe[name] = "x"
+			probe[name] = "1"
 			continue
 		}
 		b := []byte(item)
@@ -1106,13 +1130,13 @@ func (c *samplingCarrier) checkAliases(span *tracer.Span, baggage map[string]str
 		if slices.Contains(markers[key], value) {
 			continue
 		}
-		// Only treat a route copy as a separate keep signal when the
-		// writer also supplied the route itself. This includes empty
-		// presence markers, but not a lone alias named x-keep-route.
-		if route, ok := baggage["route"]; ok && value == route &&
-			strings.TrimPrefix(key, "x-") == "keep-route" &&
-			(slices.Contains(c.before["x-route"], route) || slices.Contains(c.reinjected["x-route"], route)) {
-			continue
+		// Two ordinary route copies are not sufficient evidence of a
+		// keep signal. Require a separate route-specific keep marker.
+		if route, ok := baggage["route"]; ok && value == route && strings.TrimPrefix(key, "x-") == "keep-route" {
+			marker := "keep-" + strings.ToLower(strings.ReplaceAll(route, " ", "-"))
+			if len(c.before[marker]) != 0 || len(c.reinjected[marker]) != 0 {
+				continue
+			}
 		}
 		delete(c.missing, key)
 	}

@@ -631,9 +631,12 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		ctx.trace.unsetPropagatingTag(keyTraceID128)
 	}
 	traceID := strconv.FormatUint(ctx.traceID.Lower(), 10)
+	var config *samplingConfig
 	if ctx.samplingOnly {
 		if slot, ok := samplingConfigs.Load(ctx); ok {
-			slot.(*atomic.Pointer[PropagatorConfig]).Store(p.cfg)
+			config = slot.(*samplingConfig)
+			config.last.Store(p.cfg)
+			config.writing.Store(p.cfg)
 		}
 	}
 	// A staged writer must recognize a custom trace header when checking
@@ -642,6 +645,9 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 		w.SetDatadogTraceID(p.cfg.TraceHeader, traceID)
 	} else {
 		writer.Set(p.cfg.TraceHeader, traceID)
+	}
+	if config != nil {
+		config.writing.Store(nil)
 	}
 	writer.Set(p.cfg.ParentHeader, strconv.FormatUint(ctx.spanID, 10))
 	if sp, ok := ctx.SamplingPriority(); ok {
