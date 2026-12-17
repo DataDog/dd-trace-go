@@ -36,6 +36,7 @@ func TestBuildLLMObsConfigAgentMode(t *testing.T) {
 	reachableWithEVP := agentFeatures{reachable: true, evpProxyV2: true}
 	reachableNoEVP := agentFeatures{reachable: true}
 	unreachable := agentFeatures{}
+	noInfo := agentFeatures{infoUnsupported: true}
 
 	tests := []struct {
 		name             string
@@ -48,9 +49,11 @@ func TestBuildLLMObsConfigAgentMode(t *testing.T) {
 		{name: "unset, agent with evp proxy", features: reachableWithEVP, wantAgentless: false},
 		{name: "unset, agent without evp proxy", features: reachableNoEVP, wantAgentless: true},
 		{name: "unset, agent unreachable", features: unreachable, wantAgentless: false},
+		{name: "unset, agent without /info", features: noInfo, wantAgentless: true},
 		{name: "unset, agent disabled", features: unreachable, agentDisabled: true, wantAgentless: true},
 		{name: "false, agent unreachable", agentlessEnabled: &falseVal, features: unreachable, wantAgentless: false},
 		{name: "false, agent without evp proxy", agentlessEnabled: &falseVal, features: reachableNoEVP, wantErr: true},
+		{name: "false, agent without /info", agentlessEnabled: &falseVal, features: noInfo, wantErr: true},
 		{name: "false, agent disabled", agentlessEnabled: &falseVal, features: unreachable, agentDisabled: true, wantErr: true},
 		{name: "true, agent unreachable", agentlessEnabled: &trueVal, features: unreachable, wantAgentless: true},
 		{name: "true, agent with evp proxy", agentlessEnabled: &trueVal, features: reachableWithEVP, wantAgentless: true},
