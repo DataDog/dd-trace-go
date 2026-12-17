@@ -526,18 +526,17 @@ func safeErrorDetails(err error) (details string) {
 	return fmt.Sprintf("%+v", err)
 }
 
-// safePanicMessage returns fmt.Sprint(v) for a recovered panic value v. fmt
-// recovers panics in the String and Error methods of v, but re-panics when
-// rendering the panic value itself panics. In that case it returns a
-// placeholder naming the type, so the re-raised panic does not escape
-// RecordPanic, skip finishing the span and replace the original panic value.
-func safePanicMessage(v any) (msg string) {
-	defer func() {
-		if recover() != nil {
-			msg = fmt.Sprintf("<panic value unavailable: %T formatting panicked>", v)
-		}
-	}()
-	return fmt.Sprint(v)
+// safePanicMessage returns the error.message of a recovered panic value v. An
+// error, which every runtime.Error is, keeps its own message through
+// safeErrorMessage; any other value becomes a fixed "handler panicked",
+// matching the message fasthttp records, because a panic value can carry
+// request data or credentials that must not reach the span tags. error.type
+// and the stack still identify the panic.
+func safePanicMessage(v any) string {
+	if err, ok := v.(error); ok {
+		return safeErrorMessage(err)
+	}
+	return "handler panicked"
 }
 
 // SetTag adds a set of key/value metadata to the span.

@@ -6,6 +6,7 @@
 package tracer
 
 import (
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -137,18 +138,67 @@ func TestSpanSetTagWithPanickingError(t *testing.T) {
 	}
 }
 
-// A recovered panic value whose own formatting panics must not re-panic out of
-// SetTag either, so RecordPanic keeps finishing the span and re-panics with the
-// original value.
-func TestSpanSetTagWithPanickingPanicValue(t *testing.T) {
-	s := newBasicSpan("op")
-	r := callRecover(func() { s.SetTag(ext.Error, sharedinternal.PanicError{Value: formatPanicError{}}) })
-	assert.Nil(t, r, "SetTag must not panic")
-	assertSpanUnlocked(t, s)
-	msg, _ := getMeta(s, ext.ErrorMsg)
-	assert.Equal(t, "<panic value unavailable: tracer.formatPanicError formatting panicked>", msg)
-	errType, _ := getMeta(s, ext.ErrorType)
-	assert.Equal(t, "tracer.formatPanicError", errType)
+// A recovered panic value follows the message policy of safePanicMessage: an
+// error, which every runtime.Error is, keeps its own message; any other value
+// hides behind a fixed message, because it can carry request data or
+// credentials that must not reach the span tags.
+func TestSpanSetTagPanicValueMessage(t *testing.T) {
+	const secret = "secret-token-123"
+	type credentials struct{ Token string }
+	for _, tt := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{
+			name: "runtime error keeps its message",
+			value: callRecover(func() {
+				var m map[string]int
+				m["k"] = 1 //nolint:govet // the nil map write is the panic under test
+			}),
+			want: "assignment to entry in nil map",
+		},
+		{
+			name:  "error keeps its message",
+			value: errors.New("cart not loaded"),
+			want:  "cart not loaded",
+		},
+		{
+			name:  "string gets the fixed message",
+			value: secret,
+			want:  "handler panicked",
+		},
+		{
+			name:  "struct gets the fixed message",
+			value: credentials{Token: secret},
+			want:  "handler panicked",
+		},
+		{
+			name:  "typed-nil error pointer gets a placeholder",
+			value: (*nilPtrError)(nil),
+			want:  "<error message unavailable: *tracer.nilPtrError.Error panicked>",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newBasicSpan("op")
+			r := callRecover(func() { s.SetTag(ext.Error, sharedinternal.PanicError{Value: tt.value}) })
+			assert.Nil(t, r, "SetTag must not panic")
+			assertSpanUnlocked(t, s)
+			msg, _ := getMeta(s, ext.ErrorMsg)
+			assert.Equal(t, tt.want, msg)
+		})
+	}
+
+	// The panic value never reaches a span tag.
+	for _, value := range []any{secret, credentials{Token: secret}} {
+		s := newBasicSpan("op")
+		s.SetTag(ext.Error, sharedinternal.PanicError{Value: value})
+		s.mu.RLock()
+		for key, v := range s.meta.All() {
+			assert.NotContains(t, v, secret, "meta %s", key)
+		}
+		s.mu.RUnlock()
+	}
 }
 
 // StartSpan applies Tag options through setTags, which unlocks without defer.
