@@ -195,7 +195,10 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		// This is also caused by the fact that the error stack generation is controlled by `tracer.WithDebugStack` (globally)
 		// or `tracer.NoDebugStack` (per span, but only when we finish the span). These two options don't allow to control
 		// the error stack generation per span that happens in `FinishRequestSpan` before calling `s.Finish`.
+		// RecordPanic sets both error.stack and error.handling_stack before this
+		// option is applied, so both are cleared here.
 		s.SetTag("error.stack", "")
+		s.SetTag("error.handling_stack", "")
 	}
 	if otelSemanticsEnabled {
 		s.SetTag(ext.HTTPResponseStatusCode, statusStr)
