@@ -236,12 +236,13 @@ func (c *samplingSnapshot) decisionProbe(span *tracer.Span) (*samplingSnapshot, 
 
 // Match a decision to its ID namespace only when it actually follows
 // the sampling probe. A static header with a matching name is not evidence.
-func (c *samplingSnapshot) ownsDecision(pair idPair, replay *samplingSnapshot, priority int) bool {
+func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, priority int, out metadata.MD, claimed map[string]bool) bool {
 	name := strings.TrimPrefix(strings.ToLower(pair.trace), "x-")
 	prefix, ok := strings.CutSuffix(name, "-id")
 	if !ok || replay == nil {
 		return false
 	}
+	found := false
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
 			before, after := metadata.MD(c.MDCarrier)[key], metadata.MD(replay.MDCarrier)[key]
@@ -249,18 +250,24 @@ func (c *samplingSnapshot) ownsDecision(pair idPair, replay *samplingSnapshot, p
 				continue
 			}
 			old, next := before[len(before)-1], after[len(after)-1]
-			if (old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)) ||
-				(old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
-				return true
+			numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)
+			// A matching request prefix alone does not distinguish a
+			// diagnostic flag or a stripped field from a trace decision.
+			if correlationID(pair.trace) && (!numeric || len(out[key]) == 0) {
+				continue
+			}
+			if numeric || (old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
+				claimed[key] = true
+				found = true
 			}
 		}
 	}
-	return false
+	return found
 }
 
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Fall back to unscoped sampling evidence for opaque formats.
-func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence, replay *samplingSnapshot, priority int) bool {
+func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence, replay *samplingSnapshot, priority int, claimed map[string]bool) bool {
 	if replay == nil {
 		return false
 	}
@@ -277,7 +284,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
 				continue
 			}
-			if len(values) == 0 || slices.Equal(before[key], fields[key]) {
+			if claimed[key] || len(values) == 0 || slices.Equal(before[key], fields[key]) {
 				continue
 			}
 			if pair.correlation && strings.HasPrefix(strings.TrimPrefix(key, "x-"), "log-") {
@@ -416,31 +423,40 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		otherFormat := shared("traceparent") || shared("b3") || shared("x-b3-traceid")
 		var replay *samplingSnapshot
 		var priority int
-		fallback := c.pairs
+		hasTracePair := slices.ContainsFunc(c.pairs, func(p idPair) bool {
+			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) &&
+				(c.traceID != c.spanID || !p.isCopy())
+		})
+		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
-			// Check every independently sampled pair, even if its ID
-			// uses a request/correlation name. Infer only as a fallback.
-			for _, pair := range c.pairs {
-				if shared(pair.trace) && c.ownsDecision(pair, replay, priority) {
+			// A lone request-priority can belong to the surviving trace,
+			// not its logging mirror. Check trace pairs first, regardless
+			// of the order in which the propagator wrote them.
+			for _, correlation := range []bool{false, true} {
+				if correlation && hasTracePair && len(claimed) == 0 {
+					break
+				}
+				for _, pair := range c.pairs {
+					if correlationID(pair.trace) != correlation || !shared(pair.trace) ||
+						!c.claimDecision(pair, replay, priority, out, claimed) {
+						continue
+					}
 					if changed(pair.trace) {
 						return true
 					}
 					traceHeader = pair.trace
-					fallback = nil
 				}
 			}
 		}
-		// Sampling fields may precede the IDs or be interleaved with
-		// logging metadata. Prefer a complete trace pair over correlation
-		// mirrors, irrespective of where the decision was written.
-		hasTracePair := slices.ContainsFunc(fallback, func(p idPair) bool {
-			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) &&
-				(c.traceID != c.spanID || !p.isCopy())
-		})
+		// Independently sampled opaque formats may still have decisions
+		// left over. Never borrow a field already matched to another ID.
 		decisions := make(map[pairEvidence]bool)
-		for _, pair := range fallback {
+		for _, pair := range c.pairs {
 			if !shared(pair.trace) || (otherFormat && stagedID) {
+				continue
+			}
+			if len(claimed) != 0 && !changed(pair.trace) {
 				continue
 			}
 			parent := strings.TrimPrefix(strings.ToLower(pair.parent), "x-")
@@ -449,7 +465,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if hasTracePair && correlationID(pair.trace) && logParent {
 				continue
 			}
-			if otherFormat {
+			if otherFormat || len(claimed) != 0 {
 				parents := out.Get(pair.parent)
 				evidence := pairEvidence{
 					correlation:       correlationID(pair.trace),
@@ -459,7 +475,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				}
 				valid, seen := decisions[evidence]
 				if !seen {
-					valid = c.customDecision(span, out, evidence, replay, priority)
+					valid = c.customDecision(span, out, evidence, replay, priority, claimed)
 					decisions[evidence] = valid
 				}
 				if !valid {

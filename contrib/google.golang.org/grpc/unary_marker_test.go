@@ -2312,8 +2312,13 @@ func (p composedDecisions) Inject(sc *tracer.SpanContext, carrier any) error {
 	w.Set(p.parent, parent)
 	if p.priority == "audit-priority" {
 		w.Set(p.priority, "-1")
+	} else if p.priority == "x-request-sampled" {
+		w.Set(p.priority, strconv.FormatBool(priority > 0))
 	} else if p.priority != "" {
 		w.Set(p.priority, strconv.Itoa(priority))
+	}
+	if p.Propagator == nil {
+		return nil
 	}
 	return p.Propagator.Inject(sc, carrier)
 }
@@ -2324,6 +2329,11 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		standalone, replaceParent, refresh bool
 	}{
 		{"logging", "x-request-id", "x-parent-request-id", "log-priority", true, false, true},
+		{"diagnostic", "x-request-id", "x-correlation-id", "x-request-sampled", true, false, true},
+		{"stripped", "x-request-id", "x-correlation-id", "x-request-priority", true, false, true},
+		{"opaque", "beta-id", "beta-parent", "sample-decision", false, false, false},
+		{"no-w3c", "beta-id", "beta-parent", "sample-decision", false, false, false},
+		{"operation", "operation", "operation-parent", "sample", false, false, false},
 		{"correlation", "request-id", "correlation-id", "request-priority", false, true, false},
 		{"audit", "audit-id", "audit-parent", "", false, false, true},
 		{"static", "audit-id", "audit-parent", "audit-priority", false, true, true},
@@ -2333,6 +2343,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := composedDecisions{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), tc.trace, tc.parent, tc.priority, tc.standalone}
+			if tc.name == "no-w3c" {
+				p.Propagator = nil
+			}
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
@@ -2345,6 +2358,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			md := staged.Copy()
 			md.Set(tc.trace, "456")
+			if tc.name == "stripped" {
+				md.Delete(tc.priority)
+			}
 			if tc.replaceParent {
 				md.Set(tc.parent, "123")
 			}
@@ -2366,13 +2382,18 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 
 func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 	for _, mode := range []string{"mirror", "boolean", "sampled", "decision", "prefix", "pairs", "stripped-pair", "span-mirrors", "partial-logs", "late-priority",
-		"priority-first", "separated", "interleaved", "child-copy", "request-priority"} {
+		"priority-first", "separated", "interleaved", "child-copy", "request-priority", "renamed-prefix"} {
 		t.Run(mode, func(t *testing.T) {
 			p := decimalPropagator{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}), mode}
 			var writer tracer.Propagator = p
 			key := "custom-id"
 			parent := "custom-parent"
-			if mode == "child-copy" {
+			priority := "custom-priority"
+			if mode == "renamed-prefix" {
+				p.mode = "prefix"
+				priority = "request-priority"
+				writer = mappedHeader{p, "custom-priority", priority}
+			} else if mode == "child-copy" {
 				p.mode = "prefix"
 				parent = "custom-copy"
 				writer = mappedHeader{p, "custom-parent", parent}
@@ -2399,7 +2420,7 @@ func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 			defer tracer.Stop()
 			ctx := t.Context()
 			mirrors := mode == "span-mirrors" || mode == "partial-logs" || mode == "late-priority"
-			if mode != "prefix" && !mirrors {
+			if mode != "prefix" && mode != "renamed-prefix" && !mirrors {
 				var root *tracer.Span
 				root, ctx = tracer.StartSpanFromContext(ctx, "parent")
 				defer root.Finish()
@@ -2425,13 +2446,13 @@ func TestUnaryMarkerStandaloneMirror(t *testing.T) {
 				assert.Equal(t, md, out)
 				return
 			}
-			if mode == "prefix" || mode == "priority-first" || mode == "interleaved" || mode == "child-copy" || mode == "separated" {
+			if p.mode == "prefix" || mode == "priority-first" || mode == "interleaved" || mode == "separated" {
 				md := staged.Copy()
 				md.Set("x-request-id", "456")
 				md.Set("x-correlation-id", "123")
 				got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 				out, _ := metadata.FromOutgoingContext(got)
-				assert.Equal(t, []string{"2"}, out.Get("custom-priority"))
+				assert.Equal(t, []string{"2"}, out.Get(priority))
 				if mode != "priority-first" {
 					assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 				}
