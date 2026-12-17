@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,6 +132,20 @@ func TestSpanSetTagWithPanickingError(t *testing.T) {
 			assertSpanUnlocked(t, s)
 		})
 	}
+}
+
+// A recovered panic value whose own formatting panics must not re-panic out of
+// SetTag either, so RecordPanic keeps finishing the span and re-panics with the
+// original value.
+func TestSpanSetTagWithPanickingPanicValue(t *testing.T) {
+	s := newBasicSpan("op")
+	r := callRecover(func() { s.SetTag(ext.Error, sharedinternal.PanicError{Value: formatPanicError{}}) })
+	assert.Nil(t, r, "SetTag must not panic")
+	assertSpanUnlocked(t, s)
+	msg, _ := getMeta(s, ext.ErrorMsg)
+	assert.Equal(t, "<panic value unavailable: tracer.formatPanicError formatting panicked>", msg)
+	errType, _ := getMeta(s, ext.ErrorType)
+	assert.Equal(t, "tracer.formatPanicError", errType)
 }
 
 // StartSpan applies Tag options through setTags, which unlocks without defer.

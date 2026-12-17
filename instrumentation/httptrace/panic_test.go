@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -54,6 +55,17 @@ func serveTraced(h http.HandlerFunc) (recovered any) {
 	defer func() { recovered = recover() }()
 	traced(h)(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil))
 	return nil
+}
+
+// serveTracedCfg serves h traced with cfg and reports whether it returned
+// normally. A panic that nothing recovers makes it return false, including
+// panic(nil) with GODEBUG=panicnil=1, whose recover is also nil.
+func serveTracedCfg(cfg *ServeConfig, h http.HandlerFunc) (completed bool) {
+	defer func() { _ = recover() }()
+	rw, rt, afterHandle, _ := BeforeHandle(cfg, httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil))
+	defer afterHandle()
+	h(rw, rt)
+	return true
 }
 
 func TestBeforeHandleRecordsPanic(t *testing.T) {
@@ -211,4 +223,64 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
 		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
 	})
+}
+
+// NoDebugStack must suppress both stack tags of a recorded panic, which
+// RecordPanic sets before the finish option is applied.
+func TestBeforeHandlePanicNoDebugStack(t *testing.T) {
+	ResetCfg()
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	completed := serveTracedCfg(&ServeConfig{
+		FinishOpts: []tracer.FinishOption{tracer.NoDebugStack()},
+	}, func(http.ResponseWriter, *http.Request) { seatLimit("starter-legacy", 1002) })
+	assert.False(t, completed, "the panic must unwind")
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	span := spans[0]
+	assert.Equal(t, "500", span.Tag(ext.HTTPCode))
+	assert.Equal(t, "string", span.Tag(ext.ErrorType))
+	assert.Equal(t, `unknown plan "starter-legacy" for account 1002`, span.Tag(ext.ErrorMsg))
+	assert.Empty(t, span.Tag(ext.ErrorStack))
+	assert.Empty(t, span.Tag(ext.ErrorHandlingStack))
+}
+
+// Enabling GODEBUG=panicnil at runtime, after a request already cached the
+// answer, must stop afterHandle from swallowing the panic(nil) that follows.
+func TestBeforeHandlePanicnilEnabledAtRuntime(t *testing.T) {
+	ResetCfg()
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	// A first request caches the answer for GODEBUG's current value.
+	completed := serveTracedCfg(&ServeConfig{}, func(http.ResponseWriter, *http.Request) { seatLimit("starter-legacy", 1002) })
+	assert.False(t, completed, "the panic must unwind")
+
+	old, had := os.LookupEnv("GODEBUG")
+	require.NoError(t, os.Setenv("GODEBUG", "panicnil=1"))
+	defer func() {
+		if had {
+			os.Setenv("GODEBUG", old)
+		} else {
+			os.Unsetenv("GODEBUG")
+		}
+		// Refresh the cache for the restored setting, for the other tests.
+		recoverHidesNilPanics()
+	}()
+	assert.True(t, recoverHidesNilPanics(), "recover must hide panic(nil) under panicnil=1")
+
+	// The nil panic is not recorded, but it must keep unwinding: afterHandle
+	// does not recover it, so the handler does not return normally.
+	completed = serveTracedCfg(&ServeConfig{}, func(http.ResponseWriter, *http.Request) {
+		panic(nil) //nolint:govet // the nil panic is the case under test
+	})
+	assert.False(t, completed, "the nil panic must not be swallowed")
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+	last := spans[1]
+	assert.Equal(t, "200", last.Tag(ext.HTTPCode))
+	assert.Nil(t, last.Tag(ext.ErrorMsg))
 }
