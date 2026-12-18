@@ -165,6 +165,7 @@ type pairEvidence struct {
 	corroborating                                                bool
 	diagnostic                                                   bool
 	explicitParent                                               bool
+	reservePrimary                                               bool
 }
 
 func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
@@ -199,15 +200,13 @@ func (c *samplingSnapshot) Set(key, value string) {
 	}
 	// The last write wins, including when an adapter reuses a key.
 	if c.priorityWrite != nil {
-		configured, writing := c.priorityWrite()
+		_, writing := c.priorityWrite()
 		wire := strings.ToLower(key)
-		// A first write to the configured key could be a buffered
-		// flush. Test that possibility during the decision replay.
-		if writing || (strings.EqualFold(key, configured) && len(c.MDCarrier[wire]) == 0) {
+		if writing {
 			if c.delegatedPriorities == nil {
 				c.delegatedPriorities = make(map[string]bool)
 			}
-			c.delegatedPriorities[wire] = writing
+			c.delegatedPriorities[wire] = true
 		} else {
 			delete(c.delegatedPriorities, wire)
 		}
@@ -252,20 +251,15 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 	c.Set(key, value)
 }
 
-// For an ambiguous configured key, hold only the delegated priority
-// constant. A buffered flush then stays constant while a wrapper that
-// filtered the delegate and wrote its own decision follows the probe.
+// Hold only the Datadog decision constant in a control replay. Comparing
+// final wire values also identifies priorities renamed after buffering.
 type decisionReplay struct {
 	*samplingSnapshot
-	original map[string]bool
 	priority int
 }
 
-func (r decisionReplay) DatadogPriorityProbe(key string, priority int) int {
-	if direct, candidate := r.original[strings.ToLower(key)]; candidate && !direct {
-		return r.priority
-	}
-	return priority
+func (r decisionReplay) DatadogPriorityProbe(string, int) int {
+	return r.priority
 }
 
 // Share one opposite-decision replay across all inferred ID pairs.
@@ -286,8 +280,31 @@ func (c *samplingSnapshot) decisionProbe(span *tracer.Span) (*samplingSnapshot, 
 		previous:      &probe,
 		items:         c.items,
 	}
-	if err := tracer.Inject(span.Context(), &decisionReplay{replay, c.delegatedPriorities, priority}); err != nil {
+	if err := tracer.Inject(span.Context(), replay); err != nil {
 		return nil, priority
+	}
+	if c.traceHeader != "" {
+		control := metadata.MD{}
+		fixed := &samplingSnapshot{
+			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(control)},
+			previous:      &probe,
+			items:         c.items,
+		}
+		if err := tracer.Inject(span.Context(), &decisionReplay{fixed, priority}); err != nil {
+			return nil, priority
+		}
+		for key, next := range fields {
+			old, held := metadata.MD(c.MDCarrier)[key], control[key]
+			if len(old) == 0 || len(next) == 0 || len(held) == 0 {
+				continue
+			}
+			if value := old[len(old)-1]; value == held[len(held)-1] && value != next[len(next)-1] {
+				if replay.delegatedPriorities == nil {
+					replay.delegatedPriorities = make(map[string]bool)
+				}
+				replay.delegatedPriorities[key] = true
+			}
+		}
 	}
 	return replay, priority
 }
@@ -345,6 +362,18 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	items := indexBaggage(c.items)
 	candidates := make(baggageValues)
 	var keys []string
+	// A lone unscoped decision beside an independent ID pair cannot
+	// also establish an audit trace, irrespective of write order.
+	var reserved string
+	available := func(key string) bool {
+		if !pair.reservePrimary {
+			return true
+		}
+		if reserved == "" {
+			reserved = key
+		}
+		return reserved != key
+	}
 	for _, headers := range []metadata.MD{before, fields} {
 		for key, values := range headers {
 			switch key {
@@ -365,9 +394,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			if i, ok := c.fieldPair[key]; ok {
 				source := c.pairs[i]
 				switch {
-				case pair.diagnostic && !pair.corroborating && !source.diagnostic():
-					continue
-				case pair.correlation && source.diagnostic():
+				case pair.correlation && source.diagnostic() && !(pair.requestParent && pair.changedParent):
 					continue
 				case pair.corroborating && correlationID(source.trace) && diagnosticField(key):
 					continue
@@ -379,7 +406,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				continue
 			}
 			// An explicit parent need not share its trace key prefix.
-			if len(claimed) > 0 && !pair.changedParent && loggingCopy(key, !pair.explicitParent) {
+			if len(claimed) > 0 && (pair.corroborating || !pair.changedParent) && loggingCopy(key, !pair.explicitParent) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -401,10 +428,9 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 					return true
 				}
 				decision := priorityKey || len(out[key]) != 0
-				if (numeric || boolean) && (pair.changedParent || (!pair.parentCorrelation && decision)) {
-					return true
-				}
-				if !pair.correlation && (len(out[key]) != 0 || c.traceHeader != "") {
+				sampled := (numeric || boolean) && (pair.changedParent || (!pair.parentCorrelation && decision))
+				unscoped := !pair.correlation && (len(out[key]) != 0 || c.traceHeader != "")
+				if (sampled || unscoped) && available(key) {
 					return true
 				}
 				continue
@@ -414,7 +440,10 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			}
 			// Kratos uses the last write, even when the first was empty.
 			if !items.selectValue(values[len(values)-1], candidates) {
-				return true
+				if available(key) {
+					return true
+				}
+				continue
 			}
 			keys = append(keys, key)
 		}
@@ -435,7 +464,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 		}
 		for _, key := range keys {
 			values := metadata.MD(side.MDCarrier)[key]
-			if len(values) > 0 && len(varied[key]) > 0 && values[len(values)-1] == varied[key][len(varied[key])-1] {
+			if len(values) > 0 && len(varied[key]) > 0 && values[len(values)-1] == varied[key][len(varied[key])-1] && available(key) {
 				return true
 			}
 		}
@@ -632,7 +661,8 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			}
 			if otherFormat || len(claimed) != 0 {
 				evidence := pairEvidence{
-					explicitParent:    strings.HasSuffix(parent, "-parent"),
+					explicitParent:    strings.HasSuffix(strings.TrimSuffix(parent, "-id"), "-parent"),
+					reservePrimary:    pair.diagnostic() && hasTracePair && len(claimed) == 0,
 					diagnostic:        pair.diagnostic(),
 					independent:       !correlationID(pair.trace) && !pair.diagnostic() && shared(pair.parent),
 					correlation:       correlationID(pair.trace),

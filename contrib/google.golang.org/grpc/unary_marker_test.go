@@ -2440,6 +2440,27 @@ func (p priorityFirst) Inject(sc *tracer.SpanContext, carrier any) error {
 	return p.ids.Inject(sc, carrier)
 }
 
+// orderedHeaders models a buffering adapter that forwards selected fields
+// in a fixed order, independently of the order used by the delegate.
+type orderedHeaders struct {
+	tracer.Propagator
+	keys []string
+}
+
+func (p orderedHeaders) Inject(sc *tracer.SpanContext, carrier any) error {
+	fields := tracer.TextMapCarrier{}
+	if err := p.Propagator.Inject(sc, fields); err != nil {
+		return err
+	}
+	w := carrier.(tracer.TextMapWriter)
+	for _, key := range p.keys {
+		if value, ok := fields[key]; ok {
+			w.Set(key, value)
+		}
+	}
+	return nil
+}
+
 func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name, trace, parent, priority      string
@@ -2464,6 +2485,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"opaque-log-suffix", "beta-id", "beta-parent", "transport-mode-log", false, false, false},
 		{"replaced-audit", "audit-id", "audit-parent", "transport-mode", false, true, false},
 		{"stable-audit", "audit-id", "audit-parent", "transport-mode", false, false, false},
+		{"buffered-trace-alias", "beta-id", "beta-parent", "beta-priority", true, true, false},
+		{"buffered-custom", "custom-id", "custom-parent", "", true, false, false},
+		{"renamed-buffered", "request-id", "correlation-id", "", false, false, true},
+		{"decision-before-request", "request-id", "x-parent-request-id", "transport-decision", true, true, false},
+		{"decision-after-audit", "request-id", "x-parent-request-id", "transport-decision", true, true, false},
+		{"late-primary", "audit-id", "audit-parent", "", false, false, true},
+		{"early-log", "request-id", "correlation-id", "log-priority", false, true, true},
+		{"parent-id-suffix", "legacy-id", "upstream-parent-id", "transport-mode-log", false, false, false},
 		{"unsampled-audit", "audit-id", "audit-parent", "", false, false, true},
 		{"audit-transport-alias", "audit-id", "audit-parent", "", false, false, true},
 		{"audit-after-request", "request-id", "correlation-id", "", true, true, true},
@@ -2537,6 +2566,34 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			customPriority := "custom-priority"
 			var orphan string
 			switch tc.name {
+			case "buffered-trace-alias":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{
+					InjectStyle: "datadog,tracecontext", TraceHeader: "original-id", ParentHeader: tc.parent, PriorityHeader: tc.priority,
+				})
+				writer = mappedHeader{orderedHeaders{dd, []string{"original-id", tc.parent, tc.priority, "traceparent"}}, "original-id", tc.trace}
+			case "buffered-custom":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: customPriority})
+				p.Propagator = orderedHeaders{dd, []string{customPriority, "traceparent"}}
+				writer = p
+			case "renamed-buffered":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+				orphan = "forwarded-priority"
+				customPriority = "request-priority"
+				p.Propagator = mappedHeader{orderedHeaders{dd, []string{tracer.DefaultPriorityHeader, "traceparent"}}, tracer.DefaultPriorityHeader, orphan}
+				writer = mappedHeader{p, "custom-priority", customPriority}
+			case "decision-before-request", "decision-after-audit":
+				p.Propagator = composedDecisions{p.Propagator, "audit-id", "audit-parent", "", true}
+				order := []string{"audit-id", "audit-parent", tc.priority, tc.trace, tc.parent, "traceparent"}
+				if tc.name == "decision-after-audit" {
+					order = []string{tc.trace, tc.parent, "audit-id", "audit-parent", tc.priority, "traceparent"}
+				}
+				writer = orderedHeaders{p, order}
+			case "late-primary":
+				customPriority = "transport-decision"
+				writer = mappedHeader{orderedHeaders{p, []string{"custom-id", "custom-parent", tc.trace, tc.parent, "custom-priority", "traceparent"}}, "custom-priority", customPriority}
+			case "early-log":
+				customPriority = "request-priority"
+				writer = mappedHeader{orderedHeaders{p, []string{"custom-id", "custom-parent", "custom-priority", tc.priority, tc.trace, tc.parent, "traceparent"}}, "custom-priority", customPriority}
 			case "opaque-request-audit", "opaque-correlation-audit":
 				p.Propagator = composedDecisions{p.Propagator, "audit-id", "audit-parent", "", true}
 				writer = p
