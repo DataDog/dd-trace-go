@@ -7,7 +7,7 @@ godebug x509negativeserial=1
 require (
 	github.com/DataDog/datadog-agent/pkg/obfuscate v0.82.0
 	github.com/DataDog/datadog-agent/pkg/proto v0.82.0
-	github.com/DataDog/datadog-agent/pkg/remoteconfig/state v0.82.0
+	github.com/DataDog/datadog-agent/pkg/remoteconfig/state v0.84.0-devel.0.20261218102929-42fc9e7f8be3
 	github.com/DataDog/datadog-agent/pkg/trace/stats v0.82.0
 	github.com/DataDog/datadog-agent/pkg/trace/traceutil v0.82.0
 	github.com/DataDog/datadog-go/v5 v5.9.0
@@ -45,7 +45,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.opentelemetry.io/proto/otlp v1.11.0
 	go.uber.org/goleak v1.3.0
-	go.yaml.in/yaml/v3 v3.0.5
+	go.yaml.in/yaml/v3 v3.0.6
 	golang.org/x/exp v0.0.0-20260529124908-c761662dc8c9
 	golang.org/x/mod v0.42.0
 	golang.org/x/net v0.64.0
@@ -85,7 +85,7 @@ require (
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
 	github.com/power-devops/perfstat v0.0.0-20240221224432-82ca36839d55 // indirect
-	github.com/secure-systems-lab/go-securesystemslib v0.11.0 // indirect
+	github.com/secure-systems-lab/go-securesystemslib v0.11.1 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.6 // indirect
 	github.com/stretchr/objx v0.5.3 // indirect
 	github.com/tklauser/go-sysconf v0.3.16 // indirect
