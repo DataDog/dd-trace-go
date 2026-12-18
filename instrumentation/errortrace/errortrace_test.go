@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
+
 	"github.com/stretchr/testify/assert"
 )
 
@@ -213,6 +215,7 @@ func TestWrapKeepsOuterError(t *testing.T) {
 // TestWrapTypedNilInChain checks that wrapping an error whose chain holds a
 // nil *TracerError does not panic, and records a new stack.
 func TestWrapTypedNilInChain(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	err := fmt.Errorf("op: %w", Wrap(nil))
 
 	var wrapped *TracerError

@@ -181,13 +181,7 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		}
 		s.SetTag(ext.ErrorNoStackTrace, se)
 	}
-	fc := &tracer.FinishConfig{}
-	for _, opt := range opts {
-		if opt == nil {
-			continue
-		}
-		opt(fc)
-	}
+	fc := finishConfigFromOpts(opts)
 	if fc.NoDebugStack {
 		// This is a workaround to ensure that the error stack is not set when NoDebugStack is true.
 		// This is required because the error stack is set when we call `s.SetTag(ext.Error, err)` just
@@ -195,8 +189,9 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		// This is also caused by the fact that the error stack generation is controlled by `tracer.WithDebugStack` (globally)
 		// or `tracer.NoDebugStack` (per span, but only when we finish the span). These two options don't allow to control
 		// the error stack generation per span that happens in `FinishRequestSpan` before calling `s.Finish`.
-		// RecordPanic sets both error.stack and error.handling_stack before this
-		// option is applied, so both are cleared here.
+		// afterHandle already skips the capture when these options set
+		// NoDebugStack; clearing both here still covers a direct RecordPanic
+		// followed by finishing with NoDebugStack.
 		s.SetTag("error.stack", "")
 		s.SetTag("error.handling_stack", "")
 	}

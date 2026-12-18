@@ -251,8 +251,15 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 	})
 }
 
-// NoDebugStack must suppress both stack tags of a recorded panic, which
-// RecordPanic sets before the finish option is applied.
+func TestNoDebugStackFinishOpts(t *testing.T) {
+	assert.False(t, noDebugStackFinishOpts(nil))
+	assert.False(t, noDebugStackFinishOpts([]tracer.FinishOption{nil}))
+	assert.False(t, noDebugStackFinishOpts([]tracer.FinishOption{tracer.WithError(errors.New("x"))}))
+	assert.True(t, noDebugStackFinishOpts([]tracer.FinishOption{tracer.NoDebugStack()}))
+}
+
+// NoDebugStack must suppress both stack tags of a recorded panic: afterHandle
+// reads the finish option before recording, so the capture never happens.
 func TestBeforeHandlePanicNoDebugStack(t *testing.T) {
 	ResetCfg()
 	mt := mocktracer.Start()
