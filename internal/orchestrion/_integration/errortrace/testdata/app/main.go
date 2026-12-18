@@ -20,6 +20,21 @@ func local() (err error) {
 	return errors.New("local failed")
 }
 
+//otelc:ignore
+//orchestrion:ignore
+func ignored() error {
+	return errors.New("ignored failed")
+}
+
+//otelc:ignore
+//orchestrion:ignore
+func ignoredClosure() error {
+	f := func() error {
+		return errors.New("ignored closure failed")
+	}
+	return f()
+}
+
 //dd:span
 func failSpan() error {
 	return errors.New("span failed")
@@ -67,4 +82,6 @@ func main() {
 	report("dependency", err, "strconv")
 	report("span", failSpan(), "main.failSpan")
 	report("outer span", outerSpan(), "store.Open")
+	report("ignored", ignored(), "main.ignored")
+	report("ignored closure", ignoredClosure(), "main.ignoredClosure")
 }

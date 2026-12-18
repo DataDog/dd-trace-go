@@ -43,6 +43,8 @@ nil: <nil>: <nil>: no stack
 dependency: *strconv.NumError: strconv.Atoi: parsing "y": invalid syntax: no stack
 span: *errortrace.TracerError: span failed: stack names main.failSpan
 outer span: *errortrace.TracerError: empty name: stack names store.Open
+ignored: *errors.errorString: ignored failed: no stack
+ignored closure: *errors.errorString: ignored closure failed: no stack
 `
 
 // wantPlain is what testdata/app prints without error tracking.
@@ -61,6 +63,8 @@ nil: <nil>: <nil>: no stack
 dependency: *strconv.NumError: strconv.Atoi: parsing "y": invalid syntax: no stack
 span: *errors.errorString: span failed: no stack
 outer span: *errors.errorString: empty name: no stack
+ignored: *errors.errorString: ignored failed: no stack
+ignored closure: *errors.errorString: ignored closure failed: no stack
 `
 
 // TestErrorTracking checks the error tracking rule, which wraps the error
