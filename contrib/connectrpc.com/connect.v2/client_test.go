@@ -204,7 +204,7 @@ func TestUnaryClient(t *testing.T) {
 			_, err := callUnary(context.Background(), rig.client(NewClientInterceptor()), valueNotModified)
 			require.Error(t, err)
 			require.Equal(t, connectrpc.CodeUnknown, connectrpc.CodeOf(err), "%v", err)
-			assert.Equal(t, test.transport.inProcess && connectV202OrEarlier, connecthttp.IsNotModifiedError(err))
+			assert.Equal(t, test.transport.inProcess && !connectV21OrLater, connecthttp.IsNotModifiedError(err))
 
 			clientSpan, serverSpan := requireCallPair(t, mt, methodKindUnary)
 			for _, span := range []*mocktracer.Span{clientSpan, serverSpan} {
@@ -519,7 +519,7 @@ func TestStreamingClientCallSpan(t *testing.T) {
 							break
 						}
 					}
-					if transport.inProcess && connectV202OrEarlier {
+					if transport.inProcess && !connectV21OrLater {
 						require.Equal(t, test.wantInProcess, receives)
 					} else {
 						require.Equal(t, test.wantHTTP, receives)
@@ -620,7 +620,7 @@ func TestStreamingClientCallSpan(t *testing.T) {
 			require.Nil(t, stream)
 			require.Equal(t, connectrpc.CodeUnavailable, connectrpc.CodeOf(err), "%v", err)
 			wantCloses := 1
-			if connectV202OrEarlier {
+			if !connectV21OrLater {
 				wantCloses = 0
 			}
 			assert.Equal(t, wantCloses, closes, "connectrpc/connect-go#1099")
@@ -1367,8 +1367,8 @@ func TestStreamingClientTerminalError(t *testing.T) {
 func TestAbandonsAfterSendEOF(t *testing.T) {
 	mt := startMockTracer(t)
 	for _, streamType := range []connectrpc.StreamType{connectrpc.StreamTypeUnary, connectrpc.StreamTypeServer} {
-		assert.Equal(t, connectV202OrEarlier, probeSendEOF(streamType), methodKind(streamType))
-		assert.Equal(t, connectV202OrEarlier, abandonsAfterSendEOF(streamType), methodKind(streamType))
+		assert.Equal(t, !connectV21OrLater, probeSendEOF(streamType), methodKind(streamType))
+		assert.Equal(t, !connectV21OrLater, abandonsAfterSendEOF(streamType), methodKind(streamType))
 	}
 	assert.Empty(t, mt.FinishedSpans())
 	assert.Empty(t, mt.OpenSpans())
@@ -1436,7 +1436,7 @@ func TestServerEndsCallFirst(t *testing.T) {
 							}
 							_ = stream.Close()
 						}
-						if connectV202OrEarlier {
+						if !connectV21OrLater {
 							// Send's io.EOF.
 							want = connectrpc.CodeUnknown
 						}
@@ -1866,7 +1866,7 @@ func TestStreamingClientConnectionReset(t *testing.T) {
 			_ = stream.Close()
 			t.Logf("the caller got: %v (%v)", err, connectrpc.CodeOf(err))
 			wantCode := connectrpc.CodeUnavailable
-			if connectV202OrEarlier {
+			if !connectV21OrLater {
 				wantCode = connectrpc.CodeCanceled
 			}
 			require.Equal(t, wantCode, connectrpc.CodeOf(err), "%v", err)

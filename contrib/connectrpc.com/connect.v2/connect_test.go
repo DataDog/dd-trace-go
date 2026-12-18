@@ -345,7 +345,7 @@ func TestUnaryErrors(t *testing.T) {
 				_, err := rpc.call(context.Background(), rig.client(NewClientInterceptor()), "hello")
 				clientSpan, serverSpan := requireCallPair(t, mt, rpc.kind)
 				assert.Nil(t, serverSpan.Tag(ext.ErrorMsg))
-				if transport.name == connectTransport.name && rpc.kind == methodKindUnary && connectV202OrEarlier {
+				if transport.name == connectTransport.name && rpc.kind == methodKindUnary && !connectV21OrLater {
 					require.NoError(t, err)
 					assert.Nil(t, clientSpan.Tag(ext.ErrorMsg))
 					return
@@ -469,7 +469,7 @@ func TestStreaming(t *testing.T) {
 						case outcome.code == 0:
 							require.NoError(t, err)
 							assert.Equal(t, rpc.want, values)
-						case outcome.value == valueEOF && transport.inProcess && rpc.kind == methodKindServerStream && connectV202OrEarlier:
+						case outcome.value == valueEOF && transport.inProcess && rpc.kind == methodKindServerStream && !connectV21OrLater:
 							// connectinprocess keeps the handler's io.EOF as the cause of the client's
 							// error in connect v2.0.2 and earlier, so a caller that reads until io.EOF
 							// takes it for the end of the stream (connectrpc/connect-go#1059).
@@ -939,7 +939,7 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 				assert.Equal(t, connectrpc.CodeUnavailable, connectrpc.CodeOf(err), "%v", err)
 			},
 			wantCode:  connectrpc.CodeUnavailable,
-			abortable: !connectV202OrEarlier,
+			abortable: connectV21OrLater,
 		},
 		{
 			name: "an inner interceptor's own error as such a response arrives",
@@ -1059,7 +1059,7 @@ func TestStreamingConcurrentBidi(t *testing.T) {
 			clients := spansNamed(mt.FinishedSpans(), operationClient)
 			require.Len(t, clients, 1)
 			code := connectrpc.CodeOf(receiveErr)
-			if connectV202OrEarlier {
+			if !connectV21OrLater {
 				require.Equal(t, connectrpc.CodeDeadlineExceeded, code, "%v", receiveErr)
 			}
 			switch code {
@@ -2295,7 +2295,7 @@ func TestLibrary(t *testing.T) {
 			{name: "remote error", err: remote, want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true}},
 			{
 				name: "remote error with a cause", err: notFound.WithCause(io.ErrUnexpectedEOF).WithRemote(),
-				want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true, ClientSide: !connectV202OrEarlier},
+				want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true, ClientSide: connectV21OrLater},
 			},
 			{name: "wrapped remote error", err: fmt.Errorf("call: %w", remote), want: connecttrace.ErrorInfo{Coded: true, Code: connecttrace.Code(connectrpc.CodeNotFound), Remote: true}},
 			{
@@ -2334,8 +2334,8 @@ func TestLibrary(t *testing.T) {
 			require.Error(t, err)
 			info := library.InspectError(err)
 			assert.True(t, info.Coded, "%v", err)
-			assert.Equal(t, !connectV202OrEarlier, info.Remote, "%v", err)
-			assert.Equal(t, !connectV202OrEarlier, info.ClientSide, "%v", err)
+			assert.Equal(t, connectV21OrLater, info.Remote, "%v", err)
+			assert.Equal(t, connectV21OrLater, info.ClientSide, "%v", err)
 		})
 	})
 
@@ -2491,7 +2491,7 @@ func TestInProcess(t *testing.T) {
 		_, client := newTracedRig(t, inProcessTransport, nil, nil)
 		_, err := callUnary(context.Background(), client, valueNotModified)
 		require.Equal(t, connectrpc.CodeUnknown, connectrpc.CodeOf(err), "%v", err)
-		require.Equal(t, connectV202OrEarlier, connecthttp.IsNotModifiedError(err), "%v", err)
+		require.Equal(t, !connectV21OrLater, connecthttp.IsNotModifiedError(err), "%v", err)
 		clientSpan, serverSpan := requireCallPair(t, mt, methodKindUnary)
 		for _, span := range []*mocktracer.Span{clientSpan, serverSpan} {
 			side := span.Tag(ext.SpanKind)
@@ -2778,7 +2778,7 @@ func TestRemoteErrorStatus(t *testing.T) {
 			}()
 			_, err := callUnary(ctx, rig.client(), "hello")
 			wantClientCode := connectrpc.CodeCanceled
-			if transport.inProcess && connectV202OrEarlier {
+			if transport.inProcess && !connectV21OrLater {
 				// connectinprocess runs a unary handler synchronously and returns its error.
 				wantClientCode = connectrpc.CodeInternal
 			}

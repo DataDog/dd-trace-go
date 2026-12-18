@@ -105,20 +105,17 @@ var (
 	grpcProtocol    = connecttrace.ProtocolFor(connectrpc.ProtocolNameGRPC)
 )
 
-// connectV202OrEarlier reports whether the connect version under test is v2.0.2 or earlier. Where
-// later versions behave differently, the tests expect each version's own behaviour, which they
-// select by version rather than observe, so that a change in either fails them. They accept more
-// than one outcome only where the version under test races between them.
-//
-// TODO: remove once the go.mod minimum of connect is past v2.0.2.
-var connectV202OrEarlier = slices.Contains([]string{"2.0.0", "2.0.1", "2.0.2"}, connectrpc.Version)
+// Where connect v2.1.0 and later behave differently (see connectV21OrLater), the tests expect each
+// version's own behaviour, which they select by version rather than observe, so that a change in
+// either fails them. They accept more than one outcome only where the version under test races
+// between them.
 
 // receiveSendsRequest reports whether the first Receive of a stream over tt sends the request, and
 // so reads its header, unless a write-side operation already has: connectinprocess dispatches it,
 // and connecthttp starts it in connect v2.1.0 and later (connectrpc/connect-go#1109). The
 // application can't set the request header concurrently with such a Receive.
 func receiveSendsRequest(tt testTransport) bool {
-	return tt.inProcess || !connectV202OrEarlier
+	return tt.inProcess || connectV21OrLater
 }
 
 // Request values that make the test service fail, see testHandlerError. Any other value succeeds.
