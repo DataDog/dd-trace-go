@@ -712,7 +712,7 @@ func mergedInto(read, value string, spanBaggage func(handler func(key, value str
 		if own == len(members) {
 			return false
 		}
-		if key, _, ok := strings.Cut(members[own], "="); ok {
+		if key, val, ok := strings.Cut(members[own], "="); ok && strings.TrimSpace(val) != "" {
 			ownKeys[strings.TrimSpace(key)] = struct{}{}
 		}
 	}
