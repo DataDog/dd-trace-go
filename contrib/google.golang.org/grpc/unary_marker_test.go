@@ -2348,6 +2348,54 @@ func (p priorityAdapter) Inject(sc *tracer.SpanContext, carrier any) error {
 	return nil
 }
 
+type repeatedPriority struct{ tracer.Propagator }
+
+func (p repeatedPriority) Inject(sc *tracer.SpanContext, carrier any) error {
+	if err := p.Propagator.Inject(sc, carrier); err != nil {
+		return err
+	}
+	w := carrier.(tracer.TextMapWriter)
+	priority, _ := sc.SamplingPriority()
+	if priority < 0 {
+		w.Set(tracer.DefaultPriorityHeader, "2")
+	}
+	w.Set(tracer.DefaultPriorityHeader, strconv.Itoa(priority))
+	return nil
+}
+
+func TestUnaryMarkerRepeatedPriority(t *testing.T) {
+	p := repeatedPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	staged := metadata.MD{}
+	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+	require.Equal(t, []string{"-1", "2", "-1"}, staged.Get(tracer.DefaultPriorityHeader))
+	staged.Set(tracer.DefaultPriorityHeader, "-1")
+	const method = "/example.Service/Call"
+	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+	span.SetTag(ext.ManualKeep, true)
+	got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, staged.Copy()), ext.SpanKindClient, method)
+	out, _ := metadata.FromOutgoingContext(got)
+	assert.Equal(t, []string{"2"}, out.Get(tracer.DefaultPriorityHeader))
+	assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
+}
+
+type filteredPriority struct {
+	tracer.Propagator
+	custom composedDecisions
+}
+
+func (p filteredPriority) Inject(sc *tracer.SpanContext, carrier any) error {
+	if err := p.Propagator.Inject(sc, w3cOnlyWriter{carrier.(tracer.TextMapWriter)}); err != nil {
+		return err
+	}
+	return p.custom.Inject(sc, carrier)
+}
+
 func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name, trace, parent, priority      string
@@ -2365,6 +2413,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"renamed-orphan", "request-id", "correlation-id", "", false, false, true},
 		{"custom-default", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"delegated-custom", "custom-id", "custom-parent", "", true, false, false},
+		{"manual-after-filter", "custom-id", "custom-parent", tracer.DefaultPriorityHeader, true, false, false},
+		{"delegated-opaque", "custom-id", "custom-parent", "", true, false, false},
+		{"delegated-audit", "audit-id", "audit-parent", "", true, false, true},
+		{"buffered-audit", "audit-id", "audit-parent", "", true, false, true},
+		{"opaque-log-mode", "beta-id", "beta-parent", "transport-log-mode", false, false, false},
+		{"opaque-audit", "beta-id", "beta-parent", "audit-decision", false, false, false},
+		{"audit-transport", "audit-id", "audit-parent", "transport-log-decision", false, false, true},
+		{"audit-routing", "audit-id", "audit-parent", "audit-route-priority", false, false, true},
 		{"buffered", "request-id", "correlation-id", "", false, false, true},
 		{"buffered-configured", "request-id", "correlation-id", "", false, false, true},
 		{"overwritten", "request-id", "correlation-id", "", false, false, true},
@@ -2399,9 +2455,21 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			customPriority := "custom-priority"
 			var orphan string
 			switch tc.name {
-			case "delegated-custom":
+			case "manual-after-filter":
+				p.Propagator = nil
+				writer = filteredPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p}
+			case "delegated-custom", "delegated-opaque", "delegated-audit", "buffered-audit":
+				if tc.name == "delegated-opaque" {
+					customPriority = "transport-sample"
+				} else if tc.name == "delegated-audit" || tc.name == "buffered-audit" {
+					customPriority = "audit-priority"
+					orphan = customPriority
+				}
 				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: customPriority})
 				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				if tc.name == "buffered-audit" {
+					p.Propagator = priorityAdapter{p.Propagator, customPriority, true}
+				}
 				writer = p
 			case "orphan-priority", "configured-orphan", "renamed-orphan", "buffered", "buffered-configured", "overwritten":
 				orphan = tracer.DefaultPriorityHeader

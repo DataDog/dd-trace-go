@@ -160,6 +160,7 @@ func (p idPair) isCopy() bool {
 // of the number of aliases emitted by a propagator.
 type pairEvidence struct {
 	correlation, parentCorrelation, requestParent, changedParent bool
+	independent                                                  bool
 }
 
 func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
@@ -185,11 +186,9 @@ func (p idPair) requestParent() bool {
 func (c *samplingSnapshot) Set(key, value string) {
 	// The last write wins, including when an adapter reuses a key.
 	if c.priorityWrite != nil {
-		configured, writing := c.priorityWrite()
+		_, writing := c.priorityWrite()
 		wire := strings.ToLower(key)
-		// A buffered writer can flush its priority after delegation.
-		// Do not attribute a later overwrite to that same writer.
-		if writing || (strings.EqualFold(key, configured) && len(c.MDCarrier[wire]) == 0) {
+		if writing {
 			if c.datadogPriorities == nil {
 				c.datadogPriorities = make(map[string]bool)
 			}
@@ -271,9 +270,9 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 	found := false
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
-			// A custom trace can delegate its own namespaced priority.
-			// Only correlation IDs need independent evidence here.
-			if correlationID(pair.trace) && (c.datadogPriorities[key] || replay.datadogPriorities[key]) {
+			// A logging pair cannot claim a delegated priority just
+			// because the adapter gave it a matching name.
+			if (correlationID(pair.trace) || pair.diagnostic()) && (c.possiblePriority(key) || replay.possiblePriority(key)) {
 				continue
 			}
 			before, after := metadata.MD(c.MDCarrier)[key], metadata.MD(replay.MDCarrier)[key]
@@ -319,13 +318,12 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
 				continue
 			}
-			if claimed[key] || c.datadogPriorities[key] || replay.datadogPriorities[key] ||
-				len(values) == 0 {
+			if claimed[key] || len(values) == 0 {
 				continue
 			}
-			// A diagnostic can follow the probe without sampling a
-			// second trace. Do not lend it to another pair.
-			if (pair.correlation || len(c.pairs) > 1) && diagnosticField(key) {
+			// A custom trace may delegate its decision or use any key.
+			// Such a field alone cannot corroborate a request ID.
+			if !pair.independent && (c.possiblePriority(key) || replay.possiblePriority(key) || diagnosticField(key)) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -390,30 +388,26 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	return false
 }
 
+// A buffered adapter may flush after delegation. A configured key is
+// ambiguous, not proof of forwarding: the adapter may have filtered it.
+func (c *samplingSnapshot) possiblePriority(key string) bool {
+	if c.datadogPriorities[key] {
+		return true
+	}
+	if c.priorityWrite == nil {
+		return false
+	}
+	configured, _ := c.priorityWrite()
+	return strings.EqualFold(key, configured)
+}
+
 func diagnosticField(key string) bool {
-	// Explicit priority fields can have an audit routing prefix. An
-	// interior log token can also qualify a transport decision, but
-	// other log fields are not evidence of a second sampled trace.
-	name := strings.TrimPrefix(key, "x-")
-	first, _, _ := strings.Cut(name, "-")
-	if first == "log" || first == "diagnostic" {
-		return true
-	}
-	if strings.HasSuffix(name, "-priority") || strings.HasSuffix(name, "-sampled") {
-		return false
-	}
-	if first == "audit" {
-		return true
-	}
-	if strings.HasSuffix(name, "-decision") {
-		return false
-	}
-	for part := range strings.SplitSeq(name, "-") {
-		if part == "log" || part == "diagnostic" {
-			return true
-		}
-	}
-	return false
+	first, _, _ := strings.Cut(strings.TrimPrefix(strings.ToLower(key), "x-"), "-")
+	return first == "audit" || first == "log" || first == "diagnostic"
+}
+
+func (p idPair) diagnostic() bool {
+	return diagnosticField(p.trace) && diagnosticField(p.parent)
 }
 
 // Compare trace IDs, not span IDs: another interceptor may have injected
@@ -493,7 +487,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		var priority int
 		rootCopy := func(p idPair) bool { return c.traceID == c.spanID && p.isCopy() }
 		hasTracePair := slices.ContainsFunc(c.pairs, func(p idPair) bool {
-			return !correlationID(p.trace) && shared(p.trace) && shared(p.parent) && !rootCopy(p)
+			return !correlationID(p.trace) && !p.diagnostic() && shared(p.trace) && shared(p.parent) && !rootCopy(p)
 		})
 		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
@@ -546,6 +540,11 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if !shared(pair.trace) || (hasTracePair && rootCopy(pair)) || (otherFormat && stagedID) {
 				continue
 			}
+			// Diagnostic mirrors need an explicit decision of their
+			// own above, not an unrelated sampling-dependent field.
+			if (otherFormat || hasTracePair) && pair.diagnostic() {
+				continue
+			}
 			if len(claimed) != 0 && !changed(pair.trace) {
 				continue
 			}
@@ -558,6 +557,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if otherFormat || len(claimed) != 0 {
 				parents := out.Get(pair.parent)
 				evidence := pairEvidence{
+					independent:       !correlationID(pair.trace) && shared(pair.parent),
 					correlation:       correlationID(pair.trace),
 					parentCorrelation: logParent,
 					requestParent:     requestParent,
@@ -915,6 +915,9 @@ func (c *samplingCarrier) Set(key, value string) {
 		// final value is unchanged and needs no update itself.
 		delete(c.MDCarrier, key)
 		old := c.before.Get(key)
+		// Kratos sends only the last write, not provisional values
+		// accumulated by the replay carrier.
+		unchanged := len(old) > 0 && old[len(old)-1] == value
 		// Require every outgoing copy to match a known decision.
 		if candidates, wire := c.reinjected[key], c.outgoing[key]; len(candidates) > 0 && len(wire) > 0 {
 			changed := false
@@ -927,10 +930,10 @@ func (c *samplingCarrier) Set(key, value string) {
 			if !changed {
 				return
 			}
-			c.stateChanged = c.stateChanged || !slices.Contains(old, value)
+			c.stateChanged = c.stateChanged || !unchanged
 			break
 		}
-		if c.before == nil || slices.Contains(old, value) {
+		if c.before == nil || unchanged {
 			return
 		}
 		// A field newly emitted on keep does not own an existing caller
