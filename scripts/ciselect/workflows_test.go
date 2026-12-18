@@ -1976,19 +1976,19 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 	root, _ := workflowPaths(t)
 
 	lanes := []struct {
-		name       string
-		wantExpr   string
-		wantEvents []string
+		name         string
+		wantExpr     string
+		wantTriggers []string
 	}{
 		{
-			name:       "orchestrion.yml",
-			wantExpr:   "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' }}",
-			wantEvents: []string{"schedule", "workflow_dispatch", "workflow_call"},
+			name:         "orchestrion.yml",
+			wantExpr:     "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}",
+			wantTriggers: []string{"schedule", "workflow_dispatch", "inputs.orchestrion-version != ''"},
 		},
 		{
-			name:       "otelc.yml",
-			wantExpr:   "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
-			wantEvents: []string{"schedule", "workflow_dispatch"},
+			name:         "otelc.yml",
+			wantExpr:     "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
+			wantTriggers: []string{"schedule", "workflow_dispatch"},
 		},
 	}
 
@@ -2020,14 +2020,14 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 		if !strings.Contains(run, `"-include-rc=${INCLUDE_RC}"`) {
 			t.Errorf("%s matrix step run does not pass -include-rc=${INCLUDE_RC}: %q", lane.name, run)
 		}
-		for _, forbidden := range []string{"pull_request", "push"} {
+		for _, forbidden := range []string{"pull_request", "push", "workflow_call"} {
 			if strings.Contains(gotExpr, forbidden) {
-				t.Errorf("%s matrix step INCLUDE_RC must not enable RCs on %q: %q", lane.name, forbidden, gotExpr)
+				t.Errorf("%s matrix step INCLUDE_RC must not check %q: %q", lane.name, forbidden, gotExpr)
 			}
 		}
-		for _, ev := range lane.wantEvents {
-			if !strings.Contains(gotExpr, ev) {
-				t.Errorf("%s matrix step INCLUDE_RC should enable RCs on %q: %q", lane.name, ev, gotExpr)
+		for _, trigger := range lane.wantTriggers {
+			if !strings.Contains(gotExpr, trigger) {
+				t.Errorf("%s matrix step INCLUDE_RC must enable RCs on %q: %q", lane.name, trigger, gotExpr)
 			}
 		}
 	}

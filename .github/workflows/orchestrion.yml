@@ -122,13 +122,14 @@ jobs:
           cache-provider: github-cache
           cache: "false"
       # Include a Go release candidate only on non-gating runs (nightly schedule,
-      # manual dispatch) and cross-repo workflow_call runs from DataDog/orchestrion,
-      # so an upcoming Go RC gives early signal without blocking pull requests,
-      # release branches, or the merge queue while upstream instrumentation catches up.
+      # manual dispatch) and cross-repo workflow_call runs from DataDog/orchestrion.
+      # Detect workflow_call via inputs.orchestrion-version because github.event_name
+      # inherits the caller trigger. This gives early signal on an upcoming Go RC
+      # without blocking pull requests, release branches, or the merge queue.
       - name: Compute Matrix
         id: matrix
         env:
-          INCLUDE_RC: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call' }}
+          INCLUDE_RC: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}
         run: |-
           echo -n "json="                                                 >> "${GITHUB_OUTPUT}"
           go run ./internal/orchestrion/matrix "-include-rc=${INCLUDE_RC}" >> "${GITHUB_OUTPUT}"
