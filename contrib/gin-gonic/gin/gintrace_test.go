@@ -620,6 +620,34 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		assert.True(t, strings.HasPrefix(spans[0].Tag(ext.ErrorStack).(string), "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2.Middleware"))
 	})
 
+	t.Run("gin errors are kept on a nil panic with panicnil=1", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("foobar", WithUseGinErrors()))
+		router.GET("/nil", func(c *gin.Context) {
+			_ = c.Error(errors.New("db down"))
+			panicWith(nil)
+		})
+
+		// recover() is nil for the re-raised panic(nil) under panicnil=1, so
+		// completion is the only sign of whether the panic kept unwinding.
+		completed := func() (completed bool) {
+			defer func() { _ = recover() }()
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/nil", nil))
+			return true
+		}()
+		assert.False(t, completed, "the nil panic must keep unwinding")
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "db down")
+		assert.NotEqual(t, "*runtime.PanicNilError", spans[0].Tag(ext.ErrorType))
+		assert.Nil(t, spans[0].Tag(ext.ErrorStack))
+	})
+
 	t.Run("panic seen by an outer traced handler", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()

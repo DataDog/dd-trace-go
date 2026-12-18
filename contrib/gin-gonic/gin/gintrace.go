@@ -65,7 +65,7 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 			// Reached on normal return, while a panic raised again below
 			// unwinds, or while runtime.Goexit unwinds (panicked stays false).
 			nilPanic := panicked && recovered == nil
-			if nilPanic {
+			if nilPanic && (!cfg.useGinErrors || len(c.Errors) == 0) {
 				httptrace.RecordPanic(span, recovered)
 			}
 			finishSpan(cfg, c, finishSpans, panicked, recovered)
@@ -133,7 +133,9 @@ func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFun
 	status := c.Writer.Status()
 	panicked = panicked && recovered != http.ErrAbortHandler
 	if panicked && !c.Writer.Written() && !isBrokenConnection(recovered) {
-		// Nothing has been sent yet, so the response is going to be a 500.
+		// Nothing has been sent yet, so the response is going to be a 500. A
+		// recovery middleware further out that answers with another status is
+		// not seen here: this runs while the panic is still unwinding.
 		status = http.StatusInternalServerError
 	}
 	statusError := cfg.isStatusError != nil && cfg.isStatusError(status)
