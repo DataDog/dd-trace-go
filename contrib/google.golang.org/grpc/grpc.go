@@ -684,14 +684,17 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		}
 		// A forwarded value may be transformed (e.g. uppercased or
 		// prefixed). Check the actual adapter output, not raw equality.
-		// Clearing a label leaves only the staged value to check.
 		if wire := out[key]; len(wire) > 0 {
-			if value := wire[len(wire)-1]; value != "" && value != values[len(values)-1] {
+			if value := wire[len(wire)-1]; value != values[len(values)-1] {
 				if rewritten == nil {
 					rewritten = make(map[string]string)
 				}
 				rewritten[key] = value
-				continue
+				// A cleared label may instead be a presence-only marker.
+				// Check both the staged copy and the forwarded adapter.
+				if value != "" {
+					continue
+				}
 			}
 		}
 		if items == nil {
@@ -714,19 +717,9 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		} else if c.previous != nil {
 			priority = *c.previous
 		}
-		if value, err := strconv.Atoi(original); err == nil {
-			// Some adapters normalize the four priorities to a sampled bit.
-			if value == 0 || value == 1 {
-				return (value == 1) == (priority > 0)
-			}
-			return value == priority
-		}
-		// A successful injection that omits yes/no is evidence of a
-		// filtered label, unlike an injection that failed altogether.
-		if priority > 0 {
-			return strings.EqualFold(original, "keep") || strings.EqualFold(original, "true") || (failed && strings.EqualFold(original, "yes"))
-		}
-		return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || (failed && strings.EqualFold(original, "no"))
+		// Do not introduce a new yes/no marker into a replaced context.
+		// A pre-existing, successfully filtered label is not such evidence.
+		return matchesDecision(original, priority, failed || len(out[key]) == 0)
 	}
 	if c.probePayloads(span, replay, candidates, keys, decision) {
 		return true
@@ -734,12 +727,32 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 	return len(rewritten) > 0 && c.forwardedDecision(span, out, rewritten)
 }
 
+func matchesDecision(original string, priority int, allowYesNo bool) bool {
+	if value, err := strconv.Atoi(original); err == nil {
+		// Some adapters normalize the four priorities to a sampled bit.
+		if value == 0 || value == 1 {
+			return (value == 1) == (priority > 0)
+		}
+		return value == priority
+	}
+	if priority > 0 {
+		return strings.EqualFold(original, "keep") || strings.EqualFold(original, "true") || (allowYesNo && strings.EqualFold(original, "yes"))
+	}
+	return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || (allowYesNo && strings.EqualFold(original, "no"))
+}
+
 // A literal at one priority can coincide with a copied label at another.
 // Require the final write to match and vary at the same priority.
-func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD, pending map[string]string) bool {
+func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD, rewritten map[string]string) bool {
+	pending := make(map[string]bool)
+	for key, value := range rewritten {
+		if value != "" {
+			pending[key] = true
+		}
+	}
 	next := outgoingItems(span, out, c.items, true)
 	if maps.Equal(next, c.items) {
-		return true
+		return len(pending) != 0
 	}
 	probe := maps.Clone(next)
 	for key, value := range next {
@@ -747,9 +760,13 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 			probe[key] = variedValue(value)
 		}
 	}
+	independent := false
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
+		if independent {
+			return
+		}
 		var varied metadata.MD
-		for key, value := range pending {
+		for key, value := range rewritten {
 			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
 				continue
 			}
@@ -759,13 +776,25 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 					return
 				}
 			}
-			if values := varied[key]; len(values) != 0 && values[len(values)-1] != value {
+			// Filtering a synthetic label is distinct from a failed injection.
+			if values := varied[key]; len(values) == 0 || values[len(values)-1] != value {
 				delete(pending, key)
+				continue
+			}
+			// A stable decision at one priority outweighs a coincidental
+			// copy at another, but a stable tenant name alone does not.
+			p, _ := span.Context().SamplingPriority()
+			if priority != nil {
+				p = *priority
+			}
+			if value == "" || matchesDecision(value, p, true) {
+				independent = true
+				return
 			}
 		}
 	})
 	c.updated = &selectorReplay{items: next, fields: fields}
-	return len(pending) != 0
+	return independent || len(pending) != 0
 }
 
 func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, accept func(string, string, []string, bool) bool) bool {
@@ -1715,17 +1744,23 @@ func injectSnapshot(span *tracer.Span, items map[string]string, priority *int) m
 	return md
 }
 
-func repeatedWrites(wire, writes []string) bool {
-	if len(writes) < 2 || len(wire) == 0 || len(wire)%len(writes) != 0 {
-		return false
-	}
-	for len(wire) > 0 {
-		if !slices.Equal(wire[:len(writes)], writes) {
-			return false
+// Middleware may append complete injections at different priorities.
+// Track valid boundaries rather than greedily consuming a shared prefix.
+func completeWrites(wire []string, sequences [][]string) bool {
+	boundary := make([]bool, len(wire)+1)
+	boundary[0] = true
+	for i := range wire {
+		if !boundary[i] {
+			continue
 		}
-		wire = wire[len(writes):]
+		for _, writes := range sequences {
+			end := i + len(writes)
+			if end <= len(wire) && slices.Equal(wire[i:end], writes) {
+				boundary[end] = true
+			}
+		}
 	}
-	return true
+	return boundary[len(wire)]
 }
 
 // Middleware can propagate an intermediate decision different from both
@@ -1733,6 +1768,7 @@ func repeatedWrites(wire, writes []string) bool {
 // replay the supported priorities without changing the live span.
 func replaySelectors(span *tracer.Span, items map[string]string, wire metadata.MD, observe func(*int, metadata.MD)) metadata.MD {
 	fields := metadata.MD{}
+	sequences := make(map[string][][]string)
 	collect := func(previous *int) {
 		md := injectSnapshot(span, items, previous)
 		if md == nil {
@@ -1744,9 +1780,10 @@ func replaySelectors(span *tracer.Span, items map[string]string, wire metadata.M
 		for key, values := range md {
 			// gRPC can append the entire sequence. Only accept provisional
 			// writes as part of an exact match, never in isolation.
-			if repeatedWrites(wire[key], values) {
-				fields[key] = append(fields[key], values...)
-			} else if len(values) != 0 {
+			if len(wire[key]) > 1 && len(values) > 0 && len(wire[key]) >= len(values) {
+				sequences[key] = append(sequences[key], values)
+			}
+			if len(values) != 0 {
 				fields[key] = append(fields[key], values[len(values)-1])
 			}
 		}
@@ -1755,6 +1792,15 @@ func replaySelectors(span *tracer.Span, items map[string]string, wire metadata.M
 	collect(nil)
 	for _, priority := range []int{ext.PriorityUserReject, ext.PriorityAutoReject, ext.PriorityAutoKeep, ext.PriorityUserKeep} {
 		collect(&priority)
+	}
+	for key, writes := range sequences {
+		if completeWrites(wire[key], writes) {
+			for _, value := range wire[key] {
+				if !slices.Contains(fields[key], value) {
+					fields[key] = append(fields[key], value)
+				}
+			}
+		}
 	}
 	return fields
 }

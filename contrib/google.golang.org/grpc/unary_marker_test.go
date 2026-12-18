@@ -2540,6 +2540,7 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"baggage-updated", ext.ManualKeep, true, true},
 		{"baggage-added", ext.ManualDrop, true, true},
 		{"baggage-wire-keep", ext.ManualKeep, true, true},
+		{"baggage-wire-filtered", ext.ManualKeep, true, true},
 		{"baggage-wire-drop", ext.ManualDrop, true, true},
 		{"baggage-provisional", ext.ManualKeep, true, true},
 		{"baggage-rejected", ext.ManualKeep, true, true},
@@ -2548,6 +2549,7 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"literal-rejected", ext.ManualKeep, true, true},
 		{"literal-word-rejected", ext.ManualKeep, true, true},
 		{"literal-yes-rejected", ext.ManualKeep, true, true},
+		{"literal-yes-missing", ext.ManualDrop, true, true},
 		{"literal-padded-rejected", ext.ManualKeep, true, true},
 		{"literal-flag-rejected", ext.ManualKeep, true, true},
 		{"literal-flag-control", ext.ManualKeep, true, true},
@@ -2576,7 +2578,7 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			switch tc.name {
 			case "literal-word-rejected":
 				marker = "keep"
-			case "literal-yes-rejected":
+			case "literal-yes-rejected", "literal-yes-missing":
 				marker = "yes"
 			case "literal-padded-rejected":
 				marker = "02"
@@ -2590,7 +2592,11 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			} else if baggage {
 				marker = "blue"
 			}
-			if strings.HasPrefix(tc.name, "literal-flag-") {
+			if tc.name == "baggage-wire-filtered" {
+				adapter.allowTenant = func(tenant string) (bool, error) {
+					return tenant == "blue" || tenant == "green", nil
+				}
+			} else if strings.HasPrefix(tc.name, "literal-flag-") {
 				adapter.allowTenant = func(tenant string) (bool, error) {
 					if tenant == "1" || tenant == "3" {
 						return true, nil
@@ -2834,7 +2840,9 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 	}
 	if strings.HasPrefix(p.mode, "append") {
 		w.Set(tracer.DefaultPriorityHeader, strconv.Itoa(priority))
-		w.Set("custom-decision", "first-"+strconv.Itoa(priority))
+		if p.mode != "append-single" || priority != ext.PriorityAutoKeep {
+			w.Set("custom-decision", "first-"+strconv.Itoa(priority))
+		}
 		w.Set("custom-decision", "last-"+strconv.Itoa(priority))
 		return nil
 	}
@@ -2864,6 +2872,14 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		}
 	case "upper":
 		tenant = strings.ToUpper(tenant)
+	case "presence":
+		if tenant != "blue" {
+			tenant = ""
+		}
+	case "priority-keep":
+		if priority == ext.PriorityUserKeep && tenant != "blue" {
+			tenant = "yes"
+		}
 	case "priority-copy":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "green"
@@ -2881,7 +2897,8 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, mode := range []string{
 		"literal", "collision", "added", "legacy", "cleared", "upper", "priority-copy", "manual", "intermediate",
-		"append", "append-twice", "append-mixed", "append-reversed",
+		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
+		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			p := forwardedAudit{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
@@ -2912,6 +2929,12 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				switch mode {
 				case "append-twice":
 					md.Append("custom-decision", "first-2", "last-2")
+				case "append-priorities":
+					md.Set("custom-decision", "first-1", "last-1", "first-2", "last-2")
+				case "append-single":
+					md.Set("custom-decision", "last-1", "first-2", "last-2")
+				case "append-incomplete":
+					md.Append("custom-decision", "first-1")
 				case "append-mixed":
 					md.Append("custom-decision", "caller")
 				case "append-reversed":
@@ -2929,6 +2952,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				switch mode {
 				case "literal":
 					md.Set("audit-keep", "2")
+				case "priority-keep":
+					md.Set("baggage", "tenant=yes")
+					md.Set("audit-keep", "yes")
+				case "presence":
+					md.Set("audit-keep", "")
 				case "upper":
 					md.Set("audit-keep", "GREEN")
 				case "intermediate":
@@ -2952,7 +2980,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			out, _ := metadata.FromOutgoingContext(got)
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
-			case "literal", "collision":
+			case "literal", "collision", "presence", "priority-keep":
 				assert.Equal(t, md, out)
 			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate":
 				assert.Equal(t, md.Get("audit-keep"), out.Get("audit-keep"))
@@ -2960,10 +2988,10 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
 			case "manual":
 				assert.Equal(t, []string{"manual-green"}, out.Get("audit-keep"))
-			case "append", "append-twice":
+			case "append", "append-twice", "append-priorities", "append-single":
 				assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))
 				assert.Equal(t, []string{"last--1"}, out.Get("custom-decision"))
-			case "append-mixed", "append-reversed":
+			case "append-mixed", "append-reversed", "append-incomplete":
 				assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))
 				assert.Equal(t, md.Get("custom-decision"), out.Get("custom-decision"))
 			}
