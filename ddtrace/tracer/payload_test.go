@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1520,4 +1521,100 @@ func TestPayloadV1Handoff(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("close waits for an active read before releasing", func(t *testing.T) {
+		p := getPayloadV1()
+		readStarted := make(chan struct{})
+		unblockRead := make(chan struct{})
+		body := p.newBody(readerFunc(func(_ []byte) (int, error) {
+			close(readStarted)
+			<-unblockRead
+			return 0, io.EOF
+		}))
+		p.releaseRef()
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			_, _ = body.Read(make([]byte, 1))
+		}()
+		<-readStarted
+
+		closeStarted := make(chan struct{})
+		closeDone := make(chan struct{})
+		go func() {
+			close(closeStarted)
+			defer close(closeDone)
+			_ = body.Close()
+		}()
+		<-closeStarted
+		time.Sleep(10 * time.Millisecond)
+
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned while Read was still in progress")
+		default:
+		}
+		assert.EqualValues(t, 1, p.refs.Load(), "Close must hold the reference while Read is active")
+
+		close(unblockRead)
+		<-readDone
+		<-closeDone
+		assert.Zero(t, p.refs.Load(), "Close must release the reference after Read finishes")
+	})
+
+	t.Run("read after close does not touch the underlying reader", func(t *testing.T) {
+		p := getPayloadV1()
+		called := false
+		body := p.newBody(readerFunc(func(_ []byte) (int, error) {
+			called = true
+			return 0, io.EOF
+		}))
+		p.releaseRef()
+		require.NoError(t, body.Close())
+		require.Zero(t, p.refs.Load())
+
+		n, err := body.Read(make([]byte, 1))
+		assert.Zero(t, n)
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		assert.False(t, called, "Read after Close must not call the underlying reader")
+	})
+
+	t.Run("concurrent read and close do not race with pool reuse", func(t *testing.T) {
+		const iterations = 1000
+		for range iterations {
+			p := getPayloadV1()
+			sp := &safePayload{p: p}
+			_, err := sp.push(spanList{makeSpan(1)})
+			require.NoError(t, err)
+			body := p.newBody(sp)
+			p.releaseRef()
+
+			closeDone := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				buf := make([]byte, 16)
+				for {
+					_, err := body.Read(buf)
+					if err != nil {
+						return
+					}
+				}
+			})
+			wg.Go(func() {
+				_ = body.Close()
+				close(closeDone)
+			})
+			<-closeDone
+			reused := getPayloadV1()
+			_, err = reused.push(spanList{makeSpan(1)})
+			require.NoError(t, err)
+			reused.releaseRef()
+			wg.Wait()
+		}
+	})
 }
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }

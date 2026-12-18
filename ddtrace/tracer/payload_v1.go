@@ -18,6 +18,7 @@ import (
 	"github.com/tinylib/msgp/msgp"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 )
@@ -140,17 +141,30 @@ func (p *payloadV1) releaseRef() {
 }
 
 type pv1Body struct {
+	mu     locking.Mutex
 	p      io.Reader
 	owner  *payloadV1
-	closed atomic.Bool
+	closed bool // +checklocks:mu
 }
 
-func (b *pv1Body) Read(bs []byte) (int, error) { return b.p.Read(bs) }
+func (b *pv1Body) Read(bs []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return 0, io.ErrClosedPipe
+	}
+	return b.p.Read(bs)
+}
 
 func (b *pv1Body) Close() error {
-	if b.closed.CompareAndSwap(false, true) {
-		b.owner.releaseRef()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
 	}
+	b.closed = true
+	b.mu.Unlock()
+	b.owner.releaseRef()
 	return nil
 }
 
