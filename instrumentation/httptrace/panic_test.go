@@ -18,6 +18,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -77,6 +78,9 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		errorMsg  string
 		recovered string
 		topFrame  string
+		// windowsException marks a case whose recovered panic was raised by
+		// the Windows exception mechanism.
+		windowsException bool
 	}{
 		{
 			name:      "nil map",
@@ -114,11 +118,12 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 			errorMsg:  "cart not loaded",
 		},
 		{
-			name:      "nil pointer",
-			handler:   func(http.ResponseWriter, *http.Request) { (&charger{}).charge() },
-			errorType: "runtime.errorString",
-			errorMsg:  "runtime error: invalid memory address or nil pointer dereference",
-			topFrame:  pkgPath + ".(*savedCart).addItem",
+			name:             "nil pointer",
+			handler:          func(http.ResponseWriter, *http.Request) { (&charger{}).charge() },
+			errorType:        "runtime.errorString",
+			errorMsg:         "runtime error: invalid memory address or nil pointer dereference",
+			topFrame:         pkgPath + ".(*savedCart).addItem",
+			windowsException: true,
 		},
 		{
 			name: "after a handler error",
@@ -133,6 +138,9 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.windowsException {
+				goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+			}
 			mt := mocktracer.Start()
 			defer mt.Stop()
 
