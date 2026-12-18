@@ -668,14 +668,26 @@ func (c *mergingCarrier) finish() {
 	if c == nil || c.read == "" || c.set {
 		return
 	}
+	ownKeys := make(map[string]struct{})
+	c.spanContext.ForeachBaggageItem(func(key, value string) bool {
+		if value != "" {
+			ownKeys[key] = struct{}{}
+		}
+		return true
+	})
 	for member := range strings.SplitSeq(c.read, ",") {
 		member = strings.TrimSpace(member)
-		if _, ok := mergeableKey(member); ok {
-			if len(member) <= baggageMaxBytes {
-				return
-			}
-			break
+		key, ok := mergeableKey(member)
+		if !ok {
+			continue
 		}
+		if _, own := ownKeys[key]; own {
+			continue
+		}
+		if len(member) <= baggageMaxBytes {
+			return
+		}
+		break
 	}
 	c.header.Delete(baggageKey)
 }
