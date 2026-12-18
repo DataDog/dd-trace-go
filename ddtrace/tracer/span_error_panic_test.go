@@ -143,6 +143,7 @@ func TestSpanSetTagWithPanickingError(t *testing.T) {
 // hides behind a fixed message, because it can carry request data or
 // credentials that must not reach the span tags.
 func TestSpanSetTagPanicValueMessage(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	const secret = "secret-token-123"
 	type credentials struct{ Token string }
 	for _, tt := range []struct {
