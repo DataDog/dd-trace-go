@@ -2462,6 +2462,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"delegated-default", "custom-id", "custom-parent", "", true, true, false},
 		{"opaque-log-suffix", "beta-id", "beta-parent", "transport-mode-log", false, false, false},
 		{"replaced-audit", "audit-id", "audit-parent", "transport-mode", false, true, false},
+		{"stable-audit", "audit-id", "audit-parent", "transport-mode", false, false, false},
+		{"both-audit-note", "audit-id", "audit-parent", "audit-note", true, true, true},
+		{"opaque-request-audit", "request-id", "x-parent-request-id", "transport-decision", true, true, false},
+		{"opaque-correlation-audit", "request-id", "correlation-id", "transport-decision", true, true, false},
+		{"flush-before-audit", "audit-id", "audit-parent", "", true, false, true},
+		{"flush-before-custom", "request-id", "correlation-id", "", false, false, true},
+		{"audit-event-alias", "request-id", "correlation-id", "audit-event-priority", false, false, true},
+		{"log-suffix-mirror", "trace-id", "span-id", "transport-decision-log", false, false, true},
 		{"sole-audit-note", "audit-id", "audit-parent", "audit-note", true, false, true},
 		{"opaque-audit-companion", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"audit-alias", "request-id", "correlation-id", "audit-decision", false, false, true},
@@ -2516,6 +2524,22 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			customPriority := "custom-priority"
 			var orphan string
 			switch tc.name {
+			case "opaque-request-audit", "opaque-correlation-audit":
+				p.Propagator = composedDecisions{p.Propagator, "audit-id", "audit-parent", "", true}
+				writer = p
+			case "flush-before-audit", "flush-before-custom":
+				orphan = "audit-priority"
+				if tc.name == "flush-before-custom" {
+					orphan = tracer.DefaultPriorityHeader
+					customPriority = "request-priority"
+				}
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: orphan})
+				filtered := mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				p.Propagator = nil
+				writer = filteredPriority{priorityAdapter{filtered, orphan, true}, p, true}
+				if !tc.standalone {
+					writer = mappedHeader{writer, "custom-priority", customPriority}
+				}
 			case "priority-first-custom", "priority-first-request":
 				p.Propagator = nil
 				writer = priorityFirst{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p}
@@ -2537,7 +2561,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 					key = "audit-route-priority"
 				}
 				writer = mappedHeader{mappedHeader{mappedHeader{p, "custom-id", "audit-id"}, "custom-parent", "audit-parent"}, "custom-priority", key}
-			case "log-alias", "audit-alias", "audit-note-alias":
+			case "log-alias", "audit-alias", "audit-note-alias", "audit-event-alias":
 				customPriority = "request-priority"
 				writer = mappedHeader{p, "custom-priority", customPriority}
 			case "operation-orphan", "operation-configured", "delegated-default":

@@ -164,6 +164,7 @@ type pairEvidence struct {
 	independent                                                  bool
 	corroborating                                                bool
 	diagnostic                                                   bool
+	sameNamespace                                                bool
 }
 
 func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint64)) {
@@ -246,12 +247,11 @@ func (c *stagedCarrier) SetDatadogTraceID(key, value string) {
 	c.Set(key, value)
 }
 
-// A directly observed write is definitive. A configured key alone is
-// ambiguous when the wrapper emits its own IDs after delegation, whether
-// those IDs come before or after its decision.
-func (c *samplingSnapshot) delegatedPriority(key string) bool {
+// A wrapper may write its own decision under the configured key after
+// delegation. Later logging IDs alone cannot reclassify a buffered flush.
+func (c *samplingSnapshot) delegatedPriority(key string, allowCustom bool) bool {
 	direct, candidate := c.delegatedPriorities[key]
-	return direct || (candidate && !c.pairAfterDelegate)
+	return direct || (candidate && !(allowCustom && c.pairAfterDelegate))
 }
 
 // Share one opposite-decision replay across all inferred ID pairs.
@@ -291,7 +291,7 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
 			// A logging pair cannot claim a delegated priority just
 			// because the adapter gave it a matching name.
-			if (correlationID(pair.trace) || pair.diagnostic()) && (c.delegatedPriority(key) || replay.delegatedPriority(key)) {
+			if (correlationID(pair.trace) || pair.diagnostic()) && (c.delegatedPriority(key, false) || replay.delegatedPriority(key, false)) {
 				continue
 			}
 			before, after := metadata.MD(c.MDCarrier)[key], metadata.MD(replay.MDCarrier)[key]
@@ -331,6 +331,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	items := indexBaggage(c.items)
 	candidates := make(baggageValues)
 	var keys []string
+	allowCustom := !pair.diagnostic && (pair.changedParent || (pair.independent && !pair.corroborating))
 	for _, headers := range []metadata.MD{before, fields} {
 		for key, values := range headers {
 			switch key {
@@ -344,19 +345,18 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			// A forwarded priority alone cannot identify a logging
 			// mirror. Replacing both IDs of a custom format is stronger
 			// evidence, irrespective of the configured priority name.
-			if (c.delegatedPriority(key) || replay.delegatedPriority(key)) &&
+			if (c.delegatedPriority(key, allowCustom) || replay.delegatedPriority(key, allowCustom)) &&
 				(!pair.independent || pair.corroborating || (priorityKey && !pair.changedParent)) {
 				continue
 			}
-			if pair.diagnostic && !pair.changedParent && !priorityKey {
+			// An audit note does not establish a second trace, even if both
+			// logging IDs changed. An independent transport field still can.
+			if !pair.acceptsDiagnostic(key, priorityKey, len(claimed) != 0) {
 				continue
 			}
-			if diagnosticField(key) && (pair.correlation || (pair.corroborating && !priorityKey)) {
-				continue
-			}
-			// A logging suffix is ambiguous for request corroboration,
-			// but can be part of an independent transport decision.
-			if len(claimed) > 0 && !pair.changedParent && loggingCopy(key, pair.corroborating) {
+			// A matching ID/parent namespace can have its own opaque
+			// decision even when its name ends in -log.
+			if len(claimed) > 0 && !pair.changedParent && loggingCopy(key, !pair.sameNamespace) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -420,9 +420,27 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	return false
 }
 
-func loggingCopy(key string, corroborating bool) bool {
+func (pair pairEvidence) acceptsDiagnostic(key string, priorityKey, hasClaim bool) bool {
+	if !diagnosticField(key) && !(pair.diagnostic && strings.Contains(key, "-log-")) {
+		return true
+	}
+	switch {
+	case pair.correlation:
+		return false
+	case pair.corroborating:
+		// An audit priority can belong to an audit pair. It cannot
+		// validate a lone request ID edit beside an unrelated trace.
+		return priorityKey && (pair.diagnostic || pair.changedParent)
+	case pair.diagnostic:
+		return priorityKey && !hasClaim
+	default:
+		return true
+	}
+}
+
+func loggingCopy(key string, ambiguous bool) bool {
 	name := strings.TrimPrefix(key, "x-")
-	return strings.HasPrefix(name, "log-") || (corroborating && strings.HasSuffix(name, "-log"))
+	return strings.HasPrefix(name, "log-") || (ambiguous && strings.HasSuffix(name, "-log"))
 }
 
 func diagnosticField(key string) bool {
@@ -538,7 +556,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			// may be a renamed field of the surviving non-request pair.
 			requestFields := make(map[string]bool)
 			var requestTrace string
-			var requestChanged bool
+			var requestChanged, requestParentChanged bool
 			for _, pair := range c.pairs {
 				if !shared(pair.trace) || !correlationID(pair.trace) {
 					continue
@@ -550,11 +568,15 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				if c.claimDecision(pair, replay, priority, out, requestFields) {
 					requestTrace = pair.trace
 					requestChanged = requestChanged || changed(pair.trace)
+					requestParentChanged = requestParentChanged || (changed(pair.trace) && shared(pair.parent) && changed(pair.parent))
 				}
 			}
 			// The other pair can have an opaque decision key. Probe the
 			// remaining fields once, independent of header write order.
-			companion := pairEvidence{independent: hasTracePair, diagnostic: !hasTracePair, corroborating: true}
+			companion := pairEvidence{
+				independent: hasTracePair, diagnostic: !hasTracePair,
+				corroborating: true, changedParent: requestParentChanged,
+			}
 			if requestTrace != "" && (!hasCompanion || len(claimed) > 0 ||
 				c.customDecision(span, out, companion, replay, priority, requestFields)) {
 				if requestChanged {
@@ -573,23 +595,21 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if !shared(pair.trace) || (hasTracePair && rootCopy(pair)) || (otherFormat && stagedID) {
 				continue
 			}
-			// Replacing both IDs distinguishes an audit-named trace
-			// from a mirror where only the logging ID changed.
 			changedParent := shared(pair.parent) && changed(pair.parent)
-			if hasTracePair && pair.diagnostic() && !changedParent {
-				continue
-			}
 			if len(claimed) != 0 && !changed(pair.trace) {
 				continue
 			}
 			parent := strings.TrimPrefix(strings.ToLower(pair.parent), "x-")
 			requestParent := pair.requestParent()
 			logParent := requestParent || correlationID(parent) || strings.HasPrefix(parent, "log-")
-			if hasCompanion && correlationID(pair.trace) && logParent {
+			// An unsampled audit mirror cannot rule out an opaque request
+			// decision when middleware replaced the entire request pair.
+			if hasCompanion && correlationID(pair.trace) && logParent && (hasTracePair || !changedParent) {
 				continue
 			}
 			if otherFormat || len(claimed) != 0 {
 				evidence := pairEvidence{
+					sameNamespace:     strings.EqualFold(strings.TrimSuffix(strings.ToLower(pair.trace), "-id")+"-parent", pair.parent),
 					diagnostic:        pair.diagnostic(),
 					independent:       !correlationID(pair.trace) && !pair.diagnostic() && shared(pair.parent),
 					correlation:       correlationID(pair.trace),
