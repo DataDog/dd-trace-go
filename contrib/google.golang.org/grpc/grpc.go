@@ -163,6 +163,7 @@ type pairEvidence struct {
 	correlation, parentCorrelation, requestParent, changedParent bool
 	independent                                                  bool
 	corroborating                                                bool
+	scopedRequest                                                bool
 	diagnostic                                                   bool
 	explicitParent                                               bool
 	reservePrimary                                               bool
@@ -182,7 +183,8 @@ func correlationID(key string) bool {
 }
 
 func (p idPair) explicitParent() bool {
-	return strings.HasSuffix(strings.TrimSuffix(strings.ToLower(p.parent), "-id"), "-parent")
+	parent := strings.TrimPrefix(strings.ToLower(p.parent), "x-")
+	return strings.HasSuffix(strings.TrimSuffix(parent, "-id"), "-parent")
 }
 
 func (p idPair) requestParent() bool {
@@ -367,6 +369,19 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 	return found
 }
 
+// A keep-only field may have no original write. Its position then belongs
+// to the replay, whose ID pairs need not have the same indexes.
+func (c *samplingSnapshot) fieldSource(key string, replay *samplingSnapshot) (idPair, bool) {
+	if len(metadata.MD(c.MDCarrier)[key]) == 0 {
+		c = replay
+	}
+	i, ok := c.fieldPair[key]
+	if !ok {
+		return idPair{}, false
+	}
+	return c.pairs[i], true
+}
+
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
 // Fall back to unscoped sampling evidence for opaque formats.
 func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pair pairEvidence, replay *samplingSnapshot, priority int, claimed map[string]bool) bool {
@@ -380,22 +395,28 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	items := indexBaggage(c.items)
 	candidates := make(baggageValues)
 	var keys []string
-	// Aliases emitted together after the same ID pair represent one
-	// decision. A second pair needs independent sampling evidence.
-	var reserved int
+	// A stable primary pair can emit several aliases before the audit
+	// IDs. After buffering, independent fields can also arrive together
+	// after the audit IDs. Reserve one ambiguous field, not that whole batch.
+	var reserved string
 	var haveReservation bool
 	available := func(key string) bool {
 		if !pair.reservePrimary {
 			return true
 		}
-		source, ok := c.fieldPair[key]
-		if !ok {
-			source = -1
+		if base, copyKey := strings.CutSuffix(key, "-copy"); copyKey && (len(before[base]) != 0 || len(fields[base]) != 0) {
+			key = base
+		}
+		source, ok := c.fieldSource(key, replay)
+		if !ok || !source.diagnostic() {
+			key = "" // All primary writes share a reservation.
+		} else if pair.changedParent || diagnosticField(key) {
+			return true
 		}
 		if !haveReservation {
-			reserved, haveReservation = source, true
+			reserved, haveReservation = key, true
 		}
-		return reserved != source
+		return reserved != key
 	}
 	for _, headers := range []metadata.MD{before, fields} {
 		for key, values := range headers {
@@ -407,25 +428,26 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				continue
 			}
 			priorityKey := key == "priority" || strings.HasSuffix(key, "-priority")
+			source, followsPair := c.fieldSource(key, replay)
 			// A forwarded priority alone cannot identify a logging
 			// mirror. Replacing both IDs of a custom format is stronger
 			// evidence, irrespective of the configured priority name.
 			if c.delegatedPriorities[key] || replay.delegatedPriorities[key] {
 				// A buffered, renamed decision following an independent
 				// pair can be its own priority, not an orphaned header.
-				_, followsPair := c.fieldPair[key]
 				buffered := followsPair && !c.delegatedPriorities[key] && key != tracer.DefaultPriorityHeader
-				if !pair.independent || pair.corroborating || (priorityKey && !pair.changedParent && !buffered) {
+				conditionalAudit := pair.diagnostic && pair.changedParent && source.diagnostic() &&
+					priorityKey && diagnosticField(key) && (len(before[key]) == 0 || len(fields[key]) == 0)
+				if pair.corroborating || (!pair.independent && !conditionalAudit) || (priorityKey && !pair.changedParent && !buffered) {
 					continue
 				}
 			}
 			explicitParent := pair.explicitParent
-			if i, ok := c.fieldPair[key]; ok {
-				source := c.pairs[i]
+			if followsPair {
 				if pair.corroborating {
 					// Only the source of this field can disambiguate a
 					// suffix such as "-log" from a request logging copy.
-					explicitParent = !correlationID(source.trace) && !source.diagnostic() && source.explicitParent() &&
+					explicitParent = pair.scopedRequest && !correlationID(source.trace) && !source.diagnostic() && source.explicitParent() &&
 						len(out.Get(source.trace)) != 0 && len(out.Get(source.parent)) != 0
 				}
 				switch {
@@ -655,16 +677,23 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				if c.claimDecision(pair, replay, priority, out, requestFields) {
 					requestTrace = pair.trace
 					requestChanged = requestChanged || changed(pair.trace)
-					// Two correlation IDs can both be rewritten by logging.
-					// Only an explicit request parent corroborates an audit priority.
-					requestParentChanged = requestParentChanged || (pair.requestParent() && changed(pair.trace) && shared(pair.parent) && changed(pair.parent))
+					requestParentChanged = requestParentChanged || (changed(pair.trace) && shared(pair.parent) && changed(pair.parent))
+				}
+			}
+			// A priority emitted before the request IDs may itself be
+			// a primary alias, alongside a logging copy.
+			var scopedRequest bool
+			for key := range requestFields {
+				if source, ok := c.fieldSource(key, replay); ok && correlationID(source.trace) {
+					scopedRequest = true
+					break
 				}
 			}
 			// The other pair can have an opaque decision key. Probe the
 			// remaining fields once, independent of header write order.
 			companion := pairEvidence{
 				independent: hasTracePair, diagnostic: !hasTracePair,
-				corroborating: true, changedParent: requestParentChanged,
+				corroborating: true, scopedRequest: scopedRequest, changedParent: requestParentChanged && scopedRequest,
 			}
 			if requestTrace != "" && (!hasCompanion || len(claimed) > 0 ||
 				c.customDecision(span, out, companion, replay, priority, requestFields)) {
@@ -699,7 +728,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if otherFormat || len(claimed) != 0 {
 				evidence := pairEvidence{
 					explicitParent:    pair.explicitParent(),
-					reservePrimary:    pair.diagnostic() && !changedParent && hasTracePair && len(claimed) == 0,
+					reservePrimary:    pair.diagnostic() && hasTracePair && len(claimed) == 0,
 					diagnostic:        pair.diagnostic(),
 					independent:       !correlationID(pair.trace) && !pair.diagnostic() && shared(pair.parent),
 					correlation:       correlationID(pair.trace),
