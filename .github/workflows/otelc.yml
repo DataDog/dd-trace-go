@@ -84,11 +84,16 @@ jobs:
           workload: otelc-matrix
           cache-provider: github-cache
           cache: "false"
+      # Include a Go release candidate only on non-gating runs (nightly schedule,
+      # manual dispatch), so an upcoming Go RC gives early signal without blocking
+      # pull requests or release branches while upstream instrumentation catches up.
       - name: Compute Matrix
         id: matrix
+        env:
+          INCLUDE_RC: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: |-
-          echo -n "json="                      >> "${GITHUB_OUTPUT}"
-          go run ./internal/orchestrion/matrix >> "${GITHUB_OUTPUT}"
+          echo -n "json="                                                 >> "${GITHUB_OUTPUT}"
+          go run ./internal/orchestrion/matrix "-include-rc=${INCLUDE_RC}" >> "${GITHUB_OUTPUT}"
 
   # The same service containers as the orchestrion lane, so the suites reuse
   # them on Linux instead of starting their own with default settings.
