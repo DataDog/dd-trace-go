@@ -268,7 +268,9 @@ func (c *streamingClientConn) Receive(message any) (err error) {
 	traced := c.call.Begin()
 	var span *tracer.Span
 	var guard connecttrace.Guard
-	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, c.endReceive)
+	defer c.cfg.core.FinishOnReturn(&guard, &span, &err, &c.messageFinish, func(err error, isPanic bool) {
+		c.endReceive(err, isPanic, guard.Exited())
+	})
 	guard.Run(func() {
 		if traced && c.cfg.core.StreamMessages() {
 			span = c.messages.Start()
@@ -340,8 +342,11 @@ func (c *streamingClientConn) exitEnds(guard *connecttrace.Guard) bool {
 // CodeUnimplemented; and connect.v2's transports check them for every caller. Only such a caller
 // makes a third Receive, which undoes the verdict of a second one that returned a message: the
 // stream then ends as any other.
-func (c *streamingClientConn) endReceive(err error, isPanic bool) {
-	if isPanic || c.spec.StreamType != connectrpc.StreamTypeClient {
+//
+// A Receive whose traced code guard ran called runtime.Goexit if exited is set, as t.FailNow does
+// in a fake connection: it returned nothing, so it gives no verdict.
+func (c *streamingClientConn) endReceive(err error, isPanic, exited bool) {
+	if isPanic || exited || c.spec.StreamType != connectrpc.StreamTypeClient {
 		c.call.EndReceive(err, isPanic, false)
 		return
 	}

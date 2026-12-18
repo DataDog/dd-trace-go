@@ -1135,6 +1135,7 @@ func TestStreamingClientGoexit(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		opts []Option
+		spec connectrpc.Spec       // bidiClientSpec if zero
 		conn func(*fakeClientConn) // nil if creating the connection calls runtime.Goexit
 		op   func(connectrpc.StreamingClientConn)
 		// unknownProtocol is set if runtime.Goexit is called before the conn reports its protocol: the
@@ -1168,6 +1169,27 @@ func TestStreamingClientGoexit(t *testing.T) {
 			op: func(stream connectrpc.StreamingClientConn) { _ = stream.Receive(nil) }, wantSpans: 2,
 		},
 		{
+			// A second Receive that returned a message would make the call span record that the
+			// response has more than one (see endReceive).
+			name: "second Receive of a client-streaming RPC",
+			spec: connectrpc.Spec{Procedure: clientStreamProcedure, StreamType: connectrpc.StreamTypeClient, IsClient: true},
+			conn: func(c *fakeClientConn) {
+				goexit := goexitOnce()
+				var receives atomic.Int32
+				c.receive = func() error {
+					if receives.Add(1) == 1 {
+						return nil
+					}
+					return goexit()
+				}
+			},
+			op: func(stream connectrpc.StreamingClientConn) {
+				_ = stream.Receive(nil) // the message
+				_ = stream.Receive(nil)
+			},
+			wantSpans: 3,
+		},
+		{
 			name: "CloseRequest", conn: func(c *fakeClientConn) { c.closeRequest = goexitOnce() },
 			op: func(stream connectrpc.StreamingClientConn) { _ = stream.CloseRequest() }, wantSpans: 1,
 		},
@@ -1187,9 +1209,13 @@ func TestStreamingClientGoexit(t *testing.T) {
 				test.conn(conn)
 				return conn
 			})
+			spec := test.spec
+			if spec == (connectrpc.Spec{}) {
+				spec = bidiClientSpec
+			}
 			var stream connectrpc.StreamingClientConn
 			assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() {
-				stream = newConn(context.Background(), bidiClientSpec)
+				stream = newConn(context.Background(), spec)
 				test.op(stream)
 			}))
 			if stream != nil {
