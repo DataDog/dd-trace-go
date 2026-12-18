@@ -701,11 +701,11 @@ func propagationOptions(header http.Header) []tracer.StartSpanOption {
 }
 
 func injectSpan(ctx context.Context, header http.Header) {
-	span, ok := tracer.SpanFromContext(ctx)
+	spanCtx, ok := instr.SpanContextFromContext(ctx)
 	if !ok {
 		return
 	}
-	if err := tracer.Inject(span.Context(), tracer.HTTPHeadersCarrier(header)); err != nil {
+	if err := tracer.Inject(spanCtx, tracer.HTTPHeadersCarrier(header)); err != nil {
 		instr.Logger().Warn("contrib/connectrpc.com/connect: failed to inject trace context: %s", err.Error())
 	}
 }

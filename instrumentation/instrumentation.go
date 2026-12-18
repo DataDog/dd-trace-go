@@ -328,6 +328,23 @@ func (i *Instrumentation) ActiveSpanKey() any {
 	return internal.ActiveSpanKey
 }
 
+// SpanContextFromContext returns the SpanContext for the active span in ctx.
+// It prefers the snapshot stored by tracer.ContextWithSpan, so it remains safe
+// to inject or inspect after the span finishes and returns to the span pool.
+// When no snapshot is present in ctx, it falls back to tracer.SpanFromContext.
+func (i *Instrumentation) SpanContextFromContext(ctx context.Context) (*tracer.SpanContext, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	if sc, ok := ctx.Value(internal.ActiveSpanContextKey).(*tracer.SpanContext); ok && sc != nil {
+		return sc, true
+	}
+	if s, ok := tracer.SpanFromContext(ctx); ok {
+		return s.Context(), true
+	}
+	return nil, false
+}
+
 // StackTrace is a stack-trace event captured by an [Instrumentation]. Its
 // fields must not be mutated after passing it to [Instrumentation.RecordStackTrace].
 type StackTrace = stacktrace.Event

@@ -268,7 +268,7 @@ func setSpanTargetFromPeer(span *tracer.Span, p peer.Peer) {
 // injectSpanIntoContext injects the span associated with a context as gRPC metadata
 // if no span is associated with the context, just return the original context.
 func injectSpanIntoContext(ctx context.Context) context.Context {
-	span, ok := tracer.SpanFromContext(ctx)
+	spanCtx, ok := instr.SpanContextFromContext(ctx)
 	if !ok {
 		return ctx
 	}
@@ -279,7 +279,7 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	} else {
 		md = metadata.MD{}
 	}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
+	if err := tracer.Inject(spanCtx, grpcutil.MDCarrier(md)); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
 	}
 	return metadata.NewOutgoingContext(ctx, md)
