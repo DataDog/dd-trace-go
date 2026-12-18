@@ -363,13 +363,14 @@ components:
       The reference-bump script executed only by the scheduled
       update-system-tests.yml workflow. It feeds no PR gate; static-actions
       keeps the ciselect invariants that validate its own registration.
+      static-lint runs shellcheck on the script.
     paths: [ .github/scripts/update_reference.sh ]
-    gates: [ static-actions ]
+    gates: [ static-actions, static-lint ]
 
   - id: github-meta
     paths:
-      - .github/ISSUE_TEMPLATE/**
-      - .github/DISCUSSION_TEMPLATE/**
+      - .github/ISSUE_TEMPLATE/*.yml
+      - .github/DISCUSSION_TEMPLATE/*.yml
       - .github/pull_request_template.md
       - .github/dependabot.yml
       - .github/release.yml
@@ -447,16 +448,23 @@ components:
 
   - id: orchestrion-suite
     why: >-
-      The orchestrion integration module and its Go-version matrix, which the
-      otelc lane also runs (go run ./internal/orchestrion/matrix). Distinct from
-      internal/orchestrion/*.go (context.go, gls.go, orchestrion.go), which is
-      imported by 78 workspace modules and is therefore matched by `core`.
-      Every otelc test suite also lives under internal/orchestrion/_integration,
-      which this component claims, so it owns the otelc gate for those suites.
+      The orchestrion integration module. Distinct from internal/orchestrion/*.go
+      (context.go, gls.go, orchestrion.go), which is imported by 78 workspace
+      modules and is therefore matched by `core`. Every otelc test suite also
+      lives under internal/orchestrion/_integration, which this component
+      claims, so it owns the otelc gate for those suites.
     paths:
       - internal/orchestrion/_integration/**
-      - internal/orchestrion/matrix/**
     gates: [ "@go-hygiene", orchestrion, otelc ]
+
+  - id: orchestrion-matrix
+    why: >-
+      Computes the Go-version matrix for both the orchestrion and otelc lanes
+      (go run ./internal/orchestrion/matrix). Lives in the root module with
+      unit tests, so pull-request-tests stays on alongside both lanes.
+    paths:
+      - internal/orchestrion/matrix/**
+    gates: [ "@go-hygiene", orchestrion, otelc, pull-request-tests ]
 
   - id: orchestrion-generators
     why: >-

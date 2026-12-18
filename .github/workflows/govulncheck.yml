@@ -38,7 +38,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: govulncheck-${{ github.event.pull_request.number || github.ref }}
+  group: govulncheck-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 env:

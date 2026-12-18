@@ -223,7 +223,8 @@ type spanContextWithTracestate interface {
 }
 
 // FromGenericCtx converts a ddtrace.SpanContext to a *SpanContext, which can be used
-// to start child spans.
+// to start child spans. If c has no trace ID (all 128 bits are zero), the result
+// carries only c's baggage, and spans started from it begin a new trace.
 func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 	var sc SpanContext
 	sc.traceID.set(c.TraceIDBytes())
@@ -234,6 +235,18 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 		sc.baggage[k] = v // +checklocksignore - Initialization time, not shared yet.
 		return true
 	})
+
+	// A context without a trace ID (for example the v1 shim's NoopSpanContext,
+	// returned when SpanFromContext finds no span) has no trace to continue.
+	// Treat it like an extracted baggage-only context: keep the baggage, but
+	// start a new trace instead of creating children with trace ID 0, which
+	// the Agent drops (reason:trace_id_zero). Check all 128 bits: an ID with
+	// only upper bits set is still a valid W3C/OTel trace ID and must be
+	// continued.
+	if sc.traceID.Empty() {
+		sc.baggageOnly = true // +checklocksignore - Initialization time, not shared yet.
+		return &sc
+	}
 
 	ctxSpl, ok := c.(spanContextWithSamplingDecision)
 	if !ok {
