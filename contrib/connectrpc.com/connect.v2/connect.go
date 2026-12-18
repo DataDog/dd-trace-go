@@ -121,7 +121,9 @@
 // client side produces for a call, has no cause, even wrapped in or joined with an interceptor's
 // error. connecthttp's error for a response whose HTTP status rejects the call, as a proxy's or a
 // load balancer's may, is recorded too: connect v2.0.2 and earlier don't mark it remote, but its
-// message starts with "HTTP status ". Other errors that race Close are not recorded, since they
+// message starts with "HTTP status ". So is its error for a WebSocket upgrade that such a status
+// rejects (connect v2.2.0 and later), marked remote but with a cause: its message starts with
+// "dial WebSocket: HTTP status ". Other errors that race Close are not recorded, since they
 // cannot be distinguished reliably from teardown errors. With connect v2.0.2 and earlier, whose
 // connectinprocess returns all that the server sends on a client-streaming RPC, a caller that reads
 // past the only response gets results that the call span doesn't record: the generated
