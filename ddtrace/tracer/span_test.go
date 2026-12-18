@@ -23,6 +23,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace"
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
 	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
@@ -1191,6 +1192,7 @@ func (*paymentError) Error() string { return "payment declined" }
 // TestErrorType checks that error.type skips errors created by fmt.Errorf with
 // a single %w, so wrapping an error does not change its type.
 func TestErrorType(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	tracer, err := newTracer()
 	require.NoError(t, err)
 	defer tracer.Stop()
