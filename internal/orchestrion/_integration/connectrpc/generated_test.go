@@ -21,6 +21,10 @@ func TestAliasedImport(t *testing.T) {
 	harness.Run(t, new(TestCaseAliasedImport))
 }
 
+func TestAliasedImportSpreads(t *testing.T) {
+	harness.Run(t, new(TestCaseAliasedImportSpreads))
+}
+
 func TestAppendArgsEdgeCases(t *testing.T) {
 	harness.Run(t, new(TestCaseAppendArgsEdgeCases))
 }
@@ -47,6 +51,10 @@ func TestExplicitTypeArgs(t *testing.T) {
 
 func TestManualInterceptors(t *testing.T) {
 	harness.Run(t, new(TestCaseManualInterceptors))
+}
+
+func TestMultiValueHandlers(t *testing.T) {
+	harness.Run(t, new(TestCaseMultiValueHandlers))
 }
 
 func TestNestedClientOptions(t *testing.T) {
