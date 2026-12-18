@@ -378,13 +378,14 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				if correlationID(source.trace) && !own && !(explicit && replacedParent) {
 					continue
 				}
-				// A later logging ID can interrupt a buffered request write.
-				// A changed pair or decision also identifies a later producer.
+				// A logging pair with a generic span ID can interrupt a
+				// buffered request write even when both logging IDs change.
+				// An explicit parent or edited decision identifies a producer.
 				if !own && source.trace != "" && !source.diagnostic() {
 					ids, request := out.Get(source.trace), out.Get(pair.trace)
 					if len(ids) != 0 && ids[len(ids)-1] != c.traceID && len(request) != 0 && request[len(request)-1] == c.traceID {
-						parent, decision := out.Get(source.parent), out[key]
-						if c.fieldPair[key] < index || (len(parent) > 0 && parent[len(parent)-1] != c.spanID) ||
+						decision := out[key]
+						if c.fieldPair[key] < index || (source.explicitParent() && len(out.Get(source.parent)) > 0) ||
 							(len(decision) > 0 && decision[len(decision)-1] != old) {
 							continue
 						}
@@ -644,12 +645,14 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			keys = append(keys, key)
 		}
 	}
-	return c.constantPayload(span, replay, candidates, keys, available)
+	return c.probePayloads(span, replay, candidates, keys, func(key, original string, varied []string) bool {
+		return len(varied) > 0 && original == varied[len(varied)-1] && available(key)
+	})
 }
 
 // A conditional marker can carry baggage rather than a sampling decision.
 // Replay only matching payloads at the priority where they were present.
-func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, survives func(idPair) bool, changed func(string) bool) bool {
+func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, out metadata.MD, survives func(idPair) bool, changed func(string) bool) bool {
 	var keys []string
 	var items, candidates baggageValues
 	for key, source := range c.conditionalSources(replay, survives) {
@@ -660,7 +663,10 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		if len(values) == 0 {
 			values = metadata.MD(replay.MDCarrier)[key]
 		}
-		if len(c.items) == 0 {
+		// A payload probe describes our own write, not a replacement
+		// supplied by a later interceptor. Kratos sends the last value.
+		wire := out[key]
+		if len(c.items) == 0 || (len(wire) > 0 && wire[len(wire)-1] != values[len(values)-1]) {
 			return true
 		}
 		if items == nil {
@@ -671,10 +677,14 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		}
 		keys = append(keys, key)
 	}
-	return c.constantPayload(span, replay, candidates, keys, func(string) bool { return true })
+	// An error or a missing field can mean the adapter rejected the
+	// synthetic selector. Neither proves a conditional marker is baggage.
+	return c.probePayloads(span, replay, candidates, keys, func(_ string, original string, varied []string) bool {
+		return len(varied) == 0 || original == varied[len(varied)-1]
+	})
 }
 
-func (c *samplingSnapshot) constantPayload(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, available func(string) bool) bool {
+func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, accept func(string, string, []string) bool) bool {
 	if len(candidates) == 0 {
 		return false
 	}
@@ -690,11 +700,11 @@ func (c *samplingSnapshot) constantPayload(span *tracer.Span, replay *samplingSn
 			items:         variedBaggage(c.items, candidates),
 		}
 		if err := tracer.Inject(span.Context(), check); err != nil {
-			continue
+			varied = nil // Ignore partial writes.
 		}
 		for _, key := range keys {
 			values := metadata.MD(side.MDCarrier)[key]
-			if len(values) > 0 && len(varied[key]) > 0 && values[len(values)-1] == varied[key][len(varied[key])-1] && available(key) {
+			if len(values) > 0 && accept(key, values[len(values)-1], varied[key]) {
 				return true
 			}
 		}
@@ -830,7 +840,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				trace, parent := out.Get(p.trace), out.Get(p.parent)
 				return !rootCopy(p) || !strings.EqualFold(trace[len(trace)-1], parent[len(parent)-1])
 			}
-			if c.conditionalDecision(span, replay, survives, changed) {
+			if c.conditionalDecision(span, replay, out, survives, changed) {
 				return true
 			}
 			// Confirm named decisions before evaluating request mirrors.
