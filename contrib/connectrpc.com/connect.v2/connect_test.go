@@ -2153,11 +2153,11 @@ func TestHeaderCarrier(t *testing.T) {
 		}, headerSnapshot(header))
 	})
 
-	// The mark survives injectedCap-4 values that the application adds, six: with more, the
-	// injected value is kept.
+	// The mark survives addedRoom values that the application adds, six: with more, the injected
+	// value is kept.
 	t.Run("values added within the mark's capacity", func(t *testing.T) {
-		require.Equal(t, 6, injectedCap-4, "the package documentation says six")
-		for _, added := range []int{injectedCap - 4, injectedCap - 3} {
+		require.Equal(t, 6, addedRoom, "the package documentation says six")
+		for _, added := range []int{addedRoom, addedRoom + 1} {
 			header := new(connectrpc.Header)
 			headerCarrier{header: header}.Set("Baggage", "injected")
 			var want []string
@@ -2165,7 +2165,7 @@ func TestHeaderCarrier(t *testing.T) {
 				header.Add("Baggage", strconv.Itoa(i))
 				want = append(want, strconv.Itoa(i))
 			}
-			if added > injectedCap-4 {
+			if added > addedRoom {
 				want = slices.Insert(want, 0, "injected")
 			}
 			clearInjected(header)

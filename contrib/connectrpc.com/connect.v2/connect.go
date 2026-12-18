@@ -335,7 +335,7 @@ func setInjected(header *connectrpc.Header, key, value, merged string) {
 	values := make([]string, 1, injectedCap)
 	values[0] = value
 	spare := values[:injectedCap]
-	spare[injectedCap-3], spare[injectedCap-2], spare[injectedCap-1] = merged, value, injectedMark
+	spare[mergedSlot], spare[valueSlot], spare[markSlot] = merged, value, injectedMark
 	header.SetValues(key, values)
 }
 
@@ -353,9 +353,26 @@ const baggageKey = "Baggage"
 // aliases the header.
 const injectedMark = "\x00dd-trace-go:injected"
 
-// injectedCap is the capacity of the slices that headerCarrier.Set writes: their merged baggage,
-// injected value and mark survive injectedCap-4 values added by the application.
+// injectedCap is the capacity of the slices that headerCarrier.Set writes. After the injected
+// value, they have room for addedRoom values that the application adds, then the slots past their
+// length.
 const injectedCap = 10
+
+// The slots past the length of the slices that headerCarrier.Set writes, which the application's
+// added values overwrite once they reach them.
+const (
+	// mergedSlot holds the application's W3C baggage that the tracer merged into the injected value,
+	// if any.
+	mergedSlot = injectedCap - 3
+	// valueSlot holds the injected value, which tells one that the application overwrote in place.
+	valueSlot = injectedCap - 2
+	// markSlot holds injectedMark.
+	markSlot = injectedCap - 1
+)
+
+// addedRoom is the number of values that the application can add to a slice that
+// headerCarrier.Set wrote before they overwrite its slots.
+const addedRoom = mergedSlot - 1
 
 // warnIfHeaderCopiesSlices logs a warning, once, if connect.Header doesn't keep the slices that
 // SetValues is given, spare capacity included, and yield them from All, as connect v2.0.0 documents.
@@ -382,17 +399,17 @@ func headerKeepsSlices(header *connectrpc.Header) bool {
 // isInjected reports whether values start with one that headerCarrier.Set wrote, and that the
 // application hasn't overwritten since. Any others were added by the application.
 func isInjected(values []string) bool {
-	if len(values) == 0 || len(values) >= injectedCap-2 || cap(values) != injectedCap {
+	if len(values) == 0 || len(values) > mergedSlot || cap(values) != injectedCap {
 		return false
 	}
 	spare := values[:injectedCap]
-	return spare[injectedCap-1] == injectedMark && spare[injectedCap-2] == values[0]
+	return spare[markSlot] == injectedMark && spare[valueSlot] == values[0]
 }
 
 // mergedBaggage returns the application's W3C baggage that the tracer merged into the injected
 // value of values, which isInjected reports, if any.
 func mergedBaggage(values []string) string {
-	return values[:injectedCap][injectedCap-3]
+	return values[:injectedCap][mergedSlot]
 }
 
 // clearInjected removes the trace headers that an earlier call injected into header, keeping the
@@ -469,7 +486,7 @@ func restoreInjected(header *connectrpc.Header, injected []injectedSlice) {
 // the application may extend. A trace header whose value was replaced or deleted is left as it is.
 func dropAdded(header *connectrpc.Header, injected []injectedSlice) {
 	for key, values := range header.All() {
-		if len(values) > 1 && isInjected(values) && !strings.EqualFold(key, "baggage") &&
+		if len(values) > 1 && isInjected(values) && !strings.EqualFold(key, baggageKey) &&
 			holdsSlice(injected, key, &values[0]) {
 			header.SetValues(key, values[:1])
 		}
@@ -587,7 +604,7 @@ func compareInjected(header *connectrpc.Header, injected []injectedSlice) (kept 
 // their own.
 func (c headerCarrier) ForeachKey(handler func(key, value string) error) error {
 	for key, values := range c.header.All() {
-		if len(values) > 1 && strings.EqualFold(key, "baggage") {
+		if len(values) > 1 && strings.EqualFold(key, baggageKey) {
 			values = []string{strings.Join(values, ",")}
 		}
 		for _, value := range values {
