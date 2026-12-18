@@ -333,6 +333,15 @@ func (p idPair) namespace() (string, bool) {
 	return strings.CutSuffix(strings.TrimPrefix(strings.ToLower(p.trace), "x-"), "-id")
 }
 
+// When two ID pairs differ only by x-, keep the field with the exact
+// writer even if middleware removed that writer's IDs.
+func (p idPair) exactAliasOf(other idPair, key string) bool {
+	prefix, ok := p.namespace()
+	alias, _ := other.namespace()
+	return ok && prefix == alias && !strings.EqualFold(p.trace, other.trace) &&
+		strings.HasPrefix(key, strings.TrimSuffix(strings.ToLower(p.trace), "-id")+"-")
+}
+
 // Match a decision to its ID namespace only when it actually follows
 // the sampling probe. A static header with a matching name is not evidence.
 func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, priority int, out metadata.MD, claimed map[string]bool) (found, scoped bool) {
@@ -359,7 +368,9 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				parents := out.Get(pair.parent)
 				explicit := pair.requestParent() && len(parents) != 0
 				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
-				// A stripped x- alias with the same parent still names this pair.
+				if source.exactAliasOf(pair, key) && len(out.Get(source.trace)) == 0 {
+					continue
+				}
 				namespace, _ := source.namespace()
 				own := source == pair || (namespace == prefix && strings.EqualFold(source.parent, pair.parent) && len(out.Get(source.trace)) == 0)
 				// A different correlation pair may precede a priority-first
@@ -367,13 +378,16 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				if correlationID(source.trace) && !own && !(explicit && replacedParent) {
 					continue
 				}
-				// A changed producer can own a priority written before the
-				// request. Later logging IDs can merely interrupt a buffered
-				// request write and must not take over its named priority.
-				if !own && source.trace != "" && !source.diagnostic() && c.fieldPair[key] < index {
+				// A later logging ID can interrupt a buffered request write.
+				// A changed pair or decision also identifies a later producer.
+				if !own && source.trace != "" && !source.diagnostic() {
 					ids, request := out.Get(source.trace), out.Get(pair.trace)
 					if len(ids) != 0 && ids[len(ids)-1] != c.traceID && len(request) != 0 && request[len(request)-1] == c.traceID {
-						continue
+						parent, decision := out.Get(source.parent), out[key]
+						if c.fieldPair[key] < index || (len(parent) > 0 && parent[len(parent)-1] != c.spanID) ||
+							(len(decision) > 0 && decision[len(decision)-1] != old) {
+							continue
+						}
 					}
 				}
 				// A matching numeric priority and staged request parent
@@ -412,6 +426,7 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot, survives
 		return nil
 	}
 	var sources map[string]idPair
+	suffixes := []string{"-priority", "-sampling-priority", "-sampled", "-mode", "-keep"}
 	for key := range replay.delegatedPriorities {
 		original := len(metadata.MD(c.MDCarrier)[key]) > 0
 		probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
@@ -419,8 +434,9 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot, survives
 			continue
 		}
 		// Keep-only markers are decisions, unlike diagnostic notes.
-		keep := strings.HasSuffix(key, "-keep") && probed == (*replay.previous > 0)
-		if diagnosticField(key) && !keep && !strings.HasSuffix(key, "-priority") && !strings.HasSuffix(key, "-sampled") {
+		if diagnosticField(key) && !slices.ContainsFunc(suffixes, func(suffix string) bool {
+			return strings.HasSuffix(key, suffix) && (suffix != "-keep" || probed == (*replay.previous > 0))
+		}) {
 			continue
 		}
 		if sources == nil {
@@ -449,9 +465,9 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot, survives
 		if pair.trace == "" {
 			continue
 		}
-		for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled", "-keep"} {
+		for _, suffix := range suffixes {
 			for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
-				if _, conditional := sources[key]; conditional {
+				if source, conditional := sources[key]; conditional && !source.exactAliasOf(pair, key) {
 					sources[key] = pair
 				}
 			}
@@ -486,7 +502,8 @@ func matchingMode(md metadata.MD, key, mode string, boolean bool) bool {
 		if err != nil {
 			return false
 		}
-		return strings.EqualFold(flag[len(flag)-1], strconv.FormatBool(priority > 0))
+		enabled, err := strconv.ParseBool(strings.ToLower(flag[len(flag)-1]))
+		return err == nil && enabled == (priority > 0)
 	}
 	return flag[len(flag)-1] == want
 }
@@ -627,11 +644,45 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			keys = append(keys, key)
 		}
 	}
+	return c.constantPayload(span, replay, candidates, keys, available)
+}
+
+// A conditional marker can carry baggage rather than a sampling decision.
+// Replay only matching payloads at the priority where they were present.
+func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, survives func(idPair) bool, changed func(string) bool) bool {
+	var keys []string
+	var items, candidates baggageValues
+	for key, source := range c.conditionalSources(replay, survives) {
+		if !source.diagnostic() || !survives(source) || !changed(source.trace) || !changed(source.parent) {
+			continue
+		}
+		values := metadata.MD(c.MDCarrier)[key]
+		if len(values) == 0 {
+			values = metadata.MD(replay.MDCarrier)[key]
+		}
+		if len(c.items) == 0 {
+			return true
+		}
+		if items == nil {
+			items, candidates = indexBaggage(c.items), make(baggageValues)
+		}
+		if !items.selectValue(values[len(values)-1], candidates) {
+			return true
+		}
+		keys = append(keys, key)
+	}
+	return c.constantPayload(span, replay, candidates, keys, func(string) bool { return true })
+}
+
+func (c *samplingSnapshot) constantPayload(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, available func(string) bool) bool {
 	if len(candidates) == 0 {
 		return false
 	}
 	// Vary only matching payloads, leaving unrelated selectors intact.
 	for _, side := range []*samplingSnapshot{c, replay} {
+		if !slices.ContainsFunc(keys, func(key string) bool { return len(metadata.MD(side.MDCarrier)[key]) > 0 }) {
+			continue
+		}
 		varied := metadata.MD{}
 		check := &samplingSnapshot{
 			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(varied)},
@@ -777,12 +828,10 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				// Equal IDs at a local root need not remain copies after
 				// middleware injects a different trace and parent.
 				trace, parent := out.Get(p.trace), out.Get(p.parent)
-				return !rootCopy(p) || trace[len(trace)-1] != parent[len(parent)-1]
+				return !rootCopy(p) || !strings.EqualFold(trace[len(trace)-1], parent[len(parent)-1])
 			}
-			for _, source := range c.conditionalSources(replay, survives) {
-				if source.diagnostic() && survives(source) && changed(source.trace) && changed(source.parent) {
-					return true
-				}
+			if c.conditionalDecision(span, replay, survives, changed) {
+				return true
 			}
 			// Confirm named decisions before evaluating request mirrors.
 			// A sampled audit pair counts regardless of injection order.
