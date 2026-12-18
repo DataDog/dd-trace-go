@@ -2384,13 +2384,41 @@ func TestUnaryMarkerRepeatedPriority(t *testing.T) {
 	assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 }
 
+func TestUnaryMarkerRepeatedPriorityUnchanged(t *testing.T) {
+	p := repeatedPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"})}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	staged := metadata.MD{}
+	require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+	require.Equal(t, []string{"2", "-1"}, staged.Get(tracer.DefaultPriorityHeader))
+	staged.Set(tracer.DefaultPriorityHeader, "-1")
+	const method = "/example.Service/Call"
+	call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
+	ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+	md := staged.Copy()
+	md.Set("traceparent", strings.TrimSuffix(md.Get("traceparent")[0], "-00")+"-01")
+	cfg := new(config)
+	WithCustomTag("foo", "bar").apply(cfg)
+	got, _ := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+	out, _ := metadata.FromOutgoingContext(got)
+	assert.Equal(t, md, out)
+}
+
 type filteredPriority struct {
 	tracer.Propagator
-	custom composedDecisions
+	custom  composedDecisions
+	forward bool
 }
 
 func (p filteredPriority) Inject(sc *tracer.SpanContext, carrier any) error {
-	if err := p.Propagator.Inject(sc, w3cOnlyWriter{carrier.(tracer.TextMapWriter)}); err != nil {
+	w := carrier.(tracer.TextMapWriter)
+	if !p.forward {
+		w = w3cOnlyWriter{w}
+	}
+	if err := p.Propagator.Inject(sc, w); err != nil {
 		return err
 	}
 	return p.custom.Inject(sc, carrier)
@@ -2414,6 +2442,14 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"custom-default", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"delegated-custom", "custom-id", "custom-parent", "", true, false, false},
 		{"manual-after-filter", "custom-id", "custom-parent", tracer.DefaultPriorityHeader, true, false, false},
+		{"request-overwrite", "request-id", "x-parent-request-id", "request-priority", true, true, false},
+		{"filtered-custom", "request-id", "x-parent-request-id", "request-priority", false, true, false},
+		{"request-opaque", "request-id", "x-parent-request-id", "request-priority", false, true, false},
+		{"confirmed-audit", "request-id", "correlation-id", "request-priority", false, false, false},
+		{"log-alias", "request-id", "correlation-id", "transport-decision-log", false, false, true},
+		{"logging-mirror", "trace-id", "span-id", "log-priority", false, false, true},
+		{"operation-orphan", "operation-id", "operation-parent", "", true, false, true},
+		{"sole-audit", "audit-id", "audit-parent", "audit-route-priority", true, false, false},
 		{"delegated-opaque", "custom-id", "custom-parent", "", true, false, false},
 		{"delegated-audit", "audit-id", "audit-parent", "", true, false, true},
 		{"buffered-audit", "audit-id", "audit-parent", "", true, false, true},
@@ -2455,9 +2491,28 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			customPriority := "custom-priority"
 			var orphan string
 			switch tc.name {
-			case "manual-after-filter":
+			case "manual-after-filter", "filtered-custom":
 				p.Propagator = nil
-				writer = filteredPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p}
+				writer = filteredPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p, false}
+				if tc.name == "filtered-custom" {
+					writer = mappedHeader{writer, "custom-priority", tracer.DefaultPriorityHeader}
+				}
+			case "request-overwrite":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: tc.priority})
+				p.Propagator = nil
+				writer = filteredPriority{mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}, p, true}
+			case "request-opaque":
+				writer = mappedHeader{p, "custom-priority", "audit-route-priority"}
+			case "confirmed-audit":
+				writer = mappedHeader{mappedHeader{mappedHeader{p, "custom-id", "audit-id"}, "custom-parent", "audit-parent"}, "custom-priority", "audit-sampling-priority"}
+			case "log-alias":
+				customPriority = "request-priority"
+				writer = mappedHeader{p, "custom-priority", customPriority}
+			case "operation-orphan":
+				orphan = tracer.DefaultPriorityHeader
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				writer = p
 			case "delegated-custom", "delegated-opaque", "delegated-audit", "buffered-audit":
 				if tc.name == "delegated-opaque" {
 					customPriority = "transport-sample"
@@ -2499,6 +2554,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			span.SetTag(ext.ManualDrop, true)
 			staged := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+			if tc.name == "request-overwrite" {
+				require.Equal(t, []string{"-1", "-1"}, staged.Get(tc.priority))
+				staged.Set(tc.priority, "-1")
+			}
 			if tc.name == "overwritten" {
 				// Kratos replaces duplicate writes, whereas MDCarrier appends.
 				require.Equal(t, []string{"-1", "constant"}, staged.Get(orphan))
