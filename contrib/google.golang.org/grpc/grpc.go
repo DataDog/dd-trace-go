@@ -354,18 +354,27 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 			old, next := before[len(before)-1], after[len(after)-1]
 			numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)
 			if correlationID(pair.trace) {
-				// A priority-first writer can follow another correlation
-				// pair. Require its explicit parent to survive forwarding.
 				source, _ := c.fieldSource(key, replay)
 				parents := out.Get(pair.parent)
 				explicit := pair.requestParent() && len(parents) != 0
-				if correlationID(source.trace) && source != pair && !explicit {
+				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
+				// A different correlation pair may precede a priority-first
+				// writer. A lone logging ID edit cannot establish that link.
+				if correlationID(source.trace) && source != pair && !(explicit && replacedParent) {
 					continue
 				}
-				// When a priority is stripped, an explicit parent request
-				// ID or a replacement of both IDs still identifies the pair.
-				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
-				if !numeric || (len(out[key]) == 0 && !explicit && !replacedParent) {
+				// Do not reserve a changed producer's priority for a stable
+				// request just because its parent has an explicit name.
+				if source != pair && source.trace != "" {
+					ids, request := out.Get(source.trace), out.Get(pair.trace)
+					if len(ids) != 0 && ids[len(ids)-1] != c.traceID && len(request) != 0 && request[len(request)-1] == c.traceID {
+						continue
+					}
+				}
+				// A direct priority write still identifies the request
+				// when middleware strips both its parent and priority.
+				direct := source == pair && pair.requestParent()
+				if !numeric || (len(out[key]) == 0 && !direct && !explicit && !replacedParent) {
 					continue
 				}
 				scoped = scoped || explicit || source == pair
@@ -402,7 +411,7 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[stri
 	for key := range replay.delegatedPriorities {
 		original := len(metadata.MD(c.MDCarrier)[key]) > 0
 		probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
-		if original == probed {
+		if original == probed || (diagnosticField(key) && !strings.HasSuffix(key, "-priority") && !strings.HasSuffix(key, "-sampled")) {
 			continue
 		}
 		if sources == nil {
@@ -413,9 +422,22 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[stri
 	if len(sources) == 0 {
 		return nil
 	}
+	// Only a unique namespace can override write order. In particular,
+	// audit-id and x-audit-id are distinct pairs with the same prefix.
+	owners := make(map[string]idPair)
 	for _, pair := range c.pairs {
 		prefix, ok := pair.namespace()
-		if !ok {
+		if !ok || (c.traceID == c.spanID && pair.isCopy()) {
+			continue
+		}
+		if prev, seen := owners[prefix]; seen && prev != pair {
+			owners[prefix] = idPair{}
+		} else {
+			owners[prefix] = pair
+		}
+	}
+	for prefix, pair := range owners {
+		if pair.trace == "" {
 			continue
 		}
 		for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
@@ -438,13 +460,26 @@ func (c *samplingSnapshot) modeAlias(key, mode string, priority int, boolean boo
 		return false
 	}
 	md := metadata.MD(c.MDCarrier)
+	number := md[mode]
+	return len(number) > 0 && number[len(number)-1] == strconv.Itoa(priority) && matchingMode(md, key, mode, boolean)
+}
+
+// Middleware may edit a flag independently even when the two probes agree.
+// Compare the final values, since Kratos replaces earlier writes.
+func matchingMode(md metadata.MD, key, mode string, boolean bool) bool {
 	flag, number := md[key], md[mode]
-	want := strconv.Itoa(priority)
+	if len(flag) == 0 || len(number) == 0 {
+		return false
+	}
+	want := number[len(number)-1]
 	if boolean {
+		priority, err := strconv.Atoi(want)
+		if err != nil {
+			return false
+		}
 		want = strconv.FormatBool(priority > 0)
 	}
-	return len(flag) > 0 && len(number) > 0 &&
-		flag[len(flag)-1] == want && number[len(number)-1] == strconv.Itoa(priority)
+	return flag[len(flag)-1] == want
 }
 
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
@@ -478,7 +513,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 		}
 		if stem != key {
 			mode := stem + "-mode"
-			if c.modeAlias(key, mode, priority, boolean) && replay.modeAlias(key, mode, probe, boolean) {
+			if matchingMode(out, key, mode, boolean) && c.modeAlias(key, mode, priority, boolean) && replay.modeAlias(key, mode, probe, boolean) {
 				key = mode
 			}
 		}
@@ -726,7 +761,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
 			for _, source := range c.conditionalSources(replay) {
-				if source.diagnostic() && shared(source.trace) && shared(source.parent) && changed(source.trace) && changed(source.parent) {
+				if source.diagnostic() && !rootCopy(source) && shared(source.trace) && shared(source.parent) && changed(source.trace) && changed(source.parent) {
 					return true
 				}
 			}
