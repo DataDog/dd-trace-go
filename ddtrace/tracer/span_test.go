@@ -1179,6 +1179,73 @@ func TestErrorStackTracerError(t *testing.T) {
 	})
 }
 
+type invoiceError struct{ err error }
+
+func (e *invoiceError) Error() string { return "invoice: " + e.err.Error() }
+func (e *invoiceError) Unwrap() error { return e.err }
+
+type paymentError struct{}
+
+func (*paymentError) Error() string { return "payment declined" }
+
+// TestErrorType checks that error.type skips errors created by fmt.Errorf with
+// a single %w, so wrapping an error does not change its type.
+func TestErrorType(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	errType := func(t *testing.T, err error) string {
+		t.Helper()
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, err)
+		span.Finish()
+		v, _ := span.meta.Get(ext.ErrorType)
+		return v
+	}
+
+	errRecordNotFound := errors.New("record not found")
+
+	t.Run("wrap verb does not change the type", func(t *testing.T) {
+		withV := fmt.Errorf("load invoice: %v", errRecordNotFound)
+		withW := fmt.Errorf("load invoice: %w", errRecordNotFound)
+		require.Equal(t, withV.Error(), withW.Error())
+		assert.Equal(t, "*errors.errorString", errType(t, withV))
+		assert.Equal(t, "*errors.errorString", errType(t, withW))
+	})
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unwrapped", errRecordNotFound, "*errors.errorString"},
+		{"wrapped twice", fmt.Errorf("handler: %w", fmt.Errorf("load invoice: %w", errRecordNotFound)), "*errors.errorString"},
+		{"wrapped domain error", fmt.Errorf("load: %w", &paymentError{}), "*tracer.paymentError"},
+		{"domain error wrapping a sentinel", fmt.Errorf("load: %w", &invoiceError{errRecordNotFound}), "*tracer.invoiceError"},
+		{"wrapped errortrace error", fmt.Errorf("load: %w", errortrace.New("boom")), "*errortrace.TracerError"},
+		{"wrapped nil", fmt.Errorf("load: %w", nil), "*fmt.wrapError"},
+		{"wrapped typed-nil", fmt.Errorf("load: %w", (*invoiceError)(nil)), "*tracer.invoiceError"},
+		{"wrapped panicking unwrap", fmt.Errorf("load: %w", unwrapPanicError{}), "tracer.unwrapPanicError"},
+		{"errortrace wrapping %w", errortrace.Wrap(fmt.Errorf("load: %w", &paymentError{})), "*errortrace.TracerError"},
+		{"several %w", fmt.Errorf("load: %w, %w", errRecordNotFound, &paymentError{}), "*fmt.wrapErrors"},
+		{"wrapped several %w", fmt.Errorf("load: %w", fmt.Errorf("%w, %w", errRecordNotFound, &paymentError{})), "*fmt.wrapErrors"},
+		{"errors.Join", errors.Join(errRecordNotFound, &paymentError{}), "*errors.joinError"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, errType(t, tt.err))
+		})
+	}
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(fmt.Errorf("load invoice: %w", errRecordNotFound)))
+		v, _ := span.meta.Get(ext.ErrorType)
+		assert.Equal(t, "*errors.errorString", v)
+	})
+}
+
 func TestSpanError(t *testing.T) {
 	assert := assert.New(t)
 	tracer, err := newTracer(withTransport(newDefaultTransport()))
