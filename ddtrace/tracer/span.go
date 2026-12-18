@@ -513,6 +513,28 @@ func safeWrappedTracerError(err error) (traced *errortrace.TracerError) {
 	return traced
 }
 
+var wrapErrorType = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
+
+// errorType returns the type of the first error in the chain of err that
+// fmt.Errorf did not create with a single %w verb.
+func errorType(err error) string {
+	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
+	for t == wrapErrorType {
+		if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			break
+		}
+		err, t = inner, reflect.TypeOf(inner)
+	}
+	return t.String()
+}
+
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
 // Format, but re-panics when rendering the panic value itself panics. In that
 // case it returns a placeholder naming the error type.
@@ -895,7 +917,7 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
 		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
-		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
+		s.setMetaLocked(ext.ErrorType, errorType(v))
 		if cfg.noDebugStack {
 			return
 		}
