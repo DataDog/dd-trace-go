@@ -50,12 +50,6 @@ generate-supported-versions:
     # The golang image defaults to GOTOOLCHAIN=local. Download a newer Go when go.mod needs one.
     GOTOOLCHAIN: auto
 
-# TEMP: test the upload from the PR branch. Revert before merging.
-publish-supported-versions:
-  rules:
-    - when: manual
-      allow_failure: true
-
 include:
   - local: ".gitlab/benchmarks/macro/gitlab-ci.yml"
   - local: ".gitlab/benchmarks/micro/gitlab-ci.yml"
