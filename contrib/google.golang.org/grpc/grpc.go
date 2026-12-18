@@ -181,6 +181,10 @@ func correlationID(key string) bool {
 	return name == "request-id" || name == "correlation-id"
 }
 
+func (p idPair) explicitParent() bool {
+	return strings.HasSuffix(strings.TrimSuffix(strings.ToLower(p.parent), "-id"), "-parent")
+}
+
 func (p idPair) requestParent() bool {
 	parent, ok := strings.CutPrefix(strings.TrimPrefix(strings.ToLower(p.parent), "x-"), "parent-")
 	return ok && correlationID(parent)
@@ -293,16 +297,30 @@ func (c *samplingSnapshot) decisionProbe(span *tracer.Span) (*samplingSnapshot, 
 		if err := tracer.Inject(span.Context(), &decisionReplay{fixed, priority}); err != nil {
 			return nil, priority
 		}
-		for key, next := range fields {
-			old, held := metadata.MD(c.MDCarrier)[key], control[key]
-			if len(old) == 0 || len(next) == 0 || len(held) == 0 {
-				continue
+		// A buffered writer may only emit the priority on keep. Compare
+		// the last write, distinguishing an absent field from an empty one.
+		last := func(values []string) []string {
+			if len(values) == 0 {
+				return nil
 			}
-			if value := old[len(old)-1]; value == held[len(held)-1] && value != next[len(next)-1] {
+			return values[len(values)-1:]
+		}
+		before := metadata.MD(c.MDCarrier)
+		classify := func(key string) {
+			old := last(before[key])
+			if slices.Equal(old, last(control[key])) && !slices.Equal(old, last(fields[key])) {
 				if replay.delegatedPriorities == nil {
 					replay.delegatedPriorities = make(map[string]bool)
 				}
 				replay.delegatedPriorities[key] = true
+			}
+		}
+		for key := range before {
+			classify(key)
+		}
+		for key := range fields {
+			if _, seen := before[key]; !seen {
+				classify(key)
 			}
 		}
 	}
@@ -362,17 +380,22 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 	items := indexBaggage(c.items)
 	candidates := make(baggageValues)
 	var keys []string
-	// A lone unscoped decision beside an independent ID pair cannot
-	// also establish an audit trace, irrespective of write order.
-	var reserved string
+	// Aliases emitted together after the same ID pair represent one
+	// decision. A second pair needs independent sampling evidence.
+	var reserved int
+	var haveReservation bool
 	available := func(key string) bool {
 		if !pair.reservePrimary {
 			return true
 		}
-		if reserved == "" {
-			reserved = key
+		source, ok := c.fieldPair[key]
+		if !ok {
+			source = -1
 		}
-		return reserved != key
+		if !haveReservation {
+			reserved, haveReservation = source, true
+		}
+		return reserved != source
 	}
 	for _, headers := range []metadata.MD{before, fields} {
 		for key, values := range headers {
@@ -391,8 +414,15 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				(!pair.independent || pair.corroborating || (priorityKey && !pair.changedParent)) {
 				continue
 			}
+			explicitParent := pair.explicitParent
 			if i, ok := c.fieldPair[key]; ok {
 				source := c.pairs[i]
+				if pair.corroborating {
+					// Only the source of this field can disambiguate a
+					// suffix such as "-log" from a request logging copy.
+					explicitParent = !correlationID(source.trace) && !source.diagnostic() && source.explicitParent() &&
+						len(out.Get(source.trace)) != 0 && len(out.Get(source.parent)) != 0
+				}
 				switch {
 				case pair.correlation && source.diagnostic() && !(pair.requestParent && pair.changedParent):
 					continue
@@ -406,7 +436,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				continue
 			}
 			// An explicit parent need not share its trace key prefix.
-			if len(claimed) > 0 && (pair.corroborating || !pair.changedParent) && loggingCopy(key, !pair.explicitParent) {
+			if len(claimed) > 0 && (pair.corroborating || !pair.changedParent) && loggingCopy(key, !explicitParent) {
 				continue
 			}
 			if len(before[key]) != 0 && len(fields[key]) != 0 {
@@ -661,7 +691,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			}
 			if otherFormat || len(claimed) != 0 {
 				evidence := pairEvidence{
-					explicitParent:    strings.HasSuffix(strings.TrimSuffix(parent, "-id"), "-parent"),
+					explicitParent:    pair.explicitParent(),
 					reservePrimary:    pair.diagnostic() && hasTracePair && len(claimed) == 0,
 					diagnostic:        pair.diagnostic(),
 					independent:       !correlationID(pair.trace) && !pair.diagnostic() && shared(pair.parent),
