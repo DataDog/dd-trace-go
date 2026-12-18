@@ -26,3 +26,9 @@ type ServiceOverride struct {
 	Name   string
 	Source string
 }
+
+// StatusError is an error derived from a response status code.
+type StatusError struct {
+	Err       error
+	ErrorType string
+}

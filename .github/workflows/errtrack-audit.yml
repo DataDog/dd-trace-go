@@ -50,7 +50,7 @@ on:
 # queued rather than cancelled so the check never reports a cancelled
 # conclusion, which the green-CI gate does not treat as a pass.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: false
 
 env:
