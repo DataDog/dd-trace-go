@@ -33,10 +33,15 @@ func (c *Config) Inject(ctx context.Context, carrier tracer.TextMapWriter) {
 	inject(ctx, carrier, c.instr.Logger(), c.logPrefix)
 }
 
-// InjectSpanContext injects spanContext into carrier, as Inject does the span of a context. A
-// span's context stays valid once the span has finished, even with the span pool, which recycles
-// the span: a stream can inject the span it was opened with after the application has finished it.
+// InjectSpanContext injects spanContext into carrier, as Inject does the span of a context, and
+// injects nothing if spanContext is nil, as Inject without a span. A span's context stays valid
+// once the span has finished, even with the span pool, which recycles the span: a stream can
+// inject the span it was opened with after the application has finished it.
 func (c *Config) InjectSpanContext(spanContext *tracer.SpanContext, carrier tracer.TextMapWriter) {
+	// The tracer reads a nil span context in some modes, such as tracing as transport.
+	if spanContext == nil {
+		return
+	}
 	injectSpanContext(spanContext, carrier, c.instr.Logger(), c.logPrefix)
 }
 

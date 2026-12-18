@@ -14,6 +14,9 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
+	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,5 +138,50 @@ func TestInject(t *testing.T) {
 		header := make(http.Header)
 		newTestConfig().Inject(ctx, tracer.HTTPHeadersCarrier(header))
 		assert.Equal(t, strconv.FormatUint(span.Context().SpanID(), 10), header.Get(tracer.DefaultParentIDHeader))
+	})
+}
+
+func TestInjectSpanContext(t *testing.T) {
+	t.Run("injects the span context", func(t *testing.T) {
+		startMockTracer(t)
+		span := tracer.StartSpan("parent")
+		defer span.Finish()
+		header := make(http.Header)
+		newTestConfig().InjectSpanContext(span.Context(), tracer.HTTPHeadersCarrier(header))
+		assert.Equal(t, strconv.FormatUint(span.Context().SpanID(), 10), header.Get(tracer.DefaultParentIDHeader))
+		assert.Equal(t, strconv.FormatUint(span.Context().TraceIDLower(), 10), header.Get(tracer.DefaultTraceIDHeader))
+	})
+
+	t.Run("injects nothing without a span context", func(t *testing.T) {
+		startMockTracer(t)
+		logs := new(log.RecordLogger)
+		defer log.UseLogger(logs)()
+		log.Flush()
+		logs.Reset()
+		header := make(http.Header)
+		require.NotPanics(t, func() { newTestConfig().InjectSpanContext(nil, tracer.HTTPHeadersCarrier(header)) })
+		assert.Empty(t, header)
+		log.Flush()
+		assert.Empty(t, logs.Logs())
+	})
+
+	// The span pool recycles a finished span, but not its context, which a stream injects once the
+	// application may have finished its span.
+	t.Run("injects a finished span's context with the span pool", func(t *testing.T) {
+		tr, _, err := tracertest.Bootstrap(t, tracer.WithSpanPool(true), tracer.WithLogger(testutils.DiscardLogger()))
+		require.NoError(t, err)
+		span := tracer.StartSpan("parent")
+		spanContext := span.Context()
+		spanID, traceID := spanContext.SpanID(), spanContext.TraceIDLower()
+		span.Finish()
+		tr.Flush()
+		// Reuse the pooled spans.
+		for range 16 {
+			tracer.StartSpan("other").Finish()
+		}
+		header := make(http.Header)
+		newTestConfig().InjectSpanContext(spanContext, tracer.HTTPHeadersCarrier(header))
+		assert.Equal(t, strconv.FormatUint(spanID, 10), header.Get(tracer.DefaultParentIDHeader))
+		assert.Equal(t, strconv.FormatUint(traceID, 10), header.Get(tracer.DefaultTraceIDHeader))
 	})
 }
