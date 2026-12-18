@@ -2525,6 +2525,10 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"baggage-drop", ext.ManualDrop, true, true},
 		{"baggage-replaced", ext.ManualKeep, true, true},
 		{"baggage-inserted", ext.ManualDrop, true, true},
+		{"baggage-updated", ext.ManualKeep, true, true},
+		{"baggage-added", ext.ManualDrop, true, true},
+		{"baggage-rejected", ext.ManualKeep, true, true},
+		{"baggage-missing", ext.ManualDrop, true, true},
 		{"literal-rejected", ext.ManualKeep, true, true},
 		{"literal-missing", ext.ManualDrop, true, true},
 		{"literal-keep", ext.ManualDrop, true, true},
@@ -2541,12 +2545,16 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			baggage := strings.HasPrefix(tc.name, "baggage-")
 			literal := strings.HasPrefix(tc.name, "literal-")
 			adapter := keepOnlyAudit{Propagator: dd, baggage: baggage}
-			if tc.name == "literal-rejected" || tc.name == "literal-missing" {
+			if strings.HasSuffix(tc.name, "-rejected") || strings.HasSuffix(tc.name, "-missing") {
+				allowed := "2"
+				if baggage {
+					allowed = "blue"
+				}
 				adapter.allowTenant = func(tenant string) (bool, error) {
-					if tenant != "2" && tc.name == "literal-rejected" {
+					if tenant != allowed && strings.HasSuffix(tc.name, "-rejected") {
 						return false, errors.New("unsupported tenant")
 					}
-					return tenant == "2", nil
+					return tenant == allowed, nil
 				}
 			}
 			writer := composedDecisions{adapter, "audit-id", "audit-parent", "", true}
@@ -2625,8 +2633,15 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			md := staged.Copy()
 			md.Set(writer.trace, "456")
-			if tc.name == "baggage-replaced" || tc.name == "baggage-inserted" {
+			replacement := tc.name == "baggage-replaced" || tc.name == "baggage-inserted"
+			updated := tc.name == "baggage-updated" || tc.name == "baggage-added"
+			if replacement {
 				md.Set(key, "2")
+			} else if updated {
+				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{"tenant": marker}})
+				span.SetBaggageItem("tenant", "green")
+				md.Set("baggage", "tenant=green")
+				md.Set(key, "green")
 			}
 			if removed {
 				md.Delete("x-audit-id")
@@ -2647,7 +2662,10 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			}
 			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(got)
-			logging := other || tc.name == "baggage-keep" || tc.name == "baggage-drop" || tc.name == "conditional-note" || tc.name == "removed-owner"
+			if updated {
+				assert.Equal(t, []string{"green"}, out.Get(key))
+			}
+			logging := other || (baggage && !replacement) || tc.name == "conditional-note" || tc.name == "removed-owner"
 			if !logging && (tc.transport || tc.replaceParent) {
 				assert.Equal(t, md, out)
 				return
@@ -2715,6 +2733,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"conflicting-request", "operation-id", "span-id", "request-priority", false, true, false},
 		{"conflicting-request-reversed", "operation-id", "span-id", "request-sampling-priority", false, true, false},
 		{"matching-request", "operation-id", "span-id", "request-priority", false, true, true},
+		{"normalized-request", "operation-id", "span-id", "request-priority", false, true, true},
+		{"removed-request-alias", "operation-id", "span-id", "request-priority", false, true, true},
+		{"conflicting-request-stripped", "operation-id", "span-id", "request-priority", false, true, false},
 		{"stripped-correlation", "request-id", "correlation-id", "request-priority", false, true, false},
 		{"orphan-priority", "request-id", "correlation-id", "", false, false, true},
 		{"configured-orphan", "request-id", "correlation-id", "", false, true, true},
@@ -2895,7 +2916,11 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			case "request-alias-removed", "removed-request-owner":
 				p.Propagator = composedDecisions{p.Propagator, "x-request-id", tc.parent, "", true}
 				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, tc.trace, tc.parent, "x-request-id", tc.parent, tc.priority, "traceparent"}}
-			case "conflicting-request", "conflicting-request-reversed", "matching-request":
+			case "removed-request-alias":
+				p.Propagator = composedDecisions{p.Propagator, "x-request-id", "x-parent-request-id", "request-sampling-priority", true}
+				p.Propagator = composedDecisions{p.Propagator, "request-id", "x-parent-request-id", "", true}
+				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, "request-id", "x-parent-request-id", "x-request-id", "x-parent-request-id", "request-sampling-priority", tc.trace, tc.parent, tc.priority, "traceparent"}}
+			case "conflicting-request", "conflicting-request-reversed", "matching-request", "normalized-request", "conflicting-request-stripped":
 				requestPriority := "request-sampling-priority"
 				if tc.name == "conflicting-request-reversed" {
 					requestPriority = "request-priority"
@@ -3086,8 +3111,16 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			switch tc.name {
 			case "later-producer":
 				md.Set(tc.priority, "0")
-			case "conflicting-request":
+			case "normalized-request":
+				md.Set("request-sampling-priority", "0")
+			case "removed-request-alias":
+				md.Delete("x-request-id")
 				md.Set("request-sampling-priority", "2")
+			case "conflicting-request", "conflicting-request-stripped":
+				md.Set("request-sampling-priority", "2")
+				if tc.name == "conflicting-request-stripped" {
+					md.Delete(tc.priority)
+				}
 			case "conflicting-request-reversed":
 				md.Set("request-priority", "2")
 			case "request-alias-removed", "removed-request-owner":
@@ -3145,7 +3178,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			if tc.name == "unchanged-request" || tc.name == "stable-request-audit" || strings.HasPrefix(tc.name, "stable-request-logging") {
 				assert.Equal(t, []string{"2"}, out.Get("request-priority"))
 			}
-			if tc.name == "matching-request" {
+			if tc.name == "matching-request" || tc.name == "normalized-request" || tc.name == "removed-request-alias" {
 				assert.Equal(t, []string{"2"}, out.Get("request-priority"))
 				assert.Equal(t, []string{"2"}, out.Get("request-sampling-priority"))
 			}

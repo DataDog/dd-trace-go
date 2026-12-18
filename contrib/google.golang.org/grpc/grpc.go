@@ -351,7 +351,7 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 		return false, false
 	}
 	var buffered []string
-	var ownChanged bool
+	var conflicting bool
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
 			// A logging pair cannot claim a delegated priority just
@@ -384,9 +384,11 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				if !numeric || (len(decision) == 0 && !pair.requestParent() && !replacedParent) {
 					continue
 				}
-				if own && len(decision) > 0 {
+				// A stripped alias is not a second surviving writer. A
+				// change from manual to automatic reject is not a conflict.
+				if source == pair && len(decision) > 0 {
 					value, err := strconv.Atoi(decision[len(decision)-1])
-					ownChanged = ownChanged || (err == nil && value != priority)
+					conflicting = conflicting || (err == nil && (value > 0) != (priority > 0))
 				}
 				// A logging pair with a generic span ID can interrupt a
 				// buffered request write even when both logging IDs change.
@@ -398,11 +400,9 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 							(len(decision) > 0 && decision[len(decision)-1] != old) {
 							continue
 						}
-						if len(decision) > 0 {
-							buffered = append(buffered, key)
-							scoped = scoped || explicit
-							continue
-						}
+						buffered = append(buffered, key)
+						scoped = scoped || explicit
+						continue
 					}
 				}
 				scoped = scoped || explicit || own
@@ -413,10 +413,9 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 			}
 		}
 	}
-	// The buffered fields still carry the staged priority. Only claim
-	// them after checking every alias: a different surviving request
-	// decision leaves them available to the changed producer.
-	if !ownChanged {
+	// A conflicting request decision leaves even a stripped priority
+	// with the changed producer; refreshing it would reinsert the field.
+	if !conflicting {
 		for _, key := range buffered {
 			claimed[key] = true
 			found = true
@@ -673,6 +672,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, out metadata.MD, survives func(idPair) bool, changed func(string) bool) bool {
 	var keys []string
 	var items, candidates baggageValues
+	var updated metadata.MD
 	for key, source := range c.conditionalSources(replay, survives) {
 		if !source.diagnostic() || !survives(source) || !changed(source.trace) || !changed(source.parent) {
 			continue
@@ -681,10 +681,7 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		if len(values) == 0 {
 			values = metadata.MD(replay.MDCarrier)[key]
 		}
-		// A payload probe describes our own write, not a replacement
-		// supplied by a later interceptor. Kratos sends the last value.
-		wire := out[key]
-		if len(c.items) == 0 || (len(wire) > 0 && wire[len(wire)-1] != values[len(values)-1]) {
+		if len(c.items) == 0 {
 			return true
 		}
 		if items == nil {
@@ -693,12 +690,36 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		if !items.selectValue(values[len(values)-1], candidates) {
 			return true
 		}
+		// A rewritten marker is independent unless the adapter also
+		// emits that value for baggage propagated by the middleware.
+		wire := out[key]
+		if len(wire) > 0 && wire[len(wire)-1] != values[len(values)-1] {
+			if updated == nil {
+				next := outgoingItems(span, out, c.items)
+				if maps.Equal(next, c.items) {
+					return true
+				}
+				updated = replaySelectors(span, next)
+			}
+			if !slices.Contains(updated[key], wire[len(wire)-1]) {
+				return true
+			}
+		}
 		keys = append(keys, key)
 	}
-	// An error or a missing field can mean the adapter rejected the
-	// synthetic selector. Neither proves a conditional marker is baggage.
-	return c.probePayloads(span, replay, candidates, keys, func(_ string, original string, varied []string) bool {
-		return len(varied) == 0 || original == varied[len(varied)-1]
+	return c.probePayloads(span, replay, candidates, keys, func(key, original string, varied []string) bool {
+		if len(varied) > 0 {
+			return original == varied[len(varied)-1]
+		}
+		// An allowlist can reject the synthetic tenant. In that case
+		// require a decision value, not just a matching baggage label.
+		priority, _ := span.Context().SamplingPriority()
+		if len(metadata.MD(c.MDCarrier)[key]) == 0 {
+			priority = *replay.previous
+		} else if c.previous != nil {
+			priority = *c.previous
+		}
+		return original == strconv.Itoa(priority) || strings.EqualFold(original, strconv.FormatBool(priority > 0))
 	})
 }
 
