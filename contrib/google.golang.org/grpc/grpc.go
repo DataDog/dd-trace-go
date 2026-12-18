@@ -329,11 +329,14 @@ func (c *samplingSnapshot) decisionProbe(span *tracer.Span) (*samplingSnapshot, 
 	return replay, priority
 }
 
+func (p idPair) namespace() (string, bool) {
+	return strings.CutSuffix(strings.TrimPrefix(strings.ToLower(p.trace), "x-"), "-id")
+}
+
 // Match a decision to its ID namespace only when it actually follows
 // the sampling probe. A static header with a matching name is not evidence.
 func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, priority int, out metadata.MD, claimed map[string]bool) (found, scoped bool) {
-	name := strings.TrimPrefix(strings.ToLower(pair.trace), "x-")
-	prefix, ok := strings.CutSuffix(name, "-id")
+	prefix, ok := pair.namespace()
 	if !ok || replay == nil {
 		return false, false
 	}
@@ -351,21 +354,21 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 			old, next := before[len(before)-1], after[len(after)-1]
 			numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(*replay.previous)
 			if correlationID(pair.trace) {
-				// An explicit write under a different request namespace
-				// cannot establish ownership for this pair.
+				// A priority-first writer can follow another correlation
+				// pair. Require its explicit parent to survive forwarding.
 				source, _ := c.fieldSource(key, replay)
-				if correlationID(source.trace) && source != pair {
+				parents := out.Get(pair.parent)
+				explicit := pair.requestParent() && len(parents) != 0
+				if correlationID(source.trace) && source != pair && !explicit {
 					continue
 				}
 				// When a priority is stripped, an explicit parent request
 				// ID or a replacement of both IDs still identifies the pair.
-				parents := out.Get(pair.parent)
 				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
-				if !numeric || (len(out[key]) == 0 && !pair.requestParent() && !replacedParent) {
+				if !numeric || (len(out[key]) == 0 && !explicit && !replacedParent) {
 					continue
 				}
-				// An explicit parent request ID also identifies priority-first writers.
-				scoped = scoped || pair.requestParent() || source == pair
+				scoped = scoped || explicit || source == pair
 			}
 			if numeric || (old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
 				claimed[key] = true
@@ -387,6 +390,61 @@ func (c *samplingSnapshot) fieldSource(key string, replay *samplingSnapshot) (id
 		return idPair{}, false
 	}
 	return c.pairs[i], true
+}
+
+// An adapter may buffer a conditional marker past another pair. Start
+// with write order for opaque names, then prefer exact ID namespaces.
+func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[string]idPair {
+	if replay == nil {
+		return nil
+	}
+	var sources map[string]idPair
+	for key := range replay.delegatedPriorities {
+		original := len(metadata.MD(c.MDCarrier)[key]) > 0
+		probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
+		if original == probed {
+			continue
+		}
+		if sources == nil {
+			sources = make(map[string]idPair)
+		}
+		sources[key], _ = c.fieldSource(key, replay)
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	for _, pair := range c.pairs {
+		prefix, ok := pair.namespace()
+		if !ok {
+			continue
+		}
+		for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
+			for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
+				if _, conditional := sources[key]; conditional {
+					sources[key] = pair
+				}
+			}
+		}
+	}
+	return sources
+}
+
+// A mode and a flag may be aliases in a buffered batch. Matching
+// sampling values alone do not tie fields from different pairs together.
+func (c *samplingSnapshot) modeAlias(key, mode string, priority int, boolean bool) bool {
+	i, wroteFlag := c.fieldPair[key]
+	j, wroteMode := c.fieldPair[mode]
+	if wroteFlag != wroteMode || (wroteFlag && c.pairs[i] != c.pairs[j]) {
+		return false
+	}
+	md := metadata.MD(c.MDCarrier)
+	flag, number := md[key], md[mode]
+	want := strconv.Itoa(priority)
+	if boolean {
+		want = strconv.FormatBool(priority > 0)
+	}
+	return len(flag) > 0 && len(number) > 0 &&
+		flag[len(flag)-1] == want && number[len(number)-1] == strconv.Itoa(priority)
 }
 
 // With W3C or B3, a decimal ID pair alone may just be correlation IDs.
@@ -414,16 +472,13 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 		if base, copyKey := strings.CutSuffix(key, "-copy"); copyKey && (len(before[base]) != 0 || len(fields[base]) != 0) {
 			key = base
 		}
-		// A mode and its enabled flag can be flushed as one batch.
-		// Only fold them if both representations follow both probes.
-		if stem, ok := strings.CutSuffix(key, "-enabled"); ok {
+		stem, boolean := strings.CutSuffix(key, "-enabled")
+		if !boolean {
+			stem = strings.TrimSuffix(key, "-mode-flag")
+		}
+		if stem != key {
 			mode := stem + "-mode"
-			matches := func(md metadata.MD, p int) bool {
-				flag, number := md[key], md[mode]
-				return len(flag) > 0 && len(number) > 0 &&
-					flag[len(flag)-1] == strconv.FormatBool(p > 0) && number[len(number)-1] == strconv.Itoa(p)
-			}
-			if matches(before, priority) && matches(fields, probe) {
+			if c.modeAlias(key, mode, priority, boolean) && replay.modeAlias(key, mode, probe, boolean) {
 				key = mode
 			}
 		}
@@ -670,20 +725,9 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
-			// Conditional priorities may be renamed by a buffering adapter.
-			// Check their exact source once, before sharing evidence across
-			// pairs. A different diagnostic pair must not borrow this field.
-			if replay != nil {
-				for key := range replay.delegatedPriorities {
-					original := len(metadata.MD(c.MDCarrier)[key]) > 0
-					probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
-					if original == probed || !strings.HasSuffix(key, "-priority") {
-						continue
-					}
-					source, ok := c.fieldSource(key, replay)
-					if ok && source.diagnostic() && shared(source.trace) && shared(source.parent) && changed(source.trace) && changed(source.parent) {
-						return true
-					}
+			for _, source := range c.conditionalSources(replay) {
+				if source.diagnostic() && shared(source.trace) && shared(source.parent) && changed(source.trace) && changed(source.parent) {
+					return true
 				}
 			}
 			// Confirm named decisions before evaluating request mirrors.
@@ -706,7 +750,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			// may be a renamed field of the surviving non-request pair.
 			requestFields := make(map[string]bool)
 			var requestTrace string
-			var requestChanged, requestParentChanged, scopedRequest bool
+			var requestChanged, requestParentChanged, scopedRequest, stableScoped bool
 			for _, pair := range c.pairs {
 				if !shared(pair.trace) || !correlationID(pair.trace) {
 					continue
@@ -721,6 +765,8 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 						requestChanged = true
 						scopedRequest = scopedRequest || scoped
 						requestParentChanged = requestParentChanged || (scoped && shared(pair.parent) && changed(pair.parent))
+					} else {
+						stableScoped = stableScoped || scoped
 					}
 				}
 			}
@@ -728,7 +774,10 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			// remaining fields once, independent of header write order.
 			companion := pairEvidence{
 				independent: hasTracePair, diagnostic: !hasTracePair,
-				corroborating: true, scopedRequest: scopedRequest, changedParent: requestParentChanged,
+				corroborating: true, changedParent: requestParentChanged,
+				// A stable request can reserve its own priority, but
+				// cannot lend scope to another, changed request.
+				scopedRequest: scopedRequest || (!requestChanged && stableScoped),
 			}
 			if requestTrace != "" && (!hasCompanion || len(claimed) > 0 ||
 				c.customDecision(span, out, companion, replay, priority, requestFields)) {

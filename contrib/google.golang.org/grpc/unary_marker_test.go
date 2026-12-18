@@ -2492,12 +2492,20 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"renamed-audit-drop", ext.ManualDrop, true, true},
 		{"other-audit-keep", ext.ManualKeep, true, false},
 		{"other-audit-drop", ext.ManualDrop, true, false},
+		{"other-audit-reordered", ext.ManualKeep, true, false},
+		{"reordered-keep", ext.ManualKeep, true, false},
+		{"reordered-drop", ext.ManualDrop, true, false},
+		{"opaque-keep", ext.ManualKeep, true, true},
+		{"opaque-drop", ext.ManualDrop, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			initial, key := tc.initial, "audit-priority"
 			writer := composedDecisions{keepOnlyAudit{dd}, "audit-id", "audit-parent", "", true}
 			if tc.transport {
 				key = "transport-priority"
+				if strings.HasPrefix(tc.name, "opaque-") {
+					key = "transport-mode"
+				}
 				writer.Propagator = mappedHeader{keepOnlyAudit{dd}, "audit-priority", key}
 				if !tc.replaceParent {
 					writer.trace, writer.parent = "custom-id", "custom-parent"
@@ -2507,7 +2515,17 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			if other {
 				writer = composedDecisions{writer, "audit-log-id", "audit-log-parent", "", true}
 			}
-			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
+			var injector tracer.Propagator = writer
+			if tc.name == "other-audit-reordered" {
+				injector = orderedHeaders{writer, []string{"audit-id", "audit-parent", writer.trace, writer.parent, key, "traceparent"}}
+			}
+			if strings.HasPrefix(tc.name, "reordered-") {
+				injector = orderedHeaders{
+					composedDecisions{writer, "audit-log-id", "audit-log-parent", "", true},
+					[]string{writer.trace, writer.parent, "audit-log-id", "audit-log-parent", key, "traceparent"},
+				}
+			}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(injector)))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
@@ -2605,6 +2623,12 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"bare-x-parent", "analytics-id", "x-parent", "transport-decision-log", false, false, true},
 		{"primary-flag", "audit-id", "audit-parent", "", false, false, true},
 		{"buffered-primary-flag", "audit-id", "audit-parent", "", false, false, true},
+		{"buffered-numeric-flag", "audit-id", "audit-parent", "", false, false, true},
+		{"split-flag", "audit-id", "audit-parent", "", false, false, false},
+		{"split-flag-both", "audit-id", "audit-parent", "", false, true, false},
+		{"request-first-correlation", "request-id", "x-parent-request-id", "request-priority", false, true, false},
+		{"early-stripped-parent", "request-id", "x-parent-request-id", "transport-decision-log", false, false, true},
+		{"unchanged-request", "operation-id", "span-id", "", false, false, true},
 		{"audit-first-priority", "audit-id", "audit-parent", "audit-route-priority", false, false, false},
 		{"request-first-log", "request-id", "x-parent-request-id", "request-priority", false, true, false},
 		{"request-first-audit", "request-id", "x-parent-request-id", "request-priority", false, true, false},
@@ -2727,7 +2751,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 				writer = p
 			case "sole-audit-opaque":
 				writer = mappedHeader{p, "custom-priority", ""}
-			case "early-log", "early-audit", "early-log-suffix":
+			case "early-log", "early-audit", "early-log-suffix", "early-stripped-parent":
 				customPriority = "request-priority"
 				writer = mappedHeader{orderedHeaders{p, []string{"custom-id", "custom-parent", "custom-priority", tc.priority, tc.trace, tc.parent, "traceparent"}}, "custom-priority", customPriority}
 			case "opaque-request-audit", "opaque-correlation-audit":
@@ -2738,6 +2762,13 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 				writer = p
 			case "companion-log-suffix":
 				writer = mappedHeader{p, "custom-priority", "transport-mode-log"}
+			case "request-first-correlation":
+				p.Propagator = composedDecisions{p.Propagator, "correlation-id", "x-parent-correlation-id", "", true}
+				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, "correlation-id", "x-parent-correlation-id", tc.priority, tc.trace, tc.parent, "traceparent"}}
+			case "unchanged-request":
+				customPriority = "transport-mode-log"
+				p.Propagator = composedDecisions{p.Propagator, "request-id", "x-parent-request-id", "request-priority", true}
+				writer = orderedHeaders{mappedHeader{p, "custom-priority", customPriority}, []string{"custom-id", "custom-parent", customPriority, "request-id", "x-parent-request-id", "request-priority", tc.trace, tc.parent, "traceparent"}}
 			case "request-first-log", "request-first-audit", "audit-first-priority":
 				customPriority = "transport-mode"
 				if tc.name == "request-first-log" {
@@ -2759,10 +2790,16 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			case "buffered-two-opaque":
 				customPriority = "transport-mode"
 				writer = orderedHeaders{mappedHeader{p, "custom-priority", customPriority}, []string{"custom-id", "custom-parent", tc.trace, tc.parent, customPriority, tc.priority, "traceparent", "tracestate"}}
-			case "primary-copy", "primary-flag", "split-copy", "buffered-primary-flag":
+			case "split-flag", "split-flag-both":
+				p.priority = "x-request-sampled"
+				writer = mappedHeader{mappedHeader{p, "custom-priority", "transport-mode"}, p.priority, "transport-enabled"}
+			case "primary-copy", "primary-flag", "split-copy", "buffered-primary-flag", "buffered-numeric-flag":
 				customPriority = "transport-mode"
 				p.standalone = true
 				writer = primaryAliases{p, strings.HasSuffix(tc.name, "primary-flag")}
+				if tc.name == "buffered-numeric-flag" {
+					writer = mappedHeader{orderedHeaders{writer, []string{"custom-id", "custom-parent", tc.trace, tc.parent, customPriority, "transport-mode-copy", "traceparent"}}, "transport-mode-copy", "transport-mode-flag"}
+				}
 				if tc.name == "buffered-primary-flag" {
 					writer = orderedHeaders{writer, []string{"custom-id", "custom-parent", tc.trace, tc.parent, customPriority, "transport-enabled", "traceparent"}}
 				}
@@ -2888,6 +2925,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			md := staged.Copy()
 			md.Set(tc.trace, "456")
+			if tc.name == "early-stripped-parent" {
+				md.Delete(tc.parent)
+			}
 			if strings.HasPrefix(tc.name, "stripped") {
 				md.Delete(tc.priority)
 			}
@@ -2914,6 +2954,12 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			}
 			if strings.HasSuffix(tc.name, "primary-flag") {
 				assert.Equal(t, []string{"true"}, out.Get("transport-enabled"))
+			}
+			if tc.name == "buffered-numeric-flag" {
+				assert.Equal(t, []string{"2"}, out.Get("transport-mode-flag"))
+			}
+			if tc.name == "unchanged-request" {
+				assert.Equal(t, []string{"2"}, out.Get("request-priority"))
 			}
 			if orphan != "" {
 				assert.Empty(t, staged.Get(tracer.DefaultTraceIDHeader))
