@@ -9,10 +9,13 @@ import (
 	stdnet "net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility"
+	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
 	civisibilitynet "github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils/net"
 
 	"github.com/stretchr/testify/require"
@@ -52,6 +55,63 @@ func TestExitCiVisibilityClosesCIVisibilityHTTPClientIdleConnections(t *testing.
 
 	require.Equal(t, civisibility.StateExited, civisibility.GetState())
 	waitForCIVisibilityHTTPConnectionState(t, closedConn, "closed")
+}
+
+type idleClosingMockCIVisibilityClient struct {
+	*mockCIVisibilityClient
+	closedCount atomic.Int32
+}
+
+func (m *idleClosingMockCIVisibilityClient) CloseIdleConnections() {
+	m.closedCount.Add(1)
+}
+
+func TestCloseCIVisibilityIdleConnectionsConcurrentWithSettingsInitialization(t *testing.T) {
+	resetCIVisibilityStateForTesting()
+	t.Cleanup(restoreCIVisibilityMockModeForTesting)
+
+	t.Setenv(constants.CIVisibilityGitUploadEnabledEnvironmentVariable, "false")
+
+	clientInstalled := make(chan struct{})
+	releaseSettings := make(chan struct{})
+	client := &idleClosingMockCIVisibilityClient{
+		mockCIVisibilityClient: &mockCIVisibilityClient{
+			getSettings: func() (*civisibilitynet.SettingsResponseData, error) {
+				close(clientInstalled)
+				<-releaseSettings
+				return &civisibilitynet.SettingsResponseData{}, nil
+			},
+		},
+	}
+	newCIVisibilityClientWithServiceNameFunc = func(string) civisibilitynet.Client {
+		return client
+	}
+
+	stopCloser := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ensureAdditionalFeaturesInitialization("test-service")
+	})
+	wg.Go(func() {
+		for {
+			closeCIVisibilityIdleConnections()
+			select {
+			case <-stopCloser:
+				return
+			default:
+			}
+		}
+	})
+
+	<-clientInstalled
+	// Exercise shutdown connection cleanup while ensureAdditionalFeaturesInitialization
+	// is still holding additionalFeaturesInitializationMu inside GetSettings.
+	closeCIVisibilityIdleConnections()
+	close(stopCloser)
+	close(releaseSettings)
+	wg.Wait()
+
+	require.GreaterOrEqual(t, client.closedCount.Load(), int32(1))
 }
 
 // signalCIVisibilityHTTPConnectionState records a connection state transition

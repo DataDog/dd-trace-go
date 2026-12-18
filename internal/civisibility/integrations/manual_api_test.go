@@ -372,7 +372,7 @@ func TestProcessRetryChildManualAPIsAreNoop(t *testing.T) {
 	require.Zero(t, searchCalls.Load())
 	require.Zero(t, tracerInitializationCalls.Load())
 	require.Equal(t, civisibility.StateUninitialized, civisibility.GetState())
-	require.Nil(t, ciVisibilityClient)
+	require.Nil(t, getCIVisibilityClient())
 	require.Nil(t, mTracer)
 	require.Empty(t, closeActions)
 	require.Nil(t, currentCIVisibilitySignalHandlerForTesting())
