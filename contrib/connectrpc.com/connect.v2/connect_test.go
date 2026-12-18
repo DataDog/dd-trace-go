@@ -3389,6 +3389,9 @@ func TestMergedInto(t *testing.T) {
 			span: map[string]string{"large": strings.Repeat("x", 8192)}, merged: true,
 		},
 		{name: "span's key of an empty item doesn't win", read: "a=1,b=2", value: "b=2", span: map[string]string{"a": ""}},
+		{name: "merged after the span's empty item", read: "a=1,b=2", value: "a=,a=1,b=2", span: map[string]string{"a": ""}, merged: true},
+		// Without LLM Observability, through a propagator that reads the carrier.
+		{name: "replaced with the span's empty item", read: "a=1", value: "a=", span: map[string]string{"a": ""}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			spanBaggage := func(handler func(key, value string) bool) {
@@ -3464,6 +3467,12 @@ func TestCallerBaggageWithLLMObs(t *testing.T) {
 		{
 			name: "span's item past the tracer's byte limit", caller: "large=small,tenant=acme", largeSpanItem: true, interceptors: 2, calls: 2,
 			want: []string{"tenant=acme"},
+		},
+		// The tracer injects no baggage, and skips the member whose key is the span's item.
+		{name: "only the key of the span's item past the tracer's byte limit", caller: "large=small", largeSpanItem: true, interceptors: 1, calls: 1},
+		{
+			name: "only the key of the span's item past the tracer's byte limit, stacked interceptors", caller: "large=small,llmobs.parent_id=stale",
+			largeSpanItem: true, interceptors: 2, calls: 2,
 		},
 		{name: "only stale llmobs members", caller: "llmobs.parent_id=stale", interceptors: 1, calls: 1},
 		{name: "only stale llmobs members, stacked interceptors", caller: "llmobs.parent_id=stale", interceptors: 2, calls: 2},

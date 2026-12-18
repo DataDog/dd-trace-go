@@ -43,8 +43,9 @@
 // header before it injects (see tracer.WithPropagator), without LLM Observability, the baggage
 // that the tracer replaces with the span's baggage items of all of its keys is taken for merged, so
 // a stream that injects its trace headers again doesn't add back the members with those keys that
-// the application added; and if the span has no baggage items, the baggage is removed if it only
-// holds the llmobs.* members that the tracer injects, or if its first member exceeds 8192 bytes.
+// the application added; and if the tracer injects no baggage, as when the span has no baggage
+// items, the baggage is removed if it only holds the llmobs.* members that the tracer injects and
+// members of the keys of the span's baggage items, or if its first other member exceeds 8192 bytes.
 //
 // A call to another procedure that an interceptor or a stream wrapper makes with the context that
 // it is given shares the CallInfo too, and so the request header: connect sends the outer call's

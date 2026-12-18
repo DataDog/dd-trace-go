@@ -675,6 +675,9 @@ func TestClientCallContextWatcher(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		end  func(*ClientCall)
+		// beginAfterClaim begins an operation once end has claimed the finish, before the watcher
+		// runs: an untraced operation, whose end can't be recorded.
+		beginAfterClaim bool
 		// wantCode is the recorded code, with the context's deadline as the watcher's error; nil if
 		// no error may be recorded.
 		wantCode any
@@ -689,6 +692,12 @@ func TestClientCallContextWatcher(t *testing.T) {
 		{
 			name: "the end of the response waits for a running watcher, which records nothing",
 			end:  func(c *ClientCall) { c.EndReceive(io.EOF, false, false) },
+		},
+		{
+			name:            "an operation begun once the finish is claimed doesn't hold back the watcher's error",
+			end:             func(c *ClientCall) { c.End(newTestError(CodeCanceled, "send canceled"), false, true, false) },
+			beginAfterClaim: true,
+			wantCode:        "deadline_exceeded",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -706,6 +715,10 @@ func TestClientCallContextWatcher(t *testing.T) {
 			case <-stopCalled:
 			case <-time.After(5 * time.Second):
 				t.Fatal("the operation did not stop the context watcher")
+			}
+			if test.beginAfterClaim {
+				require.False(t, c.Begin(), "the operation is traced once the finish is claimed")
+				defer c.End(nil, false, false, false)
 			}
 			select {
 			case <-endDone:
