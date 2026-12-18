@@ -381,10 +381,10 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 				}
 			}
 		}
-		if !e.on || !instrmcp.LLMObsEnabled() {
+		if !instrmcp.LLMObsEnabled() {
 			return next(ctx, request)
 		}
-		if telemetryMap, ok := telemetry.(map[string]any); ok {
+		if telemetryMap, ok := telemetry.(map[string]any); ok && e.on {
 			if intent := extractIntent(telemetryMap); intent != "" {
 				ctx = ContextWithIntent(ctx, intent)
 			}
@@ -406,7 +406,9 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		if session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
 			return next(contextWithConversation(ctx, conversation{id: session.SessionID(), source: instrmcp.SessionSourceTransport}), request)
 		}
-		if row != nil && row.SendsOnEveryCall {
+		// Reading the client and transport IDs above changes nothing the client receives, so it also
+		// runs with enrichment off. Only enrichment gives the agent a conversation ID.
+		if !e.on || (row != nil && row.SendsOnEveryCall) {
 			return next(ctx, request)
 		}
 		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
