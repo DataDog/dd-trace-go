@@ -466,6 +466,52 @@ func TestStreamingHandlerPanics(t *testing.T) {
 	}
 }
 
+// TestStreamingHandlerGoexit checks that runtime.Goexit in a handler or its stream finishes the
+// spans that it interrupts without an error, as a return does.
+func TestStreamingHandlerGoexit(t *testing.T) {
+	goexit := func() error {
+		runtime.Goexit()
+		return nil
+	}
+	for _, test := range []struct {
+		name      string
+		opts      []Option
+		stream    *fakeServerStream
+		handler   connectrpc.ServerFunc
+		wantSpans int
+	}{
+		{
+			name: "handler", stream: &fakeServerStream{}, wantSpans: 1,
+			handler: func(context.Context, connectrpc.Spec, connectrpc.ServerStream) error { return goexit() },
+		},
+		{name: "Receive", stream: &fakeServerStream{receive: goexit}, handler: receiveMessage, wantSpans: 2},
+		{name: "Send", stream: &fakeServerStream{send: goexit}, handler: sendMessage, wantSpans: 2},
+		{
+			name: "SendHeaders", stream: &fakeServerStream{sendHeaders: goexit}, wantSpans: 1,
+			handler: func(_ context.Context, _ connectrpc.Spec, stream connectrpc.ServerStream) error {
+				return stream.SendHeaders()
+			},
+		},
+		{
+			name: "Receive without a call span", opts: []Option{WithStreamCalls(false)}, stream: &fakeServerStream{receive: goexit},
+			handler: receiveMessage, wantSpans: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mt := startMockTracer(t)
+			assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() {
+				_ = traceFakeServer(context.Background(), bidiSpec, test.stream, test.handler, test.opts...)
+			}))
+			assert.Empty(t, mt.OpenSpans())
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, test.wantSpans)
+			for _, span := range spans {
+				assert.Nil(t, span.Tag(ext.ErrorMsg), span.OperationName())
+			}
+		})
+	}
+}
+
 // TestStreamingHandlerUnsafeErrors checks errors whose methods panic because of a nil pointer.
 func TestStreamingHandlerUnsafeErrors(t *testing.T) {
 	returnsErr := func(err error) connectrpc.ServerFunc {
