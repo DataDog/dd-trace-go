@@ -90,6 +90,7 @@ integration-suites:
     - otel_api_provider
     - otelhttp
     - profiler-autostart
+    - errortrace
     # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
     # civisibility_failnow_benchmark needs -bench and is in neither lane.
     - civisibility
