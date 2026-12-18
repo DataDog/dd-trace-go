@@ -747,43 +747,83 @@ func matchesDecision(original string, priority int, allowYesNo bool) bool {
 	return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || (allowYesNo && strings.EqualFold(original, "no"))
 }
 
-var priorityExtractor = sync.OnceValue(func() tracer.Propagator {
-	return tracer.NewPropagator(&tracer.PropagatorConfig{
-		InjectStyle: "datadog,tracecontext", ExtractStyle: "datadog,tracecontext", BehaviorExtract: "continue",
+func priorityExtractor(style string) func() tracer.Propagator {
+	return sync.OnceValue(func() tracer.Propagator {
+		return tracer.NewPropagator(&tracer.PropagatorConfig{
+			InjectStyle: style, ExtractStyle: style, BehaviorExtract: "continue",
+		})
 	})
-})
+}
 
-// A sampled bit alone cannot distinguish automatic and manual decisions.
-// Leave ID validation, propagation precedence and repeated headers to the tracer.
+var (
+	datadogPriority = priorityExtractor("datadog")
+	w3cPriority     = priorityExtractor("tracecontext")
+)
+
+// Extract independently: a malformed orphan priority must not prevent
+// extraction of a valid traceparent and tracestate.
 func forwardedPriority(out metadata.MD) (int, bool) {
-	if len(out.Get(tracer.DefaultPriorityHeader)) == 0 {
-		state := out.Get("tracestate")
-		if len(state) == 0 || !hasStatePriority(state[len(state)-1]) {
-			return 0, false
+	dd := out.Get(tracer.DefaultPriorityHeader)
+	if len(dd) > 0 && len(out.Get(tracer.DefaultTraceIDHeader)) > 0 {
+		if sc, err := datadogPriority().Extract(grpcutil.MDCarrier(out)); err == nil && sc != nil {
+			p, ok := sc.SamplingPriority()
+			return p, ok && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
 		}
 	}
-	sc, err := priorityExtractor().Extract(grpcutil.MDCarrier(out))
+	state := out.Get("tracestate")
+	var raw string
+	if len(state) > 0 {
+		raw = statePriority(state[len(state)-1])
+	} else if len(dd) > 0 {
+		// Some adapters forward a priority next to traceparent without
+		// Datadog IDs. Only accept it if the extracted priority agrees.
+		raw = dd[len(dd)-1]
+	}
+	explicit, err := strconv.Atoi(raw)
+	if err != nil || explicit < ext.PriorityUserReject || explicit > ext.PriorityUserKeep {
+		return 0, false
+	}
+	sc, err := w3cPriority().Extract(grpcutil.MDCarrier(out))
 	if err != nil || sc == nil {
 		return 0, false
 	}
 	p, ok := sc.SamplingPriority()
-	return p, ok && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
+	return p, ok && p == explicit
 }
 
-func hasStatePriority(state string) bool {
-	for member := range strings.SplitSeq(state, ",") {
-		if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "dd="); ok {
-			return strings.HasPrefix(fields, "s:") || strings.Contains(fields, ";s:")
-		}
+// The W3C extractor falls back to the sampled bit on malformed or
+// oversized state. That bit alone is not an explicit priority.
+func statePriority(state string) string {
+	if len(state) > 4096 {
+		return ""
 	}
-	return false
+	for member := range strings.SplitSeq(state, ",") {
+		member = strings.Trim(member, " \t")
+		fields, ok := strings.CutPrefix(member, "dd=")
+		if !ok {
+			continue
+		}
+		if len(member) > 256 {
+			return ""
+		}
+		for field := range strings.SplitSeq(fields, ";") {
+			if value, ok := strings.CutPrefix(field, "s:"); ok {
+				return value
+			}
+		}
+		break
+	}
+	return ""
 }
 
-// An allowlist can silently omit a synthetic tenant. An exact priority or
-// presence-only marker still conveys a decision. A normalized tenant label
-// alone does not, even if it happens to spell YES.
+// An allowlist can silently omit a synthetic tenant. An empty copied
+// label is not a presence marker. Numeric decisions may encode either
+// the priority itself or its sampled bit.
 func filteredDecision(value string, priority int, labels baggageValues, failed bool) bool {
-	if value == "" || value == strconv.Itoa(priority) {
+	if value == "" {
+		return !labels[""]
+	}
+	if value == strconv.Itoa(priority) || (value == "1" && priority > 0) || (value == "0" && priority <= 0) {
 		return true
 	}
 	decoded, err := url.PathUnescape(value)
@@ -824,6 +864,11 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		if priority != nil {
 			p = *priority
 		}
+		// A stale keep-only marker cannot explain an explicit drop
+		// (or vice versa). Allow fallback within the same decision.
+		if known && (p > 0) != (forwarded > 0) {
+			return
+		}
 		preferred := known && p == forwarded
 		var varied metadata.MD
 		probed := false
@@ -862,7 +907,12 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		c.updated = &selectorReplay{items: next, fields: fields}
 	}
 	for key, value := range rewritten {
-		if e := matches[key]; e.decision || (value != "" && !e.copied) {
+		e, matched := matches[key]
+		if known && !matched && slices.Contains(fields[key], value) {
+			// Only an opposite-decision replay wrote this value.
+			continue
+		}
+		if e.decision || (value != "" && !e.copied) {
 			return true
 		}
 	}
