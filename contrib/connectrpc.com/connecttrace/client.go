@@ -233,7 +233,7 @@ func (s *ClientCall) requestFinish(err error) {
 		switch {
 		case !record || s.responseEnded:
 			// Nothing to record, or the caller already has the RPC's result.
-		case s.active > 0:
+		case s.active > 0 && !s.finishClaimed.Load():
 			// An operation in flight may still return the clean end of the response.
 			s.contextCandidate = candidate
 		default:
