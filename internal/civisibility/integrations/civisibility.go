@@ -366,7 +366,7 @@ func exitCiVisibility(stopSignalHandler bool) {
 // closeCIVisibilityIdleConnections releases keep-alive connections after all CI
 // Visibility components have completed their shutdown flushes.
 func closeCIVisibilityIdleConnections() {
-	if closer, ok := ciVisibilityClient.(ciVisibilityIdleConnectionCloser); ok {
+	if closer, ok := getCIVisibilityClient().(ciVisibilityIdleConnectionCloser); ok {
 		closer.CloseIdleConnections()
 	}
 	civisibilitynet.CloseIdleConnections()
