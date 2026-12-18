@@ -1,0 +1,118 @@
+SIGSEGV: segmentation violation
+PC=0x484c34 m=0 sigcode=1 addr=0x0
+signal arrived during cgo execution
+
+goroutine 1 gp=0x4603d51b41e0 m=0 mp=0x56a060 [syscall]:
+cLeaf
+	/tmp/cgox/real/crash.c:3 pc=0x484c34
+runtime.cgocall(0x484bcc, 0x4603d5232f18)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/cgocall.go:167 +0x44 fp=0x4603d5232ee0 sp=0x4603d5232ea0 pc=0x471e84
+main._Cfunc_cRoot()
+	_cgo_gotypes.go:48 +0x30 fp=0x4603d5232f10 sp=0x4603d5232ee0 pc=0x484b20
+main.goCaller(...)
+	/tmp/cgox/real/main.go:11
+main.main()
+	/tmp/cgox/real/main.go:13 +0x1c fp=0x4603d5232f30 sp=0x4603d5232f10 pc=0x484b5c
+runtime.main()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:290 +0x2b4 fp=0x4603d5232fd0 sp=0x4603d5232f30 pc=0x4445a4
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d5232fd0 sp=0x4603d5232fd0 pc=0x4792e4
+
+goroutine 2 gp=0x4603d51b4d20 m=nil [force gc (idle)]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:462 +0xbc fp=0x4603d5224f90 sp=0x4603d5224f70 pc=0x47390c
+runtime.goparkunlock(...)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:468
+runtime.forcegchelper()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:375 +0xb4 fp=0x4603d5224fd0 sp=0x4603d5224f90 pc=0x4448c4
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d5224fd0 sp=0x4603d5224fd0 pc=0x4792e4
+created by runtime.init.7 in goroutine 1
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:363 +0x24
+
+goroutine 3 gp=0x4603d51b52c0 m=nil [GC sweep wait]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:462 +0xbc fp=0x4603d5225770 sp=0x4603d5225750 pc=0x47390c
+runtime.goparkunlock(...)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:468
+runtime.bgsweep(0x4603d524e000)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcsweep.go:279 +0x9c fp=0x4603d52257b0 sp=0x4603d5225770 pc=0x43022c
+runtime.gcenable.gowrap1()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go:214 +0x20 fp=0x4603d52257d0 sp=0x4603d52257b0 pc=0x4219f0
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d52257d0 sp=0x4603d52257d0 pc=0x4792e4
+created by runtime.gcenable in goroutine 1
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go:214 +0x6c
+
+goroutine 4 gp=0x4603d51b54a0 m=nil [GC scavenge wait]:
+runtime.gopark(0x4603d524e000?, 0x4b9a60?, 0x1?, 0x0?, 0x4603d51b54a0?)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:462 +0xbc fp=0x4603d5225f60 sp=0x4603d5225f40 pc=0x47390c
+runtime.goparkunlock(...)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:468
+runtime.(*scavengerState).park(0x569560)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go:425 +0x5c fp=0x4603d5225f90 sp=0x4603d5225f60 pc=0x42de3c
+runtime.bgscavenge(0x4603d524e000)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgcscavenge.go:653 +0x44 fp=0x4603d5225fb0 sp=0x4603d5225f90 pc=0x42e354
+runtime.gcenable.gowrap2()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go:215 +0x20 fp=0x4603d5225fd0 sp=0x4603d5225fb0 pc=0x4219b0
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d5225fd0 sp=0x4603d5225fd0 pc=0x4792e4
+created by runtime.gcenable in goroutine 1
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mgc.go:215 +0xac
+
+goroutine 18 gp=0x4603d52843c0 m=nil [GOMAXPROCS updater (idle)]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:462 +0xbc fp=0x4603d5220770 sp=0x4603d5220750 pc=0x47390c
+runtime.goparkunlock(...)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:468
+runtime.updateMaxProcsGoroutine()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:7095 +0xf4 fp=0x4603d52207d0 sp=0x4603d5220770 pc=0x453104
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d52207d0 sp=0x4603d52207d0 pc=0x4792e4
+created by runtime.defaultGOMAXPROCSUpdateEnable in goroutine 1
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:7083 +0x48
+
+goroutine 19 gp=0x4603d5284960 m=nil [finalizer wait]:
+runtime.gopark(0x0?, 0x0?, 0xb8?, 0x45?, 0x474414?)
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/proc.go:462 +0xbc fp=0x4603d5224580 sp=0x4603d5224560 pc=0x47390c
+runtime.runFinalizers()
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mfinal.go:210 +0x100 fp=0x4603d52247d0 sp=0x4603d5224580 pc=0x420ac0
+runtime.goexit({})
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/asm_arm64.s:1447 +0x4 fp=0x4603d52247d0 sp=0x4603d52247d0 pc=0x4792e4
+created by runtime.createfing in goroutine 1
+	/home/bits/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.0.linux-arm64/src/runtime/mfinal.go:172 +0x78
+
+r0      0x0
+r1      0x484bcc
+r2      0x4603d5232e90
+r3      0x569860
+r4      0x170
+r5      0x4603d5232e98
+r6      0x4603d51b4270
+r7      0x2
+r8      0x56a060
+r9      0x4603d5232f18
+r10     0x0
+r11     0x0
+r12     0xfa35c4024350
+r13     0xffffe62f6970
+r14     0x1ce2cd4
+r15     0x0
+r16     0x4603d52323a0
+r17     0xfa35c3ed7320
+r18     0x4
+r19     0x8c00
+r20     0x4603d5232e10
+r21     0x56a060
+r22     0x1
+r23     0xffffe62f6b78
+r24     0x0
+r25     0x0
+r26     0x4b9598
+r27     0x10
+r28     0x569860
+r29     0xffffe62f6910
+lr      0x484c4c
+sp      0xffffe62f6910
+pc      0x484c34
+fault   0x0

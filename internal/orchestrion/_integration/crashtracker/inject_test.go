@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -18,8 +17,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -51,8 +52,8 @@ func TestCrashtrackerMainInjection(t *testing.T) {
 		plainBinary += ".exe"
 	}
 
-	buildVictim(t, moduleRoot, injectedBinary, true)
-	buildVictim(t, moduleRoot, plainBinary, false)
+	buildVictim(t, moduleRoot, injectedBinary, victimImportPath, true)
+	buildVictim(t, moduleRoot, plainBinary, victimImportPath, false)
 
 	received := make(chan []byte, 2)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -79,8 +80,8 @@ func TestCrashtrackerMainInjection(t *testing.T) {
 		// crashtracker.Start() called directly, not via injection, is
 		// otherwise known to work there), and discarding stdout/stderr left
 		// no way to tell whether the injected Start() call ran at all, ran
-		// and failed to spawn the monitor, or spawned a monitor that failed
-		// to upload.
+		// and failed to start the application child, or started it and the
+		// supervisor failed to upload.
 		t.Fatalf("timed out waiting for crash report from orchestrion-built victim\nvictim output:\n%s", injectedOut)
 	}
 
@@ -134,7 +135,7 @@ func TestCrashtrackerIsFirstMainStatement(t *testing.T) {
 	defer cancel()
 	cmd := orchestrionCommand(ctx, "go", "build", "-a", "-work", "-o", filepath.Join(t.TempDir(), "victim-order"), victimImportPath)
 	cmd.Dir = moduleRoot
-	out, err := cmd.CombinedOutput()
+	out, err := runCrashtrackerCombinedOutput(t, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatal("build victim with -work: timeout")
 	}
@@ -166,15 +167,48 @@ func TestCrashtrackerIsFirstMainStatement(t *testing.T) {
 		t.Fatal("woven main()'s body is empty")
 	}
 
-	first := mainFunc.Body.List[0]
-	var buf strings.Builder
-	if err := format.Node(&buf, fset, first); err != nil {
-		t.Fatalf("format main()'s first statement: %v", err)
+	if first := mainFunc.Body.List[0]; !isCrashtrackerStart(first, file.Imports) {
+		t.Fatalf("main() first statement at %s does not call crashtracker.Start()", fset.Position(first.Pos()))
 	}
-	src := buf.String()
-	if !strings.Contains(src, "crashtracker") || !strings.Contains(src, "Start") {
-		t.Fatalf("main()'s first statement is not crashtracker.Start(); got:\n%s", src)
+}
+
+func isCrashtrackerStart(stmt ast.Stmt, imports []*ast.ImportSpec) bool {
+	// Orchestrion wraps prepended statements in a block to isolate their scope.
+	if block, ok := stmt.(*ast.BlockStmt); ok && len(block.List) > 0 {
+		stmt = block.List[0]
 	}
+	ifStmt, ok := stmt.(*ast.IfStmt)
+	if !ok {
+		return false
+	}
+	init, ok := ifStmt.Init.(*ast.AssignStmt)
+	if !ok || len(init.Rhs) != 1 {
+		return false
+	}
+	call, ok := init.Rhs[0].(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return false
+	}
+	selector, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || selector.Sel.Name != "Start" {
+		return false
+	}
+	pkg, ok := selector.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	for _, spec := range imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || importPath != "github.com/DataDog/dd-trace-go/v2/crashtracker" {
+			continue
+		}
+		name := path.Base(importPath)
+		if spec.Name != nil {
+			name = spec.Name.Name
+		}
+		return pkg.Name == name
+	}
+	return false
 }
 
 // parseWorkDir extracts the temporary work directory path go build reports
@@ -236,16 +270,16 @@ func integrationModuleRoot(t *testing.T) string {
 // uninstrumented `go build` otherwise. The two modes share their timeout and
 // error-reporting shape so a fix to one (e.g. the deadline) cannot miss the
 // other.
-func buildVictim(t *testing.T, moduleRoot, output string, instrumented bool) {
+func buildVictim(t *testing.T, moduleRoot, output, importPath string, instrumented bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	var cmd *exec.Cmd
 	if instrumented {
-		cmd = orchestrionCommand(ctx, "go", "build", "-o", output, victimImportPath)
+		cmd = orchestrionCommand(ctx, "go", "build", "-o", output, importPath)
 	} else {
-		cmd = exec.CommandContext(ctx, "go", "build", "-o", output, victimImportPath)
+		cmd = exec.CommandContext(ctx, "go", "build", "-o", output, importPath)
 		// This build must never be orchestrion-instrumented -- that is the
 		// whole point of the negative assertion in TestCrashtrackerMainInjection.
 		// DRIVER and TOOLEXEC CI modes activate orchestrion via an explicit
@@ -260,7 +294,7 @@ func buildVictim(t *testing.T, moduleRoot, output string, instrumented bool) {
 	}
 	cmd.Dir = moduleRoot
 
-	out, err := cmd.CombinedOutput()
+	out, err := runCrashtrackerCombinedOutput(t, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("build victim (instrumented=%v): timeout", instrumented)
 	}
@@ -314,7 +348,7 @@ func runVictim(t *testing.T, binary, agentURL string) []byte {
 		// branch that does set it.
 		"DD_SERVICE=crashtracker-ordering-proof",
 	)
-	out, err := cmd.CombinedOutput()
+	out, err := runCrashtrackerCombinedOutput(t, cmd)
 	if ctx.Err() == context.DeadlineExceeded {
 		t.Fatalf("run victim %q: timeout", binary)
 	}
@@ -335,13 +369,14 @@ func runVictim(t *testing.T, binary, agentURL string) []byte {
 // DD_TRACE_AGENT_URL: an ambient key from a developer's shell or CI
 // environment would send the victim's report to the real intake instead of
 // srv, and the caller would wait out its full 15s timeout for a report that
-// never arrives.
+// never arrives. The internal crash-pipe marker must not select the child
+// role in an unrelated victim process.
 func filterInjectionEnv(env []string) []string {
 	filtered := make([]string, 0, len(env))
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "DD_TRACE_AGENT_URL=") ||
 			strings.HasPrefix(kv, "DD_CRASHTRACKING_ENABLED=") ||
-			strings.HasPrefix(kv, "DD_CRASHTRACKING_IS_MONITOR_PROCESS=") ||
+			strings.HasPrefix(kv, "_DD_CRASHTRACKING_SUPERVISED_FD=") ||
 			strings.HasPrefix(kv, "DD_TRACE_ENABLED=") ||
 			strings.HasPrefix(kv, "DD_INSTRUMENTATION_TELEMETRY_ENABLED=") ||
 			strings.HasPrefix(kv, "DD_REMOTE_CONFIGURATION_ENABLED=") ||
