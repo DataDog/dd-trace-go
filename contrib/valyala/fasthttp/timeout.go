@@ -187,9 +187,11 @@ type timeoutEvent struct {
 //     the owner must not give the live RequestCtx back to the server while the
 //     worker still uses it. abort sends a detached 500 response and finishes
 //     all scopes.
-//  10. Timer pool and drain. They remove one allocation for each request, and
-//     they prevent an old tick from expiring a new deadline when the program
-//     uses asynchronous timer channels (before Go 1.23 semantics).
+//  10. Timer pool. It removes one allocation for each request. When Stop
+//     returns false (the timer already expired or is firing concurrently),
+//     the timer is discarded rather than reset or pooled, so an in-flight
+//     asynchronous tick (before Go 1.23 / GODEBUG=asynctimerchan=1) can never
+//     expire a later deadline or another request.
 type timeoutLayer struct {
 	ctx    *fasthttp.RequestCtx
 	events chan timeoutEvent
@@ -380,7 +382,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 	}()
 
 	timer := acquireTimer(time.Until(l.earliestDeadline().at))
-	defer releaseTimer(timer)
+	defer func() { releaseTimer(timer) }()
 	for {
 		select {
 		case event := <-l.events:
@@ -433,7 +435,7 @@ func (l *timeoutLayer) run(h fasthttp.RequestHandler, workers chan struct{}) {
 				}
 				event.reply <- struct{}{}
 			case event.deadline != nil:
-				l.updateDeadline(timer, event)
+				timer = l.updateDeadline(timer, event)
 				event.reply <- struct{}{}
 			}
 		case <-l.workerDone:
@@ -538,10 +540,10 @@ func (l *timeoutLayer) abort() {
 	}
 }
 
-// updateDeadline adds or removes the deadline of event. Then it sets timer to
-// the earliest active deadline. A removed deadline can have expired already,
-// so resetTimer must discard its tick.
-func (l *timeoutLayer) updateDeadline(timer *time.Timer, event timeoutEvent) {
+// updateDeadline adds or removes the deadline of event. Then it returns a timer
+// set to the earliest active deadline. A removed deadline can have expired
+// already, so resetTimer discards the old timer if Stop returns false.
+func (l *timeoutLayer) updateDeadline(timer *time.Timer, event timeoutEvent) *time.Timer {
 	if event.addDeadline {
 		l.deadlines = append(l.deadlines, event.deadline)
 	} else {
@@ -552,7 +554,7 @@ func (l *timeoutLayer) updateDeadline(timer *time.Timer, event timeoutEvent) {
 			}
 		}
 	}
-	resetTimer(timer, time.Until(l.earliestDeadline().at))
+	return resetTimer(timer, time.Until(l.earliestDeadline().at))
 }
 
 func (l *timeoutLayer) earliestDeadline() *timeoutDeadline {
@@ -624,31 +626,25 @@ func acquireTimer(d time.Duration) *time.Timer {
 	return time.NewTimer(d)
 }
 
-// resetTimer changes the expiry of timer to d. The timer must not deliver a
-// value from an earlier expiry. With synchronous timer channels (the default
-// since Go 1.23), Stop guarantees this. The drain is for programs that use
-// asynchronous timer channels: GODEBUG=asynctimerchan=1, or a main module
-// that declares a Go version before 1.23. In those programs, an expired timer
-// keeps its value in the channel until a receive.
-func resetTimer(timer *time.Timer, d time.Duration) {
-	stopTimer(timer)
-	timer.Reset(d)
+// resetTimer returns a timer set to d that will not deliver a value from an
+// earlier expiry. When Stop returns true, no tick is queued or in flight, so
+// the timer is reused in place. When Stop returns false, a program with
+// asynchronous timer channels (GODEBUG=asynctimerchan=1, or a main module
+// before Go 1.23) may still have a tick in flight to timer.C that a
+// non-blocking drain would miss; abandon timer and acquire a clean one instead.
+func resetTimer(timer *time.Timer, d time.Duration) *time.Timer {
+	if timer.Stop() {
+		timer.Reset(d)
+		return timer
+	}
+	return acquireTimer(d)
 }
 
-// releaseTimer puts timer back in the pool. A timer from the pool must not
-// deliver a value from its previous use.
+// releaseTimer puts timer back in the pool only when Stop returns true. When
+// Stop returns false, an asynchronous tick may still be in flight to timer.C;
+// pooling that timer could expire a later unrelated request immediately.
 func releaseTimer(timer *time.Timer) {
-	stopTimer(timer)
-	timerPool.Put(timer)
-}
-
-// stopTimer stops timer and removes a value that is in its channel. Only the
-// owner of the timer receives from the channel, so the drain cannot block.
-func stopTimer(timer *time.Timer) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
+	if timer.Stop() {
+		timerPool.Put(timer)
 	}
 }
