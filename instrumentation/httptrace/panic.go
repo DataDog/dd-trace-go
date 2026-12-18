@@ -19,13 +19,36 @@ import (
 // RecordPanic sets the recovered panic value v as the error of span, with a stack that starts where it panicked.
 // Call it from the deferred function that recovered v. It ignores http.ErrAbortHandler.
 func RecordPanic(span *tracer.Span, v any) {
+	recordPanic(span, v, false)
+}
+
+// recordPanic does RecordPanic's work, skipping the stack capture when
+// noStack is set, for handlers that configured NoDebugStack.
+func recordPanic(span *tracer.Span, v any, noStack bool) {
 	if v == http.ErrAbortHandler {
 		return
 	}
 	if v == nil {
 		v = new(runtime.PanicNilError)
 	}
-	span.SetTag(ext.Error, internal.PanicError{Value: v})
+	span.SetTag(ext.Error, internal.PanicError{Value: v, NoStack: noStack})
+}
+
+// noDebugStackFinishOpts reports whether any of the finish options sets
+// NoDebugStack, so a recorded panic can skip the stack capture entirely.
+func noDebugStackFinishOpts(opts []tracer.FinishOption) bool {
+	return finishConfigFromOpts(opts).NoDebugStack
+}
+
+// finishConfigFromOpts evaluates opts into a finish configuration, skipping nil options.
+func finishConfigFromOpts(opts []tracer.FinishOption) *tracer.FinishConfig {
+	fc := &tracer.FinishConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(fc)
+		}
+	}
+	return fc
 }
 
 // recoverHidesNilPanics reports whether recover returns nil for a panic(nil),

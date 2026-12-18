@@ -1470,6 +1470,27 @@ func TestSpanPanicError(t *testing.T) {
 	}
 }
 
+// A NoStack panic error, set for a handler that configured NoDebugStack,
+// records the message and type without capturing any stack.
+func TestSpanPanicErrorNoStack(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	span.SetTag(ext.Error, sharedinternal.PanicError{Value: "boom", NoStack: true})
+
+	assert.Equal(t, int32(1), span.error)
+	errMsg, _ := getMeta(span, ext.ErrorMsg)
+	assert.Equal(t, "handler panicked", errMsg)
+	errType, _ := getMeta(span, ext.ErrorType)
+	assert.Equal(t, "string", errType)
+	_, ok := getMeta(span, ext.ErrorStack)
+	assert.False(t, ok, "error.stack must not be captured")
+	_, ok = getMeta(span, ext.ErrorHandlingStack)
+	assert.False(t, ok, "error.handling_stack must not be captured")
+}
+
 // A panic that enough middleware layers recover and raise again pushes the
 // first runtime.gopanic boundary past what a depth-limited capture keeps, so
 // the recorded stack must still be attributed to the original panic site.

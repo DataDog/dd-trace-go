@@ -136,7 +136,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 		}
 		panicked := v != nil && v != http.ErrAbortHandler
 		if panicked {
-			RecordPanic(span, v)
+			recordPanic(span, v, noDebugStackFinishOpts(cfg.FinishOpts))
 		}
 		if secAfterHandle != nil {
 			secAfterHandle()

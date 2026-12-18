@@ -641,7 +641,7 @@ func (s *Span) setTagLocked(key string, value any) {
 	switch key {
 	case ext.Error:
 		if p, ok := value.(sharedinternal.PanicError); ok {
-			s.setTagPanicLocked(p.Value)
+			s.setTagPanicLocked(p.Value, p.NoStack)
 			return
 		}
 		s.setTagErrorLocked(value, errorConfig{
@@ -982,12 +982,12 @@ func takeStacktrace(depth uint, skip uint) string {
 
 // setTagPanicLocked sets the value v of a recovered panic as the span error.
 // +checklocks:s.mu
-func (s *Span) setTagPanicLocked(v any) {
+func (s *Span) setTagPanicLocked(v any, noStack bool) {
 	assert.RWMutexLocked(&s.mu)
 	s.setErrorFlagLocked(true)
 	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(v))
 	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
-	if s.noDebugStack {
+	if noStack || s.noDebugStack {
 		return
 	}
 	stack := panicStack()
