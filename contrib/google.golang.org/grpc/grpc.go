@@ -335,7 +335,8 @@ func (p idPair) namespace() (string, bool) {
 
 // Match a decision to its ID namespace only when it actually follows
 // the sampling probe. A static header with a matching name is not evidence.
-func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, priority int, out metadata.MD, claimed map[string]bool) (found, scoped bool) {
+func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, priority int, out metadata.MD, claimed map[string]bool) (found, scoped bool) {
+	pair := c.pairs[index]
 	prefix, ok := pair.namespace()
 	if !ok || replay == nil {
 		return false, false
@@ -358,26 +359,29 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 				parents := out.Get(pair.parent)
 				explicit := pair.requestParent() && len(parents) != 0
 				replacedParent := len(parents) > 0 && parents[len(parents)-1] != c.spanID
+				// A stripped x- alias with the same parent still names this pair.
+				namespace, _ := source.namespace()
+				own := source == pair || (namespace == prefix && strings.EqualFold(source.parent, pair.parent) && len(out.Get(source.trace)) == 0)
 				// A different correlation pair may precede a priority-first
 				// writer. A lone logging ID edit cannot establish that link.
-				if correlationID(source.trace) && source != pair && !(explicit && replacedParent) {
+				if correlationID(source.trace) && !own && !(explicit && replacedParent) {
 					continue
 				}
-				// Do not reserve a changed producer's priority for a stable
-				// request just because its parent has an explicit name.
-				if source != pair && source.trace != "" {
+				// A changed producer can own a priority written before the
+				// request. Later logging IDs can merely interrupt a buffered
+				// request write and must not take over its named priority.
+				if !own && source.trace != "" && !source.diagnostic() && c.fieldPair[key] < index {
 					ids, request := out.Get(source.trace), out.Get(pair.trace)
 					if len(ids) != 0 && ids[len(ids)-1] != c.traceID && len(request) != 0 && request[len(request)-1] == c.traceID {
 						continue
 					}
 				}
-				// A direct priority write still identifies the request
-				// when middleware strips both its parent and priority.
-				direct := source == pair && pair.requestParent()
-				if !numeric || (len(out[key]) == 0 && !direct && !explicit && !replacedParent) {
+				// A matching numeric priority and staged request parent
+				// identify the pair even if both are stripped, in either order.
+				if !numeric || (len(out[key]) == 0 && !pair.requestParent() && !replacedParent) {
 					continue
 				}
-				scoped = scoped || explicit || source == pair
+				scoped = scoped || explicit || own
 			}
 			if numeric || (old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(*replay.previous > 0)) {
 				claimed[key] = true
@@ -403,7 +407,7 @@ func (c *samplingSnapshot) fieldSource(key string, replay *samplingSnapshot) (id
 
 // An adapter may buffer a conditional marker past another pair. Start
 // with write order for opaque names, then prefer exact ID namespaces.
-func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[string]idPair {
+func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot, survives func(idPair) bool) map[string]idPair {
 	if replay == nil {
 		return nil
 	}
@@ -411,7 +415,12 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[stri
 	for key := range replay.delegatedPriorities {
 		original := len(metadata.MD(c.MDCarrier)[key]) > 0
 		probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
-		if original == probed || (diagnosticField(key) && !strings.HasSuffix(key, "-priority") && !strings.HasSuffix(key, "-sampled")) {
+		if original == probed {
+			continue
+		}
+		// Keep-only markers are decisions, unlike diagnostic notes.
+		keep := strings.HasSuffix(key, "-keep") && probed == (*replay.previous > 0)
+		if diagnosticField(key) && !keep && !strings.HasSuffix(key, "-priority") && !strings.HasSuffix(key, "-sampled") {
 			continue
 		}
 		if sources == nil {
@@ -427,7 +436,7 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[stri
 	owners := make(map[string]idPair)
 	for _, pair := range c.pairs {
 		prefix, ok := pair.namespace()
-		if !ok || (c.traceID == c.spanID && pair.isCopy()) {
+		if !ok || !survives(pair) {
 			continue
 		}
 		if prev, seen := owners[prefix]; seen && prev != pair {
@@ -440,7 +449,7 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot) map[stri
 		if pair.trace == "" {
 			continue
 		}
-		for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
+		for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled", "-keep"} {
 			for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
 				if _, conditional := sources[key]; conditional {
 					sources[key] = pair
@@ -477,7 +486,7 @@ func matchingMode(md metadata.MD, key, mode string, boolean bool) bool {
 		if err != nil {
 			return false
 		}
-		want = strconv.FormatBool(priority > 0)
+		return strings.EqualFold(flag[len(flag)-1], strconv.FormatBool(priority > 0))
 	}
 	return flag[len(flag)-1] == want
 }
@@ -513,7 +522,8 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 		}
 		if stem != key {
 			mode := stem + "-mode"
-			if matchingMode(out, key, mode, boolean) && c.modeAlias(key, mode, priority, boolean) && replay.modeAlias(key, mode, probe, boolean) {
+			// A stripped flag cannot contradict the two probes.
+			if (len(out[key]) == 0 || matchingMode(out, key, mode, boolean)) && c.modeAlias(key, mode, priority, boolean) && replay.modeAlias(key, mode, probe, boolean) {
 				key = mode
 			}
 		}
@@ -760,18 +770,27 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 		claimed := make(map[string]bool)
 		if (otherFormat && !stagedID) || (!otherFormat && len(c.pairs) > 1) {
 			replay, priority = c.decisionProbe(span)
-			for _, source := range c.conditionalSources(replay) {
-				if source.diagnostic() && !rootCopy(source) && shared(source.trace) && shared(source.parent) && changed(source.trace) && changed(source.parent) {
+			survives := func(p idPair) bool {
+				if !shared(p.trace) || !shared(p.parent) {
+					return false
+				}
+				// Equal IDs at a local root need not remain copies after
+				// middleware injects a different trace and parent.
+				trace, parent := out.Get(p.trace), out.Get(p.parent)
+				return !rootCopy(p) || trace[len(trace)-1] != parent[len(parent)-1]
+			}
+			for _, source := range c.conditionalSources(replay, survives) {
+				if source.diagnostic() && survives(source) && changed(source.trace) && changed(source.parent) {
 					return true
 				}
 			}
 			// Confirm named decisions before evaluating request mirrors.
 			// A sampled audit pair counts regardless of injection order.
-			for _, pair := range c.pairs {
+			for i, pair := range c.pairs {
 				if correlationID(pair.trace) || !shared(pair.trace) {
 					continue
 				}
-				if found, _ := c.claimDecision(pair, replay, priority, out, claimed); !found {
+				if found, _ := c.claimDecision(i, replay, priority, out, claimed); !found {
 					continue
 				}
 				if changed(pair.trace) {
@@ -786,7 +805,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			requestFields := make(map[string]bool)
 			var requestTrace string
 			var requestChanged, requestParentChanged, scopedRequest, stableScoped bool
-			for _, pair := range c.pairs {
+			for i, pair := range c.pairs {
 				if !shared(pair.trace) || !correlationID(pair.trace) {
 					continue
 				}
@@ -794,7 +813,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				if !hasCompanion && correlationID(pair.parent) {
 					continue
 				}
-				if found, scoped := c.claimDecision(pair, replay, priority, out, requestFields); found {
+				if found, scoped := c.claimDecision(i, replay, priority, out, requestFields); found {
 					requestTrace = pair.trace
 					if changed(pair.trace) {
 						requestChanged = true
