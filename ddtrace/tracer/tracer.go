@@ -1469,6 +1469,14 @@ type samplingConfig struct {
 	sequence        atomic.Uint64
 }
 
+// A buffering adapter can forward the configured key after the writer returns.
+func (c *samplingConfig) priorityHeader() (string, bool) {
+	if cfg := c.last.Load(); cfg != nil {
+		return cfg.PriorityHeader, c.writingPriority.Load()
+	}
+	return "", false
+}
+
 func (c *samplingConfig) traceHeader() (string, uint64) {
 	if cfg := c.writing.Load(); cfg != nil {
 		return cfg.TraceHeader, c.sequence.Load()
@@ -1520,8 +1528,8 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 					snapshot.ObserveDatadogTraceWrites(config.traceHeader)
 				}
 				// Observe the wire key after any adapter renaming or filtering.
-				if snapshot, ok := carrier.(interface{ ObserveDatadogPriorityWrites(func() bool) }); ok {
-					snapshot.ObserveDatadogPriorityWrites(config.writingPriority.Load)
+				if snapshot, ok := carrier.(interface{ ObserveDatadogPriorityWrites(func() (string, bool)) }); ok {
+					snapshot.ObserveDatadogPriorityWrites(config.priorityHeader)
 				}
 				samplingConfigs.Store(view, &config)
 				defer samplingConfigs.Delete(view)

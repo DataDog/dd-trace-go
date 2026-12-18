@@ -137,7 +137,7 @@ type samplingSnapshot struct {
 	spanID            string
 	pending           string
 	traceWrite        func() (string, uint64)
-	priorityWrite     func() bool
+	priorityWrite     func() (string, bool)
 	datadogPriorities map[string]bool
 	delegated         []traceFieldWrite
 	pairs             []idPair
@@ -166,7 +166,7 @@ func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint
 	c.traceWrite = header
 }
 
-func (c *samplingSnapshot) ObserveDatadogPriorityWrites(writing func() bool) {
+func (c *samplingSnapshot) ObserveDatadogPriorityWrites(writing func() (string, bool)) {
 	c.priorityWrite = writing
 }
 
@@ -184,13 +184,19 @@ func (p idPair) requestParent() bool {
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
 	// The last write wins, including when an adapter reuses a key.
-	if c.priorityWrite != nil && c.priorityWrite() {
-		if c.datadogPriorities == nil {
-			c.datadogPriorities = make(map[string]bool)
+	if c.priorityWrite != nil {
+		configured, writing := c.priorityWrite()
+		wire := strings.ToLower(key)
+		// A buffered writer can flush its priority after delegation.
+		// Do not attribute a later overwrite to that same writer.
+		if writing || (strings.EqualFold(key, configured) && len(c.MDCarrier[wire]) == 0) {
+			if c.datadogPriorities == nil {
+				c.datadogPriorities = make(map[string]bool)
+			}
+			c.datadogPriorities[wire] = true
+		} else {
+			delete(c.datadogPriorities, wire)
 		}
-		c.datadogPriorities[strings.ToLower(key)] = true
-	} else if c.datadogPriorities != nil {
-		delete(c.datadogPriorities, strings.ToLower(key))
 	}
 	if c.traceWrite != nil && value == c.traceID {
 		if configured, sequence := c.traceWrite(); configured != "" {
@@ -265,7 +271,9 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 	found := false
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
-			if c.datadogPriorities[key] || replay.datadogPriorities[key] {
+			// A custom trace can delegate its own namespaced priority.
+			// Only correlation IDs need independent evidence here.
+			if correlationID(pair.trace) && (c.datadogPriorities[key] || replay.datadogPriorities[key]) {
 				continue
 			}
 			before, after := metadata.MD(c.MDCarrier)[key], metadata.MD(replay.MDCarrier)[key]
@@ -312,7 +320,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				continue
 			}
 			if claimed[key] || c.datadogPriorities[key] || replay.datadogPriorities[key] ||
-				len(values) == 0 || slices.Equal(before[key], fields[key]) {
+				len(values) == 0 {
 				continue
 			}
 			// A diagnostic can follow the probe without sampling a
@@ -325,6 +333,10 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 				// diagnostic alongside a correlation ID needs corroboration
 				// from the actual parent, not a later logging mirror.
 				old, next := before[key][len(before[key])-1], fields[key][len(fields[key])-1]
+				// Kratos only transmits the final write to each key.
+				if old == next {
+					continue
+				}
 				numeric := old == strconv.Itoa(priority) && next == strconv.Itoa(probe)
 				boolean := old == strconv.FormatBool(priority > 0) && next == strconv.FormatBool(probe > 0)
 				// A retained decision can be boolean or numeric. Only an
@@ -379,12 +391,29 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 }
 
 func diagnosticField(key string) bool {
-	// An interior token can be part of a transport name, not a
-	// diagnostic namespace. Explicitly matched priorities take precedence.
+	// Explicit priority fields can have an audit routing prefix. An
+	// interior log token can also qualify a transport decision, but
+	// other log fields are not evidence of a second sampled trace.
 	name := strings.TrimPrefix(key, "x-")
 	first, _, _ := strings.Cut(name, "-")
-	return first == "audit" || first == "log" || first == "diagnostic" ||
-		strings.HasSuffix(name, "-log") || strings.HasSuffix(name, "-diagnostic")
+	if first == "log" || first == "diagnostic" {
+		return true
+	}
+	if strings.HasSuffix(name, "-priority") || strings.HasSuffix(name, "-sampled") {
+		return false
+	}
+	if first == "audit" {
+		return true
+	}
+	if strings.HasSuffix(name, "-decision") {
+		return false
+	}
+	for part := range strings.SplitSeq(name, "-") {
+		if part == "log" || part == "diagnostic" {
+			return true
+		}
+	}
+	return false
 }
 
 // Compare trace IDs, not span IDs: another interceptor may have injected
@@ -882,6 +911,9 @@ func (c *samplingCarrier) Set(key, value string) {
 	default:
 		// A custom propagator can encode the decision under any key.
 		// Only forward fields that changed when applying the manual tags.
+		// A later write supersedes the pending update even if the
+		// final value is unchanged and needs no update itself.
+		delete(c.MDCarrier, key)
 		old := c.before.Get(key)
 		// Require every outgoing copy to match a known decision.
 		if candidates, wire := c.reinjected[key], c.outgoing[key]; len(candidates) > 0 && len(wire) > 0 {

@@ -2323,6 +2323,31 @@ func (p composedDecisions) Inject(sc *tracer.SpanContext, carrier any) error {
 	return p.Propagator.Inject(sc, carrier)
 }
 
+type priorityAdapter struct {
+	tracer.Propagator
+	key    string
+	buffer bool
+}
+
+func (p priorityAdapter) Inject(sc *tracer.SpanContext, carrier any) error {
+	w := carrier.(tracer.TextMapWriter)
+	if p.buffer {
+		fields := tracer.TextMapCarrier{}
+		if err := p.Propagator.Inject(sc, fields); err != nil {
+			return err
+		}
+		for key, value := range fields {
+			w.Set(key, value)
+		}
+		return nil
+	}
+	if err := p.Propagator.Inject(sc, carrier); err != nil {
+		return err
+	}
+	w.Set(p.key, "constant")
+	return nil
+}
+
 func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 	for _, tc := range []struct {
 		name, trace, parent, priority      string
@@ -2339,6 +2364,12 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"configured-orphan", "request-id", "correlation-id", "", false, true, true},
 		{"renamed-orphan", "request-id", "correlation-id", "", false, false, true},
 		{"custom-default", "request-id", "correlation-id", "request-priority", false, false, false},
+		{"delegated-custom", "custom-id", "custom-parent", "", true, false, false},
+		{"buffered", "request-id", "correlation-id", "", false, false, true},
+		{"buffered-configured", "request-id", "correlation-id", "", false, false, true},
+		{"overwritten", "request-id", "correlation-id", "", false, false, true},
+		{"audit-route", "beta-id", "beta-parent", "audit-route-priority", false, false, false},
+		{"log-note", "audit-id", "audit-parent", "transport-log-note", false, false, true},
 		{"sample-decision", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"transport-decision", "request-id", "x-parent-request-id", "request-priority", false, true, false},
 		{"root-copy", "audit-id", "audit-copy", "log-priority", false, false, true},
@@ -2368,13 +2399,20 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			customPriority := "custom-priority"
 			var orphan string
 			switch tc.name {
-			case "orphan-priority", "configured-orphan", "renamed-orphan":
+			case "delegated-custom":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: customPriority})
+				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				writer = p
+			case "orphan-priority", "configured-orphan", "renamed-orphan", "buffered", "buffered-configured", "overwritten":
 				orphan = tracer.DefaultPriorityHeader
-				if tc.name == "configured-orphan" {
+				if tc.name == "configured-orphan" || tc.name == "buffered-configured" {
 					orphan = "x-orphan-priority"
 				}
 				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: orphan})
 				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				if strings.HasPrefix(tc.name, "buffered") || tc.name == "overwritten" {
+					p.Propagator = priorityAdapter{p.Propagator, orphan, tc.name != "overwritten"}
+				}
 				if tc.name == "renamed-orphan" {
 					orphan = "x-forwarded-priority"
 					p.Propagator = mappedHeader{p.Propagator, tracer.DefaultPriorityHeader, orphan}
@@ -2393,6 +2431,11 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			span.SetTag(ext.ManualDrop, true)
 			staged := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+			if tc.name == "overwritten" {
+				// Kratos replaces duplicate writes, whereas MDCarrier appends.
+				require.Equal(t, []string{"-1", "constant"}, staged.Get(orphan))
+				staged.Set(orphan, "constant")
+			}
 			const method = "/example.Service/Call"
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserReject, staged}
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
@@ -2421,8 +2464,12 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			}
 			if orphan != "" {
 				assert.Empty(t, staged.Get(tracer.DefaultTraceIDHeader))
-				assert.Equal(t, []string{"-1"}, staged.Get(orphan))
-				assert.Equal(t, []string{"2"}, out.Get(orphan))
+				if tc.name == "overwritten" {
+					assert.Equal(t, []string{"constant"}, out.Get(orphan))
+				} else {
+					assert.Equal(t, []string{"-1"}, staged.Get(orphan))
+					assert.Equal(t, []string{"2"}, out.Get(orphan))
+				}
 			}
 		})
 	}
