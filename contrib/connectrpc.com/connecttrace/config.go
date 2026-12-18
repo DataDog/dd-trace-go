@@ -222,6 +222,7 @@ func (c *Config) resolveService() *resolvedService {
 	if svc := c.service.Load(); svc != nil {
 		return svc
 	}
+	initialized := c.instr.TracerInitialized()
 	name := c.instr.ServiceName(instrumentation.ComponentDefault, nil)
 	svc := c.defaultService.Load()
 	if svc == nil || svc.name != name {
@@ -233,7 +234,7 @@ func (c *Config) resolveService() *resolvedService {
 		svc = newResolvedService(name, source)
 		c.defaultService.Store(svc)
 	}
-	if c.instr.TracerInitialized() {
+	if initialized {
 		c.service.Store(svc)
 	}
 	return svc
