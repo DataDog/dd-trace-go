@@ -20,6 +20,7 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	"github.com/DataDog/dd-trace-go/v2/internal/normalizer"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
@@ -29,6 +30,13 @@ import (
 
 //go:linkname decodeTestingPayload github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.decodeTestingPayload
 func decodeTestingPayload(buf []byte) (map[string]any, error)
+
+// SkipIfWindowsExceptionRecoveryBroken skips t on Windows toolchains where
+// recovering a panic raised by the exception mechanism can corrupt the heap,
+// for contrib tests, which cannot reach the internal helper.
+func SkipIfWindowsExceptionRecoveryBroken(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+}
 
 func SetGlobalServiceName(t *testing.T, val string) {
 	t.Helper()

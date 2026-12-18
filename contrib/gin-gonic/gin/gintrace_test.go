@@ -720,6 +720,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 	})
 
 	t.Run("typed nil net.OpError does not replace the panic", func(t *testing.T) {
+		testutils.SkipIfWindowsExceptionRecoveryBroken(t)
 		mt := mocktracer.Start()
 		defer mt.Stop()
 
