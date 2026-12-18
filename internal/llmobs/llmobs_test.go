@@ -2376,7 +2376,7 @@ func waitParkedOrDone(t *testing.T, fn string, done <-chan struct{}) {
 			}
 			buf = make([]byte, 2*len(buf))
 		}
-		for _, g := range strings.Split(string(buf), "\n\n") {
+		for g := range strings.SplitSeq(string(buf), "\n\n") {
 			header, _, _ := strings.Cut(g, "\n")
 			if strings.Contains(header, "[select") && strings.Contains(g, fn) {
 				return true
