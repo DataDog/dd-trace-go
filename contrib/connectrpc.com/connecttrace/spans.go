@@ -84,11 +84,17 @@ func (c *Config) keepsParentService(base *tracer.StartSpanConfig, svc *resolvedS
 const startTagsHint = 12
 
 // StartCallSpan starts the call span of an RPC of spec on side, and marks the returned context as
-// handling the call that id identifies (see ClaimCall). parentOpts, such as an extracted parent,
-// precede the user's span options. The span is tagged with protocol, unless protocol is nil
-// because it is not known yet. Call spans always get the service option, even an empty one, so
-// they don't inherit the service of a parent such as an HTTP server span.
-func (c *Config) StartCallSpan(ctx context.Context, side instrumentation.Component, spec Spec, protocol *Protocol, id any, parentOpts ...tracer.StartSpanOption) (*tracer.Span, context.Context) {
+// handling the call that id identifies (see ClaimCall). The span is tagged with protocol, unless
+// protocol is nil because it is not known yet. Call spans always get the service option, even an
+// empty one, so they don't inherit the service of a parent such as an HTTP server span.
+func (c *Config) StartCallSpan(ctx context.Context, side instrumentation.Component, spec Spec, protocol *Protocol, id any) (*tracer.Span, context.Context) {
+	return c.startCallSpan(ctx, side, spec, protocol, id, nil)
+}
+
+// startCallSpan is StartCallSpan with parentOpts, the options of an extracted parent, which
+// precede the user's span options. They must not set tags: they follow the option of startTags,
+// which may hand its shared tag map to the span.
+func (c *Config) startCallSpan(ctx context.Context, side instrumentation.Component, spec Spec, protocol *Protocol, id any, parentOpts []tracer.StartSpanOption) (*tracer.Span, context.Context) {
 	bases := c.bases(side)
 	var buf [8]tracer.StartSpanOption
 	var opts []tracer.StartSpanOption

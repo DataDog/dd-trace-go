@@ -18,7 +18,7 @@ import (
 // call that id identifies (see ClaimCall).
 func (c *Config) StartServerCall(ctx context.Context, spec Spec, protocol *Protocol, id any, carrier tracer.TextMapReader) (*tracer.Span, context.Context) {
 	parentOpts, _ := propagationOptions(carrier)
-	return c.StartCallSpan(ctx, instrumentation.ComponentServer, spec, protocol, id, parentOpts...)
+	return c.startCallSpan(ctx, instrumentation.ComponentServer, spec, protocol, id, parentOpts)
 }
 
 var messageFinishMode = FinishMode{AllowEOF: true}
