@@ -32,6 +32,14 @@ type idAwareConfigSource interface {
 	getID() string
 }
 
+// tagsSource is a configSource whose tags cannot round-trip through the
+// "k:v,k:v" string format (a value may contain ',', a key may contain ':').
+type tagsSource interface {
+	configSource
+	// tags returns the tags behind a non-empty get(key) result. It must have no side effects.
+	tags(key string) map[string]string
+}
+
 // Provider resolves configuration values from an ordered list of sources.
 // Sources are listed in descending priority order: the first source wins.
 type Provider struct {
@@ -87,6 +95,34 @@ func getWithOrigin[T any](p *Provider, key string, def T, parse func(string) (T,
 		return *final, winningOrigin
 	}
 	return def, telemetry.OriginDefault
+}
+
+// GetTagsWithOrigin resolves a tag-list key (the global tags setting) into tags and the
+// origin of the winning source. The winner and the telemetry are the same as for
+// GetStringWithOrigin, but a tagsSource hands over its tags directly instead of a string
+// that would be parsed again.
+func (p *Provider) GetTagsWithOrigin(key string) (map[string]string, telemetry.Origin) {
+	var tags map[string]string
+	winningOrigin := telemetry.OriginDefault
+	for _, source := range slices.Backward(p.sources) {
+		raw := source.get(key)
+		if raw == "" {
+			continue
+		}
+		var id string
+		if s, ok := source.(idAwareConfigSource); ok {
+			id = s.getID()
+		}
+		configtelemetry.ReportWithID(key, raw, source.origin(), id)
+		if ts, ok := source.(tagsSource); ok {
+			tags = ts.tags(key)
+		} else {
+			tags = internal.ParseTagString(raw)
+		}
+		winningOrigin = source.origin()
+	}
+	configtelemetry.ReportDefault(key, "")
+	return tags, winningOrigin
 }
 
 func (p *Provider) GetString(key string, def string) string {

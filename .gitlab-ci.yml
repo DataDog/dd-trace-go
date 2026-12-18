@@ -110,7 +110,7 @@ include:
 # Pin the benchmarking-platform image for the go-go-prof-app-parallel jobs
 # included from DataDog/apm-reliability/apm-sdks-benchmarks above.
 linux-go-go-prof-app-parallel:
-  image: registry.ddbuild.io/images/benchmarking-platform-tools-ubuntu:6845f3c7
+  image: registry.ddbuild.io/images/benchmarking-platform-tools-ubuntu:dd07dc38
 
 "llm validation":
   variables:
@@ -125,4 +125,4 @@ linux-go-go-prof-app-parallel:
     LLMVAL_SETUP_PRESET: "setup-calibration"
 
 go-go-prof-app-parallel-check-slo-breaches:
-  image: registry.ddbuild.io/images/benchmarking-platform-tools-ubuntu:6845f3c7
+  image: registry.ddbuild.io/images/benchmarking-platform-tools-ubuntu:dd07dc38

@@ -184,6 +184,76 @@ func TestConfiguredErrorStatuses(t *testing.T) {
 	})
 }
 
+// chargeError stands for an application error type a handler reports.
+type chargeError struct{ account int }
+
+func (e *chargeError) Error() string { return fmt.Sprintf("charge declined for account %d", e.account) }
+
+func TestServerErrorStatusKeepsHandlerError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		otel bool
+	}{
+		{name: "Datadog"},
+		{name: "OpenTelemetry", otel: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			oldCfg := cfg
+			defer func() { cfg = oldCfg }()
+			ResetCfg()
+			cfg.otelSemanticsEnabled = tt.otel
+			statusTag := ext.HTTPCode
+			if tt.otel {
+				statusTag = ext.HTTPResponseStatusCode
+			}
+
+			t.Run("handler error", func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+
+				r := httptest.NewRequest(http.MethodPost, "/charges", nil)
+				rw, rt, afterHandle, _ := BeforeHandle(&ServeConfig{}, httptest.NewRecorder(), r)
+				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					span, _ := tracer.SpanFromContext(r.Context())
+					span.SetTag(ext.Error, &chargeError{account: 1001})
+					w.WriteHeader(http.StatusInternalServerError)
+				}).ServeHTTP(rw, rt)
+				afterHandle()
+
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				assert.Equal(t, "500", spans[0].Tag(statusTag))
+				assert.Equal(t, "charge declined for account 1001", spans[0].Tag(ext.ErrorMsg))
+				assert.Equal(t, "*httptrace.chargeError", spans[0].Tag(ext.ErrorType))
+				assert.Contains(t, spans[0].Tag(ext.ErrorHandlingStack), "TestServerErrorStatusKeepsHandlerError")
+			})
+
+			t.Run("status only", func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+
+				r := httptest.NewRequest(http.MethodPost, "/charges", nil)
+				rw, rt, afterHandle, _ := BeforeHandle(&ServeConfig{}, httptest.NewRecorder(), r)
+				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusInternalServerError)
+				}).ServeHTTP(rw, rt)
+				afterHandle()
+
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				assert.Equal(t, "500", spans[0].Tag(statusTag))
+				assert.Equal(t, "500: Internal Server Error", spans[0].Tag(ext.ErrorMsg))
+				if tt.otel {
+					assert.Equal(t, "500", spans[0].Tag(ext.ErrorType))
+				} else {
+					assert.Equal(t, "*errors.errorString", spans[0].Tag(ext.ErrorType))
+				}
+				assert.Nil(t, spans[0].Tag(ext.ErrorHandlingStack))
+			})
+		})
+	}
+}
+
 func TestHeaderTagsFromRequest(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
