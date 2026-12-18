@@ -22,7 +22,12 @@ import (
 )
 
 const (
-	fixtureBuildTimeout = 5 * time.Minute
+	// fixtureBuildTimeout caps one mode's fixture build. fixtureBuildBudget
+	// shortens it when the test deadline is closer.
+	fixtureBuildTimeout = 10 * time.Minute
+	// fixtureBuildDeadlineReserve is the time fixtureBuildBudget keeps before
+	// the test deadline so that a scenario can still run and report its result.
+	fixtureBuildDeadlineReserve = fixtureScenarioTimeout + fixtureRunGrace
 	// fixtureScenarioTimeout is the native -test.timeout of a scenario process
 	// that runs its tests in-process.
 	fixtureScenarioTimeout = 2 * time.Minute
@@ -42,6 +47,29 @@ const (
 	// fixtureBuildTimeout on downloads before compilation starts.
 	fixtureModuleDownloadTimeout = 10 * time.Minute
 )
+
+// fixtureBuildBudget returns the timeout for one mode's fixture build:
+// fixtureBuildTimeout, shortened so the build ends
+// fixtureBuildDeadlineReserve before the test deadline. A build that runs out
+// of budget then fails with its own output instead of the package's "test
+// timed out" panic.
+func fixtureBuildBudget(t *testing.T) time.Duration {
+	deadline, ok := t.Deadline()
+	if !ok {
+		return fixtureBuildTimeout
+	}
+	return buildBudgetUntil(time.Until(deadline))
+}
+
+func buildBudgetUntil(remaining time.Duration) time.Duration {
+	budget := remaining - fixtureBuildDeadlineReserve
+	if budget <= 0 {
+		// Too close to the deadline to reserve scenario time; let the build
+		// use what is left so it still reports its own failure.
+		return max(remaining, time.Second)
+	}
+	return min(budget, fixtureBuildTimeout)
+}
 
 // fixtureScenarioBudget returns the native -test.timeout for a scenario. The
 // scenarios that spawn fixture children absorb one fully stalled child on top
@@ -100,7 +128,7 @@ func TestFuzzAndExampleFixture(t *testing.T) {
 			// only costs time when the module cache is cold.
 			runFixtureCommand(t, fixtureModuleDownloadTimeout, buildDir, fixtureEnv(t, mode, "build", goCache, goModCache), goCommand, "mod", "download")
 		}
-		runFixtureCommand(t, fixtureBuildTimeout, buildDir, fixtureEnv(t, mode, "build", goCache, goModCache), buildExec, buildArgs...)
+		runFixtureCommand(t, fixtureBuildBudget(t), buildDir, fixtureEnv(t, mode, "build", goCache, goModCache), buildExec, buildArgs...)
 
 		for _, scenario := range fixtureScenarios {
 			t.Run(mode+"/"+scenario, func(t *testing.T) {
@@ -220,6 +248,25 @@ func runFixtureCommand(t *testing.T, timeout time.Duration, dir string, env []st
 	}
 	if strings.Contains(output.String(), "CORPUS_MEMORY") {
 		t.Log(output.String())
+	}
+}
+
+func TestBuildBudgetUntil(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		remaining time.Duration
+		want      time.Duration
+	}{
+		{name: "far deadline", remaining: time.Hour, want: fixtureBuildTimeout},
+		{name: "near deadline", remaining: fixtureBuildDeadlineReserve + time.Minute, want: time.Minute},
+		{name: "within reserve", remaining: time.Minute, want: time.Minute},
+		{name: "past deadline", remaining: -time.Minute, want: time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := buildBudgetUntil(test.remaining); got != test.want {
+				t.Fatalf("buildBudgetUntil(%s) = %s, want %s", test.remaining, got, test.want)
+			}
+		})
 	}
 }
 
