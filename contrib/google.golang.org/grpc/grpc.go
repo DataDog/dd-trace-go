@@ -410,9 +410,14 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			// A forwarded priority alone cannot identify a logging
 			// mirror. Replacing both IDs of a custom format is stronger
 			// evidence, irrespective of the configured priority name.
-			if (c.delegatedPriorities[key] || replay.delegatedPriorities[key]) &&
-				(!pair.independent || pair.corroborating || (priorityKey && !pair.changedParent)) {
-				continue
+			if c.delegatedPriorities[key] || replay.delegatedPriorities[key] {
+				// A buffered, renamed decision following an independent
+				// pair can be its own priority, not an orphaned header.
+				_, followsPair := c.fieldPair[key]
+				buffered := followsPair && !c.delegatedPriorities[key] && key != tracer.DefaultPriorityHeader
+				if !pair.independent || pair.corroborating || (priorityKey && !pair.changedParent && !buffered) {
+					continue
+				}
 			}
 			explicitParent := pair.explicitParent
 			if i, ok := c.fieldPair[key]; ok {
@@ -650,7 +655,9 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				if c.claimDecision(pair, replay, priority, out, requestFields) {
 					requestTrace = pair.trace
 					requestChanged = requestChanged || changed(pair.trace)
-					requestParentChanged = requestParentChanged || (changed(pair.trace) && shared(pair.parent) && changed(pair.parent))
+					// Two correlation IDs can both be rewritten by logging.
+					// Only an explicit request parent corroborates an audit priority.
+					requestParentChanged = requestParentChanged || (pair.requestParent() && changed(pair.trace) && shared(pair.parent) && changed(pair.parent))
 				}
 			}
 			// The other pair can have an opaque decision key. Probe the
@@ -692,7 +699,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 			if otherFormat || len(claimed) != 0 {
 				evidence := pairEvidence{
 					explicitParent:    pair.explicitParent(),
-					reservePrimary:    pair.diagnostic() && hasTracePair && len(claimed) == 0,
+					reservePrimary:    pair.diagnostic() && !changedParent && hasTracePair && len(claimed) == 0,
 					diagnostic:        pair.diagnostic(),
 					independent:       !correlationID(pair.trace) && !pair.diagnostic() && shared(pair.parent),
 					correlation:       correlationID(pair.trace),

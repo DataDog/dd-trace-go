@@ -2515,7 +2515,10 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 	}
 }
 
-type primaryAliases struct{ tracer.Propagator }
+type primaryAliases struct {
+	tracer.Propagator
+	boolean bool
+}
 
 func (p primaryAliases) Inject(sc *tracer.SpanContext, carrier any) error {
 	w := carrier.(tracer.TextMapWriter)
@@ -2523,7 +2526,11 @@ func (p primaryAliases) Inject(sc *tracer.SpanContext, carrier any) error {
 	w.Set("custom-id", strconv.FormatUint(sc.TraceIDLower(), 10))
 	w.Set("custom-parent", strconv.FormatUint(sc.SpanID(), 10))
 	w.Set("transport-mode", strconv.Itoa(priority))
-	w.Set("transport-mode-copy", strconv.Itoa(priority))
+	if p.boolean {
+		w.Set("transport-enabled", strconv.FormatBool(priority > 0))
+	} else {
+		w.Set("transport-mode-copy", strconv.Itoa(priority))
+	}
 	return p.Propagator.Inject(sc, carrier)
 }
 
@@ -2551,6 +2558,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"opaque-log-suffix", "beta-id", "beta-parent", "transport-mode-log", false, false, false},
 		{"companion-log-suffix", "request-id", "x-parent-request-id", "request-priority", false, true, false},
 		{"primary-copy", "audit-id", "audit-parent", "", false, false, true},
+		{"primary-flag", "audit-id", "audit-parent", "", false, false, true},
+		{"sole-audit-opaque", "audit-id", "audit-parent", "transport-mode", false, true, false},
+		{"early-audit", "request-id", "correlation-id", "audit-event-priority", false, true, true},
+		{"buffered-transport", "custom-id", "custom-parent", "", true, false, false},
 		{"two-opaque", "audit-id", "audit-parent", "transport-decision", false, false, false},
 		{"replaced-audit", "audit-id", "audit-parent", "transport-mode", false, true, false},
 		{"stable-audit", "audit-id", "audit-parent", "transport-mode", false, false, false},
@@ -2660,7 +2671,13 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			case "late-primary":
 				customPriority = "transport-decision"
 				writer = mappedHeader{orderedHeaders{p, []string{"custom-id", "custom-parent", tc.trace, tc.parent, "custom-priority", "traceparent"}}, "custom-priority", customPriority}
-			case "early-log":
+			case "buffered-transport":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+				p.Propagator = mappedHeader{orderedHeaders{dd, []string{tracer.DefaultPriorityHeader, "traceparent"}}, tracer.DefaultPriorityHeader, "transport-priority"}
+				writer = p
+			case "sole-audit-opaque":
+				writer = mappedHeader{p, "custom-priority", ""}
+			case "early-log", "early-audit":
 				customPriority = "request-priority"
 				writer = mappedHeader{orderedHeaders{p, []string{"custom-id", "custom-parent", "custom-priority", tc.priority, tc.trace, tc.parent, "traceparent"}}, "custom-priority", customPriority}
 			case "opaque-request-audit", "opaque-correlation-audit":
@@ -2671,10 +2688,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 				writer = p
 			case "companion-log-suffix":
 				writer = mappedHeader{p, "custom-priority", "transport-mode-log"}
-			case "primary-copy":
+			case "primary-copy", "primary-flag":
 				customPriority = "transport-mode"
 				p.standalone = true
-				writer = primaryAliases{p}
+				writer = primaryAliases{p, tc.name == "primary-flag"}
 			case "unsampled-audit", "audit-transport-alias", "two-opaque":
 				customPriority = "transport-mode"
 				if tc.name == "audit-transport-alias" {
@@ -2817,6 +2834,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			}
 			if tc.name == "primary-copy" {
 				assert.Equal(t, []string{"2"}, out.Get("transport-mode-copy"))
+			}
+			if tc.name == "primary-flag" {
+				assert.Equal(t, []string{"true"}, out.Get("transport-enabled"))
 			}
 			if orphan != "" {
 				assert.Empty(t, staged.Get(tracer.DefaultTraceIDHeader))
