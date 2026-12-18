@@ -719,7 +719,8 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		}
 		// Do not introduce a new yes/no marker into a replaced context.
 		// A pre-existing, successfully filtered label is not such evidence.
-		return matchesDecision(original, priority, failed || len(out[key]) == 0)
+		newMarker := len(c.MDCarrier[key]) == 0 && len(out[key]) == 0
+		return matchesDecision(original, priority, failed || newMarker)
 	}
 	if c.probePayloads(span, replay, candidates, keys, decision) {
 		return true
@@ -741,6 +742,32 @@ func matchesDecision(original string, priority int, allowYesNo bool) bool {
 	return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || (allowYesNo && strings.EqualFold(original, "no"))
 }
 
+// The W3C sampled bit alone cannot distinguish automatic and manual
+// decisions. Prefer an explicit Datadog priority when it is available.
+func forwardedPriority(out metadata.MD) (int, bool) {
+	parse := func(raw string) (int, bool) {
+		p, err := strconv.Atoi(raw)
+		return p, err == nil && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
+	}
+	if values := out.Get(tracer.DefaultPriorityHeader); len(values) > 0 {
+		if p, ok := parse(values[len(values)-1]); ok {
+			return p, true
+		}
+	}
+	for _, line := range out.Get("tracestate") {
+		for member := range strings.SplitSeq(line, ",") {
+			if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "dd="); ok {
+				for field := range strings.SplitSeq(fields, ";") {
+					if value, ok := strings.CutPrefix(field, "s:"); ok {
+						return parse(value)
+					}
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
 // A literal at one priority can coincide with a copied label at another.
 // Require the final write to match and vary at the same priority.
 func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD, rewritten map[string]string) bool {
@@ -751,49 +778,68 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		}
 	}
 	next := outgoingItems(span, out, c.items, true)
-	if maps.Equal(next, c.items) {
-		return len(pending) != 0
+	unchanged := maps.Equal(next, c.items)
+	if unchanged && len(pending) > 0 {
+		return true
 	}
 	probe := maps.Clone(next)
+	labels := make(baggageValues)
 	for key, value := range next {
-		if old, ok := c.items[key]; !ok || old != value {
+		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
+			labels[value] = true
 		}
 	}
+	forwarded, known := forwardedPriority(out)
 	independent := false
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
 		if independent {
 			return
 		}
+		p, _ := span.Context().SamplingPriority()
+		if priority != nil {
+			p = *priority
+		}
+		if known && p != forwarded {
+			return
+		}
 		var varied metadata.MD
+		probed := false
 		for key, value := range rewritten {
 			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
 				continue
 			}
-			if varied == nil {
+			if !probed {
 				varied = injectSnapshot(span, probe, priority)
-				if varied == nil {
+				probed = true
+			}
+			values := varied[key]
+			if len(values) == 0 {
+				// An allowlist can reject the probe or silently filter it.
+				// Only a matching label explains a failed injection; a
+				// separate literal decision survives a silent omission.
+				decoded, err := url.PathUnescape(value)
+				copied := labels[value] || (err == nil && labels[decoded])
+				if !copied && (varied == nil || matchesDecision(value, p, true)) {
+					independent = true
 					return
 				}
-			}
-			// Filtering a synthetic label is distinct from a failed injection.
-			if values := varied[key]; len(values) == 0 || values[len(values)-1] != value {
 				delete(pending, key)
 				continue
 			}
-			// A stable decision at one priority outweighs a coincidental
-			// copy at another, but a stable tenant name alone does not.
-			p, _ := span.Context().SamplingPriority()
-			if priority != nil {
-				p = *priority
+			if values[len(values)-1] != value {
+				delete(pending, key)
+				continue
 			}
-			if value == "" || matchesDecision(value, p, true) {
+			if known || value == "" || matchesDecision(value, p, true) {
 				independent = true
 				return
 			}
 		}
 	})
-	c.updated = &selectorReplay{items: next, fields: fields}
+	if !unchanged {
+		c.updated = &selectorReplay{items: next, fields: fields}
+	}
 	return independent || len(pending) != 0
 }
 

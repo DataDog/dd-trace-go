@@ -2541,11 +2541,13 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"baggage-added", ext.ManualDrop, true, true},
 		{"baggage-wire-keep", ext.ManualKeep, true, true},
 		{"baggage-wire-filtered", ext.ManualKeep, true, true},
+		{"baggage-wire-rejected", ext.ManualKeep, true, true},
 		{"baggage-wire-drop", ext.ManualDrop, true, true},
 		{"baggage-provisional", ext.ManualKeep, true, true},
 		{"baggage-rejected", ext.ManualKeep, true, true},
 		{"baggage-missing", ext.ManualDrop, true, true},
 		{"baggage-yes-missing", ext.ManualKeep, true, true},
+		{"baggage-stripped-yes-missing", ext.ManualKeep, true, true},
 		{"literal-rejected", ext.ManualKeep, true, true},
 		{"literal-word-rejected", ext.ManualKeep, true, true},
 		{"literal-yes-rejected", ext.ManualKeep, true, true},
@@ -2587,14 +2589,20 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			}
 			if literal {
 				adapter.literal = marker
-			} else if tc.name == "baggage-yes-missing" {
+			} else if strings.HasSuffix(tc.name, "yes-missing") {
 				marker = "yes"
 			} else if baggage {
 				marker = "blue"
 			}
-			if tc.name == "baggage-wire-filtered" {
+			if tc.name == "baggage-wire-filtered" || tc.name == "baggage-wire-rejected" {
 				adapter.allowTenant = func(tenant string) (bool, error) {
-					return tenant == "blue" || tenant == "green", nil
+					if tenant == "blue" || tenant == "green" {
+						return true, nil
+					}
+					if tc.name == "baggage-wire-rejected" {
+						return false, errors.New("unsupported tenant")
+					}
+					return false, nil
 				}
 			} else if strings.HasPrefix(tc.name, "literal-flag-") {
 				adapter.allowTenant = func(tenant string) (bool, error) {
@@ -2688,6 +2696,9 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
 			md := staged.Copy()
 			md.Set(writer.trace, "456")
+			if tc.name == "baggage-stripped-yes-missing" {
+				md.Delete(key)
+			}
 			replacement := tc.name == "baggage-replaced" || tc.name == "baggage-inserted" || adapter.provisional
 			if updated || wireOnly || adapter.provisional {
 				ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{"tenant": marker}})
@@ -2863,7 +2874,10 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		tenant = region
 	}
 	switch p.mode {
-	case "literal", "collision":
+	case "literal", "collision", "literal-filtered":
+		if p.mode == "literal-filtered" && tenant != "blue" && tenant != "green" {
+			return nil
+		}
 		if tenant != "blue" {
 			tenant = "2"
 			if p.mode == "collision" {
@@ -2876,11 +2890,15 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if tenant != "blue" {
 			tenant = ""
 		}
-	case "priority-keep":
+	case "presence-unchanged":
+		if priority == ext.PriorityAutoKeep {
+			tenant = ""
+		}
+	case "priority-keep", "auto-yes":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "yes"
 		}
-	case "priority-copy":
+	case "priority-copy", "manual-green":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "green"
 		}
@@ -2898,6 +2916,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 	for _, mode := range []string{
 		"literal", "collision", "added", "legacy", "cleared", "upper", "priority-copy", "manual", "intermediate",
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
+		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
 		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -2950,11 +2969,19 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				md.Set("audit-parent", "123")
 				md.Set("audit-keep", "green")
 				switch mode {
-				case "literal":
+				case "literal", "literal-filtered":
 					md.Set("audit-keep", "2")
-				case "priority-keep":
+				case "priority-keep", "auto-yes":
 					md.Set("baggage", "tenant=yes")
 					md.Set("audit-keep", "yes")
+					if mode == "auto-yes" {
+						md.Set(tracer.DefaultPriorityHeader, "1")
+					}
+				case "manual-green":
+					md.Set("tracestate", "vendor=abc,dd=s:2")
+				case "presence-unchanged":
+					md.Set("baggage", "tenant=blue")
+					md.Set("audit-keep", "")
 				case "presence":
 					md.Set("audit-keep", "")
 				case "upper":
@@ -2980,9 +3007,9 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			out, _ := metadata.FromOutgoingContext(got)
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
-			case "literal", "collision", "presence", "priority-keep":
+			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged":
 				assert.Equal(t, md, out)
-			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate":
+			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate", "auto-yes":
 				assert.Equal(t, md.Get("audit-keep"), out.Get("audit-keep"))
 				assert.Equal(t, md.Get("ot-baggage-tenant"), out.Get("ot-baggage-tenant"))
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
