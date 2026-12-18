@@ -447,6 +447,11 @@ func (c *samplingSnapshot) conditionalSources(replay *samplingSnapshot, survives
 	var sources map[string]idPair
 	suffixes := []string{"-priority", "-sampling-priority", "-sampled", "-mode", "-keep"}
 	for key := range replay.delegatedPriorities {
+		// W3C state belongs to traceparent, even when an adapter only
+		// emits it on keep after writing an unrelated pair of audit IDs.
+		if key == "tracestate" {
+			continue
+		}
 		original := len(metadata.MD(c.MDCarrier)[key]) > 0
 		probed := len(metadata.MD(replay.MDCarrier)[key]) > 0
 		if original == probed {
@@ -742,105 +747,126 @@ func matchesDecision(original string, priority int, allowYesNo bool) bool {
 	return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || (allowYesNo && strings.EqualFold(original, "no"))
 }
 
-// The W3C sampled bit alone cannot distinguish automatic and manual
-// decisions. Prefer an explicit Datadog priority when it is available.
+var priorityExtractor = sync.OnceValue(func() tracer.Propagator {
+	return tracer.NewPropagator(&tracer.PropagatorConfig{
+		InjectStyle: "datadog,tracecontext", ExtractStyle: "datadog,tracecontext", BehaviorExtract: "continue",
+	})
+})
+
+// A sampled bit alone cannot distinguish automatic and manual decisions.
+// Leave ID validation, propagation precedence and repeated headers to the tracer.
 func forwardedPriority(out metadata.MD) (int, bool) {
-	parse := func(raw string) (int, bool) {
-		p, err := strconv.Atoi(raw)
-		return p, err == nil && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
-	}
-	if values := out.Get(tracer.DefaultPriorityHeader); len(values) > 0 {
-		if p, ok := parse(values[len(values)-1]); ok {
-			return p, true
+	if len(out.Get(tracer.DefaultPriorityHeader)) == 0 {
+		state := out.Get("tracestate")
+		if len(state) == 0 || !hasStatePriority(state[len(state)-1]) {
+			return 0, false
 		}
 	}
-	for _, line := range out.Get("tracestate") {
-		for member := range strings.SplitSeq(line, ",") {
-			if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "dd="); ok {
-				for field := range strings.SplitSeq(fields, ";") {
-					if value, ok := strings.CutPrefix(field, "s:"); ok {
-						return parse(value)
-					}
-				}
-			}
+	sc, err := priorityExtractor().Extract(grpcutil.MDCarrier(out))
+	if err != nil || sc == nil {
+		return 0, false
+	}
+	p, ok := sc.SamplingPriority()
+	return p, ok && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
+}
+
+func hasStatePriority(state string) bool {
+	for member := range strings.SplitSeq(state, ",") {
+		if fields, ok := strings.CutPrefix(strings.TrimSpace(member), "dd="); ok {
+			return strings.HasPrefix(fields, "s:") || strings.Contains(fields, ";s:")
 		}
 	}
-	return 0, false
+	return false
+}
+
+// An allowlist can silently omit a synthetic tenant. An exact priority or
+// presence-only marker still conveys a decision. A normalized tenant label
+// alone does not, even if it happens to spell YES.
+func filteredDecision(value string, priority int, labels baggageValues, failed bool) bool {
+	if value == "" || value == strconv.Itoa(priority) {
+		return true
+	}
+	decoded, err := url.PathUnescape(value)
+	if labels[strings.ToLower(value)] || (err == nil && labels[strings.ToLower(decoded)]) {
+		return false
+	}
+	return failed || matchesDecision(value, priority, true)
 }
 
 // A literal at one priority can coincide with a copied label at another.
-// Require the final write to match and vary at the same priority.
+// Use the extracted priority to break ties only among replays that actually
+// wrote the forwarded value for this key. Other headers can be stale.
 func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD, rewritten map[string]string) bool {
-	pending := make(map[string]bool)
-	for key, value := range rewritten {
-		if value != "" {
-			pending[key] = true
-		}
-	}
 	next := outgoingItems(span, out, c.items, true)
 	unchanged := maps.Equal(next, c.items)
-	if unchanged && len(pending) > 0 {
-		return true
+	if unchanged {
+		for _, value := range rewritten {
+			if value != "" {
+				return true
+			}
+		}
 	}
 	probe := maps.Clone(next)
 	labels := make(baggageValues)
 	for key, value := range next {
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
-			labels[value] = true
+			labels[strings.ToLower(value)] = true
 		}
 	}
+	type evidence struct {
+		preferred, copied, decision bool
+	}
+	matches := make(map[string]evidence)
 	forwarded, known := forwardedPriority(out)
-	independent := false
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
-		if independent {
-			return
-		}
 		p, _ := span.Context().SamplingPriority()
 		if priority != nil {
 			p = *priority
 		}
-		if known && p != forwarded {
-			return
-		}
+		preferred := known && p == forwarded
 		var varied metadata.MD
 		probed := false
 		for key, value := range rewritten {
 			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
 				continue
 			}
+			e := matches[key]
+			if e.preferred && !preferred {
+				continue
+			}
+			if preferred && !e.preferred {
+				e = evidence{preferred: true}
+			}
 			if !probed {
 				varied = injectSnapshot(span, probe, priority)
 				probed = true
 			}
 			values := varied[key]
-			if len(values) == 0 {
-				// An allowlist can reject the probe or silently filter it.
-				// Only a matching label explains a failed injection; a
-				// separate literal decision survives a silent omission.
-				decoded, err := url.PathUnescape(value)
-				copied := labels[value] || (err == nil && labels[decoded])
-				if !copied && (varied == nil || matchesDecision(value, p, true)) {
-					independent = true
-					return
+			switch {
+			case len(values) == 0:
+				if filteredDecision(value, p, labels, varied == nil) {
+					e.decision = true
+				} else {
+					e.copied = true
 				}
-				delete(pending, key)
-				continue
+			case values[len(values)-1] != value:
+				e.copied = true
+			case preferred || value == "" || matchesDecision(value, p, true):
+				e.decision = true
 			}
-			if values[len(values)-1] != value {
-				delete(pending, key)
-				continue
-			}
-			if known || value == "" || matchesDecision(value, p, true) {
-				independent = true
-				return
-			}
+			matches[key] = e
 		}
 	})
 	if !unchanged {
 		c.updated = &selectorReplay{items: next, fields: fields}
 	}
-	return independent || len(pending) != 0
+	for key, value := range rewritten {
+		if e := matches[key]; e.decision || (value != "" && !e.copied) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, accept func(string, string, []string, bool) bool) bool {

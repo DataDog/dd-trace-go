@@ -2874,8 +2874,9 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		tenant = region
 	}
 	switch p.mode {
-	case "literal", "collision", "literal-filtered":
-		if p.mode == "literal-filtered" && tenant != "blue" && tenant != "green" {
+	case "literal", "collision", "literal-filtered", "literal-two":
+		if p.mode == "literal-filtered" && tenant != "blue" && tenant != "green" ||
+			p.mode == "literal-two" && tenant != "blue" && tenant != "2" {
 			return nil
 		}
 		if tenant != "blue" {
@@ -2884,9 +2885,15 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 				tenant = "green"
 			}
 		}
-	case "upper":
+	case "upper", "upper-filtered":
+		if p.mode == "upper-filtered" && tenant != "blue" && tenant != "yes" {
+			return nil
+		}
 		tenant = strings.ToUpper(tenant)
-	case "presence":
+	case "presence", "presence-filtered":
+		if p.mode == "presence-filtered" && tenant != "blue" && tenant != "green" {
+			return nil
+		}
 		if tenant != "blue" {
 			tenant = ""
 		}
@@ -2898,11 +2905,14 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "yes"
 		}
-	case "priority-copy", "manual-green":
+	case "priority-copy", "manual-green", "orphan-priority", "last-state":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "green"
 		}
-	case "manual", "intermediate":
+	case "manual", "intermediate", "stale-state":
+		if p.mode == "stale-state" {
+			w.Set("tracestate", "dd=s:"+strconv.Itoa(priority))
+		}
 		if priority == ext.PriorityUserKeep {
 			tenant = "manual-" + tenant
 		}
@@ -2917,6 +2927,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"literal", "collision", "added", "legacy", "cleared", "upper", "priority-copy", "manual", "intermediate",
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
 		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
+		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -2926,7 +2937,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
-			if mode != "manual" && mode != "intermediate" {
+			if mode != "manual" && mode != "intermediate" && mode != "stale-state" {
 				span.SetTag(ext.ManualKeep, true)
 			}
 			selector := "tenant"
@@ -2961,7 +2972,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				}
 			} else {
 				initial := "blue"
-				if mode == "upper" {
+				if mode == "upper" || mode == "upper-filtered" {
 					initial = "BLUE"
 				}
 				require.Equal(t, []string{initial}, staged.Get("audit-keep"))
@@ -2969,6 +2980,25 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				md.Set("audit-parent", "123")
 				md.Set("audit-keep", "green")
 				switch mode {
+				case "literal-two":
+					md.Set("baggage", "tenant=2")
+					md.Set("audit-keep", "2")
+				case "upper-filtered":
+					md.Set("baggage", "tenant=yes")
+					md.Set("audit-keep", "YES")
+				case "orphan-priority", "last-state":
+					if mode == "orphan-priority" {
+						md.Set(tracer.DefaultPriorityHeader, "1")
+						md.Set("tracestate", "dd=s:2")
+					} else {
+						md.Set("tracestate", "dd=s:1", "dd=s:2")
+					}
+					extractor := tracer.NewPropagator(&tracer.PropagatorConfig{ExtractStyle: "datadog,tracecontext"})
+					extracted, err := extractor.Extract(grpcutil.MDCarrier(md))
+					require.NoError(t, err)
+					actual, ok := extracted.SamplingPriority()
+					require.True(t, ok)
+					require.Equal(t, ext.PriorityUserKeep, actual)
 				case "literal", "literal-filtered":
 					md.Set("audit-keep", "2")
 				case "priority-keep", "auto-yes":
@@ -2982,11 +3012,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				case "presence-unchanged":
 					md.Set("baggage", "tenant=blue")
 					md.Set("audit-keep", "")
-				case "presence":
+				case "presence", "presence-filtered":
 					md.Set("audit-keep", "")
 				case "upper":
 					md.Set("audit-keep", "GREEN")
-				case "intermediate":
+				case "intermediate", "stale-state":
 					require.Equal(t, ext.PriorityAutoKeep, priority)
 					md.Set("audit-keep", "manual-green")
 				case "legacy":
@@ -3007,9 +3037,10 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			out, _ := metadata.FromOutgoingContext(got)
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
-			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged":
+			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged",
+				"literal-two", "presence-filtered", "orphan-priority", "last-state":
 				assert.Equal(t, md, out)
-			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate", "auto-yes":
+			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate", "auto-yes", "upper-filtered", "stale-state":
 				assert.Equal(t, md.Get("audit-keep"), out.Get("audit-keep"))
 				assert.Equal(t, md.Get("ot-baggage-tenant"), out.Get("ot-baggage-tenant"))
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
