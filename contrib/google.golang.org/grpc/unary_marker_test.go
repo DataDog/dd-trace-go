@@ -2546,6 +2546,7 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 		{"baggage-missing", ext.ManualDrop, true, true},
 		{"literal-rejected", ext.ManualKeep, true, true},
 		{"literal-word-rejected", ext.ManualKeep, true, true},
+		{"literal-yes-rejected", ext.ManualKeep, true, true},
 		{"literal-padded-rejected", ext.ManualKeep, true, true},
 		{"literal-flag-rejected", ext.ManualKeep, true, true},
 		{"literal-flag-control", ext.ManualKeep, true, true},
@@ -2574,6 +2575,8 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 			switch tc.name {
 			case "literal-word-rejected":
 				marker = "keep"
+			case "literal-yes-rejected":
+				marker = "yes"
 			case "literal-padded-rejected":
 				marker = "02"
 			case "literal-flag-rejected", "literal-flag-control":
@@ -2735,6 +2738,181 @@ func TestUnaryMarkerConditionalAudit(t *testing.T) {
 				if !baggage {
 					assert.Equal(t, []string{"2"}, out.Get(key))
 				}
+			}
+		})
+	}
+}
+
+func TestUnaryMarkerRepeatedRefresh(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, mode := range []string{"literal", "caller", "baggage", "w3c"} {
+		t.Run(mode, func(t *testing.T) {
+			dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", ExtractStyle: "tracecontext", PriorityHeader: "audit-priority"})
+			var p tracer.Propagator = keepOnlyAudit{Propagator: dd, provisional: true, literal: "keep", baggage: mode == "baggage"}
+			if mode == "w3c" {
+				p = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext,tracecontext", ExtractStyle: "tracecontext"})
+			}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			span.SetTag(ext.ManualKeep, true)
+			if mode == "baggage" {
+				span.SetBaggageItem("tenant", "blue")
+			}
+			md := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)}))
+			// Reproduce the last-write behavior of the Kratos carrier.
+			for key, values := range md {
+				md.Set(key, values[len(values)-1])
+			}
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, ext.PriorityUserKeep, md.Copy()}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, call)
+			if mode == "caller" {
+				md.Append("audit-priority", "caller")
+			}
+			span.SetTag(ext.ManualDrop, true)
+			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(got)
+			switch mode {
+			case "literal":
+				assert.Empty(t, out.Get("audit-priority"))
+			case "caller", "baggage":
+				assert.Equal(t, md.Get("audit-priority"), out.Get("audit-priority"))
+			case "w3c":
+				assert.Len(t, out.Get("tracestate"), 1)
+			}
+			require.Len(t, out.Get("traceparent"), 1)
+			assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
+			extracted, err := dd.Extract(grpcutil.MDCarrier(out))
+			require.NoError(t, err)
+			assert.Equal(t, span.Context().SpanID(), extracted.SpanID())
+		})
+	}
+}
+
+type forwardedAudit struct {
+	tracer.Propagator
+	mode string
+}
+
+func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
+	fields := tracer.TextMapCarrier{}
+	if err := p.Propagator.Inject(sc, fields); err != nil {
+		return err
+	}
+	w := carrier.(tracer.TextMapWriter)
+	w.Set("traceparent", fields["traceparent"])
+	priority, err := strconv.Atoi(fields[tracer.DefaultPriorityHeader])
+	if err != nil {
+		return err
+	}
+	if strings.HasPrefix(p.mode, "append") {
+		w.Set(tracer.DefaultPriorityHeader, strconv.Itoa(priority))
+		w.Set("custom-decision", "first-"+strconv.Itoa(priority))
+		w.Set("custom-decision", "last-"+strconv.Itoa(priority))
+		return nil
+	}
+	if priority <= 0 {
+		return nil
+	}
+	var tenant, region string
+	sc.ForeachBaggageItem(func(k, v string) bool {
+		switch k {
+		case "tenant":
+			tenant = v
+		case "region":
+			region = v
+		}
+		return true
+	})
+	if tenant == "" {
+		tenant = region
+	}
+	switch p.mode {
+	case "literal", "collision":
+		if tenant != "blue" {
+			tenant = "2"
+			if p.mode == "collision" {
+				tenant = "green"
+			}
+		}
+	case "manual":
+		if priority == ext.PriorityUserKeep {
+			tenant = "manual-" + tenant
+		}
+	}
+	w.Set("audit-keep", tenant)
+	return nil
+}
+
+func TestUnaryMarkerForwardedAudit(t *testing.T) {
+	const method = "/example.Service/Call"
+	for _, mode := range []string{"literal", "collision", "added", "manual", "append", "append-mixed", "append-reversed"} {
+		t.Run(mode, func(t *testing.T) {
+			p := forwardedAudit{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
+			writer := composedDecisions{p, "audit-id", "audit-parent", "", true}
+			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
+			defer tracer.Stop()
+			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
+			defer span.Finish()
+			if mode != "manual" {
+				span.SetTag(ext.ManualKeep, true)
+			}
+			selector := "tenant"
+			if mode == "added" {
+				selector = "region"
+			}
+			span.SetBaggageItem(selector, "blue")
+			staged := metadata.MD{}
+			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
+			priority, _ := span.Context().SamplingPriority()
+			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, priority, staged}
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{selector: "blue"}})
+			md := staged.Copy()
+			md.Set("baggage", "tenant=green")
+			if strings.HasPrefix(mode, "append") {
+				span.SetBaggageItem("tenant", "green")
+				require.Equal(t, []string{"first-2", "last-2"}, md.Get("custom-decision"))
+				staged.Set("custom-decision", "last-2")
+				switch mode {
+				case "append-mixed":
+					md.Append("custom-decision", "caller")
+				case "append-reversed":
+					md.Set("custom-decision", "last-2", "first-2")
+				}
+			} else {
+				require.Equal(t, []string{"blue"}, staged.Get("audit-keep"))
+				md.Set("audit-id", "456")
+				md.Set("audit-parent", "123")
+				md.Set("audit-keep", "green")
+				if mode == "literal" {
+					md.Set("audit-keep", "2")
+				}
+			}
+			if mode == "manual" {
+				require.Equal(t, ext.PriorityAutoKeep, priority)
+				span.SetTag(ext.ManualKeep, true)
+			} else {
+				span.SetTag(ext.ManualDrop, true)
+			}
+			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			out, _ := metadata.FromOutgoingContext(got)
+			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
+			switch mode {
+			case "literal", "collision":
+				assert.Equal(t, md, out)
+			case "added":
+				assert.Equal(t, []string{"green"}, out.Get("audit-keep"))
+				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
+			case "manual":
+				assert.Equal(t, []string{"manual-green"}, out.Get("audit-keep"))
+			case "append":
+				assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))
+				assert.Equal(t, []string{"last--1"}, out.Get("custom-decision"))
+			case "append-mixed", "append-reversed":
+				assert.Equal(t, []string{"-1"}, out.Get(tracer.DefaultPriorityHeader))
+				assert.Equal(t, md.Get("custom-decision"), out.Get("custom-decision"))
 			}
 		})
 	}

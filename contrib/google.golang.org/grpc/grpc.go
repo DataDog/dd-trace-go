@@ -663,7 +663,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			keys = append(keys, key)
 		}
 	}
-	return c.probePayloads(span, replay, candidates, keys, func(key, original string, varied []string) bool {
+	return c.probePayloads(span, replay, c.items, candidates, keys, func(key, original string, varied []string) bool {
 		return len(varied) > 0 && original == varied[len(varied)-1] && available(key)
 	})
 }
@@ -673,7 +673,8 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, out metadata.MD, survives func(idPair) bool, changed func(string) bool) bool {
 	var keys []string
 	var items, candidates baggageValues
-	var updated metadata.MD
+	var forwarded, rewritten baggageValues
+	var changedKeys []string
 	for key, source := range c.conditionalSources(replay, survives) {
 		if !source.diagnostic() || !survives(source) || !changed(source.trace) || !changed(source.parent) {
 			continue
@@ -695,22 +696,24 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		// emits that value for baggage propagated by the middleware.
 		wire := out[key]
 		if len(wire) > 0 && wire[len(wire)-1] != values[len(values)-1] {
-			if updated == nil {
-				// Middleware can update just the forwarded baggage and
-				// its logging copy. Use it for classification only.
+			if forwarded == nil {
 				next := outgoingItems(span, out, c.items, true)
 				if maps.Equal(next, c.items) {
 					return true
 				}
-				updated = c.updatedSelectors(span, next)
+				forwarded, rewritten = indexBaggage(next), make(baggageValues)
+				c.updated = &selectorReplay{items: next, fields: replaySelectors(span, next, out)}
 			}
-			if !slices.Contains(updated[key], wire[len(wire)-1]) {
+			value := wire[len(wire)-1]
+			if !forwarded.selectValue(value, rewritten) || !slices.Contains(c.updated.fields[key], value) {
 				return true
 			}
+			changedKeys = append(changedKeys, key)
+			continue
 		}
 		keys = append(keys, key)
 	}
-	return c.probePayloads(span, replay, candidates, keys, func(key, original string, varied []string) bool {
+	decision := func(key, original string, varied []string) bool {
 		if len(varied) > 0 {
 			return original == varied[len(varied)-1]
 		}
@@ -730,13 +733,22 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 			return value == priority
 		}
 		if priority > 0 {
-			return strings.EqualFold(original, "keep") || strings.EqualFold(original, "true")
+			return strings.EqualFold(original, "keep") || strings.EqualFold(original, "true") || strings.EqualFold(original, "yes")
 		}
-		return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false")
+		return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false") || strings.EqualFold(original, "no")
+	}
+	if c.probePayloads(span, replay, c.items, candidates, keys, decision) {
+		return true
+	}
+	// An adapter can switch from copying a label to emitting a literal.
+	// Probe the value it actually forwarded, even if the two coincide.
+	return len(changedKeys) > 0 && c.probePayloads(span, replay, c.updated.items, rewritten, changedKeys, func(key, _ string, varied []string) bool {
+		wire := out[key]
+		return decision(key, wire[len(wire)-1], varied)
 	})
 }
 
-func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnapshot, candidates baggageValues, keys []string, accept func(string, string, []string) bool) bool {
+func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnapshot, items map[string]string, candidates baggageValues, keys []string, accept func(string, string, []string) bool) bool {
 	if len(candidates) == 0 {
 		return false
 	}
@@ -749,7 +761,7 @@ func (c *samplingSnapshot) probePayloads(span *tracer.Span, replay *samplingSnap
 		check := &samplingSnapshot{
 			stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(varied)},
 			previous:      side.previous,
-			items:         variedBaggage(c.items, candidates),
+			items:         variedBaggage(items, candidates),
 		}
 		if err := tracer.Inject(span.Context(), check); err != nil {
 			varied = nil // Ignore partial writes.
@@ -1149,12 +1161,17 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 				md, _ := metadata.FromOutgoingContext(ctx)
 				refresh = !snapshot.replaced(span, staged, md)
 			}
-			if refresh {
+			if refresh && snapshot.updated != nil {
+				// Keep the confirmed wire selector for the final injection.
+				// The live span still holds the middleware's original baggage.
+				stagedItems, items = items, snapshot.updated.items
+				reinjected = snapshot.updated.fields
+			} else if refresh {
 				md, _ := metadata.FromOutgoingContext(ctx)
 				updated := outgoingItems(span, md, items, false)
 				if !maps.Equal(updated, items) {
 					stagedItems = items
-					reinjected = snapshot.updatedSelectors(span, updated)
+					reinjected = replaySelectors(span, updated, md)
 					items = updated
 				}
 			}
@@ -1372,7 +1389,8 @@ func (c *samplingCarrier) Set(key, value string) {
 			c.customChanges[key] = true
 		}
 	}
-	c.MDCarrier.Set(key, value)
+	// Refresh mirrors Kratos, including when a propagation style repeats.
+	metadata.MD(c.MDCarrier).Set(key, value)
 }
 
 // The outgoing traceparent and tracestate may belong to an intervening interceptor.
@@ -1576,6 +1594,11 @@ func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string, 
 	}
 	if includeWireOnly {
 		baggage = w3cItems(md)
+		for key, wire := range baggage {
+			if _, ok := staged[key]; !ok {
+				set(key, wire)
+			}
+		}
 		for key, old := range staged {
 			if wire, ok := outgoingItem(md, baggage, key); ok && wire != old {
 				set(key, wire)
@@ -1656,18 +1679,10 @@ type selectorReplay struct {
 	fields metadata.MD
 }
 
-// Share the replacement check with refresh only for the same RPC and selectors.
-func (c *samplingSnapshot) updatedSelectors(span *tracer.Span, items map[string]string) metadata.MD {
-	if c.updated == nil || !maps.Equal(c.updated.items, items) {
-		c.updated = &selectorReplay{items: items, fields: replaySelectors(span, items)}
-	}
-	return c.updated.fields
-}
-
 // Middleware can propagate an intermediate decision different from both
 // the staged and final priority. Only on a propagated selector change,
 // replay the supported priorities without changing the live span.
-func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
+func replaySelectors(span *tracer.Span, items map[string]string, wire metadata.MD) metadata.MD {
 	fields := metadata.MD{}
 	collect := func(previous *int) {
 		// A propagator can write partial results before rejecting a priority.
@@ -1681,8 +1696,11 @@ func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 			return
 		}
 		for key, values := range md {
-			// Kratos replaces provisional writes within each injection.
-			if len(values) != 0 {
+			// gRPC can append the entire sequence. Only accept provisional
+			// writes as part of an exact match, never in isolation.
+			if len(values) > 1 && slices.Equal(wire[key], values) {
+				fields[key] = append(fields[key], values...)
+			} else if len(values) != 0 {
 				fields[key] = append(fields[key], values[len(values)-1])
 			}
 		}
@@ -1795,7 +1813,7 @@ func (c *samplingCarrier) checkAliases(span *tracer.Span, baggage map[string]str
 		return
 	}
 	probe := variedBaggage(baggage, candidates)
-	markers := replaySelectors(span, probe)
+	markers := replaySelectors(span, probe, nil)
 	// A copy of the selector itself may have participated in the batch.
 	// Retry only missing payloads, restoring the other selectors. This
 	// keeps the number of replays independent of the baggage count.
@@ -1837,7 +1855,7 @@ func (c *samplingCarrier) checkAliases(span *tracer.Span, baggage map[string]str
 		}
 	}
 	if len(retry) > 0 && len(retry) < len(candidates) {
-		replayed := replaySelectors(span, variedBaggage(baggage, retry))
+		replayed := replaySelectors(span, variedBaggage(baggage, retry), nil)
 		for _, key := range aliases {
 			value := c.outgoing[key][0]
 			decoded, err := url.PathUnescape(value)
@@ -1877,6 +1895,13 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 		MDCarrier: grpcutil.MDCarrier(fields), outgoing: md, items: items, stagedItems: stagedItems,
 		before: before, reinjected: reinjected, missing: maps.Clone(before),
 	}
+	// Replay appends every write, but Kratos staged only the final one.
+	// Normalize before probing aliases as well as removing vanished fields.
+	for key, values := range carrier.missing {
+		if len(values) > 1 {
+			carrier.missing[key] = values[len(values)-1:]
+		}
+	}
 	carrier.includeReinjectedMarkers()
 	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		return ctx
@@ -1899,10 +1924,6 @@ func refreshSampling(ctx context.Context, span *tracer.Span, before, reinjected 
 	// Remove a vanished marker only if the outgoing value is still ours.
 	for key, staged := range carrier.missing {
 		if _, emitted := fields[key]; emitted || key == tracer.DefaultBaggageHeader || len(staged) == 0 {
-			continue
-		}
-		// Kratos replaces repeated writes; MDCarrier appends them on replay.
-		if slices.ContainsFunc(staged, func(v string) bool { return v != staged[0] }) {
 			continue
 		}
 		wire := md[key]
