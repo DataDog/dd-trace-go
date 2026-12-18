@@ -654,12 +654,18 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	}
 	writer.Set(p.cfg.ParentHeader, strconv.FormatUint(ctx.spanID, 10))
 	if sp, ok := ctx.SamplingPriority(); ok {
+		if config != nil {
+			config.writingPriority.Store(true)
+		}
 		// An interceptor refreshing an already injected context must distinguish
 		// the configured priority key from custom IDs and baggage headers.
 		if w, ok := writer.(interface{ SetDatadogSamplingPriority(string, string) }); ok {
 			w.SetDatadogSamplingPriority(p.cfg.PriorityHeader, strconv.Itoa(sp))
 		} else {
 			writer.Set(p.cfg.PriorityHeader, strconv.Itoa(sp))
+		}
+		if config != nil {
+			config.writingPriority.Store(false)
 		}
 	}
 	if ctx.origin != "" { // +checklocksignore - Read-only after init.

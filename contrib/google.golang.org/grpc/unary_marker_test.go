@@ -2336,12 +2336,17 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"stripped-composed", "request-id", "x-parent-request-id", "request-priority", false, false, false},
 		{"stripped-correlation", "request-id", "correlation-id", "request-priority", false, true, false},
 		{"orphan-priority", "request-id", "correlation-id", "", false, false, true},
+		{"configured-orphan", "request-id", "correlation-id", "", false, true, true},
+		{"renamed-orphan", "request-id", "correlation-id", "", false, false, true},
+		{"custom-default", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"sample-decision", "request-id", "correlation-id", "request-priority", false, false, false},
 		{"transport-decision", "request-id", "x-parent-request-id", "request-priority", false, true, false},
 		{"root-copy", "audit-id", "audit-copy", "log-priority", false, false, true},
 		{"sampled-copy", "audit-id", "audit-copy", "audit-sampling-priority", false, true, false},
 		{"sampled-copy-id", "audit-id", "audit-copy", "audit-sampling-priority", false, false, false},
 		{"audit-suffix", "audit-id", "audit-parent", "audit-decision-log", false, false, true},
+		{"audit-decision", "audit-id", "audit-parent", "audit-decision", false, false, true},
+		{"transport-log", "beta-id", "beta-parent", "transport-log-decision", false, false, false},
 		{"audit-log", "audit-id", "audit-parent", "log-priority", false, false, true},
 		{"audit-diagnostic", "audit-id", "audit-parent", "diagnostic", false, false, true},
 		{"opaque", "beta-id", "beta-parent", "sample-decision", false, false, false},
@@ -2361,13 +2366,24 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			}
 			var writer tracer.Propagator = p
 			customPriority := "custom-priority"
-			if tc.name == "orphan-priority" {
-				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"})
+			var orphan string
+			switch tc.name {
+			case "orphan-priority", "configured-orphan", "renamed-orphan":
+				orphan = tracer.DefaultPriorityHeader
+				if tc.name == "configured-orphan" {
+					orphan = "x-orphan-priority"
+				}
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: orphan})
 				p.Propagator = mappedHeader{mappedHeader{dd, tracer.DefaultTraceIDHeader, ""}, tracer.DefaultParentIDHeader, ""}
+				if tc.name == "renamed-orphan" {
+					orphan = "x-forwarded-priority"
+					p.Propagator = mappedHeader{p.Propagator, tracer.DefaultPriorityHeader, orphan}
+				}
 				customPriority = "request-priority"
 				writer = mappedHeader{p, "custom-priority", customPriority}
-			}
-			if tc.name == "sample-decision" || tc.name == "transport-decision" {
+			case "custom-default":
+				writer = mappedHeader{p, "custom-priority", tracer.DefaultPriorityHeader}
+			case "sample-decision", "transport-decision":
 				writer = mappedHeader{p, "custom-priority", tc.name}
 			}
 			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
@@ -2385,6 +2401,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			if strings.HasPrefix(tc.name, "stripped") {
 				md.Delete(tc.priority)
 			}
+			if tc.name == "configured-orphan" {
+				md.Delete(customPriority)
+			}
 			if tc.replaceParent {
 				md.Set(tc.parent, "123")
 			}
@@ -2400,9 +2419,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			if !tc.standalone {
 				assert.Equal(t, []string{"2"}, out.Get(customPriority))
 			}
-			if tc.name == "orphan-priority" {
+			if orphan != "" {
 				assert.Empty(t, staged.Get(tracer.DefaultTraceIDHeader))
-				assert.Equal(t, []string{"2"}, out.Get(tracer.DefaultPriorityHeader))
+				assert.Equal(t, []string{"-1"}, staged.Get(orphan))
+				assert.Equal(t, []string{"2"}, out.Get(orphan))
 			}
 		})
 	}

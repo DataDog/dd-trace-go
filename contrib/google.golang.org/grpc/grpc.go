@@ -131,14 +131,16 @@ func (stagedCarrier) DatadogStagedHeaders() {}
 // Replay the original priority with the current propagator inputs.
 type samplingSnapshot struct {
 	stagedCarrier
-	previous   *int
-	items      map[string]string
-	traceID    string
-	spanID     string
-	pending    string
-	traceWrite func() (string, uint64)
-	delegated  []traceFieldWrite
-	pairs      []idPair
+	previous          *int
+	items             map[string]string
+	traceID           string
+	spanID            string
+	pending           string
+	traceWrite        func() (string, uint64)
+	priorityWrite     func() bool
+	datadogPriorities map[string]bool
+	delegated         []traceFieldWrite
+	pairs             []idPair
 }
 
 type traceFieldWrite struct {
@@ -164,6 +166,10 @@ func (c *samplingSnapshot) ObserveDatadogTraceWrites(header func() (string, uint
 	c.traceWrite = header
 }
 
+func (c *samplingSnapshot) ObserveDatadogPriorityWrites(writing func() bool) {
+	c.priorityWrite = writing
+}
+
 func correlationID(key string) bool {
 	name := strings.TrimPrefix(strings.ToLower(key), "x-")
 	return name == "request-id" || name == "correlation-id"
@@ -177,6 +183,15 @@ func (p idPair) requestParent() bool {
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
+	// The last write wins, including when an adapter reuses a key.
+	if c.priorityWrite != nil && c.priorityWrite() {
+		if c.datadogPriorities == nil {
+			c.datadogPriorities = make(map[string]bool)
+		}
+		c.datadogPriorities[strings.ToLower(key)] = true
+	} else if c.datadogPriorities != nil {
+		delete(c.datadogPriorities, strings.ToLower(key))
+	}
 	if c.traceWrite != nil && value == c.traceID {
 		if configured, sequence := c.traceWrite(); configured != "" {
 			c.delegated = append(c.delegated, traceFieldWrite{key, configured, sequence})
@@ -250,6 +265,9 @@ func (c *samplingSnapshot) claimDecision(pair idPair, replay *samplingSnapshot, 
 	found := false
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
+			if c.datadogPriorities[key] || replay.datadogPriorities[key] {
+				continue
+			}
 			before, after := metadata.MD(c.MDCarrier)[key], metadata.MD(replay.MDCarrier)[key]
 			if len(before) == 0 || len(after) == 0 {
 				continue
@@ -293,7 +311,8 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 			case "traceparent", "tracestate", "b3", "x-b3-sampled", "x-datadog-tags", tracer.DefaultBaggageHeader:
 				continue
 			}
-			if claimed[key] || len(values) == 0 || slices.Equal(before[key], fields[key]) {
+			if claimed[key] || c.datadogPriorities[key] || replay.datadogPriorities[key] ||
+				len(values) == 0 || slices.Equal(before[key], fields[key]) {
 				continue
 			}
 			// A diagnostic can follow the probe without sampling a
@@ -360,12 +379,12 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 }
 
 func diagnosticField(key string) bool {
-	for part := range strings.SplitSeq(key, "-") {
-		if part == "log" || part == "diagnostic" {
-			return true
-		}
-	}
-	return false
+	// An interior token can be part of a transport name, not a
+	// diagnostic namespace. Explicitly matched priorities take precedence.
+	name := strings.TrimPrefix(key, "x-")
+	first, _, _ := strings.Cut(name, "-")
+	return first == "audit" || first == "log" || first == "diagnostic" ||
+		strings.HasSuffix(name, "-log") || strings.HasSuffix(name, "-diagnostic")
 }
 
 // Compare trace IDs, not span IDs: another interceptor may have injected
@@ -477,11 +496,6 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 					}
 					traceHeader = pair.trace
 				}
-			}
-			// A delegated writer can filter both Datadog IDs but keep
-			// the priority. It cannot corroborate an unrelated pair.
-			if requestTrace != "" && hasTracePair && len(claimed) == 0 {
-				requestFields[tracer.DefaultPriorityHeader] = true
 			}
 			// The other pair can have an opaque decision key. Probe the
 			// remaining fields once, independent of header write order.

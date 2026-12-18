@@ -1463,9 +1463,10 @@ func (t *tracer) Stop() {
 var samplingConfigs sync.Map // *SpanContext -> *samplingConfig
 
 type samplingConfig struct {
-	last     atomic.Pointer[PropagatorConfig]
-	writing  atomic.Pointer[PropagatorConfig]
-	sequence atomic.Uint64
+	last            atomic.Pointer[PropagatorConfig]
+	writing         atomic.Pointer[PropagatorConfig]
+	writingPriority atomic.Bool
+	sequence        atomic.Uint64
 }
 
 func (c *samplingConfig) traceHeader() (string, uint64) {
@@ -1517,6 +1518,10 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 				// a parent or correlation mirror, even through writer adapters.
 				if snapshot, ok := carrier.(interface{ ObserveDatadogTraceWrites(func() (string, uint64)) }); ok {
 					snapshot.ObserveDatadogTraceWrites(config.traceHeader)
+				}
+				// Observe the wire key after any adapter renaming or filtering.
+				if snapshot, ok := carrier.(interface{ ObserveDatadogPriorityWrites(func() bool) }); ok {
+					snapshot.ObserveDatadogPriorityWrites(config.writingPriority.Load)
 				}
 				samplingConfigs.Store(view, &config)
 				defer samplingConfigs.Delete(view)
