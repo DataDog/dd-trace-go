@@ -155,14 +155,13 @@ func TestGoTipCommand(t *testing.T) {
 	}
 }
 
+// sharedFixtureGoCache returns the runner's build cache. A fresh cache would
+// rebuild the standard library and the tracer for every fixture run;
+// isolatedFixtureEnv still isolates CI Visibility state.
 func sharedFixtureGoCache(t *testing.T) string {
 	t.Helper()
 
-	goCache := filepath.Join(t.TempDir(), "gocache")
-	if err := os.MkdirAll(goCache, 0o755); err != nil {
-		t.Fatalf("create fixture Go cache: %v", err)
-	}
-	return goCache
+	return goEnv(t, "GOCACHE")
 }
 
 func runFixtureCommand(t *testing.T, fixtureDir, scenario, profile, goCache string, extraEnv []string, expectFailure bool, executable string, args ...string) string {
@@ -216,10 +215,6 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache string) []string {
 	if !envHasKey(env, "GOMODCACHE") {
 		env = append(env, "GOMODCACHE="+goEnv(t, "GOMODCACHE"))
 	}
-	if goCache == "" {
-		goCache = filepath.Join(tempRoot, "gocache")
-	}
-
 	env = append(env,
 		"DD_ITR_BACKFILL_FIXTURE=1",
 		"DD_ITR_BACKFILL_SCENARIO="+scenario,
