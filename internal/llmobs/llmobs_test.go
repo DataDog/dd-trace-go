@@ -2252,7 +2252,7 @@ func TestSubmitEvaluation(t *testing.T) {
 }
 
 func TestSubmitLLMObsSpanDoesNotHangAfterStop(t *testing.T) {
-	_, _, ll := testTracer(t)
+	_, coll, ll := testTracer(t)
 
 	span, _ := ll.StartSpan(context.Background(), llmobs.SpanKindLLM, "after-stop", llmobs.StartSpanConfig{})
 	ll.Stop()
@@ -2268,29 +2268,77 @@ func TestSubmitLLMObsSpanDoesNotHangAfterStop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("span.Finish hung after LLMObs.Stop")
 	}
+	assert.Equal(t, 0, coll.SpanCount(), "no span must be sent after LLMObs.Stop")
 }
 
 func TestSubmitEvaluationDoesNotHangAfterStop(t *testing.T) {
-	_, _, ll := testTracer(t)
+	_, coll, ll := testTracer(t)
 	ll.Stop()
 
 	score := 1.0
-	done := make(chan struct{})
+	errCh := make(chan error, 1)
 	go func() {
-		_ = ll.SubmitEvaluation(llmobs.EvaluationConfig{
+		errCh <- ll.SubmitEvaluation(llmobs.EvaluationConfig{
 			SpanID:     "test-span-id",
 			TraceID:    "test-trace-id",
 			Label:      "after-stop",
 			ScoreValue: &score,
 		})
-		close(done)
 	}()
 
 	select {
-	case <-done:
+	case err := <-errCh:
+		assert.ErrorContains(t, err, "LLMObs is stopped")
 	case <-time.After(5 * time.Second):
 		t.Fatal("SubmitEvaluation hung after LLMObs.Stop")
 	}
+	assert.Equal(t, 0, coll.MetricCount(), "no metric must be sent after LLMObs.Stop")
+}
+
+func TestStopDrainsBlockedSubmissions(t *testing.T) {
+	_, coll, ll := testTracer(t)
+	ctx := context.Background()
+
+	first, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "first", llmobs.StartSpanConfig{})
+	first.Finish(llmobs.FinishSpanConfig{})
+	coll.SetSpanResponseDelay(300 * time.Millisecond)
+	go ll.FlushSync()
+	time.Sleep(50 * time.Millisecond)
+
+	blocked, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "blocked", llmobs.StartSpanConfig{})
+	spanDone := make(chan struct{})
+	go func() {
+		blocked.Finish(llmobs.FinishSpanConfig{})
+		close(spanDone)
+	}()
+	score := 1.0
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ll.SubmitEvaluation(llmobs.EvaluationConfig{
+			SpanID:     "test-span-id",
+			TraceID:    "test-trace-id",
+			Label:      "blocked",
+			ScoreValue: &score,
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	ll.Stop()
+
+	select {
+	case <-spanDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("span.Finish hung during LLMObs.Stop")
+	}
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitEvaluation hung during LLMObs.Stop")
+	}
+	coll.RequireSpan(t, "first")
+	coll.RequireSpan(t, "blocked")
+	coll.RequireMetric(t, "blocked")
 }
 
 func TestSubmitEvaluationDefaultsTimestamp(t *testing.T) {
