@@ -116,7 +116,8 @@ func (s collectClientStream) Send(req *wrapperspb.StringValue) error {
 	return s.stream.Send(req)
 }
 
-// CloseAndReceive reads the response without calling Close, like the generated method.
+// CloseAndReceive reads the response without calling Close, like the method that
+// protoc-gen-connect-go generated before v2.2.0.
 func (s collectClientStream) CloseAndReceive() (*wrapperspb.StringValue, error) {
 	if err := s.stream.CloseSend(); err != nil {
 		return nil, err

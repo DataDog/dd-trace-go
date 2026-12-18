@@ -16,8 +16,9 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-// TestCaseClientStream reads the response like the generated CloseAndReceive, which never calls
-// Close, on a context that never ends: the client span must still finish.
+// TestCaseClientStream reads the response like the CloseAndReceive that protoc-gen-connect-go
+// generated before v2.2.0, which never calls Close, on a context that never ends: the client span
+// must still finish.
 type TestCaseClientStream struct {
 	server
 	client *echoServiceClient

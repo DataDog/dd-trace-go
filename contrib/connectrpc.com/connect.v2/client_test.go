@@ -391,7 +391,7 @@ func TestStreamingClientCallSpan(t *testing.T) {
 	}
 
 	// A client-streaming call ends at its first Receive, which reads its only response: the
-	// generated CloseAndReceive never calls Close.
+	// CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 never calls Close.
 	t.Run("client stream ends at its first Receive", func(t *testing.T) {
 		for _, transport := range testTransports {
 			t.Run(transport.name, func(t *testing.T) {

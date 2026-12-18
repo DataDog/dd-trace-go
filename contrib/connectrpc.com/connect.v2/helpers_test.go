@@ -266,9 +266,10 @@ func callUnary(ctx context.Context, client *connectrpc.Client, value string) (*w
 	return &response, nil
 }
 
-// callClientStream sends values on the client-streaming procedure, then calls the generated
-// CloseAndReceive, which closes the send side and receives the response but never calls Close.
-// An io.EOF from Send means the server ended the stream: CloseAndReceive then reports why.
+// callClientStream sends values on the client-streaming procedure, then does what the
+// CloseAndReceive that protoc-gen-connect-go generated before v2.2.0 does: it closes the send side
+// and receives the response but never calls Close. An io.EOF from Send means the server ended the
+// stream: the Receive then reports why.
 func callClientStream(ctx context.Context, client *connectrpc.Client, values ...string) (*wrapperspb.StringValue, error) {
 	stream, err := client.CallClientStream(ctx, clientStreamSpec)
 	if err != nil {
