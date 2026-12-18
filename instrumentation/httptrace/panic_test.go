@@ -6,8 +6,10 @@
 package httptrace
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,6 +204,29 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
 	})
 
+	t.Run("after a successful hijack", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		w := pipeHijacker{httptest.NewRecorder()}
+		recovered := func() (recovered any) {
+			defer func() { recovered = recover() }()
+			traced(func(w http.ResponseWriter, _ *http.Request) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				require.NoError(t, err)
+				_ = conn.Close()
+				seatLimit("starter-legacy", 1002)
+			})(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
+			return nil
+		}()
+		require.NotNil(t, recovered)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.NotEqual(t, "500", spans[0].Tag(ext.HTTPCode), "the client already got the hijacked response")
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+	})
+
 	t.Run("runtime.Goexit", func(t *testing.T) {
 		mt := mocktracer.Start()
 		defer mt.Stop()
@@ -324,4 +349,13 @@ func TestBeforeHandlePanicnilEnabledAtRuntime(t *testing.T) {
 	last := spans[1]
 	assert.Equal(t, "200", last.Tag(ext.HTTPCode))
 	assert.Nil(t, last.Tag(ext.ErrorMsg))
+}
+
+// pipeHijacker is a writer whose Hijack succeeds, with one end of a pipe.
+type pipeHijacker struct{ *httptest.ResponseRecorder }
+
+func (pipeHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	server, client := net.Pipe()
+	_ = client.Close()
+	return server, bufio.NewReadWriter(bufio.NewReader(server), bufio.NewWriter(server)), nil
 }

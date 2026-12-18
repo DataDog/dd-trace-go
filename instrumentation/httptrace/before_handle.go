@@ -142,7 +142,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 			secAfterHandle()
 		}
 		status := ddrw.Status()
-		if panicked && status == 0 {
+		if panicked && !ddrw.Committed() {
 			status = http.StatusInternalServerError
 		}
 		finishSpans(status, cfg.IsStatusError, cfg.FinishOpts...)
