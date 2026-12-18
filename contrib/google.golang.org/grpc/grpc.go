@@ -350,6 +350,8 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 	if !ok || replay == nil {
 		return false, false
 	}
+	var buffered []string
+	var ownChanged bool
 	for _, suffix := range []string{"-priority", "-sampling-priority", "-sampled"} {
 		for _, key := range []string{prefix + suffix, "x-" + prefix + suffix} {
 			// A logging pair cannot claim a delegated priority just
@@ -378,23 +380,30 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				if correlationID(source.trace) && !own && !(explicit && replacedParent) {
 					continue
 				}
+				decision := out[key]
+				if !numeric || (len(decision) == 0 && !pair.requestParent() && !replacedParent) {
+					continue
+				}
+				if own && len(decision) > 0 {
+					value, err := strconv.Atoi(decision[len(decision)-1])
+					ownChanged = ownChanged || (err == nil && value != priority)
+				}
 				// A logging pair with a generic span ID can interrupt a
 				// buffered request write even when both logging IDs change.
 				// An explicit parent or edited decision identifies a producer.
 				if !own && source.trace != "" && !source.diagnostic() {
 					ids, request := out.Get(source.trace), out.Get(pair.trace)
 					if len(ids) != 0 && ids[len(ids)-1] != c.traceID && len(request) != 0 && request[len(request)-1] == c.traceID {
-						decision := out[key]
 						if c.fieldPair[key] < index || (source.explicitParent() && len(out.Get(source.parent)) > 0) ||
 							(len(decision) > 0 && decision[len(decision)-1] != old) {
 							continue
 						}
+						if len(decision) > 0 {
+							buffered = append(buffered, key)
+							scoped = scoped || explicit
+							continue
+						}
 					}
-				}
-				// A matching numeric priority and staged request parent
-				// identify the pair even if both are stripped, in either order.
-				if !numeric || (len(out[key]) == 0 && !pair.requestParent() && !replacedParent) {
-					continue
 				}
 				scoped = scoped || explicit || own
 			}
@@ -402,6 +411,15 @@ func (c *samplingSnapshot) claimDecision(index int, replay *samplingSnapshot, pr
 				claimed[key] = true
 				found = true
 			}
+		}
+	}
+	// The buffered fields still carry the staged priority. Only claim
+	// them after checking every alias: a different surviving request
+	// decision leaves them available to the changed producer.
+	if !ownChanged {
+		for _, key := range buffered {
+			claimed[key] = true
+			found = true
 		}
 	}
 	return found, scoped

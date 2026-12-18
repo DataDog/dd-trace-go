@@ -2712,6 +2712,9 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"stable-request-audit", "audit-id", "audit-parent", "", false, false, true},
 		{"stable-request-logging", "operation-id", "span-id", "", false, false, true},
 		{"stable-request-logging-both", "operation-id", "span-id", "", false, true, true},
+		{"conflicting-request", "operation-id", "span-id", "request-priority", false, true, false},
+		{"conflicting-request-reversed", "operation-id", "span-id", "request-sampling-priority", false, true, false},
+		{"matching-request", "operation-id", "span-id", "request-priority", false, true, true},
 		{"stripped-correlation", "request-id", "correlation-id", "request-priority", false, true, false},
 		{"orphan-priority", "request-id", "correlation-id", "", false, false, true},
 		{"configured-orphan", "request-id", "correlation-id", "", false, true, true},
@@ -2892,6 +2895,13 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			case "request-alias-removed", "removed-request-owner":
 				p.Propagator = composedDecisions{p.Propagator, "x-request-id", tc.parent, "", true}
 				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, tc.trace, tc.parent, "x-request-id", tc.parent, tc.priority, "traceparent"}}
+			case "conflicting-request", "conflicting-request-reversed", "matching-request":
+				requestPriority := "request-sampling-priority"
+				if tc.name == "conflicting-request-reversed" {
+					requestPriority = "request-priority"
+				}
+				p.Propagator = composedDecisions{p.Propagator, "request-id", "x-parent-request-id", requestPriority, true}
+				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, "request-id", "x-parent-request-id", requestPriority, tc.trace, tc.parent, tc.priority, "traceparent"}}
 			case "stable-request-audit", "stable-request-logging", "stable-request-logging-both":
 				p.Propagator = composedDecisions{p.Propagator, "request-id", "x-parent-request-id", "request-priority", true}
 				writer = orderedHeaders{p, []string{"custom-id", "custom-parent", customPriority, "request-id", "x-parent-request-id", tc.trace, tc.parent, "request-priority", "traceparent"}}
@@ -3076,6 +3086,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			switch tc.name {
 			case "later-producer":
 				md.Set(tc.priority, "0")
+			case "conflicting-request":
+				md.Set("request-sampling-priority", "2")
+			case "conflicting-request-reversed":
+				md.Set("request-priority", "2")
 			case "request-alias-removed", "removed-request-owner":
 				md.Delete("x-request-id")
 			case "numeric-primary-flag":
@@ -3130,6 +3144,10 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			}
 			if tc.name == "unchanged-request" || tc.name == "stable-request-audit" || strings.HasPrefix(tc.name, "stable-request-logging") {
 				assert.Equal(t, []string{"2"}, out.Get("request-priority"))
+			}
+			if tc.name == "matching-request" {
+				assert.Equal(t, []string{"2"}, out.Get("request-priority"))
+				assert.Equal(t, []string{"2"}, out.Get("request-sampling-priority"))
 			}
 			if tc.name == "conditional-root-copy" || tc.name == "conditional-root-hex" {
 				assert.Equal(t, []string{"2"}, out.Get("audit-priority"))
