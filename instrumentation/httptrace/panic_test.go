@@ -209,16 +209,20 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 		defer mt.Stop()
 
 		w := pipeHijacker{httptest.NewRecorder()}
+		var hijackErr error
 		recovered := func() (recovered any) {
 			defer func() { recovered = recover() }()
 			traced(func(w http.ResponseWriter, _ *http.Request) {
-				conn, _, err := w.(http.Hijacker).Hijack()
-				require.NoError(t, err)
-				_ = conn.Close()
+				var conn net.Conn
+				conn, _, hijackErr = w.(http.Hijacker).Hijack()
+				if conn != nil {
+					_ = conn.Close()
+				}
 				seatLimit("starter-legacy", 1002)
 			})(w, httptest.NewRequest(http.MethodGet, "/ws", nil))
 			return nil
 		}()
+		require.NoError(t, hijackErr)
 		require.NotNil(t, recovered)
 
 		spans := mt.FinishedSpans()
