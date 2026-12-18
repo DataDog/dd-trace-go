@@ -142,6 +142,7 @@ type samplingSnapshot struct {
 	fieldPair           map[string]int
 	delegated           []traceFieldWrite
 	pairs               []idPair
+	updated             *selectorReplay
 }
 
 type traceFieldWrite struct {
@@ -695,11 +696,13 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		wire := out[key]
 		if len(wire) > 0 && wire[len(wire)-1] != values[len(values)-1] {
 			if updated == nil {
-				next := outgoingItems(span, out, c.items)
+				// Middleware can update just the forwarded baggage and
+				// its logging copy. Use it for classification only.
+				next := outgoingItems(span, out, c.items, true)
 				if maps.Equal(next, c.items) {
 					return true
 				}
-				updated = replaySelectors(span, next)
+				updated = c.updatedSelectors(span, next)
 			}
 			if !slices.Contains(updated[key], wire[len(wire)-1]) {
 				return true
@@ -719,7 +722,17 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 		} else if c.previous != nil {
 			priority = *c.previous
 		}
-		return original == strconv.Itoa(priority) || strings.EqualFold(original, strconv.FormatBool(priority > 0))
+		if value, err := strconv.Atoi(original); err == nil {
+			// Some adapters normalize the four priorities to a sampled bit.
+			if value == 0 || value == 1 {
+				return (value == 1) == (priority > 0)
+			}
+			return value == priority
+		}
+		if priority > 0 {
+			return strings.EqualFold(original, "keep") || strings.EqualFold(original, "true")
+		}
+		return strings.EqualFold(original, "drop") || strings.EqualFold(original, "false")
 	})
 }
 
@@ -1138,10 +1151,10 @@ func (cfg *config) matchKratos(ctx context.Context, kind, method string) (contex
 			}
 			if refresh {
 				md, _ := metadata.FromOutgoingContext(ctx)
-				updated := outgoingItems(span, md, items)
+				updated := outgoingItems(span, md, items, false)
 				if !maps.Equal(updated, items) {
 					stagedItems = items
-					reinjected = replaySelectors(span, updated)
+					reinjected = snapshot.updatedSelectors(span, updated)
 					items = updated
 				}
 			}
@@ -1551,22 +1564,33 @@ func samplingTags(outgoing, fresh []string, limit int) []string {
 
 // A selector changes only when middleware also propagated its new value.
 // Replay uses the staged selector so its old marker can be removed.
-func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string) map[string]string {
+func outgoingItems(span *tracer.Span, md metadata.MD, staged map[string]string, includeWireOnly bool) map[string]string {
 	var updated map[string]string
 	var baggage map[string]string
+	set := func(key, value string) {
+		if updated == nil {
+			updated = make(map[string]string, len(staged))
+			maps.Copy(updated, staged)
+		}
+		updated[key] = value
+	}
+	if includeWireOnly {
+		baggage = w3cItems(md)
+		for key, old := range staged {
+			if wire, ok := outgoingItem(md, baggage, key); ok && wire != old {
+				set(key, wire)
+			}
+		}
+	}
 	span.Context().ForeachBaggageItem(func(key, value string) bool {
-		if old, ok := staged[key]; ok && old == value {
+		if old, ok := staged[key]; ok && (includeWireOnly || old == value) {
 			return true
 		}
 		if baggage == nil {
 			baggage = w3cItems(md)
 		}
 		if wire, ok := outgoingItem(md, baggage, key); ok && wire == value {
-			if updated == nil {
-				updated = make(map[string]string, len(staged))
-				maps.Copy(updated, staged)
-			}
-			updated[key] = value
+			set(key, value)
 		}
 		return true
 	})
@@ -1627,6 +1651,19 @@ func outgoingItem(md metadata.MD, baggage map[string]string, key string) (string
 	return "", false
 }
 
+type selectorReplay struct {
+	items  map[string]string
+	fields metadata.MD
+}
+
+// Share the replacement check with refresh only for the same RPC and selectors.
+func (c *samplingSnapshot) updatedSelectors(span *tracer.Span, items map[string]string) metadata.MD {
+	if c.updated == nil || !maps.Equal(c.updated.items, items) {
+		c.updated = &selectorReplay{items: items, fields: replaySelectors(span, items)}
+	}
+	return c.updated.fields
+}
+
 // Middleware can propagate an intermediate decision different from both
 // the staged and final priority. Only on a propagated selector change,
 // replay the supported priorities without changing the live span.
@@ -1644,7 +1681,10 @@ func replaySelectors(span *tracer.Span, items map[string]string) metadata.MD {
 			return
 		}
 		for key, values := range md {
-			fields[key] = append(fields[key], values...)
+			// Kratos replaces provisional writes within each injection.
+			if len(values) != 0 {
+				fields[key] = append(fields[key], values[len(values)-1])
+			}
 		}
 	}
 	// Only the live trace has the actual decision maker and trace tags.
