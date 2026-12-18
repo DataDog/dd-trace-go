@@ -2427,6 +2427,7 @@ func (p filteredPriority) Inject(sc *tracer.SpanContext, carrier any) error {
 type priorityFirst struct {
 	tracer.Propagator
 	ids composedDecisions
+	key string
 }
 
 func (p priorityFirst) Inject(sc *tracer.SpanContext, carrier any) error {
@@ -2435,7 +2436,7 @@ func (p priorityFirst) Inject(sc *tracer.SpanContext, carrier any) error {
 		return err
 	}
 	priority, _ := sc.SamplingPriority()
-	w.Set(tracer.DefaultPriorityHeader, strconv.Itoa(priority))
+	w.Set(p.key, strconv.Itoa(priority))
 	return p.ids.Inject(sc, carrier)
 }
 
@@ -2463,6 +2464,18 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 		{"opaque-log-suffix", "beta-id", "beta-parent", "transport-mode-log", false, false, false},
 		{"replaced-audit", "audit-id", "audit-parent", "transport-mode", false, true, false},
 		{"stable-audit", "audit-id", "audit-parent", "transport-mode", false, false, false},
+		{"unsampled-audit", "audit-id", "audit-parent", "", false, false, true},
+		{"audit-transport-alias", "audit-id", "audit-parent", "", false, false, true},
+		{"audit-after-request", "request-id", "correlation-id", "", true, true, true},
+		{"changed-audit-priority", "audit-id", "audit-parent", "audit-route-priority", false, true, false},
+		{"prefixed-trace", "x-beta-id", "beta-parent", "transport-mode-log", false, false, false},
+		{"prefixed-parent", "beta-id", "x-beta-parent", "transport-mode-log", false, false, false},
+		{"alternate-parent", "beta-id", "alt-parent", "transport-mode-log", false, false, false},
+		{"filtered-request-first", "request-id", "x-parent-request-id", "request-priority", true, false, false},
+		{"filtered-request-last", "request-id", "x-parent-request-id", "request-priority", true, false, false},
+		{"flush-before-ordinary", "analytics-id", "analytics-parent", "", true, false, true},
+		{"both-log-alias", "request-id", "correlation-id", "log-priority", false, true, true},
+		{"both-audit-alias", "request-id", "correlation-id", "audit-event-priority", false, true, true},
 		{"both-audit-note", "audit-id", "audit-parent", "audit-note", true, true, true},
 		{"opaque-request-audit", "request-id", "x-parent-request-id", "transport-decision", true, true, false},
 		{"opaque-correlation-audit", "request-id", "correlation-id", "transport-decision", true, true, false},
@@ -2527,8 +2540,30 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 			case "opaque-request-audit", "opaque-correlation-audit":
 				p.Propagator = composedDecisions{p.Propagator, "audit-id", "audit-parent", "", true}
 				writer = p
-			case "flush-before-audit", "flush-before-custom":
+			case "audit-after-request":
+				p.Propagator = composedDecisions{p.Propagator, "audit-id", "audit-parent", "transport-decision", true}
+				writer = p
+			case "unsampled-audit", "audit-transport-alias":
+				customPriority = "transport-mode"
+				if tc.name == "audit-transport-alias" {
+					customPriority = "transport-decision"
+				}
+				writer = mappedHeader{p, "custom-priority", customPriority}
+			case "filtered-request-first", "filtered-request-last":
+				dd := tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext", PriorityHeader: tc.priority})
+				filtered := mappedHeader{dd, tc.priority, ""}
+				p.Propagator = nil
+				if tc.name == "filtered-request-first" {
+					p.priority = ""
+					writer = priorityFirst{filtered, p, tc.priority}
+				} else {
+					writer = filteredPriority{filtered, p, false}
+				}
+			case "flush-before-audit", "flush-before-custom", "flush-before-ordinary":
 				orphan = "audit-priority"
+				if tc.name == "flush-before-ordinary" {
+					orphan = tracer.DefaultPriorityHeader
+				}
 				if tc.name == "flush-before-custom" {
 					orphan = tracer.DefaultPriorityHeader
 					customPriority = "request-priority"
@@ -2542,7 +2577,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 				}
 			case "priority-first-custom", "priority-first-request":
 				p.Propagator = nil
-				writer = priorityFirst{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p}
+				writer = priorityFirst{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p, tracer.DefaultPriorityHeader}
 			case "manual-after-filter", "filtered-custom":
 				p.Propagator = nil
 				writer = filteredPriority{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), p, false}
@@ -2561,7 +2596,7 @@ func TestUnaryMarkerDecisionOwnership(t *testing.T) {
 					key = "audit-route-priority"
 				}
 				writer = mappedHeader{mappedHeader{mappedHeader{p, "custom-id", "audit-id"}, "custom-parent", "audit-parent"}, "custom-priority", key}
-			case "log-alias", "audit-alias", "audit-note-alias", "audit-event-alias":
+			case "log-alias", "audit-alias", "audit-note-alias", "audit-event-alias", "both-log-alias", "both-audit-alias":
 				customPriority = "request-priority"
 				writer = mappedHeader{p, "custom-priority", customPriority}
 			case "operation-orphan", "operation-configured", "delegated-default":

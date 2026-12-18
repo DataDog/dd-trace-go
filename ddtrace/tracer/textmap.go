@@ -655,6 +655,9 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	writer.Set(p.cfg.ParentHeader, strconv.FormatUint(ctx.spanID, 10))
 	if sp, ok := ctx.SamplingPriority(); ok {
 		if config != nil {
+			if config.priorityProbe != nil {
+				sp = config.priorityProbe(p.cfg.PriorityHeader, sp)
+			}
 			config.writingPriority.Store(true)
 		}
 		// An interceptor refreshing an already injected context must distinguish

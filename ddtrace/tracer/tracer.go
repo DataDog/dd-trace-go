@@ -1466,6 +1466,7 @@ type samplingConfig struct {
 	last            atomic.Pointer[PropagatorConfig]
 	writing         atomic.Pointer[PropagatorConfig]
 	writingPriority atomic.Bool
+	priorityProbe   func(string, int) int
 	sequence        atomic.Uint64
 }
 
@@ -1530,6 +1531,13 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 				// Observe the wire key after any adapter renaming or filtering.
 				if snapshot, ok := carrier.(interface{ ObserveDatadogPriorityWrites(func() (string, bool)) }); ok {
 					snapshot.ObserveDatadogPriorityWrites(config.priorityHeader)
+				}
+				// Only a private sampling replay can isolate the Datadog
+				// field from decisions written independently by an adapter.
+				if previous != nil {
+					if probe, ok := carrier.(interface{ DatadogPriorityProbe(string, int) int }); ok {
+						config.priorityProbe = probe.DatadogPriorityProbe
+					}
 				}
 				samplingConfigs.Store(view, &config)
 				defer samplingConfigs.Delete(view)
