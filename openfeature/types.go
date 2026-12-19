@@ -6,7 +6,10 @@
 package openfeature
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -149,11 +152,76 @@ type variant struct {
 	// Value is the actual value for this variant
 	// The type depends on the flag's VariationType:
 	// - BOOLEAN: bool
-	// - INTEGER: int64 or float64 (will be converted)
-	// - NUMERIC: float64
+	// - INTEGER: int64, or float64 when the literal is not an integer or exceeds int64
+	// - NUMERIC: int64 for integer literals, float64 otherwise
 	// - STRING: string
-	// - JSON: any JSON-serializable value
+	// - JSON: any JSON value; numbers inside it follow the same int64/float64 rule
 	Value any `json:"value"`
+}
+
+// UnmarshalJSON decodes the value without losing JSON number precision: an
+// integer literal that fits in int64 becomes an int64, and every other number
+// becomes a float64. Integers above 2^53 therefore stay exact.
+func (v *variant) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Key   string          `json:"key"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	value, err := decodeVariantValue(raw.Value)
+	if err != nil {
+		return err
+	}
+	v.Key = raw.Key
+	v.Value = value
+	return nil
+}
+
+func decodeVariantValue(data json.RawMessage) (any, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return convertJSONNumbers(value)
+}
+
+// convertJSONNumbers replaces each json.Number with an int64 or a float64.
+func convertJSONNumbers(value any) (any, error) {
+	switch v := value.(type) {
+	case json.Number:
+		if i, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return i, nil
+		}
+		f, err := strconv.ParseFloat(v.String(), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid JSON number %s: %w", v, err)
+		}
+		return f, nil
+	case map[string]any:
+		for key, item := range v {
+			converted, err := convertJSONNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			v[key] = converted
+		}
+	case []any:
+		for i, item := range v {
+			converted, err := convertJSONNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = converted
+		}
+	}
+	return value, nil
 }
 
 // allocation defines how traffic should be allocated to variants.
