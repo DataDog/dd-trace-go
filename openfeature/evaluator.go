@@ -287,9 +287,9 @@ func evaluateCondition(condition *condition, context map[string]any) bool {
 	case operatorNotMatches:
 		return !matchesRegex(attributeValue, condition.Value)
 	case operatorOneOf:
-		return isOneOf(attributeValue, condition.Value)
+		return conditionIsOneOf(condition, attributeValue)
 	case operatorNotOneOf:
-		return !isOneOf(attributeValue, condition.Value)
+		return !conditionIsOneOf(condition, attributeValue)
 	case operatorGT, operatorGTE, operatorLT, operatorLTE:
 		return evaluateNumericCondition(attributeValue, condition.Value, condition.Operator)
 	case operatorSemverEQ, operatorSemverNEQ, operatorSemverLT,
@@ -366,6 +366,15 @@ func matchesRegex(attributeValue any, conditionValue any) bool {
 	}
 
 	return regex.MatchString(valueStr)
+}
+
+// conditionIsOneOf checks if the attribute value is in the condition's list,
+// through its membership index when the configuration parser built one.
+func conditionIsOneOf(condition *condition, attributeValue any) bool {
+	if condition.membership != nil {
+		return condition.membership.contains(attributeValue)
+	}
+	return isOneOf(attributeValue, condition.Value)
 }
 
 // isOneOf checks if the attribute value is in the list of condition values.

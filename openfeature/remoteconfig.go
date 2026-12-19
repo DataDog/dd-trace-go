@@ -233,11 +233,19 @@ func validateFlag(flagKey string, flag *flag) error {
 							flagKey, i, regex, err)
 					}
 				case operatorOneOf, operatorNotOneOf:
+					if condition.membership != nil {
+						break // An earlier validation indexed the list and released it.
+					}
 					if _, ok := condition.Value.([]any); !ok {
 						if _, ok := condition.Value.([]string); !ok {
 							return fmt.Errorf("flag %q allocation %d rule has condition with operator %q that requires array value",
 								flagKey, i, condition.Operator)
 						}
+					}
+					condition.membership = newMembershipIndex(condition.Value)
+					if condition.membership != nil {
+						// The index answers every lookup, so the list is not kept.
+						condition.Value = nil
 					}
 				case operatorIsNull:
 					if _, ok := condition.Value.(bool); !ok {
