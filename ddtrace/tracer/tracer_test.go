@@ -2994,6 +2994,42 @@ func BenchmarkStartSpanManyTags(b *testing.B) {
 	b.Run("8-tags-child", func(b *testing.B) { child(b, 8) })
 }
 
+// BenchmarkStartFinishSpanDropped measures the full lifecycle of child spans
+// on a trace the sampler dropped at the root: start, tag storage, finish with
+// stats computation, retention in the trace buffer, and the flush of the
+// unsent chunk across t.out to the worker. Existing BenchmarkStartSpan*
+// benchmarks cover start-only cost and never finish their spans, so the
+// drop-path cost of finish, retention, and the chunk hop is invisible in them.
+// The children series amortizes the root and the chunk hop over 1, 10, and 100
+// child spans, giving a per-child cost for the drop path.
+func BenchmarkStartFinishSpanDropped(b *testing.B) {
+	tags := []StartSpanOption{
+		Tag("component", "net/http"),
+		Tag("span.kind", "server"),
+		Tag("http.method", "GET"),
+		Tag("http.url", "/io-bound?key=abc&data=foo"),
+	}
+	for _, children := range []int{1, 10, 100} {
+		b.Run(strconv.Itoa(children)+"-children", func(b *testing.B) {
+			tracer, _, _, stop, err := startTestTracer(b, WithLogger(log.DiscardLogger{}), WithSamplerRate(0))
+			assert.Nil(b, err)
+			defer stop()
+
+			b.ResetTimer()
+			for b.Loop() {
+				root := tracer.StartSpan("pylons.request", ServiceName("pylons"), ResourceName("/"))
+				ctx := ContextWithSpan(context.Background(), root)
+				for range children {
+					s, _ := StartSpanFromContext(ctx, "pylons.controller", tags...)
+					s.SetTag("http.status_code", 200)
+					s.Finish()
+				}
+				root.Finish()
+			}
+		})
+	}
+}
+
 func BenchmarkStartSpanConcurrent(b *testing.B) {
 	tracer, _, _, stop, err := startTestTracer(b, WithLogger(log.DiscardLogger{}), WithSampler(NewRateSampler(0)))
 	assert.NoError(b, err)
