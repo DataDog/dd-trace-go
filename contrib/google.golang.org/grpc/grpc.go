@@ -771,16 +771,7 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 		}
 	}
 	state := out.Get("tracestate")
-	var raw string
-	if len(state) > 0 {
-		raw = statePriority(state[len(state)-1])
-	} else if len(dd) > 0 {
-		// Some adapters forward a priority next to traceparent without
-		// Datadog IDs. Only accept it if the extracted priority agrees.
-		raw = dd[len(dd)-1]
-	}
-	explicit, err := strconv.Atoi(raw)
-	if err != nil || explicit < ext.PriorityUserReject || explicit > ext.PriorityUserKeep {
+	if len(state) == 0 && len(dd) == 0 {
 		return 0, false
 	}
 	sc, err := w3cPriority().Extract(grpcutil.MDCarrier(out))
@@ -788,14 +779,26 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 		return 0, false
 	}
 	p, ok := sc.SamplingPriority()
-	return p, ok && p == explicit
+	if !ok || p < ext.PriorityUserReject || p > ext.PriorityUserKeep {
+		return 0, false
+	}
+	if len(state) > 0 && explicitStatePriority(state[len(state)-1], p) {
+		return p, true
+	}
+	// Some adapters forward a priority next to traceparent without
+	// Datadog IDs. Vendor-only state does not invalidate that evidence.
+	if len(dd) > 0 {
+		explicit, err := strconv.Atoi(dd[len(dd)-1])
+		return p, err == nil && p == explicit
+	}
+	return 0, false
 }
 
-// The W3C extractor falls back to the sampled bit on malformed or
-// oversized state. That bit alone is not an explicit priority.
-func statePriority(state string) string {
+// Let the extractor resolve repeated s fields. Check only that its
+// result was explicit, not inferred solely from the sampled bit.
+func explicitStatePriority(state string, priority int) bool {
 	if len(state) > 4096 {
-		return ""
+		return false
 	}
 	for member := range strings.SplitSeq(state, ",") {
 		member = strings.Trim(member, " \t")
@@ -804,16 +807,37 @@ func statePriority(state string) string {
 			continue
 		}
 		if len(member) > 256 {
-			return ""
+			break
 		}
 		for field := range strings.SplitSeq(fields, ";") {
 			if value, ok := strings.CutPrefix(field, "s:"); ok {
-				return value
+				if p, err := strconv.Atoi(value); err == nil && p == priority {
+					return true
+				}
 			}
 		}
-		break
 	}
-	return ""
+	return false
+}
+
+// When varying all changed items filters the marker, retry only the
+// matching labels. An unrelated selector can otherwise hide a literal.
+func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[string]string, key, value string) []string {
+	decoded, err := url.PathUnescape(value)
+	var isolated map[string]string
+	for name, item := range next {
+		if item == probe[name] || !(strings.EqualFold(item, value) || err == nil && strings.EqualFold(item, decoded)) {
+			continue
+		}
+		if isolated == nil {
+			isolated = maps.Clone(next)
+		}
+		isolated[name] = probe[name]
+	}
+	if isolated == nil || maps.Equal(isolated, probe) {
+		return nil
+	}
+	return injectSnapshot(span, isolated, priority)[key]
 }
 
 // An allowlist can silently omit a synthetic tenant. An empty copied
@@ -859,6 +883,13 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 	}
 	matches := make(map[string]evidence)
 	forwarded, known := forwardedPriority(out)
+	// A retained W3C decision cannot rule out a new marker from a
+	// separately replaced custom trace. Restrict the replay direction
+	// only when middleware also rewrote the propagated decision.
+	before := metadata.MD(c.MDCarrier)
+	restrict := known && (!slices.Equal(before["traceparent"], out["traceparent"]) ||
+		!slices.Equal(before["tracestate"], out["tracestate"]) ||
+		!slices.Equal(before[tracer.DefaultPriorityHeader], out[tracer.DefaultPriorityHeader]))
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
 		p, _ := span.Context().SamplingPriority()
 		if priority != nil {
@@ -866,7 +897,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		}
 		// A stale keep-only marker cannot explain an explicit drop
 		// (or vice versa). Allow fallback within the same decision.
-		if known && (p > 0) != (forwarded > 0) {
+		if restrict && (p > 0) != (forwarded > 0) {
 			return
 		}
 		preferred := known && p == forwarded
@@ -888,6 +919,9 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 				probed = true
 			}
 			values := varied[key]
+			if len(values) == 0 && len(labels) > 1 {
+				values = probeMatchingLabels(span, priority, next, probe, key, value)
+			}
 			switch {
 			case len(values) == 0:
 				if filteredDecision(value, p, labels, varied == nil) {
@@ -908,7 +942,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 	}
 	for key, value := range rewritten {
 		e, matched := matches[key]
-		if known && !matched && slices.Contains(fields[key], value) {
+		if restrict && !matched && slices.Contains(fields[key], value) {
 			// Only an opposite-decision replay wrote this value.
 			continue
 		}
