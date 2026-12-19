@@ -19,6 +19,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
 func fieldsToMap(fields []zap.Field) map[string]string {
@@ -84,10 +85,17 @@ func newBenchLogger() *zap.Logger {
 // BenchmarkTraceFields measures the cost of extracting the trace and span IDs
 // from a context into zap.Field values.
 func BenchmarkTraceFields(b *testing.B) {
-	tracer.Start()
-	defer tracer.Stop()
+	tracer.Start(
+		tracer.WithTraceEnabled(true),
+		tracer.WithLogger(testutils.DiscardLogger()),
+	)
+	b.Cleanup(tracer.Stop)
 	sp, ctx := tracer.StartSpanFromContext(context.Background(), "bench")
-	defer sp.Finish()
+	b.Cleanup(func() { sp.Finish() })
+
+	origLog128 := cfg.log128bits
+	cfg.log128bits = true
+	b.Cleanup(func() { cfg.log128bits = origLog128 })
 
 	b.ReportAllocs()
 	for b.Loop() {
