@@ -101,6 +101,7 @@ use (
 	./contrib/net/http/otelc
 	./contrib/os/otelc
 	./contrib/olivere/elastic.v5
+	./contrib/rabbitmq/amqp091-go
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
 	./contrib/opensearch-project/opensearch-go.v4
@@ -113,6 +114,7 @@ use (
 	./contrib/segmentio/kafka-go/otelc
 	./contrib/sirupsen/logrus
 	./contrib/sirupsen/logrus/otelc
+	./contrib/streadway/amqp
 	./contrib/syndtr/goleveldb
 	./contrib/tidwall/buntdb
 	./contrib/twmb/franz-go
