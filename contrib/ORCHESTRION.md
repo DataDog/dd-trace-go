@@ -119,6 +119,15 @@ subpackage) and the `Get|Head|Post|PostForm` aspect in [net/http](./net/http/orc
 (excludes `net/http`). The other cycle case, where injected code calls a helper whose package would
 import back, is handled with `go:linkname` (see the modify-library-code pattern above).
 
+## Narrowing a join point by caller
+
+Use `all-of` when a join point needs more than one condition to hold. It matches only when every
+listed predicate matches, and you can put `not` inside it to carve out an exception. Use
+`import-path` to match on the package of the code being woven, which is the caller of the function
+call rather than the package that declares the callee. For example, the
+[rueidis](./redis/rueidis/orchestrion.yml) aspect matches `rueidis.NewClient` calls except those made
+from `rueidisotel`, because that package already emits its own OpenTelemetry command spans.
+
 ## Context propagation and goroutine-local storage (GLS)
 
 Auto-instrumentation links spans into a trace by propagating the active span through the call chain.
