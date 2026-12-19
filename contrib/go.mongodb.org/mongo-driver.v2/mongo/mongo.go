@@ -9,6 +9,7 @@ package mongo
 import (
 	"context"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 
@@ -140,14 +141,14 @@ func newSpanConfig(cfg *config) *tracer.StartSpanConfig {
 }
 
 func peerInfo(evt *event.CommandStartedEvent) (hostname, port string) {
-	hostname = evt.ConnectionID
-	port = "27017"
-	if idx := strings.IndexByte(hostname, '['); idx >= 0 {
-		hostname = hostname[:idx]
+	// The connection ID has the form "<address>[-<n>]", where an IPv6 address is
+	// itself wrapped in brackets, as in "[::1]:27017[-3]".
+	addr := evt.ConnectionID
+	if idx := strings.LastIndex(addr, "[-"); idx >= 0 {
+		addr = addr[:idx]
 	}
-	if idx := strings.IndexByte(hostname, ':'); idx >= 0 {
-		port = hostname[idx+1:]
-		hostname = hostname[:idx]
+	if host, p, err := net.SplitHostPort(addr); err == nil {
+		return host, p
 	}
-	return hostname, port
+	return addr, "27017"
 }
