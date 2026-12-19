@@ -144,10 +144,12 @@ func WithIgnoredMetadata(keys ...string) OptionFn {
 
 // WithWebSocketTraceHeaders makes a client interceptor send the trace headers of calls that
 // connecthttp carries over WebSockets (connecthttp.WithWebSocket, connect v2.2.0 and later), so
-// that their server spans continue the client's trace even if the WebSocket handshake isn't traced.
-// By default, it sends none: the server fails such a call with CodeInternal if it holds a request
-// header that the server doesn't list with connecthttp.WithWebSocketAllowedHeaders (see the
-// package documentation). Use it for clients of servers that list the trace headers.
+// that their server spans continue the client's trace even if the HTTP client that sends the
+// WebSocket handshake isn't traced. By default, it sends none: the server fails such a call with
+// CodeInternal if it holds a request header that the server doesn't list with
+// connecthttp.WithWebSocketAllowedHeaders (see the package documentation). Use it for clients of
+// servers that list the trace headers. Tracing the HTTP client instead, as Orchestrion and otelc
+// do, needs no change to the servers.
 func WithWebSocketTraceHeaders() OptionFn {
 	return func(cfg *config) {
 		cfg.webSocketTraceHeaders = true

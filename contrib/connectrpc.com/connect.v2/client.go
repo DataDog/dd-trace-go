@@ -651,7 +651,7 @@ func streamType(stream connectrpc.ClientStream) reflect.Type {
 // the request header of such a stream at its first operation, to a server that fails the call if
 // the header holds a key that it didn't allow-list, which by default it doesn't: such a stream gets
 // no trace headers, so that the call succeeds. Its server span continues the trace only through the
-// WebSocket handshake, if the HTTP client and server are traced (see the package documentation).
+// WebSocket handshake, if the HTTP client is traced (see the package documentation).
 func (cfg *config) sendsTraceHeaders(stream connectrpc.ClientStream) bool {
 	return cfg.webSocketTraceHeaders || !isWebSocketStream(stream)
 }
@@ -660,12 +660,12 @@ func (cfg *config) sendsTraceHeaders(stream connectrpc.ClientStream) bool {
 var webSocketStream = struct{ pkg, name string }{httpPackage, "websocketClientStream"}
 
 // isWebSocketStream reports whether stream is one of connecthttp's WebSocket streams. connecthttp
-// exports no way to tell them before they send the request header (connectrpc/connect-go#1137), so
-// they are told by the name of their type, which connecthttp doesn't export: a stream that an
-// interceptor within this one wraps isn't told, and its call fails on a server that doesn't list
-// the trace headers.
-//
-// TODO: use connecthttp's API once connectrpc/connect-go#1137 adds one.
+// exports no way to tell them before they send the request header, so they are told by the name of
+// their type, which connecthttp doesn't export: a stream that an interceptor within this one wraps
+// isn't told, and its call fails on a server that doesn't list the trace headers.
+// connectrpc/connect-go#1137 asked for a way, and connect's maintainers answered that servers
+// should list the headers that they accept. The integration test TestWebSocket fails if connecthttp
+// renames the type.
 func isWebSocketStream(stream connectrpc.ClientStream) bool {
 	t := streamType(stream)
 	return t != nil && t.PkgPath() == webSocketStream.pkg && t.Name() == webSocketStream.name
