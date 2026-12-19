@@ -2381,7 +2381,7 @@
     ],
     "OTEL_TRACES_EXPORTER": [
       {
-        "implementation": "D",
+        "implementation": "G",
         "type": "string",
         "default": null
       }
