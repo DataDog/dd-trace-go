@@ -99,7 +99,7 @@ func (p promptPayload) MarshalJSON() ([]byte, error) {
 	}{alias: (*alias)(&p), ChatTemplate: chatTemplate})
 }
 
-// ToolDefinition represents a tool definition for LLM spans.
+// ToolDefinition represents a tool definition for LLM and tool spans.
 type ToolDefinition struct {
 	// Name is the name of the tool.
 	Name string `json:"name"`
@@ -196,7 +196,7 @@ type SpanAnnotations struct {
 
 	// Prompt is the prompt information for LLM spans.
 	Prompt *Prompt
-	// ToolDefinitions are the tool definitions for LLM spans.
+	// ToolDefinitions are the tools offered to the model on LLM spans, or the called tool's definition on tool spans.
 	ToolDefinitions []ToolDefinition
 
 	// Intent is a description of a reason for calling an MCP tool on tool spans
@@ -436,8 +436,8 @@ func (s *Span) Annotate(a SpanAnnotations) {
 	}
 
 	if len(a.ToolDefinitions) > 0 {
-		if s.spanKind != SpanKindLLM {
-			log.Warn("llmobs: tool definitions can only be annotated on llm spans, ignoring") //errtrack:ignore invalid caller annotation
+		if s.spanKind != SpanKindLLM && s.spanKind != SpanKindTool {
+			log.Warn("llmobs: tool definitions can only be annotated on llm and tool spans, ignoring") //errtrack:ignore invalid caller annotation
 		} else {
 			s.llmCtx.toolDefinitions = a.ToolDefinitions
 		}
