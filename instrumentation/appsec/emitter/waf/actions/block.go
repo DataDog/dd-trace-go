@@ -228,9 +228,13 @@ func newBlockHandler(status int, template string, securityResponseID string) htt
 func newBlockRequestHandler(status int, ct string, payload []byte, securityResponseID string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		responseBody := renderSecurityResponsePayload(payload, securityResponseID)
-		w.Header().Set("Content-Type", ct)
+		header := w.Header()
+		// The block response replaces the one the handler was preparing: headers
+		// it already set, such as Set-Cookie, must not reach the client.
+		clear(header)
+		header.Set("Content-Type", ct)
 		// Explicitly setting Content-Length so that header collection can see it.
-		w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
+		header.Set("Content-Length", strconv.Itoa(len(responseBody)))
 		w.WriteHeader(status)
 		w.Write(responseBody)
 	})
