@@ -157,7 +157,10 @@ type SpanContext struct {
 	// when true, indicates this context only propagates baggage items and should not be used for distributed tracing fields
 	// +checklocks:mu
 	baggageOnly bool
-	errors      atomic.Int32 // number of spans with errors in this trace
+	// Sampling views expose baggage to custom propagators without
+	// retransmitting it through the built-in propagators.
+	samplingOnly bool
+	errors       atomic.Int32 // number of spans with errors in this trace
 	// atomic int for quick checking presence of baggage. 0 indicates no baggage, otherwise baggage exists.
 	hasBaggage uint32 // +checkatomic
 	// bridgeState is the state of a borrowed OpenTelemetry view of the span: 0 open, 1 pinned,
@@ -713,6 +716,10 @@ type trace struct {
 	// specifies if the sampling priority can be altered
 	// +checklocks:mu
 	locked bool
+	// A staged decision is final unless the same root completes its
+	// interceptor handoff before any other propagation.
+	// +checklocks:mu
+	staged bool
 	// dm is the numeric form of _dd.p.dm for v1 protocol encoding.
 	// It is the absolute value of the parsed integer (e.g., "-4" → 4).
 	// +checklocks:mu
@@ -1043,10 +1050,37 @@ func (t *trace) setSamplingPriorityLocked(p int, sampler samplernames.SamplerNam
 	return t.setSamplingPriorityLockedWithForce(p, sampler, false)
 }
 
+// Manual and AppSec keeps take precedence over rules at injection and finish.
+func (t *trace) forcedKeep() bool {
+	dm := t.propagatingTag(keyDecisionMaker)
+	return dm == samplernames.Manual.DecisionMaker() || dm == samplernames.AppSec.DecisionMaker()
+}
+
 func (t *trace) isLocked() bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.locked
+	return t.locked || t.staged
+}
+
+// Only a staged local decision can be finalized by an interceptor.
+// Never reopen a priority locked by extraction or an earlier RPC.
+func (t *trace) samplingLockedForInjection(staging, finalizing bool) (locked, staged bool) {
+	t.mu.RLock()
+	locked, staged = t.locked, t.staged
+	t.mu.RUnlock()
+	if locked || !staged || staging {
+		return locked || staged, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	staged = t.staged
+	if staged {
+		t.staged = false
+		if !finalizing {
+			t.locked = true
+		}
+	}
+	return t.locked, staged
 }
 
 func (t *trace) setLocked(locked bool) {

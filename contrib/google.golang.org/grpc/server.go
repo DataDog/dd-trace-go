@@ -204,6 +204,17 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 	}
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring UnaryServerInterceptor: %#v", cfg)
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		// Only suppress a duplicate when Kratos already started this call's
+		// server span, and do not leak the marker into downstream calls.
+		ctx, owner := cfg.matchKratos(ctx, ext.SpanKindServer, info.FullMethod)
+		if owner != nil {
+			withMetadataTags(ctx, cfg, owner)
+			withRequestTags(cfg, req, owner)
+			if instr.AppSecEnabled() {
+				handler = appsecUnaryHandlerMiddleware(info.FullMethod, owner, handler)
+			}
+			return handler(ctx, req)
+		}
 		_, um := cfg.untracedMethods[info.FullMethod]
 		if um {
 			return handler(ctx, req)

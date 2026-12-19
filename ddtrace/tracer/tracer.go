@@ -1457,6 +1457,34 @@ func (t *tracer) Stop() {
 	t.config.httpClient.CloseIdleConnections()
 }
 
+// A propagator adapter may forward only TextMapWriter.Set. Associate the
+// actual Datadog configuration with the private view for this injection
+// only, without growing every SpanContext or modifying a shared trace.
+var samplingConfigs sync.Map // *SpanContext -> *samplingConfig
+
+type samplingConfig struct {
+	last            atomic.Pointer[PropagatorConfig]
+	writing         atomic.Pointer[PropagatorConfig]
+	writingPriority atomic.Bool
+	priorityProbe   func(string, int) int
+	sequence        atomic.Uint64
+}
+
+// A buffering adapter can forward the configured key after the writer returns.
+func (c *samplingConfig) priorityHeader() (string, bool) {
+	if cfg := c.last.Load(); cfg != nil {
+		return cfg.PriorityHeader, c.writingPriority.Load()
+	}
+	return "", false
+}
+
+func (c *samplingConfig) traceHeader() (string, uint64) {
+	if cfg := c.writing.Load(); cfg != nil {
+		return cfg.TraceHeader, c.sequence.Load()
+	}
+	return "", 0
+}
+
 // Inject uses the configured or default TextMap Propagator.
 func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 	if !t.config.internalConfig.TracingEnabled() {
@@ -1471,13 +1499,63 @@ func (t *tracer) Inject(ctx *SpanContext, carrier any) error {
 		}
 	}
 
-	t.updateSampling(ctx)
+	t.updateSampling(ctx, carrier)
+	if c, ok := carrier.(interface {
+		DatadogSamplingHeaders() (*int, map[string]string)
+	}); ok && ctx != nil {
+		// Compare decisions with the same baggage inputs. A custom
+		// propagator may use them to select a sampling header. Run
+		// sampling above on the real context to preserve root identity.
+		previous, items := c.DatadogSamplingHeaders()
+		observer, observe := carrier.(interface{ SetDatadogSamplingConfig(string, string, int) })
+		if observe || previous != nil || len(items) != 0 || atomic.LoadUint32(&ctx.hasBaggage) != 0 {
+			view := &SpanContext{
+				traceID: ctx.traceID, spanID: ctx.spanID, trace: ctx.trace, samplingOnly: true,
+				origin:   ctx.origin, // +checklocksignore - Read-only after init.
+				isRemote: ctx.isRemote, reparentID: ctx.reparentID, updated: true,
+			}
+			for k, v := range items {
+				view.setBaggageItem(k, v)
+			}
+			if previous != nil {
+				view.trace = newTrace()
+				view.setSamplingPriority(*previous, samplernames.Unknown)
+			}
+			if observe {
+				var config samplingConfig
+				// Let the snapshot distinguish a delegated trace write from
+				// a parent or correlation mirror, even through writer adapters.
+				if snapshot, ok := carrier.(interface{ ObserveDatadogTraceWrites(func() (string, uint64)) }); ok {
+					snapshot.ObserveDatadogTraceWrites(config.traceHeader)
+				}
+				// Observe the wire key after any adapter renaming or filtering.
+				if snapshot, ok := carrier.(interface{ ObserveDatadogPriorityWrites(func() (string, bool)) }); ok {
+					snapshot.ObserveDatadogPriorityWrites(config.priorityHeader)
+				}
+				// Only a private sampling replay can isolate the Datadog
+				// field from decisions written independently by an adapter.
+				if previous != nil {
+					if probe, ok := carrier.(interface{ DatadogPriorityProbe(string, int) int }); ok {
+						config.priorityProbe = probe.DatadogPriorityProbe
+					}
+				}
+				samplingConfigs.Store(view, &config)
+				defer samplingConfigs.Delete(view)
+				err := t.config.propagator.Inject(view, carrier)
+				if cfg := config.last.Load(); cfg != nil {
+					observer.SetDatadogSamplingConfig(cfg.TraceHeader, cfg.ParentHeader, cfg.MaxTagsHeaderLen)
+				}
+				return err
+			}
+			ctx = view
+		}
+	}
 	return t.config.propagator.Inject(ctx, carrier)
 }
 
 // updateSampling runs trace sampling rules on the context, since properties like resource / tags
 // could change and impact the result of sampling. This must be done once before context is propagated.
-func (t *tracer) updateSampling(ctx *SpanContext) {
+func (t *tracer) updateSampling(ctx *SpanContext, carrier any) {
 	if ctx == nil {
 		return
 	}
@@ -1489,18 +1567,28 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 	// if SampleTrace successfully samples the trace,
 	// it will lock the span and the trace mutexes in span.setSamplingPriorityLocked
 	// and trace.setSamplingPriority respectively, so we can't rely on those mutexes.
-	if ctx.trace.isLocked() {
+	_, staging := carrier.(interface{ DatadogStagedHeaders() })
+	_, finalizing := carrier.(interface{ DatadogFinalizeHeaders() })
+	root := ctx.trace.root.Context() == ctx
+	locked, staged := ctx.trace.samplingLockedForInjection(staging && root, finalizing && root)
+	if locked {
 		// trace sampling decision already taken and locked, no re-sampling shall occur
 		return
 	}
 
-	// the span was sampled with ManualKeep rules shouldn't override
-	if ctx.trace.propagatingTag(keyDecisionMaker) == "-4" {
+	if ctx.trace.forcedKeep() {
 		return
 	}
-	// if sampling was successful, need to lock the trace to prevent further re-sampling
-	if t.rulesSampling.SampleTrace(ctx.trace.root) {
-		ctx.trace.setLocked(true)
+	// Even if the new tags invalidate the staged rule without matching
+	// another, the decision sent to the peer must survive span finish.
+	if t.rulesSampling.traces.sampleRules(ctx.trace.root, staged || (staging && root)) || staged {
+		ctx.trace.mu.Lock()
+		if staging && root {
+			ctx.trace.staged = true
+		} else {
+			ctx.trace.locked = true
+		}
+		ctx.trace.mu.Unlock()
 	}
 }
 

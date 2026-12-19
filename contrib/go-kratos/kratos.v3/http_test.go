@@ -1,0 +1,338 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package kratos
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+
+	"github.com/go-kratos/kratos/v3/transport"
+	kratoshttp "github.com/go-kratos/kratos/v3/transport/http"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
+)
+
+func TestHTTPClientQueryPrivacyAndNilHeader(t *testing.T) {
+	for _, otel := range []bool{false, true} {
+		t.Run(strconv.FormatBool(otel), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			req := httptest.NewRequest(http.MethodGet, "http://example.com/items?token=secret", nil)
+			req.Header = nil
+			tr := &testTransport{kind: transport.KindHTTP, operation: "/items?token=secret", pathTemplate: "/items?token=secret", header: testHeader(nil), request: req}
+			cfg := new(config)
+			clientDefaults(cfg)
+			cfg.otelEnabled = otel
+			cfg.queryString = false
+			tags := startSpanTags(cfg, tr, ext.SpanKindClient)
+			for key, value := range tags {
+				assert.NotContains(t, fmt.Sprint(value), "secret", key)
+			}
+			handler := Client()(func(context.Context, any) (any, error) { return nil, nil })
+			for range 2 {
+				_, err := handler(transport.NewClientContext(context.Background(), tr), nil)
+				require.NoError(t, err)
+				assert.NotEmpty(t, req.Header)
+			}
+		})
+	}
+}
+
+type readerOnly struct{ io.Reader }
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+type dataAndErrorReader struct{}
+
+func (dataAndErrorReader) Read(p []byte) (int, error) {
+	return copy(p, "too long"), http.ErrContentLength
+}
+
+type bufferedWriter struct {
+	*httptest.ResponseRecorder
+	source io.Reader
+}
+
+func (*bufferedWriter) Flush() {}
+
+func (w *bufferedWriter) ReadFrom(r io.Reader) (int64, error) {
+	w.source = r
+	return io.Copy(w.ResponseRecorder, r)
+}
+
+func TestHTTPResponseFilterPreservesReader(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+		src := io.LimitReader(strings.NewReader("file"), 4)
+		HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+			rw.Header().Set("Content-Length", "4")
+			if committed {
+				rw.WriteHeader(http.StatusOK)
+			}
+			_, err := io.Copy(rw, src)
+			assert.NoError(t, err)
+		})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		require.Same(t, src, w.source)
+	}
+}
+
+func TestHTTPResponseFilterFileReader(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "file")
+	require.NoError(t, err)
+	defer f.Close()
+	_, err = f.WriteString("file")
+	require.NoError(t, err)
+	_, err = f.Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+	HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		rw.Header().Set("Content-Length", "4")
+		_, err := io.Copy(rw, f)
+		assert.NoError(t, err)
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Implements(t, (*syscall.Conn)(nil), w.source)
+	assert.Equal(t, "file", w.Body.String())
+}
+
+func TestHTTPResponseFilterMonitoredFlush(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	for _, buffered := range []bool{false, true} {
+		t.Run(strconv.FormatBool(buffered), func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			var w http.ResponseWriter = rec
+			if buffered {
+				w = &bufferedWriter{ResponseRecorder: rec}
+			}
+			w, req, after, handled := httptrace.BeforeHandle(nil, w, httptest.NewRequest(http.MethodGet, "/", nil))
+			require.False(t, handled)
+			defer after()
+			var got int
+			HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+				rw.(http.Flusher).Flush()
+				rw.WriteHeader(http.StatusInternalServerError)
+			})).ServeHTTP(w, req)
+			assert.Equal(t, rec.Code, got)
+		})
+	}
+}
+
+func TestHTTPResponseFilterMonitoredEarlyHints(t *testing.T) {
+	t.Setenv("DD_APPSEC_ENABLED", "false")
+	observed := make(chan int, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w, r, after, handled := httptrace.BeforeHandle(nil, w, r)
+		if handled {
+			observed <- 0
+			return
+		}
+		defer after()
+		HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+			req.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+			rw.WriteHeader(http.StatusEarlyHints)
+			rw.(http.Flusher).Flush()
+			rw.WriteHeader(http.StatusInternalServerError)
+		})).ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	resp, err := srv.Client().Get(srv.URL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, resp.StatusCode, <-observed)
+}
+
+func TestHTTPResponseFilterBufferedFlush(t *testing.T) {
+	w := &bufferedWriter{ResponseRecorder: httptest.NewRecorder()}
+	var got int
+	HTTPServerFilter(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+		rw.(http.Flusher).Flush()
+		rw.WriteHeader(http.StatusInternalServerError)
+	})).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+	require.Equal(t, w.Code, got)
+}
+
+func TestOTelNoDebugStackRealTracer(t *testing.T) {
+	tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"))
+	defer tracer.Stop()
+	for _, inferred := range []bool{false, true} {
+		for _, noStack := range []bool{false, true} {
+			span := tracer.StartSpan("stack-regression")
+			cfg := new(config)
+			serverDefaults(cfg)
+			cfg.otelEnabled, cfg.noDebugStack = true, noStack
+			if inferred {
+				finishInferredHTTPSpan(span, errors.New("failed"), cfg, 500)
+			} else {
+				finishSpan(span, &testTransport{kind: transport.KindHTTP}, errors.New("failed"), ext.SpanKindServer, cfg, 500, nil)
+			}
+			tags := span.AsMap()
+			if noStack {
+				assert.Empty(t, tags["error.stack"])
+				assert.Empty(t, tags["error.handling_stack"])
+			} else {
+				assert.NotEmpty(t, tags["error.handling_stack"])
+			}
+		}
+	}
+}
+
+func TestHTTPResponseFilterEmptyReadFrom(t *testing.T) {
+	for _, source := range []struct {
+		name   string
+		reader io.Reader
+	}{
+		{"empty", strings.NewReader("")},
+		{"source_content_length_error", failingReader{http.ErrContentLength}},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			observed := make(chan int, 1)
+			srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+				_, _ = io.Copy(w, readerOnly{source.reader})
+				w.WriteHeader(http.StatusInternalServerError)
+			})))
+			defer srv.Close()
+			resp, err := http.Get(srv.URL)
+			require.NoError(t, err)
+			_, err = io.Copy(io.Discard, resp.Body)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+			assert.Equal(t, resp.StatusCode, <-observed)
+		})
+	}
+}
+
+func TestHTTPResponseFilterReadFromContentLengthError(t *testing.T) {
+	for _, src := range []io.Reader{readerOnly{strings.NewReader("too long")}, dataAndErrorReader{}, io.LimitReader(dataAndErrorReader{}, 8)} {
+		t.Run(fmt.Sprintf("%T", src), func(t *testing.T) {
+			observed := make(chan int, 1)
+			writeErrors := make(chan error, 1)
+			srv := httptest.NewServer(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { observed <- code })
+				w.Header().Set("Content-Length", "0")
+				_, err := io.Copy(w, src)
+				writeErrors <- err
+				w.WriteHeader(http.StatusInternalServerError)
+			})))
+			defer srv.Close()
+			resp, err := http.Get(srv.URL)
+			require.NoError(t, err)
+			require.NoError(t, resp.Body.Close())
+			require.ErrorIs(t, <-writeErrors, http.ErrContentLength)
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.Equal(t, resp.StatusCode, <-observed)
+		})
+	}
+}
+
+func TestHTTPFinalResponseStatus(t *testing.T) {
+	for _, otel := range []bool{false, true} {
+		t.Run("otel="+strconv.FormatBool(otel), func(t *testing.T) {
+			t.Cleanup(func() { tracer.Start(tracer.WithAgentAddr("127.0.0.1:0")); tracer.Stop() })
+			t.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", strconv.FormatBool(otel))
+			tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"))
+			defer tracer.Stop()
+			for _, code := range []int{200, 201, 204, 500} {
+				for _, filtered := range []bool{false, true} {
+					t.Run(strconv.Itoa(code)+"/filter="+strconv.FormatBool(filtered), func(t *testing.T) {
+						mt := mocktracer.Start()
+						defer mt.Stop()
+						opts := []kratoshttp.ServerOption{kratoshttp.Middleware(Server())}
+						if filtered {
+							opts = append(opts, kratoshttp.Filter(HTTPServerFilter))
+						}
+						srv := kratoshttp.NewServer(opts...)
+						srv.Route("/").GET("/status", func(ctx kratoshttp.Context) error {
+							_, err := ctx.Middleware(func(context.Context, any) (any, error) { return nil, nil })(ctx, nil)
+							if err != nil {
+								return err
+							}
+							if filtered {
+								assert.Empty(t, mt.FinishedSpans(), "response has not been written yet")
+							}
+							return ctx.String(code, "")
+						})
+						rw := httptest.NewRecorder()
+						srv.ServeHTTP(rw, httptest.NewRequest(http.MethodGet, "/status", nil))
+						require.Equal(t, code, rw.Code)
+						span := findSpan(t, mt, "kratos.server.request", ext.SpanKindServer)
+						tag := ext.HTTPCode
+						if otel {
+							tag = ext.HTTPResponseStatusCode
+						}
+						if filtered {
+							assert.Equal(t, strconv.Itoa(code), span.Tag(tag))
+							if code == 500 {
+								assert.NotNil(t, span.Tag(ext.ErrorMsg))
+							}
+						} else {
+							assert.Nil(t, span.Tag(tag), "unknown status must not be guessed")
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPResponseFilterWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write func(http.ResponseWriter)
+		want  int
+	}{
+		{name: "implicit", write: func(http.ResponseWriter) {}, want: 200},
+		{name: "body", write: func(w http.ResponseWriter) { _, _ = w.Write([]byte("ok")) }, want: 200},
+		{name: "informational", write: func(w http.ResponseWriter) { w.WriteHeader(103); w.WriteHeader(201) }, want: 201},
+		{name: "first_final_wins", write: func(w http.ResponseWriter) { w.WriteHeader(204); w.WriteHeader(500) }, want: 204},
+		{name: "flush", write: func(w http.ResponseWriter) { w.(http.Flusher).Flush(); w.WriteHeader(204) }, want: 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got int
+			var flusher, hijacker bool
+			h := HTTPServerFilter(HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, flusher = w.(http.Flusher)
+				_, hijacker = w.(http.Hijacker)
+				r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+				tc.write(w)
+			})))
+			h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+			require.True(t, flusher)
+			require.False(t, hijacker)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestHTTPResponseFilterPanic(t *testing.T) {
+	got := -1
+	h := HTTPServerFilter(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		r.Context().Value(httpResponseKey{}).(*httpResponseState).register(func(code int) { got = code })
+		panic("handler panic")
+	}))
+	require.Panics(t, func() { h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil)) })
+	assert.Zero(t, got, "finish pending spans without fabricating a successful status")
+}

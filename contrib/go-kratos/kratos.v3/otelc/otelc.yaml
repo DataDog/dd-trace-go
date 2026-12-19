@@ -1,0 +1,65 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+kratos_http_server:
+  target: github.com/go-kratos/kratos/v3/transport/http
+  where:
+    func: NewServer
+  do:
+    - inject_code:
+        raw: |-
+          {{- $opts := .FuncArgument 0 -}}
+          {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(s *Server) {
+            s.middleware = __dd_kratos.WrapServerMatcher(s.middleware)
+            s.filters = append([]FilterFunc{__dd_kratos.HTTPServerFilter}, s.filters...)
+          })
+  imports:
+    __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+    __dd_slices: slices
+
+kratos_grpc_server:
+  target: github.com/go-kratos/kratos/v3/transport/grpc
+  where:
+    func: NewServer
+  do:
+    - inject_code:
+        raw: |-
+          {{- $opts := .FuncArgument 0 -}}
+          {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(s *Server) {
+            s.middleware = __dd_kratos.WrapServerMatcher(s.middleware)
+          })
+  imports:
+    __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+    __dd_slices: slices
+
+kratos_http_client:
+  target: github.com/go-kratos/kratos/v3/transport/http
+  where:
+    func: NewClient
+  do:
+    - inject_code:
+        raw: |-
+          {{- $opts := .FuncArgument 1 -}}
+          {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(o *clientOptions) {
+            o.middleware = __dd_kratos.WrapClientMiddleware(o.middleware)
+          })
+  imports:
+    __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+    __dd_slices: slices
+
+kratos_grpc_client:
+  target: github.com/go-kratos/kratos/v3/transport/grpc
+  where:
+    func: NewClient
+  do:
+    - inject_code:
+        raw: |-
+          {{- $opts := .FuncArgument 1 -}}
+          {{ $opts }} = append(__dd_slices.Clip({{ $opts }}), func(o *clientOptions) {
+            o.middleware = __dd_kratos.WrapClientMiddleware(o.middleware)
+          })
+  imports:
+    __dd_kratos: github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/v2
+    __dd_slices: slices

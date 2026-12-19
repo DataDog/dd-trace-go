@@ -7,7 +7,9 @@ package grpc
 
 import (
 	"context"
+	"maps"
 	"net"
+	"strings"
 	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
@@ -202,6 +204,12 @@ func UnaryClientInterceptor(opts ...Option) grpc.UnaryClientInterceptor {
 	}
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring UnaryClientInterceptor: %#v", cfg)
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		// Kratos marks only calls for which its middleware actually started a
+		// span. Consume the marker so downstream calls are traced normally.
+		ctx, owner := cfg.matchKratos(ctx, ext.SpanKindClient, method)
+		if owner != nil {
+			return invoker(ctx, method, req, reply, cc, opts...)
+		}
 		if _, ok := cfg.untracedMethods[method]; ok {
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
@@ -265,6 +273,23 @@ func setSpanTargetFromPeer(span *tracer.Span, p peer.Peer) {
 	}
 }
 
+// Keep caller baggage visible to the tracer without seeding the output
+// with trace headers from a previous span.
+type outgoingCarrier struct {
+	grpcutil.MDCarrier
+	baggage []string
+	datadog bool
+}
+
+func (c *outgoingCarrier) SetDatadogTraceID(key, value string) {
+	c.datadog = true
+	c.Set(key, value)
+}
+
+func (c outgoingCarrier) CallerBaggage() string {
+	return strings.Join(c.baggage, ",")
+}
+
 // injectSpanIntoContext injects the span associated with a context as gRPC metadata
 // if no span is associated with the context, just return the original context.
 func injectSpanIntoContext(ctx context.Context) context.Context {
@@ -272,15 +297,33 @@ func injectSpanIntoContext(ctx context.Context) context.Context {
 	if !ok {
 		return ctx
 	}
-	md, ok := metadata.FromOutgoingContext(ctx)
-	if ok {
-		// we have to copy the metadata because its not safe to modify
-		md = md.Copy()
-	} else {
-		md = metadata.MD{}
-	}
-	if err := tracer.Inject(span.Context(), grpcutil.MDCarrier(md)); err != nil {
+	// Inject separately so a distinct client span replaces pre-injected
+	// propagation fields instead of appending a second traceparent.
+	fields := metadata.MD{}
+	md, _ := metadata.FromOutgoingContext(ctx)
+	carrier := &outgoingCarrier{MDCarrier: grpcutil.MDCarrier(fields), baggage: md.Get(tracer.DefaultBaggageHeader)}
+	if err := tracer.Inject(span.Context(), carrier); err != nil {
 		instr.Logger().Warn("ddtrace: failed to inject the span context into the gRPC metadata: %s", err.Error())
+		return ctx
 	}
-	return metadata.NewOutgoingContext(ctx, md)
+	if md != nil {
+		// Replace optional fields together with their trace ID. In particular,
+		// a 64-bit parent must not inherit a previous 128-bit ID's upper half.
+		if carrier.datadog {
+			md.Delete("x-datadog-tags")
+			md.Delete("x-datadog-origin")
+			md.Delete(tracer.DefaultPriorityHeader)
+		}
+		if fields.Get("traceparent") != nil {
+			md.Delete("tracestate")
+		}
+		if fields.Get("x-b3-traceid") != nil {
+			md.Delete("x-b3-sampled")
+			md.Delete("x-b3-flags")
+			md.Delete("x-b3-parentspanid")
+		}
+		maps.Copy(md, fields)
+		return metadata.NewOutgoingContext(ctx, md)
+	}
+	return metadata.NewOutgoingContext(ctx, fields)
 }
