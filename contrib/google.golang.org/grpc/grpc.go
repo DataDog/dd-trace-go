@@ -782,8 +782,12 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 	if !ok || p < ext.PriorityUserReject || p > ext.PriorityUserKeep {
 		return 0, false
 	}
-	if len(state) > 0 && explicitStatePriority(state[len(state)-1], p) {
-		return p, true
+	if len(state) > 0 {
+		if present, matches := explicitStatePriority(state[len(state)-1], p); present {
+			// An orphan priority cannot repair malformed or conflicting
+			// state just by repeating the inferred sampled bit.
+			return p, matches
+		}
 	}
 	// Some adapters forward a priority next to traceparent without
 	// Datadog IDs. Vendor-only state does not invalidate that evidence.
@@ -796,9 +800,9 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 
 // Let the extractor resolve repeated s fields. Check only that its
 // result was explicit, not inferred solely from the sampled bit.
-func explicitStatePriority(state string, priority int) bool {
+func explicitStatePriority(state string, priority int) (present, matches bool) {
 	if len(state) > 4096 {
-		return false
+		return true, false
 	}
 	for member := range strings.SplitSeq(state, ",") {
 		member = strings.Trim(member, " \t")
@@ -807,22 +811,23 @@ func explicitStatePriority(state string, priority int) bool {
 			continue
 		}
 		if len(member) > 256 {
-			break
+			return true, false
 		}
 		for field := range strings.SplitSeq(fields, ";") {
 			if value, ok := strings.CutPrefix(field, "s:"); ok {
+				present = true
 				if p, err := strconv.Atoi(value); err == nil && p == priority {
-					return true
+					return true, true
 				}
 			}
 		}
 	}
-	return false
+	return present, false
 }
 
 // When varying all changed items filters the marker, retry only the
 // matching labels. An unrelated selector can otherwise hide a literal.
-func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[string]string, key, value string) []string {
+func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[string]string, value string) metadata.MD {
 	decoded, err := url.PathUnescape(value)
 	var isolated map[string]string
 	for name, item := range next {
@@ -837,7 +842,7 @@ func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[strin
 	if isolated == nil || maps.Equal(isolated, probe) {
 		return nil
 	}
-	return injectSnapshot(span, isolated, priority)[key]
+	return injectSnapshot(span, isolated, priority)
 }
 
 // An allowlist can silently omit a synthetic tenant. An empty copied
@@ -883,13 +888,9 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 	}
 	matches := make(map[string]evidence)
 	forwarded, known := forwardedPriority(out)
-	// A retained W3C decision cannot rule out a new marker from a
-	// separately replaced custom trace. Restrict the replay direction
-	// only when middleware also rewrote the propagated decision.
-	before := metadata.MD(c.MDCarrier)
-	restrict := known && (!slices.Equal(before["traceparent"], out["traceparent"]) ||
-		!slices.Equal(before["tracestate"], out["tracestate"]) ||
-		!slices.Equal(before[tracer.DefaultPriorityHeader], out[tracer.DefaultPriorityHeader]))
+	// Compare decisions, not serialized headers: adding vendor metadata
+	// does not change the sampling direction of the staged trace.
+	restrict := known && c.previous != nil && (forwarded > 0) != (*c.previous > 0)
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
 		p, _ := span.Context().SamplingPriority()
 		if priority != nil {
@@ -902,6 +903,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		}
 		preferred := known && p == forwarded
 		var varied metadata.MD
+		var isolated map[string]metadata.MD
 		probed := false
 		for key, value := range rewritten {
 			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
@@ -920,7 +922,15 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 			}
 			values := varied[key]
 			if len(values) == 0 && len(labels) > 1 {
-				values = probeMatchingLabels(span, priority, next, probe, key, value)
+				// One injection emits every alias. Cache omissions too,
+				// but never reuse a result across replay priorities.
+				if isolated == nil {
+					isolated = make(map[string]metadata.MD)
+				}
+				if _, ok := isolated[value]; !ok {
+					isolated[value] = probeMatchingLabels(span, priority, next, probe, value)
+				}
+				values = isolated[value][key]
 			}
 			switch {
 			case len(values) == 0:

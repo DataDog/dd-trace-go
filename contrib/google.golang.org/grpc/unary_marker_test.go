@@ -2849,7 +2849,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 	if err != nil {
 		return err
 	}
-	if p.mode == "independent" {
+	if strings.HasPrefix(p.mode, "independent") {
 		w.Set("tracestate", "dd=s:"+strconv.Itoa(priority))
 	}
 	if strings.HasPrefix(p.mode, "append") {
@@ -2896,7 +2896,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if tenant != "blue" && tenant != "" {
 			return nil
 		}
-	case "opposite-word", "independent":
+	case "opposite-word", "independent", "independent-vendor":
 		if tenant != "blue" {
 			tenant = "keep"
 		}
@@ -2930,7 +2930,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if priority == ext.PriorityAutoKeep {
 			tenant = ""
 		}
-	case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only":
+	case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "invalid-hint", "conflicting-hint":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "yes"
 		}
@@ -2950,6 +2950,61 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 	return nil
 }
 
+type forwardedAliases struct {
+	tracer.Propagator
+	isolated map[string]int
+}
+
+func (p forwardedAliases) Inject(sc *tracer.SpanContext, carrier any) error {
+	fields := tracer.TextMapCarrier{}
+	if err := p.Propagator.Inject(sc, fields); err != nil {
+		return err
+	}
+	priority := fields[tracer.DefaultPriorityHeader]
+	if priority != "1" && priority != "2" {
+		return nil
+	}
+	var tenant, region string
+	sc.ForeachBaggageItem(func(k, v string) bool {
+		switch k {
+		case "tenant":
+			tenant = v
+		case "region":
+			region = v
+		}
+		return true
+	})
+	if tenant != "green" {
+		return nil
+	}
+	if region != "keep" {
+		p.isolated[priority]++
+	}
+	for i := range 9 {
+		carrier.(tracer.TextMapWriter).Set("audit-"+strconv.Itoa(i), "keep")
+	}
+	return nil
+}
+
+func TestUnaryMarkerForwardedAliases(t *testing.T) {
+	p := forwardedAliases{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"}), make(map[string]int)}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span := tracer.StartSpan("kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	snapshot := samplingSnapshot{items: map[string]string{"tenant": "blue"}}
+	out := metadata.Pairs("baggage", "tenant=green,region=keep")
+	rewritten := make(map[string]string)
+	for i := range 9 {
+		key := "audit-" + strconv.Itoa(i)
+		rewritten[key] = "keep"
+		out.Set(key, "keep")
+	}
+	assert.True(t, snapshot.forwardedDecision(span, out, rewritten))
+	assert.Equal(t, map[string]int{"1": 1, "2": 1}, p.isolated)
+}
+
 func TestUnaryMarkerForwardedAudit(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, mode := range []string{
@@ -2959,6 +3014,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
+		"independent-vendor", "invalid-hint", "conflicting-hint",
 		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -2969,7 +3025,8 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
 			opposite := strings.HasPrefix(mode, "opposite")
-			if mode == "independent" {
+			independent := strings.HasPrefix(mode, "independent")
+			if independent {
 				span.SetTag(ext.ManualDrop, true)
 			} else if mode != "manual" && mode != "intermediate" && mode != "stale-state" && !opposite {
 				span.SetTag(ext.ManualKeep, true)
@@ -3009,7 +3066,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				if mode == "upper" || mode == "upper-filtered" {
 					initial = "BLUE"
 				}
-				if mode == "independent" {
+				if independent {
 					require.Empty(t, staged.Get("audit-keep"))
 				} else {
 					require.Equal(t, []string{initial}, staged.Get("audit-keep"))
@@ -3018,8 +3075,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				md.Set("audit-parent", "123")
 				md.Set("audit-keep", "green")
 				switch mode {
-				case "independent":
+				case "independent", "independent-vendor":
 					require.Equal(t, []string{"dd=s:-1"}, md.Get("tracestate"))
+					if mode == "independent-vendor" {
+						md.Set("tracestate", "vendor=abc,dd=s:-1")
+					}
 					md.Set("audit-keep", "keep")
 				case "region-empty", "region-word":
 					marker := ""
@@ -3063,13 +3123,19 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					require.Equal(t, ext.PriorityUserKeep, actual)
 				case "literal", "literal-filtered":
 					md.Set("audit-keep", "2")
-				case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "repeated-state", "reversed-state":
+				case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "repeated-state", "reversed-state", "invalid-hint", "conflicting-hint":
 					md.Set("baggage", "tenant=yes")
 					md.Set("audit-keep", "yes")
 					switch mode {
 					case "vendor-only":
 						md.Set(tracer.DefaultPriorityHeader, "1")
 						md.Set("tracestate", "vendor=abc")
+					case "invalid-hint", "conflicting-hint":
+						md.Set(tracer.DefaultPriorityHeader, "1")
+						md.Set("tracestate", "dd=s:invalid")
+						if mode == "conflicting-hint" {
+							md.Set("tracestate", "dd=s:-1")
+						}
 					case "repeated-state", "reversed-state":
 						state := "dd=s:1;s:2"
 						if mode == "reversed-state" {
@@ -3109,7 +3175,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					md.Set("audit-keep", "")
 				}
 			}
-			if mode == "independent" {
+			if independent {
 				span.SetTag(ext.ManualKeep, true)
 			} else if mode == "manual" || opposite {
 				require.Equal(t, ext.PriorityAutoKeep, priority)
@@ -3122,7 +3188,8 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
 			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged",
-				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent":
+				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent",
+				"independent-vendor", "invalid-hint", "conflicting-hint":
 				assert.Equal(t, md, out)
 			case "opposite", "opposite-word":
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
