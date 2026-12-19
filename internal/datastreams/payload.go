@@ -99,4 +99,14 @@ type StatsPoint struct {
 	EdgeLatency    []byte
 	PayloadSize    []byte
 	TimestampType  TimestampType
+	UpstreamHops   []UpstreamHop `msg:",omitempty"`
+	// UpstreamCumulative holds, per HopsBack, the latency from the start of that upstream checkpoint's edge to this checkpoint.
+	UpstreamCumulative []UpstreamHop `msg:",omitempty"`
+}
+
+// UpstreamHop is the edge latency distribution of the checkpoint HopsBack hops upstream of this one,
+// for messages that reached this checkpoint.
+type UpstreamHop struct {
+	HopsBack uint8
+	Sketch   []byte
 }

@@ -26,11 +26,11 @@ const (
 
 // Encode encodes the pathway
 func (p Pathway) Encode() []byte {
-	data := make([]byte, 8, 20)
+	data := make([]byte, 8, 20+2+maxUpstreamHops)
 	binary.LittleEndian.PutUint64(data, p.hash)
 	encoding.EncodeVarint64(&data, p.pathwayStart.UnixNano()/int64(time.Millisecond))
 	encoding.EncodeVarint64(&data, p.edgeStart.UnixNano()/int64(time.Millisecond))
-	return data
+	return p.upstream.appendEncoded(data)
 }
 
 // Decode decodes a pathway
@@ -50,6 +50,7 @@ func Decode(ctx context.Context, data []byte) (p Pathway, outCtx context.Context
 	}
 	p.pathwayStart = time.Unix(0, pathwayStart*int64(time.Millisecond))
 	p.edgeStart = time.Unix(0, edgeStart*int64(time.Millisecond))
+	p.upstream = decodeUpstreamHops(data)
 	return p, ContextWithPathway(ctx, p), nil
 }
 
