@@ -351,13 +351,18 @@ jobs:
         run: echo "Success!"
 
   test-core:
+    name: test-core (${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: >-
+          ${{ fromJSON((github.event_name == 'schedule' ||
+          github.event_name == 'workflow_dispatch') &&
+          '["all"]' || '["gotesting", "other"]') }}
     runs-on:
       group: "APM Larger Runners"
-    # Without this the job inherits GitHub's 360-minute default, so a hang burns
-    # six hours of a larger runner. A healthy run is well under 20 minutes.
-    # The cap rises only when test-timeout is set (dynamic-analysis lanes),
-    # where healthy runs are 8-13m but a degraded runner absorbs the raised
-    # per-binary budget (30m) before finishing.
+    # Bound runner use on hangs. Dynamic-analysis lanes need room for
+    # their longer per-binary timeout.
     timeout-minutes: ${{ inputs.test-timeout != '' && 75 || 45 }}
     env:
       INTEGRATION: true
@@ -379,6 +384,7 @@ jobs:
           submodules: recursive
 
       - name: Start CI service containers
+        if: matrix.shard != 'gotesting'
         run: docker compose up -d datadog-agent
 
       - name: Setup Go
@@ -393,8 +399,6 @@ jobs:
              "modules":["core"],
              "tags":${{ toJSON(inputs.build_tags || 'standard') }},
              "coverage":"core"}
-          # Any go-version spelling seeds; the action keys on the
-          # resolved minor and floors unsupported toolchains itself.
           seed: "true"
 
       - name: Restore and install development tools
@@ -407,15 +411,18 @@ jobs:
       # The gotesting fixture tests invoke this binary directly; without it
       # they pay `go run` module resolution inside their per-test timeouts.
       - name: Install orchestrion binary
+        if: matrix.shard != 'gotesting'
         uses: ./.github/actions/install-orchestrion
 
       # Containers were started (non-blocking) before Go setup above, so most of
       # the wait time already overlapped with it; this just waits out whatever's left.
       - name: Wait for CI service containers
+        if: matrix.shard != 'gotesting'
         run: docker compose up -d --wait --wait-timeout 120 datadog-agent
 
       - name: Test Core
         env:
+          CORE_SHARD: ${{ matrix.shard }}
           DD_APPSEC_WAF_TIMEOUT: 1h
           TEST_RESULTS: ${{ env.TEST_RESULT_PATH }}
           BUILD_TAGS: ${{ inputs.build_tags }}
@@ -486,7 +493,10 @@ jobs:
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
           api_key: ${{ steps.dd-wif.outputs.api_key }}
-          files: coverage.txt coverage-noshuffle.txt internal/exectracetest/coverage.txt
+          files: >-
+            ${{ matrix.shard == 'gotesting' && 'coverage.txt' ||
+            'coverage.txt coverage-noshuffle.txt
+            ./internal/exectracetest/coverage.txt' }}
           format: go-coverprofile
 
       - name: Report cache metrics to Datadog
@@ -506,7 +516,7 @@ jobs:
         uses: ./.github/actions/supported_configurations_validation
 
       - name: Stop CI service containers
-        if: always()
+        if: always() && matrix.shard != 'gotesting'
         run: docker compose down
 
   # Automates internal/apps/telemetry-errors/README.md's memfd/OTel-process-context
