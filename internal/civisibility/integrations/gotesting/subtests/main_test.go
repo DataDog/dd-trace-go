@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations"
 	gotesting "github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting"
@@ -123,20 +125,101 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// scenarioArgs derives a scenario subprocess's arguments from the parent's. It
+// runs each scenario exactly once (-test.count=1) and drops the test-selection
+// flags (-run, -skip), because every scenario validates spans from the full
+// fixture set. gotestsum --rerun-fails reruns all packages with a -test.run
+// filter for another package's failed test; forwarding it would select no
+// fixture here and fail every scenario.
 func scenarioArgs(args []string) []string {
 	out := make([]string, 0, len(args)+1)
 	for idx := 0; idx < len(args); idx++ {
 		arg := args[idx]
-		if arg == "-count" || arg == "-test.count" {
-			idx++
+		if droppedScenarioFlag(arg) {
+			idx++ // Also drop the flag's value, passed as the next argument.
 			continue
 		}
-		if strings.HasPrefix(arg, "-count=") || strings.HasPrefix(arg, "-test.count=") {
+		if name, _, ok := strings.Cut(arg, "="); ok && droppedScenarioFlag(name) {
 			continue
 		}
 		out = append(out, arg)
 	}
 	return append(out, "-test.count=1")
+}
+
+// droppedScenarioFlag reports whether scenarioArgs removes the named flag.
+func droppedScenarioFlag(name string) bool {
+	switch name {
+	case "-count", "-test.count", "-run", "-test.run", "-skip", "-test.skip":
+		return true
+	}
+	return false
+}
+
+// TestScenarioArgs is a pure function test, so it is safe to run both in the
+// parent process and inside every scenario subprocess.
+func TestScenarioArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{
+			name: "no args",
+			args: nil,
+			want: []string{"-test.count=1"},
+		},
+		{
+			name: "gotestsum rerun filter",
+			args: []string{"-test.paniconexit0", "-test.shuffle=on", "-test.timeout=30m0s", "-test.run=^TestCleanupFatalRetryPasses$", "-test.count=1"},
+			want: []string{"-test.paniconexit0", "-test.shuffle=on", "-test.timeout=30m0s", "-test.count=1"},
+		},
+		{
+			name: "test.run with separate value",
+			args: []string{"-test.run", "^X$", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "run with equals",
+			args: []string{"-run=X", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "test.skip with equals",
+			args: []string{"-test.skip=Y", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "skip with separate value",
+			args: []string{"-skip", "Y", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "count with equals",
+			args: []string{"-count=5", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "test.count with separate value",
+			args: []string{"-test.count", "5", "-test.v=true"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+		{
+			name: "unrelated flags preserved in order",
+			args: []string{"-test.coverprofile=/tmp/cover.out", "-test.run=^X$", "-test.shuffle=on", "-test.skip", "Y", "-test.timeout=30m0s", "-test.paniconexit0"},
+			want: []string{"-test.coverprofile=/tmp/cover.out", "-test.shuffle=on", "-test.timeout=30m0s", "-test.paniconexit0", "-test.count=1"},
+		},
+		{
+			name: "dangling flag without value",
+			args: []string{"-test.v=true", "-test.run"},
+			want: []string{"-test.v=true", "-test.count=1"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, scenarioArgs(tc.args))
+		})
+	}
 }
 
 func restoreEnv(key, value string, had bool) {
