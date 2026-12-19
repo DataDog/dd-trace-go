@@ -220,7 +220,9 @@ func TestSupervisorReexecFailurePreservesInheritedDescriptor(t *testing.T) {
 	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatal(err)
 	}
-	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
+	// Executing a freshly copied test binary triggers cold code-signature
+	// verification on macOS, which can exceed 5s under parallel CI load.
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
 		t.Fatalf("fail-open lost inherited fd: %v: %s", err, regressionOutput(t, dir))
 	}
 }
