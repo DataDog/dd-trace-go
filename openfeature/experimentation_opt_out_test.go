@@ -106,7 +106,7 @@ func TestExperimentationOptOutTimestampMatchesAllocationStartAt(t *testing.T) {
 	} {
 		t.Run(stamp, func(t *testing.T) {
 			var a allocation
-			allocationErr := json.Unmarshal([]byte(`{"startAt":`+strconv.Quote(stamp)+`}`), &a)
+			allocationErr := json.Unmarshal([]byte(`{"doLog":true,"startAt":`+strconv.Quote(stamp)+`}`), &a)
 			exclude, optOutErr := ExperimentationOptOutImmediate.exclusion(
 				map[string]any{experimentationOptOutAtAttribute: stamp},
 			)
