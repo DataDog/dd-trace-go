@@ -30,7 +30,7 @@ var configs sync.Map // weak.Pointer[httprouter.Router] -> *httptrace.Router wit
 // A call before the contrib's init panics in WrapRouter. The hook trampoline
 // recovers it and the request is served untraced. Nothing is stored, so the
 // next request builds the configuration again.
-func contribRouter(r *httprouter.Router) *httptrace.Router {
+func contribRouter(r *httprouter.Router) httptrace.Router {
 	key := weak.Make(r)
 	cfg, ok := configs.Load(key)
 	if !ok {
@@ -42,7 +42,7 @@ func contribRouter(r *httprouter.Router) *httptrace.Router {
 	}
 	traced := *cfg.(*httptrace.Router)
 	traced.Router = r
-	return &traced
+	return traced
 }
 
 // BeforeServeHTTP starts the span for a request r serves and passes the traced
@@ -53,7 +53,8 @@ func BeforeServeHTTP(ictx hook.HookContext, r *httprouter.Router, w http.Respons
 	if r == nil || req == nil || httptrace.TraceMarked(req.Context(), r) {
 		return
 	}
-	tw, treq, afterHandle, handled := contribRouter(r).BeforeHandle(w, req)
+	traced := contribRouter(r)
+	tw, treq, afterHandle, handled := traced.BeforeHandle(w, req)
 	ictx.SetData(afterHandle)
 	if handled {
 		ictx.SetSkipCall(true)
