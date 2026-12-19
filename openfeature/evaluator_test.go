@@ -351,6 +351,55 @@ func TestValidateVariantType(t *testing.T) {
 	}
 }
 
+// The reason of a time-bounded allocation depends on whether the selected split
+// declares shards, not on how many splits the allocation has.
+func TestEvaluateFlag_TimeBoundedReasonIgnoresSplitCount(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	start, end := now.Add(-time.Hour), now.Add(time.Hour)
+	zeroPercent := &split{VariationKey: "off", Shards: []*shard{{
+		Salt: "zero", TotalShards: 10000, Ranges: []*shardRange{{Start: 0, End: 0}},
+	}}}
+	fullRange := &split{VariationKey: "on", Shards: []*shard{{
+		Salt: "full", TotalShards: 10000, Ranges: []*shardRange{{Start: 0, End: 10000}},
+	}}}
+	unsharded := &split{VariationKey: "on"}
+	for _, tc := range []struct {
+		name   string
+		splits []*split
+		want   of.Reason
+	}{
+		{name: "one unsharded split", splits: []*split{unsharded}, want: of.DefaultReason},
+		{name: "unsharded split after a 0% split", splits: []*split{zeroPercent, unsharded}, want: of.DefaultReason},
+		{name: "sharded split", splits: []*split{fullRange}, want: of.SplitReason},
+		{name: "sharded split after a 0% split", splits: []*split{zeroPercent, fullRange}, want: of.SplitReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &flag{
+				Key:           "time-bounded",
+				Enabled:       true,
+				VariationType: valueTypeString,
+				Variations: map[string]*variant{
+					"on":  {Key: "on", Value: "on"},
+					"off": {Key: "off", Value: "off"},
+				},
+				Allocations: []*allocation{{
+					Key:     "dated",
+					StartAt: &start,
+					EndAt:   &end,
+					Splits:  tc.splits,
+					DoLog:   new(true),
+				}},
+			}
+			for _, subject := range []string{"alice", "bob", "charlie"} {
+				result := evaluateFlag(f, "default", map[string]any{"targetingKey": subject}, now, experimentationExclusion{})
+				require.NoError(t, result.Error)
+				assert.Equal(t, "on", result.Value)
+				assert.Equal(t, tc.want, result.Reason)
+			}
+		})
+	}
+}
+
 func TestEvaluateFlag_VariantTypeMismatchReturnsParseError(t *testing.T) {
 	// When the configuration declares a flag type (e.g., INTEGER) but the variant
 	// value doesn't match (e.g., a string), we should return errParseError so that
