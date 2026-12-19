@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/DataDog/dd-trace-go/contrib/google.golang.org/grpc/v2/internal/grpcutil"
 
@@ -675,7 +676,7 @@ func (c *samplingSnapshot) customDecision(span *tracer.Span, out metadata.MD, pa
 
 // A conditional marker can carry baggage rather than a sampling decision.
 // Replay only matching payloads at the priority where they were present.
-func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, out metadata.MD, survives func(idPair) bool, changed func(string) bool) bool {
+func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *samplingSnapshot, before, out metadata.MD, survives func(idPair) bool, changed func(string) bool) bool {
 	var keys []string
 	var items, candidates baggageValues
 	var rewritten map[string]string
@@ -730,7 +731,7 @@ func (c *samplingSnapshot) conditionalDecision(span *tracer.Span, replay *sampli
 	if c.probePayloads(span, replay, candidates, keys, decision) {
 		return true
 	}
-	return len(rewritten) > 0 && c.forwardedDecision(span, out, rewritten)
+	return len(rewritten) > 0 && c.forwardedDecision(span, before, out, rewritten)
 }
 
 func matchesDecision(original string, priority int, allowYesNo bool) bool {
@@ -762,7 +763,7 @@ var (
 
 // Extract independently: a malformed orphan priority must not prevent
 // extraction of a valid traceparent and tracestate.
-func forwardedPriority(out metadata.MD) (int, bool) {
+func wirePriority(out metadata.MD, requireExplicit bool) (int, bool) {
 	dd := out.Get(tracer.DefaultPriorityHeader)
 	if len(dd) > 0 && len(out.Get(tracer.DefaultTraceIDHeader)) > 0 {
 		if sc, err := datadogPriority().Extract(grpcutil.MDCarrier(out)); err == nil && sc != nil {
@@ -771,7 +772,7 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 		}
 	}
 	state := out.Get("tracestate")
-	if len(state) == 0 && len(dd) == 0 {
+	if requireExplicit && len(state) == 0 && len(dd) == 0 {
 		return 0, false
 	}
 	sc, err := w3cPriority().Extract(grpcutil.MDCarrier(out))
@@ -781,6 +782,11 @@ func forwardedPriority(out metadata.MD) (int, bool) {
 	p, ok := sc.SamplingPriority()
 	if !ok || p < ext.PriorityUserReject || p > ext.PriorityUserKeep {
 		return 0, false
+	}
+	// The staged sampled bit gives the original direction, even when
+	// it cannot identify an exact priority for a forwarded replay.
+	if !requireExplicit {
+		return p, true
 	}
 	if len(state) > 0 {
 		if present, matches := explicitStatePriority(state[len(state)-1], p); present {
@@ -830,21 +836,52 @@ func explicitStatePriority(state string, priority int) (present, matches bool) {
 	return present, matches
 }
 
+// Use the smallest rune in each EqualFold class. Lowercasing alone
+// would group distinct binary labels such as I and İ.
+func foldLabel(value string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, value)
+}
+
+// Index the changed baggage keys by label. A marker can select both a
+// literal and a decoded label; only labels present in the input count.
+type probeLabels map[string][]string
+
+func (labels probeLabels) match(value string) ([2]string, bool) {
+	a := foldLabel(value)
+	b := a
+	if decoded, err := url.PathUnescape(value); err == nil && decoded != value {
+		b = foldLabel(decoded)
+	}
+	if len(labels[a]) == 0 {
+		a = b
+	}
+	if len(labels[b]) == 0 {
+		b = a
+	}
+	return [2]string{min(a, b), max(a, b)}, len(labels[a]) != 0
+}
+
 // When varying all changed items filters the marker, retry only the
 // matching labels. An unrelated selector can otherwise hide a literal.
-func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[string]string, value string) metadata.MD {
-	decoded, err := url.PathUnescape(value)
-	var isolated map[string]string
-	for name, item := range next {
-		if item == probe[name] || !(strings.EqualFold(item, value) || err == nil && strings.EqualFold(item, decoded)) {
-			continue
-		}
-		if isolated == nil {
-			isolated = maps.Clone(next)
-		}
+func (labels probeLabels) inject(span *tracer.Span, priority *int, next, probe map[string]string, selected [2]string) metadata.MD {
+	isolated := maps.Clone(next)
+	for _, name := range labels[selected[0]] {
 		isolated[name] = probe[name]
 	}
-	if isolated == nil || maps.Equal(isolated, probe) {
+	if selected[1] != selected[0] {
+		for _, name := range labels[selected[1]] {
+			isolated[name] = probe[name]
+		}
+	}
+	if maps.Equal(isolated, probe) {
 		return nil
 	}
 	return injectSnapshot(span, isolated, priority)
@@ -853,24 +890,20 @@ func probeMatchingLabels(span *tracer.Span, priority *int, next, probe map[strin
 // An allowlist can silently omit a synthetic tenant. An empty copied
 // label is not a presence marker. Numeric decisions may encode either
 // the priority itself or its sampled bit.
-func filteredDecision(value string, priority int, labels baggageValues, failed bool) bool {
+func filteredDecision(value string, priority int, matchesLabel, failed bool) bool {
 	if value == "" {
-		return !labels[""]
+		return !matchesLabel
 	}
 	if value == strconv.Itoa(priority) || (value == "1" && priority > 0) || (value == "0" && priority <= 0) {
 		return true
 	}
-	decoded, err := url.PathUnescape(value)
-	if labels[strings.ToLower(value)] || (err == nil && labels[strings.ToLower(decoded)]) {
-		return false
-	}
-	return failed || matchesDecision(value, priority, true)
+	return !matchesLabel && (failed || matchesDecision(value, priority, true))
 }
 
 // A literal at one priority can coincide with a copied label at another.
 // Use the extracted priority to break ties only among replays that actually
 // wrote the forwarded value for this key. Other headers can be stale.
-func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD, rewritten map[string]string) bool {
+func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out metadata.MD, rewritten map[string]string) bool {
 	next := outgoingItems(span, out, c.items, true)
 	unchanged := maps.Equal(next, c.items)
 	if unchanged {
@@ -881,26 +914,33 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		}
 	}
 	probe := maps.Clone(next)
-	labels := make(baggageValues)
+	labels := make(probeLabels)
 	for key, value := range next {
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
-			labels[strings.ToLower(value)] = true
+			label := foldLabel(value)
+			labels[label] = append(labels[label], key)
 		}
 	}
 	type evidence struct {
 		preferred, copied, decision bool
 	}
 	matches := make(map[string]evidence)
-	forwarded, known := forwardedPriority(out)
-	// Compare decisions, not serialized headers: adding vendor metadata
-	// does not change the sampling direction of the staged trace.
-	// previous is set only when the live priority has changed since staging.
-	staged, stagedKnown := span.Context().SamplingPriority()
-	if c.previous != nil {
-		staged, stagedKnown = *c.previous, true
+	forwarded, known := wirePriority(out, true)
+	// An adapter can stage a decision different from the local span.
+	// Fall back to the local priority only without a usable wire decision.
+	restrict := false
+	if known {
+		staged, ok := wirePriority(before, false)
+		if !ok {
+			if c.previous != nil {
+				staged, ok = *c.previous, true
+			} else {
+				staged, ok = span.Context().SamplingPriority()
+			}
+		}
+		restrict = ok && (forwarded > 0) != (staged > 0)
 	}
-	restrict := known && stagedKnown && (forwarded > 0) != (staged > 0)
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
 		p, _ := span.Context().SamplingPriority()
 		if priority != nil {
@@ -913,7 +953,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 		}
 		preferred := known && p == forwarded
 		var varied metadata.MD
-		var isolated map[string]metadata.MD
+		var isolated map[[2]string]metadata.MD
 		probed := false
 		for key, value := range rewritten {
 			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
@@ -931,21 +971,24 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 				probed = true
 			}
 			values := varied[key]
-			if len(values) == 0 && len(labels) > 1 {
-				// One injection emits every alias. Cache omissions too,
-				// but never reuse a result across replay priorities.
-				if isolated == nil {
-					isolated = make(map[string]metadata.MD)
+			var matchesLabel bool
+			if len(values) == 0 {
+				selected, ok := labels.match(value)
+				matchesLabel = ok
+				if ok && len(labels) > 1 {
+					// Cache omissions too, but never share across priorities.
+					if isolated == nil {
+						isolated = make(map[[2]string]metadata.MD)
+					}
+					if _, found := isolated[selected]; !found {
+						isolated[selected] = labels.inject(span, priority, next, probe, selected)
+					}
+					values = isolated[selected][key]
 				}
-				label := strings.ToLower(value)
-				if _, ok := isolated[label]; !ok {
-					isolated[label] = probeMatchingLabels(span, priority, next, probe, value)
-				}
-				values = isolated[label][key]
 			}
 			switch {
 			case len(values) == 0:
-				if filteredDecision(value, p, labels, varied == nil) {
+				if filteredDecision(value, p, matchesLabel, varied == nil) {
 					e.decision = true
 				} else {
 					e.copied = true
@@ -1122,7 +1165,7 @@ func (c *samplingSnapshot) replaced(span *tracer.Span, before, out metadata.MD) 
 				trace, parent := out.Get(p.trace), out.Get(p.parent)
 				return !rootCopy(p) || !strings.EqualFold(trace[len(trace)-1], parent[len(parent)-1])
 			}
-			if c.conditionalDecision(span, replay, out, survives, changed) {
+			if c.conditionalDecision(span, replay, before, out, survives, changed) {
 				return true
 			}
 			// Confirm named decisions before evaluating request mirrors.

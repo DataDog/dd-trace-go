@@ -2896,7 +2896,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if tenant != "blue" && tenant != "" {
 			return nil
 		}
-	case "opposite-word", "opposite-service", "independent", "independent-vendor":
+	case "opposite-word", "opposite-service", "opposite-staged", "independent", "independent-vendor":
 		if tenant != "blue" {
 			tenant = "keep"
 		}
@@ -2950,7 +2950,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 	return nil
 }
 
-var forwardedLabels = [...]string{"keep", "KEEP", "Keep", "kEep", "keEp", "keeP", "KEep", "KeEp", "keep"}
+var forwardedLabels = [...]string{"keep", "KEEP", "Keep", "%6Beep", "k%65ep", "ke%65p", "kee%70", "%6b%65%65%70", "keep"}
 
 type forwardedAliases struct {
 	tracer.Propagator
@@ -2966,17 +2966,35 @@ func (p forwardedAliases) Inject(sc *tracer.SpanContext, carrier any) error {
 	if priority != "1" && priority != "2" {
 		return nil
 	}
-	var tenant, region string
+	var tenant, region, city string
 	sc.ForeachBaggageItem(func(k, v string) bool {
 		switch k {
 		case "tenant":
 			tenant = v
 		case "region":
 			region = v
+		case "city":
+			city = v
 		}
 		return true
 	})
 	if tenant != "green" {
+		return nil
+	}
+	if city != "" {
+		w := carrier.(tracer.TextMapWriter)
+		w.Set("region-bin", region)
+		if region == "I" {
+			w.Set("marker-bin", "İ")
+		} else {
+			w.Set("marker-bin", region)
+			if priority == "1" {
+				p.isolated["region"]++
+			}
+		}
+		if priority == "1" && city != "İ" {
+			p.isolated["city"]++
+		}
 		return nil
 	}
 	if region != "keep" {
@@ -3003,8 +3021,36 @@ func TestUnaryMarkerForwardedAliases(t *testing.T) {
 		rewritten[key] = label
 		out.Set(key, label)
 	}
-	assert.True(t, snapshot.forwardedDecision(span, out, rewritten))
+	assert.True(t, snapshot.forwardedDecision(span, nil, out, rewritten))
 	assert.Equal(t, map[string]int{"1": 1, "2": 1}, p.isolated)
+}
+
+func TestUnaryMarkerForwardedBinaryLabels(t *testing.T) {
+	p := forwardedAliases{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"}), make(map[string]int)}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span := tracer.StartSpan("kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualKeep, true)
+	snapshot := samplingSnapshot{items: map[string]string{"tenant": "blue"}}
+	out := metadata.Pairs("baggage", "tenant=green,region=I,city=%C4%B0",
+		"traceparent", "00-00000000000000000000000000000001-0000000000000002-01", "tracestate", "dd=s:1",
+		"region-bin", "I", "marker-bin", "İ")
+	rewritten := map[string]string{"region-bin": "I", "marker-bin": "İ"}
+	assert.True(t, snapshot.forwardedDecision(span, nil, out, rewritten))
+	assert.Equal(t, map[string]int{"region": 1, "city": 1}, p.isolated)
+}
+
+func TestUnaryMarkerForwardedLabelSelection(t *testing.T) {
+	labels := probeLabels{foldLabel("keep"): {"region"}, foldLabel("%6Beep"): {"tenant"}}
+	plain, ok := labels.match("KEEP")
+	require.True(t, ok)
+	encoded, ok := labels.match("ke%65p")
+	require.True(t, ok)
+	assert.Equal(t, plain, encoded)
+	both, ok := labels.match("%6Beep")
+	require.True(t, ok)
+	assert.ElementsMatch(t, []string{foldLabel("keep"), foldLabel("%6Beep")}, both[:])
 }
 
 func TestUnaryMarkerForwardedAudit(t *testing.T) {
@@ -3016,7 +3062,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
-		"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-service",
+		"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-service", "opposite-staged",
 		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -3024,7 +3070,8 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			writer := composedDecisions{p, "audit-id", "audit-parent", "", true}
 			opts := []tracer.StartOption{tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)}
 			cfg := new(config)
-			if mode == "opposite-service" {
+			service := mode == "opposite-service" || mode == "opposite-staged"
+			if service {
 				opts = append(opts, tracer.WithSamplingRules(tracer.TraceSamplingRules(tracer.Rule{ServiceGlob: "payments", Rate: 1})))
 				WithService("payments").apply(cfg)
 			}
@@ -3047,6 +3094,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			staged := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
 			priority, _ := span.Context().SamplingPriority()
+			if mode == "opposite-staged" {
+				// The adapter staged a drop despite the local automatic keep.
+				staged.Set("traceparent", strings.TrimSuffix(staged.Get("traceparent")[0], "-01")+"-00")
+				staged.Set("tracestate", "dd=s:-1")
+			}
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, priority, staged}
 			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{selector: "blue"}})
 			md := staged.Copy()
@@ -3096,6 +3148,8 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					}
 					md.Set("ot-baggage-region", marker)
 					md.Set("audit-keep", marker)
+				case "opposite-staged":
+					md.Set("audit-keep", "keep")
 				case "opposite", "opposite-word", "opposite-service":
 					md.Set("traceparent", strings.TrimSuffix(md.Get("traceparent")[0], "-01")+"-00")
 					md.Set("tracestate", "dd=s:-1")
@@ -3189,7 +3243,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				span.SetTag(ext.ManualKeep, true)
 			} else if mode == "manual" || opposite {
 				require.Equal(t, ext.PriorityAutoKeep, priority)
-				if mode != "opposite-service" {
+				if !service {
 					span.SetTag(ext.ManualKeep, true)
 				}
 			} else {
@@ -3201,7 +3255,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			switch mode {
 			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged",
 				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent",
-				"independent-vendor", "invalid-hint", "conflicting-hint", "superseded":
+				"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-staged":
 				assert.Equal(t, md, out)
 			case "opposite", "opposite-word", "opposite-service":
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
