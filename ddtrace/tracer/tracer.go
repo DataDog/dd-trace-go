@@ -1553,18 +1553,24 @@ func (t *tracer) TracerConf() TracerConf {
 // +checklocks:span.mu
 // +checklocks:trace.mu
 func (t *tracer) computeSpanStats(trace *trace, span *Span) {
-	agentFeatures := t.config.agent.load()
+	snap := t.config.internalConfig.SpanFinishSnapshot()
+	t.computeSpanStatsWithSnapshot(trace, span, t.config.agent.load(), &snap)
+}
+
+// +checklocks:span.mu
+// +checklocks:trace.mu
+func (t *tracer) computeSpanStatsWithSnapshot(trace *trace, span *Span, agentFeatures agentFeatures, snap *internalconfig.SpanFinishSnapshot) {
 	span.statSpan = nil
 	// A capable agent and OTLP span metrics are independent paths to stats
 	// computation: don't let the agent-capability check gate out OTLP-only mode.
-	if !t.config.internalConfig.TracingEnabled() ||
-		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
+	if !snap.TracingEnabled ||
+		(!snap.OTLPSpanMetricsEnabled && !t.config.canComputeStatsWithSnapshot(agentFeatures, snap)) {
 		if span == trace.root {
 			trace.filterReject = false
 		}
 		return
 	}
-	span.statSpan, _ = t.stats.newTracerStatSpan(span, t.obfuscator)
+	span.statSpan, _ = t.stats.newTracerStatSpanWithSnapshot(span, t.obfuscator, agentFeatures, snap.StatsAdditionalTags)
 	if span == trace.root {
 		trace.filterReject = agentFeatures.traceFilters != nil && agentFeatures.traceFilters.reject(span)
 	}
@@ -1572,17 +1578,22 @@ func (t *tracer) computeSpanStats(trace *trace, span *Span) {
 
 // +checklocks:span.mu
 func (t *tracer) computeOversizedSpanStats(span *Span) {
-	agentFeatures := t.config.agent.load()
+	snap := t.config.internalConfig.SpanFinishSnapshot()
+	t.computeOversizedSpanStatsWithSnapshot(span, t.config.agent.load(), &snap)
+}
+
+// +checklocks:span.mu
+func (t *tracer) computeOversizedSpanStatsWithSnapshot(span *Span, agentFeatures agentFeatures, snap *internalconfig.SpanFinishSnapshot) {
 	span.statSpan = nil
 	// A capable agent and OTLP span metrics are independent paths to stats
 	// computation: don't let the agent-capability check gate out OTLP-only mode.
-	if !t.config.internalConfig.TracingEnabled() ||
-		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
+	if !snap.TracingEnabled ||
+		(!snap.OTLPSpanMetricsEnabled && !t.config.canComputeStatsWithSnapshot(agentFeatures, snap)) {
 		return
 	}
 	// The oversized-trace path sends the stat span immediately and never
 	// assembles a chunk, so there is no need to retain it on the span.
-	statSpan, _ := t.stats.newTracerStatSpan(span, t.obfuscator)
+	statSpan, _ := t.stats.newTracerStatSpanWithSnapshot(span, t.obfuscator, agentFeatures, snap.StatsAdditionalTags)
 	if statSpan != nil {
 		t.stats.trySendSpan(statSpan)
 	}

@@ -1749,12 +1749,12 @@ func (c *Config) SetPeerServiceMappings(mappings map[string]string, origin telem
 
 func (c *Config) SetPeerServiceMapping(from, to string, origin telemetry.Origin) {
 	c.mu.Lock()
-	if c.peerServiceMappings == nil {
-		c.peerServiceMappings = make(map[string]string)
-	}
-	c.peerServiceMappings[from] = to
-	all := make([]string, 0, len(c.peerServiceMappings))
-	for k, v := range c.peerServiceMappings {
+	next := make(map[string]string, len(c.peerServiceMappings)+1)
+	maps.Copy(next, c.peerServiceMappings)
+	next[from] = to
+	c.peerServiceMappings = next
+	all := make([]string, 0, len(next))
+	for k, v := range next {
 		all = append(all, fmt.Sprintf("%s:%s", k, v))
 	}
 	c.mu.Unlock()
