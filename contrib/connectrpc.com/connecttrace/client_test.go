@@ -671,6 +671,55 @@ func TestClientCallUnrecoveredErrorCheckPanic(t *testing.T) {
 	assert.Equal(t, "panic: errCheck panic", report, "child process output:\n%s", out)
 }
 
+// TestClientCallErrorCheckGoexit checks that a runtime.Goexit in the error check, as t.FailNow
+// does, leaves no span open: the check gives no verdict on the message span's error, and the
+// operation still ends, so the call span finishes too.
+func TestClientCallErrorCheckGoexit(t *testing.T) {
+	boom := newTestError(CodeInternal, "boom")
+	// receive runs a Receive of c, which returns boom, as connect.v2's client streams run it.
+	receive := func(t *testing.T, c *ClientCall, terminal bool) {
+		t.Helper()
+		o := outcomeOf(t, func() {
+			_ = func() (err error) {
+				var span *tracer.Span
+				var guard Guard
+				c.Begin()
+				defer c.cfg.FinishOnReturn(&guard, &span, &err, &SpanFinish{Procedure: bidiProcedure, Protocol: &connectProtocol, Mode: FinishMode{AllowEOF: true}}, func(err error, isPanic bool) {
+					c.End(err, isPanic, terminal, false)
+				})
+				guard.Run(func() {
+					span = tracer.StartSpan("message")
+					err = boom
+				})
+				return err
+			}()
+		})
+		assert.Equal(t, callOutcome{goexit: true}, o)
+	}
+
+	// The check exits again as the operation finishes the call span.
+	t.Run("the operation ends the stream", func(t *testing.T) {
+		mt := startMockTracer(t)
+		receive(t, newTestClientCall(tracer.StartSpan(operationClient), exitingCheck), true)
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		for _, span := range spans {
+			assert.Equal(t, boom.Error(), span.Tag(ext.ErrorMsg), span.OperationName())
+		}
+	})
+
+	t.Run("the end of the context ends the stream", func(t *testing.T) {
+		mt := startMockTracer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		c := new(ClientCall)
+		c.Init(ctx, newTestConfig(exitingCheck), tracer.StartSpan(operationClient), testCallFinish)
+		receive(t, c, false)
+		cancel()
+		require.Eventually(t, func() bool { return len(mt.FinishedSpans()) == 2 }, 5*time.Second, time.Millisecond)
+	})
+}
+
 func TestClientCallContextWatcher(t *testing.T) {
 	for _, test := range []struct {
 		name string

@@ -248,7 +248,7 @@ func (s *ClientCall) requestFinish(err error) {
 		// Errors are aggregated by their format, so the prefix is part of it rather than an
 		// argument: each integration's errors are reported separately.
 		s.cfg.instr.Logger().Error(s.cfg.logPrefix+": recovered panic finishing stream after context cancellation: %v", value)
-	})
+	}, nil)
 }
 
 // recordContextEnd records err, the error of the context's end, as the watcher would once the

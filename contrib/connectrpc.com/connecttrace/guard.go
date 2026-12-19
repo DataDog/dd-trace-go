@@ -20,8 +20,8 @@ type Guard struct {
 // the stack traces taken there, still show where op panicked; a nil value once the stack has
 // unwound. If op calls runtime.Goexit, Run does not return and records neither.
 func (g *Guard) Run(op func()) {
-	// Not recoverPanic(op, g.reraise): the frames between op and Run's caller are in the stacks that
-	// spans record for errors within op, and each costs allocations.
+	// Not recoverPanic(op, g.reraise, nil): the frames between op and Run's caller are in the stacks
+	// that spans record for errors within op, and each costs allocations.
 	func() {
 		defer func() {
 			if g.returned {
@@ -55,9 +55,17 @@ func (g *Guard) reraise(value any) {
 // the value before recoverPanic returns: while the panic is in flight, so that a stack trace taken
 // there still shows where fn panicked, unless the value is nil. Only a recovered panic lets the
 // function that deferred recover return, which tells a panic(nil) with GODEBUG=panicnil=1 apart
-// from runtime.Goexit; recoverPanic lets a Goexit continue.
-func recoverPanic(fn func(), onPanic func(value any)) (panicked bool, value any) {
+// from runtime.Goexit. recoverPanic lets a Goexit continue, once onExit, if set, has run.
+func recoverPanic(fn func(), onPanic func(value any), onExit func()) (panicked bool, value any) {
 	returned := false
+	if onExit != nil {
+		defer func() {
+			// Only a Goexit leaves recoverPanic with fn neither returned nor panicked.
+			if !returned && !panicked {
+				onExit()
+			}
+		}()
+	}
 	func() {
 		defer func() {
 			if returned {

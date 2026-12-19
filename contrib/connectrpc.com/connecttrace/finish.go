@@ -114,23 +114,27 @@ type finishOutcome struct {
 	recorded    error // the error to record on the span, if any
 }
 
-// finishOutcomeFor classifies a normalized, non-panic err.
-func (c *Config) finishOutcomeFor(err error, procedure string, mode FinishMode) finishOutcome {
+// classify sets *out to the outcome of a normalized, non-panic err. If the other rules record err,
+// it then calls the error check, with *out recording err: a runtime.Goexit in the check, as
+// t.FailNow does, gives no verdict, so a span that finishes with *out then records err as it
+// would without a check.
+func (c *Config) classify(out *finishOutcome, err error, procedure string, mode FinishMode) {
 	if err == nil {
-		return finishOutcome{}
+		*out = finishOutcome{}
+		return
 	}
-	out := finishOutcome{
+	*out = finishOutcome{
 		code:        mode.codeOf(c.lib, err),
 		expectedEOF: mode.AllowEOF && c.lib.isExpectedStreamEOF(err),
 		notModified: mode.allowNotModified && c.lib.isNotModified(err),
 	}
-	switch {
-	case out.expectedEOF, out.notModified, c.lib.isUncodedCancellation(err), c.isNonErrorCode(err, out.code, mode):
-	case c.errCheck != nil && !c.errCheck(procedure, err):
-	default:
-		out.recorded = err
+	if out.expectedEOF || out.notModified || c.lib.isUncodedCancellation(err) || c.isNonErrorCode(err, out.code, mode) {
+		return
 	}
-	return out
+	out.recorded = err
+	if c.errCheck != nil && !c.errCheck(procedure, err) {
+		out.recorded = nil
+	}
 }
 
 // isSuppressedTerminalError applies only the code-based rules of a call span finished with mode to
@@ -162,18 +166,22 @@ func (c *Config) IsExpectedStreamEOF(err error) bool {
 }
 
 // FinishSpan finishes span, unless it is nil, with err as f classifies it. A panic in the error
-// check finishes the span with the panic, which is then re-raised.
+// check finishes the span with the panic, which is then re-raised. A runtime.Goexit in the error
+// check finishes the span as if there were no check.
 func (c *Config) FinishSpan(span *tracer.Span, err error, f SpanFinish) {
 	if span == nil {
 		return
 	}
 	err = c.lib.normalizeError(err)
+	var out finishOutcome
 	var recorded error
 	if panicked, value := recoverPanic(
 		func() {
-			recorded = c.tagOutcome(span, err, c.finishOutcomeFor(err, f.Procedure, f.modeFor(err)), f.Protocol)
+			c.classify(&out, err, f.Procedure, f.modeFor(err))
+			recorded = c.tagOutcome(span, err, out, f.Protocol)
 		},
 		func(value any) { c.finishPanic(span, c.lib.panicError(value), f) },
+		func() { c.endSpan(span, c.tagOutcome(span, err, out, f.Protocol)) },
 	); panicked {
 		panic(value)
 	}
@@ -276,7 +284,9 @@ func TagErrorDetails[D any](tags ErrorDetailTags, details []*D, decode func(*D) 
 // client only knows the HTTP method that selects its finish mode once the request has been sent.
 // A panic of the traced code, including a panic(nil) with GODEBUG=panicnil=1, still finishes the
 // span and runs after while the panic is in flight. So does a panic in the error check, which is
-// then re-raised. If the traced code calls runtime.Goexit, the span finishes as on a return.
+// then re-raised. If the traced code calls runtime.Goexit, the span finishes as on a return. If the
+// error check calls it, the span finishes as if there were no check, and after runs as on a
+// return, before the Goexit continues.
 func (c *Config) FinishOnReturn(guard *Guard, span **tracer.Span, err *error, f *SpanFinish, after func(err error, isPanic bool)) {
 	if guard.panicked {
 		panicErr := c.lib.panicError(guard.value)
@@ -288,12 +298,20 @@ func (c *Config) FinishOnReturn(guard *Guard, span **tracer.Span, err *error, f 
 	}
 	opErr := c.lib.normalizeError(*err)
 	if *span != nil {
+		var out finishOutcome
 		var recorded error
 		if panicked, value := recoverPanic(
 			func() {
-				recorded = c.tagOutcome(*span, opErr, c.finishOutcomeFor(opErr, f.Procedure, f.modeFor(opErr)), f.Protocol)
+				c.classify(&out, opErr, f.Procedure, f.modeFor(opErr))
+				recorded = c.tagOutcome(*span, opErr, out, f.Protocol)
 			},
 			func(value any) { c.finishPanic(*span, c.lib.panicError(value), *f) },
+			func() {
+				c.endSpan(*span, c.tagOutcome(*span, opErr, out, f.Protocol))
+				if after != nil {
+					after(opErr, false)
+				}
+			},
 		); panicked {
 			if after != nil {
 				after(c.lib.panicError(value), true)
@@ -331,19 +349,23 @@ func (c *Config) FinishOnOpenAbort(guard *Guard, span **tracer.Span, protocol fu
 // as f does with the mode of the operation that returned it. A panic, as the terminal error or from
 // the error check, is always recorded; one from the error check is returned for the caller to
 // re-raise, so that the runtime reports it as a new panic rather than as a recovered and re-raised
-// one.
+// one. A runtime.Goexit in the error check finishes the span with the error that it checked, as if
+// there were no check.
 func (c *Config) finishTerminal(span *tracer.Span, terminal terminalCandidate, fallbacks []terminalCandidate, f SpanFinish) (panicked bool, value any) {
 	if terminal.isPanic {
 		c.finishPanic(span, terminal.err, f)
 		return false, nil
 	}
+	var chosen error
+	var out finishOutcome
 	var recorded error
 	if panicked, value = recoverPanic(
 		func() {
-			chosen, out := c.classifyTerminal(terminal, fallbacks, f.Procedure)
+			c.classifyTerminal(&chosen, &out, terminal, fallbacks, f.Procedure)
 			recorded = c.tagOutcome(span, chosen, out, f.Protocol)
 		},
 		func(value any) { c.finishPanic(span, c.lib.panicError(value), f) },
+		func() { c.endSpan(span, c.tagOutcome(span, chosen, out, f.Protocol)) },
 	); panicked {
 		return true, value
 	}
@@ -352,19 +374,20 @@ func (c *Config) finishTerminal(span *tracer.Span, terminal terminalCandidate, f
 	return false, nil
 }
 
-// classifyTerminal classifies terminal and, while the error check rejects the chosen error, each
-// fallback in arrival order.
-func (c *Config) classifyTerminal(terminal terminalCandidate, fallbacks []terminalCandidate, procedure string) (error, finishOutcome) {
-	err := c.lib.normalizeError(terminal.err)
-	out := c.finishOutcomeFor(err, procedure, terminal.mode)
+// classifyTerminal sets *err and *out to terminal's error and outcome and, while the error check
+// rejects the chosen error, to those of each fallback in arrival order that the check doesn't
+// reject. While the check runs, they are those of the error that it checks, as classify sets them.
+func (c *Config) classifyTerminal(err *error, out *finishOutcome, terminal terminalCandidate, fallbacks []terminalCandidate, procedure string) {
+	*err = c.lib.normalizeError(terminal.err)
+	c.classify(out, *err, procedure, terminal.mode)
 	for _, fallback := range fallbacks {
 		if out.recorded != nil {
-			break
+			return
 		}
-		fallbackErr := c.lib.normalizeError(fallback.err)
-		if fallbackOut := c.finishOutcomeFor(fallbackErr, procedure, fallback.mode); fallbackOut.recorded != nil {
-			err, out = fallbackErr, fallbackOut
+		chosen, chosenOut := *err, *out
+		*err = c.lib.normalizeError(fallback.err)
+		if c.classify(out, *err, procedure, fallback.mode); out.recorded == nil {
+			*err, *out = chosen, chosenOut
 		}
 	}
-	return err, out
 }

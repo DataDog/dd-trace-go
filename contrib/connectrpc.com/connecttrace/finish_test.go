@@ -37,6 +37,12 @@ func errorCheck(fn func(procedure string, err error) bool) func(*Config) {
 	return func(c *Config) { c.SetErrorCheck(fn) }
 }
 
+// exitingCheck sets an error check that calls runtime.Goexit, as t.FailNow does.
+var exitingCheck = errorCheck(func(string, error) bool {
+	runtime.Goexit()
+	return true
+})
+
 // requireFinished returns the only finished span.
 func requireFinished(t *testing.T, mt mocktracer.Tracer) *mocktracer.Span {
 	t.Helper()
@@ -377,6 +383,19 @@ func TestFinishSpan(t *testing.T) {
 				assert.Equal(t, fmt.Sprintf("panic: %v", test.value), requireFinished(t, mt).Tag(ext.ErrorMsg))
 			})
 		}
+	})
+
+	// A runtime.Goexit in the error check gives no verdict: the span finishes as if there were no
+	// check, before the Goexit continues.
+	t.Run("error check calls runtime.Goexit", func(t *testing.T) {
+		mt := startMockTracer(t)
+		o := outcomeOf(t, func() {
+			newTestConfig(exitingCheck).FinishSpan(tracer.StartSpan("finish"), boom, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
+		})
+		assert.Equal(t, callOutcome{goexit: true}, o)
+		finished := requireFinished(t, mt)
+		assert.Equal(t, "internal", finished.Tag(tagConnectErrorCode))
+		assert.Equal(t, boom.Error(), finished.Tag(ext.ErrorMsg))
 	})
 
 	t.Run("the error is checked once", func(t *testing.T) {
@@ -829,6 +848,31 @@ func TestFinishOnReturn(t *testing.T) {
 		}
 	})
 
+	// A Goexit in the error check gives no verdict: the span finishes as if there were no check, and
+	// after runs as on a return, before the Goexit continues. A client stream's after ends the
+	// operation, which the stream's finish waits for.
+	checkExits := func(t *testing.T) {
+		for _, withAfter := range []bool{true, false} {
+			mt := startMockTracer(t)
+			calls, o := traceOp(t, newTestConfig(exitingCheck), &SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol}, withAfter, func() error {
+				return boom
+			})
+			assert.Equal(t, callOutcome{goexit: true}, o)
+			assert.Equal(t, boom.Error(), requireFinished(t, mt).Tag(ext.ErrorMsg))
+			if withAfter {
+				assert.Equal(t, []afterCall{{err: boom}}, calls)
+			} else {
+				assert.Empty(t, calls)
+			}
+		}
+	}
+	t.Run("runtime.Goexit in the error check", checkExits)
+	t.Run("runtime.Goexit in the error check with panicnil", func(t *testing.T) {
+		if runsWithPanicNil(t) {
+			checkExits(t)
+		}
+	})
+
 	t.Run("panic(nil)", func(t *testing.T) {
 		if !runsWithPanicNil(t) {
 			return
@@ -1215,6 +1259,27 @@ func TestFinishTerminal(t *testing.T) {
 		assert.Contains(t, finished.Tag(ext.ErrorMsg), "panic: error check")
 	})
 
+	// A runtime.Goexit in the error check finishes the span with the error that it checked, as if
+	// there were no check: here the first fallback, once the check has rejected the terminal error.
+	t.Run("runtime.Goexit in the error check", func(t *testing.T) {
+		mt := startMockTracer(t)
+		cfg := newTestConfig(errorCheck(func(_ string, err error) bool {
+			if errors.Is(err, boom) {
+				return false
+			}
+			runtime.Goexit()
+			return true
+		}))
+		fallbacks := []terminalCandidate{{err: other}, {err: newTestError(CodeInternal, "last")}}
+		o := outcomeOf(t, func() {
+			cfg.finishTerminal(tracer.StartSpan("call"), terminalCandidate{err: boom}, fallbacks, SpanFinish{Procedure: unaryProcedure, Protocol: &connectProtocol})
+		})
+		assert.Equal(t, callOutcome{goexit: true}, o)
+		finished := requireFinished(t, mt)
+		assert.Equal(t, "aborted", finished.Tag(tagConnectErrorCode))
+		assert.Equal(t, other.Error(), finished.Tag(ext.ErrorMsg))
+	})
+
 	t.Run("panic in the error check with an error whose Error method panics", func(t *testing.T) {
 		mt := startMockTracer(t)
 		cfg := newTestConfig(errorCheck(func(string, error) bool { panic(formatPanics) }))
@@ -1269,7 +1334,8 @@ func TestClassificationAllocs(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			assert.Zero(t, testing.AllocsPerRun(100, func() {
 				err := cfg.lib.normalizeError(test.err)
-				_ = cfg.finishOutcomeFor(err, unaryProcedure, test.mode)
+				var out finishOutcome
+				cfg.classify(&out, err, unaryProcedure, test.mode)
 				_ = cfg.isSuppressedTerminalError(err, test.mode)
 				_ = cfg.IsExpectedStreamEOF(err)
 			}))
