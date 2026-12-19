@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	rc "github.com/DataDog/datadog-agent/pkg/remoteconfig/state"
 
@@ -44,32 +45,78 @@ func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
 	return provider, nil
 }
 
+// rcCallback applies one Remote Config update for the FFE_FLAGS product.
+//
+// Each path delivers a complete configuration, and the provider uses one of
+// them at a time: the most recently applied one, as the other SDKs do. Paths
+// are never merged. Within one update, removals are handled before
+// deliveries, and deliveries are taken in sorted path order, so when several
+// paths are delivered together the last valid one in that order is used.
+// Removing a path clears the configuration only when that path is the one in
+// use. The result of the whole update is published in one swap, so a
+// concurrent evaluation sees either the configuration before the update or
+// the one after it.
 func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
 	statuses := make(map[string]rc.ApplyStatus, len(update))
+	paths := slices.Sorted(maps.Keys(update))
 
-	// Process each configuration file in the update
-	for path, data := range update {
-		status := processConfigUpdate(p, path, data)
+	p.rcMu.Lock()
+	defer p.rcMu.Unlock()
+
+	changed := false
+	var next *universalFlagsConfiguration
+	for _, path := range paths {
+		if update[path] != nil {
+			continue
+		}
+		statuses[path] = rc.ApplyStatus{State: rc.ApplyStateAcknowledged}
+		if path != p.rcPath {
+			logOnboarding("remote_config configuration %q removed; it is not the configuration in use, which is unchanged", path)
+			continue
+		}
+		logOnboarding("remote_config configuration %q removed; no configuration remains in use", path)
+		p.rcPath = ""
+		next = nil
+		changed = true
+	}
+	for _, path := range paths {
+		data := update[path]
+		if data == nil {
+			continue
+		}
+		config, status := decodeConfigUpdate(path, data)
 		statuses[path] = status
+		if config == nil {
+			continue
+		}
+		if changed && next != nil {
+			logOnboarding("remote_config configuration %q superseded by %q in the same update", p.rcPath, path)
+		}
+		p.rcPath = path
+		next = config
+		changed = true
+	}
+	if !changed {
+		return statuses
 	}
 
+	p.updateConfiguration(next)
+	if next != nil && log.DebugEnabled() {
+		// sdk_env is the environment the Remote Config client reports to the
+		// Agent; config_env is the one the delivered configuration names.
+		logOnboarding("remote_config configuration %q applied successfully (%d flag(s), %d rejected, sdk_env=%s, config_env=%s, created_at=%s)",
+			p.rcPath, len(next.Flags), len(next.invalidFlags),
+			cmp.Or(remoteconfig.ActiveEnv(), "unset"), cmp.Or(next.Environment.Name, "unset"),
+			formatCreatedAt(next.CreatedAt))
+		logRejectedFlags(fmt.Sprintf("remote_config configuration %q", p.rcPath), next)
+	}
 	return statuses
 }
 
-// processConfigUpdate processes a single configuration update from Remote Config.
-func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc.ApplyStatus {
-	// Handle configuration deletion (nil data means the config was removed)
-	if data == nil {
-		logOnboarding("remote_config configuration %q removed", path)
-		// For now, we treat deletion as clearing the configuration
-		// In a multi-config scenario, we might track configs per path
-		provider.updateConfiguration(nil)
-		return rc.ApplyStatus{
-			State: rc.ApplyStateAcknowledged,
-		}
-	}
-
-	// Parse the configuration
+// decodeConfigUpdate parses and validates the configuration one Remote Config
+// path delivered. It returns nil and an error status when the configuration
+// must not be used.
+func decodeConfigUpdate(path string, data []byte) (*universalFlagsConfiguration, rc.ApplyStatus) {
 	logOnboarding("remote_config configuration %q received", path)
 
 	var config universalFlagsConfiguration
@@ -78,40 +125,23 @@ func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc
 		containLoggerPanic(func() {
 			log.Error("openfeature: remote config: failed to unmarshal configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
 		})
-		return rc.ApplyStatus{
+		return nil, rc.ApplyStatus{
 			State: rc.ApplyStateError,
 			Error: fmt.Sprintf("failed to unmarshal configuration: %v", err),
 		}
 	}
 
-	// Validate the configuration
-	err := validateConfiguration(&config)
-	if err != nil {
+	if err := validateConfiguration(&config); err != nil {
 		// Remote Config callbacks run on the Remote Config client goroutine.
 		containLoggerPanic(func() {
 			log.Error("openfeature: remote config: invalid configuration %q, keeping the last known configuration: %v", path, err.Error()) //errtrack:ignore failure is returned through Remote Config apply status
 		})
-		return rc.ApplyStatus{
+		return nil, rc.ApplyStatus{
 			State: rc.ApplyStateError,
 			Error: fmt.Sprintf("invalid configuration: %v", err),
 		}
 	}
-
-	// Update the provider with the new configuration
-	provider.updateConfiguration(&config)
-	if log.DebugEnabled() {
-		// sdk_env is the environment the Remote Config client reports to the
-		// Agent; config_env is the one the delivered configuration names.
-		logOnboarding("remote_config configuration %q applied successfully (%d flag(s), %d rejected, sdk_env=%s, config_env=%s, created_at=%s)",
-			path, len(config.Flags), len(config.invalidFlags),
-			cmp.Or(remoteconfig.ActiveEnv(), "unset"), cmp.Or(config.Environment.Name, "unset"),
-			formatCreatedAt(config.CreatedAt))
-		logRejectedFlags(fmt.Sprintf("remote_config configuration %q", path), &config)
-	}
-
-	return rc.ApplyStatus{
-		State: rc.ApplyStateAcknowledged,
-	}
+	return &config, rc.ApplyStatus{State: rc.ApplyStateAcknowledged}
 }
 
 // validateConfiguration performs basic validation on a serverConfiguration.

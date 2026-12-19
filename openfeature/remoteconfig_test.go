@@ -547,6 +547,11 @@ func TestInvalidSemverComparandReturnsParseError(t *testing.T) {
 	require.ErrorIs(t, result.Error, errInvalidSemverComparand)
 }
 
+// processConfigUpdate delivers one Remote Config path through rcCallback.
+func processConfigUpdate(provider *DatadogProvider, path string, data []byte) rc.ApplyStatus {
+	return provider.rcCallback(remoteconfig.ProductUpdate{path: data})[path]
+}
+
 func TestProcessConfigUpdate(t *testing.T) {
 	t.Run("valid configuration update", func(t *testing.T) {
 		provider := newDatadogProvider(ProviderConfig{})
@@ -662,7 +667,10 @@ func TestProcessConfigUpdate(t *testing.T) {
 				},
 			},
 		}
-		provider.updateConfiguration(config)
+		data, err := json.Marshal(config)
+		require.NoError(t, err)
+		require.Equal(t, rc.ApplyStateAcknowledged, processConfigUpdate(provider, "test-path", data).State)
+		require.NotNil(t, provider.getConfiguration())
 
 		// Now send a deletion (nil data)
 		status := processConfigUpdate(provider, "test-path", nil)

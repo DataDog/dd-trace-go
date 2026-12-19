@@ -826,7 +826,10 @@
 //
 //   - Configuration updates replace the entire flag set (no incremental updates)
 //   - Provider shutdown doesn't fully unsubscribe from Remote Config yet (remote_config source only)
-//   - Multi-config tracking (multiple Remote Config paths) not yet supported
+//   - With Remote Config, each configuration path delivers a complete flag set and
+//     the provider uses one at a time: the most recently applied path, never a
+//     merge of several. Removing a path clears the flags only when that path is
+//     the one in use.
 //
 // # Additional Resources
 //
