@@ -179,6 +179,12 @@ func classifyPoolKey(key string) (kind, workload, osPlatform, variant string) {
 			os = poolOS(m[1])
 		}
 		return "setup_go_builtin", poolNA, os, ""
+	case strings.Contains(key, "-tools-orchestrion-fixture-") && toolsKeyRe.MatchString(key):
+		os := "unknown"
+		if m := toolsKeyRe.FindStringSubmatch(key); m != nil {
+			os = poolOS(m[1])
+		}
+		return "orchestrion_fixture", poolNA, os, ""
 	case toolsKeyRe.MatchString(key):
 		os := "unknown"
 		if m := toolsKeyRe.FindStringSubmatch(key); m != nil {
