@@ -123,7 +123,16 @@ type startupInfo struct {
 	OTelPropagators        string            `json:"OTEL_PROPAGATORS,omitempty"`         // Propagators, when inject and extract match
 	OTelTracesSampler      string            `json:"OTEL_TRACES_SAMPLER,omitempty"`      // OTel equivalent of the trace sampler, or a datadog_* name
 	OTelTracesSamplerArg   string            `json:"OTEL_TRACES_SAMPLER_ARG,omitempty"`  // Ratio of a traceidratio sampler
+
+	TraceProtocol       string `json:"trace_protocol"`        // Datadog trace protocol in use ("0.4" or "1.0"), or traceProtocolNotApplicable when no Datadog trace payload is ever sent
+	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Whether the agent advertises /v1.0/traces
 }
+
+// traceProtocolNotApplicable is reported in startupInfo.TraceProtocol when the
+// selected trace writer (OTLP export, CI Visibility, log-to-stdout) never
+// sends a Datadog v0.4/v1.0 trace payload, so there is no wire protocol "in
+// use" to derive from the agent's /info response.
+const traceProtocolNotApplicable = "n/a"
 
 // checkEndpoint tries to connect to the URL specified by endpoint.
 // If the endpoint is not reachable, checkEndpoint returns an error
@@ -189,6 +198,14 @@ func logStartup(t *tracer) {
 	}
 	af := t.config.agent.load()
 	proto := t.config.effectiveTraceProtocol()
+	// No Datadog trace payload is ever sent in OTLP export/CI Visibility/
+	// log-to-stdout mode, so the protocol derived above from an unrelated
+	// /info snapshot would misreport a value that's never in use (e.g. "0.4"
+	// with no reachable agent at all, while every trace goes out over OTLP).
+	traceProtocolStr := traceProtocolNotApplicable
+	if t.config.usesAgentTraceWriter() {
+		traceProtocolStr = internalconfig.TraceProtocolVersionString(proto)
+	}
 
 	// Determine the agent URL to use in the logs.
 	// Use the source URL from internalConfig for unix sockets (before UDS rewriting).
@@ -237,6 +254,8 @@ func logStartup(t *tracer) {
 		TracingAsTransport:          t.config.tracingAsTransport,
 		DogstatsdAddr:               t.config.internalConfig.DogstatsdAddr(),
 		DataStreamsEnabled:          t.config.internalConfig.DataStreamsMonitoringEnabled(),
+		TraceProtocol:               traceProtocolStr,
+		V1ProtocolAvailable:         af.v1TracesAdvertised,
 	}
 	if limit, ok := t.rulesSampling.TraceRateLimit(); ok {
 		info.SampleRateLimit = fmt.Sprintf("%v", limit)
