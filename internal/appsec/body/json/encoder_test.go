@@ -17,6 +17,7 @@ import (
 
 	"github.com/DataDog/go-libddwaf/v5"
 	"github.com/DataDog/go-libddwaf/v5/timer"
+	simdjson "github.com/minio/simdjson-go"
 
 	"github.com/stretchr/testify/require"
 )
@@ -655,6 +656,76 @@ func TestNewEncodableFromDataDoesNotBorrowParsedJSON(t *testing.T) {
 	}
 
 	require.Zero(t, borrowed, "NewEncodableFromData borrowed from parsedJSONPool without a matching Encode")
+}
+
+// singleSlotPool is a parsedJSONCache that always hands back the last value it was given, so a test can make two
+// Encode calls share one *simdjson.ParsedJson, which a sync.Pool does not guarantee.
+type singleSlotPool struct {
+	v any
+}
+
+func (p *singleSlotPool) Get() any {
+	v := p.v
+	p.v = nil
+	return v
+}
+
+func (p *singleSlotPool) Put(v any) { p.v = v }
+
+// TestEncodeKeepsEscapedStringsAfterParsedJSONReuse checks that the strings of an encoded WAF object survive the next
+// Parse on the same pooled ParsedJson. The WAF reads them until its context is destroyed, long after Encode returns.
+func TestEncodeKeepsEscapedStringsAfterParsedJSONReuse(t *testing.T) {
+	if !simdjson.SupportedCPU() {
+		t.Skip("simdjson-go needs amd64 with AVX2 and CLMUL; on this CPU Encode always uses the jsoniter fallback")
+	}
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	config := newTestMaxJSONEncoderConfig(&pinner)
+
+	// The escapes make simdjson unescape these strings into ParsedJson.Strings instead of pointing into the input, and
+	// strings longer than 14 bytes are referenced by the WAF object instead of being copied into it. Both bodies have the
+	// same string lengths, so the second Parse writes over exactly the bytes the first body's strings used.
+	first := `{"first\nkey\nlong enough": ["first\nvalue\nlong enough"]}`
+	second := `{"other\nkey\nlong enough": ["other\nvalue\nlong enough"]}`
+
+	pool := &singleSlotPool{}
+	var firstObj libddwaf.WAFObject
+	err := (&Encodable{data: []byte(first)}).encode(pool, &libddwaf.Encoder{Config: config}, &firstObj, int(config.MaxObjectDepth))
+	require.NoError(t, err)
+	reused, ok := pool.v.(*simdjson.ParsedJson)
+	require.True(t, ok, "Encode did not return its ParsedJson to the pool")
+
+	var secondObj libddwaf.WAFObject
+	err = (&Encodable{data: []byte(second)}).encode(pool, &libddwaf.Encoder{Config: config}, &secondObj, int(config.MaxObjectDepth))
+	require.NoError(t, err)
+	require.Same(t, reused, pool.v, "the second Encode did not reuse the first ParsedJson")
+
+	got, err := firstObj.AnyValue()
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"first\nkey\nlong enough": []any{"first\nvalue\nlong enough"}}, got)
+}
+
+// TestPutParsedJSONDropsUsedStrings checks the invariant behind TestEncodeKeepsEscapedStringsAfterParsedJSONReuse
+// directly, so that it also runs on CPUs where simdjson-go cannot parse.
+func TestPutParsedJSONDropsUsedStrings(t *testing.T) {
+	t.Run("used strings buffer is dropped", func(t *testing.T) {
+		pool := &singleSlotPool{}
+		tape := make([]uint64, 0, 64)
+		putParsedJSON(pool, &simdjson.ParsedJson{Tape: tape, Strings: &simdjson.TStrings{B: []byte("unescaped string")}})
+
+		pj := pool.v.(*simdjson.ParsedJson)
+		require.Nil(t, pj.Strings, "a strings buffer the WAF may still read was kept for reuse")
+		require.Equal(t, cap(tape), cap(pj.Tape), "the tape should be kept for reuse")
+	})
+
+	t.Run("unused strings buffer is kept", func(t *testing.T) {
+		pool := &singleSlotPool{}
+		strs := &simdjson.TStrings{B: make([]byte, 0, 128)}
+		putParsedJSON(pool, &simdjson.ParsedJson{Strings: strs})
+
+		require.Same(t, strs, pool.v.(*simdjson.ParsedJson).Strings)
+	})
 }
 
 // newTestMaxJSONEncoderConfig creates a new JSON encoder configuration for testing purposes with all configs set to max
