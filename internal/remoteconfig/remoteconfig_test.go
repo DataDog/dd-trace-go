@@ -15,6 +15,7 @@ import (
 	"math/rand"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -390,7 +391,7 @@ func TestNewUpdateRequest(t *testing.T) {
 	_, err = Subscribe("my-second-product", func(_ ProductUpdate) map[string]state.ApplyStatus { return nil }, APMTracingSampleRate)
 	require.NoError(t, err)
 
-	b, err := client.newUpdateRequest()
+	b, _, err := client.newUpdateRequest()
 	require.NoError(t, err)
 
 	var req clientGetConfigsRequest
@@ -428,7 +429,7 @@ func TestProcessTags(t *testing.T) {
 		t.Setenv("DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED", "true")
 		processtags.Reload()
 
-		b, err := client.newUpdateRequest()
+		b, _, err := client.newUpdateRequest()
 		require.NoError(t, err)
 		var req clientGetConfigsRequest
 		err = json.Unmarshal(b.Bytes(), &req)
@@ -443,7 +444,7 @@ func TestProcessTags(t *testing.T) {
 		t.Setenv("DD_EXPERIMENTAL_PROPAGATE_PROCESS_TAGS_ENABLED", "false")
 		processtags.Reload()
 
-		b, err := client.newUpdateRequest()
+		b, _, err := client.newUpdateRequest()
 		require.NoError(t, err)
 		var req clientGetConfigsRequest
 		err = json.Unmarshal(b.Bytes(), &req)
@@ -956,5 +957,173 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("RegisterProduct blocked on clientMux")
+	}
+}
+
+// fakeAgent answers remote config polls like the agent: it sends nothing
+// when the client's targets_version is the latest one, and otherwise sends
+// the targets and the configs of the requested products. If answer is set,
+// it sends that body instead.
+type fakeAgent struct {
+	targetsVersion    uint64
+	files             map[string][]byte
+	answer            []byte
+	requestedVersions []uint64
+}
+
+func (a *fakeAgent) RoundTrip(r *http.Request) (*http.Response, error) {
+	var req clientGetConfigsRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		return nil, err
+	}
+	r.Body.Close()
+	a.requestedVersions = append(a.requestedVersions, req.Client.State.TargetsVersion)
+	body := []byte("{}")
+	switch {
+	case a.answer != nil:
+		body = a.answer
+	case req.Client.State.TargetsVersion != a.targetsVersion:
+		var targets strings.Builder
+		for path, raw := range a.files {
+			if targets.Len() > 0 {
+				targets.WriteString(",")
+			}
+			fmt.Fprintf(&targets, `%q:{"custom":{"v":1},"hashes":{"sha256":"%x"},"length":%d}`, path, sha256.Sum256(raw), len(raw))
+		}
+		signedTargets := fmt.Sprintf(`{"signed":{"_type":"targets","custom":{"opaque_backend_state":"test"},"expires":"2099-01-01T00:00:00Z","spec_version":"1.0.0","targets":{%s},"version":%d}}`, targets.String(), a.targetsVersion)
+		cached := map[string]bool{}
+		for _, f := range req.CachedTargetFiles {
+			cached[f.Path] = true
+		}
+		resp := clientGetConfigsResponse{Targets: []byte(signedTargets)}
+		for path, raw := range a.files {
+			p, _ := ParsePath(path)
+			if !slices.Contains(req.Client.Products, p.Product) {
+				continue
+			}
+			resp.ClientConfigs = append(resp.ClientConfigs, path)
+			if !cached[path] {
+				resp.TargetFiles = append(resp.TargetFiles, &file{Path: path, Raw: raw})
+			}
+		}
+		var err error
+		if body, err = json.Marshal(resp); err != nil {
+			return nil, err
+		}
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+}
+
+// newFakeAgentClient sets up a client that polls a fakeAgent with configs for
+// APM_TRACING and FFE_FLAGS at targets version 7. It returns the agent and a
+// function that polls once.
+func newFakeAgentClient(t *testing.T) (*fakeAgent, func()) {
+	agent := &fakeAgent{
+		targetsVersion: 7,
+		files: map[string][]byte{
+			"datadog/2/APM_TRACING/apm/config": []byte(`apm`),
+			"datadog/2/FFE_FLAGS/flags/config": []byte(`flags`),
+		},
+	}
+	cfg := DefaultClientConfig()
+	cfg.ServiceName = "test"
+	cfg.AgentURL = "http://agent.test"
+	cfg.HTTP = &http.Client{Transport: agent}
+	client, err := newClient(cfg)
+	require.NoError(t, err)
+	clientSingleton.Store(client)
+	t.Cleanup(func() { clientSingleton.Store(nil) })
+	poll := func() {
+		client.Lock()
+		defer client.Unlock()
+		client.updateState()
+		require.NoError(t, client.lastError)
+	}
+	return agent, poll
+}
+
+// subscribeCounting subscribes to product and returns the number of configs
+// the callback has received so far.
+func subscribeCounting(t *testing.T, product string) *int {
+	updates := new(int)
+	_, err := Subscribe(product, func(u ProductUpdate) map[string]state.ApplyStatus {
+		statuses := map[string]state.ApplyStatus{}
+		for path := range u {
+			*updates++
+			statuses[path] = state.ApplyStatus{State: state.ApplyStateAcknowledged}
+		}
+		return statuses
+	})
+	require.NoError(t, err)
+	return updates
+}
+
+// TestSubscribeAfterAnsweredPoll checks that a product subscribed after the
+// agent answered a poll still gets its configs when the targets don't change.
+func TestSubscribeAfterAnsweredPoll(t *testing.T) {
+	agent, poll := newFakeAgentClient(t)
+
+	apmUpdates := subscribeCounting(t, state.ProductAPMTracing)
+	poll()
+	require.Equal(t, 1, *apmUpdates)
+
+	ffeUpdates := subscribeCounting(t, "FFE_FLAGS")
+	poll()
+	require.Equal(t, 1, *ffeUpdates, "FFE_FLAGS config not received after a later Subscribe")
+	require.Equal(t, 1, *apmUpdates)
+
+	// Once every product has been listed in an answered poll, the client
+	// reports its targets version again.
+	poll()
+	require.Equal(t, []uint64{0, 0, agent.targetsVersion}, agent.requestedVersions)
+}
+
+// TestRegisterProductAfterAnsweredPoll is TestSubscribeAfterAnsweredPoll for
+// products added with RegisterProduct, as AppSec does at runtime. That path
+// does not trigger an immediate poll.
+func TestRegisterProductAfterAnsweredPoll(t *testing.T) {
+	agent, poll := newFakeAgentClient(t)
+
+	updates := map[string]int{}
+	callback := func(u map[string]ProductUpdate) map[string]state.ApplyStatus {
+		statuses := map[string]state.ApplyStatus{}
+		for product, pu := range u {
+			for path := range pu {
+				updates[product]++
+				statuses[path] = state.ApplyStatus{State: state.ApplyStateAcknowledged}
+			}
+		}
+		return statuses
+	}
+	require.NoError(t, RegisterCallback(callback))
+	require.NoError(t, RegisterProduct(state.ProductAPMTracing))
+	poll()
+	require.Equal(t, 1, updates[state.ProductAPMTracing])
+
+	require.NoError(t, RegisterProduct("FFE_FLAGS"))
+	poll()
+	require.Equal(t, 1, updates["FFE_FLAGS"], "FFE_FLAGS config not received after a later RegisterProduct")
+	require.Equal(t, 1, updates[state.ProductAPMTracing])
+
+	poll()
+	require.Equal(t, []uint64{0, 0, agent.targetsVersion}, agent.requestedVersions)
+}
+
+// TestEmptyAnswerAfterNewProduct checks that an answer without targets to a
+// request at targets_version 0 counts as answered: the client must not keep
+// asking for all the targets on every poll.
+func TestEmptyAnswerAfterNewProduct(t *testing.T) {
+	for _, answer := range []string{`{}`, `{"client_configs":[]}`} {
+		t.Run(answer, func(t *testing.T) {
+			agent, poll := newFakeAgentClient(t)
+			subscribeCounting(t, state.ProductAPMTracing)
+			poll()
+
+			subscribeCounting(t, "FFE_FLAGS")
+			agent.answer = []byte(answer)
+			poll()
+			poll()
+			require.Equal(t, []uint64{0, 0, agent.targetsVersion}, agent.requestedVersions)
+		})
 	}
 }
