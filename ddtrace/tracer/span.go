@@ -175,6 +175,9 @@ type Span struct {
 
 	// +checklocks:mu
 	finished bool `msg:"-"` // true if the span has been submitted to a tracer. Can only be read/modified if the trace is locked.
+	// isTraceRoot is true while this span is the root of its trace. It is set in
+	// initSpanContext and cleared in clear(), so a reused span gets it only for its new trace.
+	isTraceRoot bool `msg:"-"`
 	// +checklocks:mu
 	integration string `msg:"-"` // where the span was started from, such as a specific contrib or "manual"
 	// +checklocks:mu
@@ -219,6 +222,7 @@ func (s *Span) clear() {
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
+	s.isTraceRoot = false
 	s.integration = ""
 	s.supportsEvents = false
 	s.pprofCtxActive = nil
@@ -302,12 +306,13 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applies rate limiting, and sets the appropriate sampling priority.
 // If trace sampling is already decided, it reuses the existing decision and limiter rate.
 // A nil rule uses the global rate path.
-// Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+// Returns false if span is already finished or t is flushed, true otherwise.
+// t is the trace that s belongs to. A flushed t means s may be a root that another trace reuses.
+func (s *Span) applyTraceRuleSampling(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.finished {
+	if t.isFlushed() || s.finished {
 		return false
 	}
 
@@ -425,7 +430,13 @@ func (s *Span) debugInfo() (name string, spanID, traceID uint64, integration str
 func (s *Span) matchTagsForSampling(tagPatterns map[string]func(string) bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.matchTagsForSamplingLocked(tagPatterns)
+}
 
+// matchTagsForSamplingLocked is matchTagsForSampling for a caller that already
+// holds s.mu. It takes no lock itself.
+// +checklocksread:s.mu
+func (s *Span) matchTagsForSamplingLocked(tagPatterns map[string]func(string) bool) bool {
 	for k, matchFunc := range tagPatterns {
 		if v, ok := s.meta.Get(k); ok && matchFunc(v) {
 			continue
@@ -564,8 +575,9 @@ func (s *Span) SetTag(key string, value any) {
 
 // SetMetaStruct adds a tag with the given key and value to the `meta_struct`
 // field of the span if meta_struct export is available and returns true. If
-// meta_struct is unavailable (unsupported by the agent or in OTLP export mode)
-// or the receiver is nil, nothing is stored in the span and false is returned.
+// meta_struct is unavailable (unsupported by the agent or in OTLP export mode),
+// the receiver is nil, or the span is already finished, nothing is stored in
+// the span and false is returned.
 func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 	if s == nil {
 		return false
@@ -578,6 +590,12 @@ func (s *Span) SetMetaStruct(key string, value msgp.Marshaler) bool {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// Spans are marked finished before they are flushed. This guard blocks
+	// writes between Finish and release so they cannot race with the flush.
+	if s.finished {
+		return false
+	}
 
 	s.setMetaStructLocked(key, value)
 	return true
@@ -788,15 +806,22 @@ func (s *Span) SetUser(id string, opts ...UserMonitoringOption) {
 	for _, fn := range opts {
 		fn(&cfg)
 	}
+	// A late call can reach a root that a flush already released for reuse.
+	// Stop before the root is touched in that case.
+	trace := s.context.trace
+	if trace.isFlushed() {
+		return
+	}
 	root := s.Root()
-	trace := root.context.trace
 	root.mu.Lock()
 	defer root.mu.Unlock()
 
+	// Check again under root.mu. Releasing a span needs root.mu, so the root
+	// cannot be reused while this check runs.
 	// We don't lock spans when flushing, so we could have a data race when
 	// modifying a span as it's being flushed. This protects us against that
 	// race, since spans are marked `finished` before we flush them.
-	if root.finished {
+	if trace.isFlushed() || root.finished {
 		return
 	}
 	if cfg.PropagateID {
@@ -1261,7 +1286,7 @@ func (s *Span) Finish(opts ...FinishOption) {
 		s.SetTag("go_execution_traced", "partial")
 	}
 
-	if s.Root() == s {
+	if s.isTraceRoot {
 		if tr, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok && tr.rulesSampling.traces.enabled() {
 			if !s.context.trace.isLocked() && s.context.trace.propagatingTag(keyDecisionMaker) != "-4" {
 				tr.rulesSampling.SampleTrace(s)

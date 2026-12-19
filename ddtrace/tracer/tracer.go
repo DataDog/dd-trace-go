@@ -957,6 +957,13 @@ type chunk struct {
 	willSend       bool // willSend indicates whether the trace will be sent to the agent.
 	spansToRelease []*Span
 	filterRejected bool
+	// publishRoot is the trace whose root this chunk releases directly. Its
+	// root values are copied before the release.
+	publishRoot *trace
+	// deferredRoot is the trace whose root was sent in a partial flush and is
+	// shared between that partial chunk and the final full-flush chunk. The
+	// second processed chunk publishes the root snapshot and releases the root.
+	deferredRoot *trace
 }
 
 func (c *chunk) releasableSpans() []*Span {
@@ -973,13 +980,32 @@ func (c *chunk) clear() {
 	clear(c.spansToRelease)
 	c.spans = nil
 	c.spansToRelease = nil
+	c.publishRoot = nil
+	c.deferredRoot = nil
+}
+
+func (t *tracer) releaseDeferredRoot(tr *trace) {
+	if tr == nil || tr.rootPendingChunks.Add(-1) != 0 {
+		return
+	}
+	tr.publishRootSnapshot()
+	if tr.root != nil {
+		root := [1]*Span{tr.root}
+		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), root[:])
+	}
 }
 
 func (t *tracer) processOutChunk(trace *chunk) {
 	origSpans := trace.spans
 	spansToRelease := trace.releasableSpans()
+	deferredRoot := trace.deferredRoot
+	if trace.publishRoot != nil {
+		// Copy the root values before the root can be released and reused.
+		trace.publishRoot.publishRootSnapshot()
+	}
 	if trace.filterRejected {
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+		t.releaseDeferredRoot(deferredRoot)
 		clear(origSpans)
 		trace.clear()
 		return
@@ -989,6 +1015,7 @@ func (t *tracer) processOutChunk(trace *chunk) {
 		t.traceWriter.add(trace.spans)
 	}
 	releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+	t.releaseDeferredRoot(deferredRoot)
 	clear(origSpans)
 	trace.clear()
 }
@@ -1338,14 +1365,14 @@ func (t *tracer) applyPPROFLabels(ctx gocontext.Context, span *Span, snap intern
 		labels = append(labels, traceprof.SpanID, strconv.FormatUint(span.spanID, 10))
 	}
 	if root := span.Root(); snap.ProfilerEndpoints && root != nil {
-		resource, piiSafe := root.getResourceWithPIISafe()
-		if piiSafe {
-			labels = append(labels, traceprof.TraceEndpoint, resource)
-			if span == root {
+		rs := rootSnapshotOf(root, span.context.trace)
+		if rs.piiSafe {
+			labels = append(labels, traceprof.TraceEndpoint, rs.resource)
+			if span.isTraceRoot {
 				// Inform the profiler of endpoint hits. This is used for the unit of
 				// work feature. We can't use APM stats for this since the stats don't
 				// have enough cardinality (e.g. runtime-id tags are missing).
-				traceprof.GlobalEndpointCounter().Inc(resource)
+				traceprof.GlobalEndpointCounter().Inc(rs.resource)
 			}
 		}
 	}
@@ -1380,15 +1407,6 @@ func hasEndpointLabel(ctx gocontext.Context) bool {
 // +checklocksignore — Reads spanType, expected immutable after initialization.
 func spanResourcePIISafe(s *Span) bool {
 	return s.spanType == ext.SpanTypeWeb || s.spanType == ext.AppTypeRPC || s.spanType == ""
-}
-
-// getResourceWithPIISafe returns the span's resource and whether it's PII-safe
-// under a single read lock. This avoids a TOCTOU race on the span type field
-// when the span may be concurrently recycled by the pool.
-func (s *Span) getResourceWithPIISafe() (resource string, safe bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.resource, spanResourcePIISafe(s)
 }
 
 // Stop stops the tracer.
@@ -1499,7 +1517,7 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 		return
 	}
 	// if sampling was successful, need to lock the trace to prevent further re-sampling
-	if t.rulesSampling.SampleTrace(ctx.trace.root) {
+	if t.rulesSampling.sampleTraceOf(ctx.trace.root, ctx.trace) {
 		ctx.trace.setLocked(true)
 	}
 }
@@ -1559,13 +1577,13 @@ func (t *tracer) computeSpanStats(trace *trace, span *Span) {
 	// computation: don't let the agent-capability check gate out OTLP-only mode.
 	if !t.config.internalConfig.TracingEnabled() ||
 		(!t.config.internalConfig.OTLPSpanMetricsEnabled() && !t.config.canComputeStatsWithAgent(agentFeatures)) {
-		if span == trace.root {
+		if span.isTraceRoot {
 			trace.filterReject = false
 		}
 		return
 	}
 	span.statSpan, _ = t.stats.newTracerStatSpan(span, t.obfuscator)
-	if span == trace.root {
+	if span.isTraceRoot {
 		trace.filterReject = agentFeatures.traceFilters != nil && agentFeatures.traceFilters.reject(span)
 	}
 }
