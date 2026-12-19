@@ -46,6 +46,8 @@ type APMSpan interface {
 	SetBaggageItem(key string, value string)
 	// BaggageItem returns the baggage item value for the given key.
 	BaggageItem(key string) string
+	// LocalRootTag returns the string tag value for key on the local root span of the trace, or "".
+	LocalRootTag(key string) string
 }
 
 // SpanLink represents a link between spans.

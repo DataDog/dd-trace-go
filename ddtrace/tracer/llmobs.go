@@ -73,6 +73,18 @@ func (l *llmobsSpanAdapter) SetBaggageItem(key string, value string) {
 	l.span.SetBaggageItem(key, value)
 }
 
+// LocalRootTag returns the value of a string tag set on the local root span of this span's trace.
+func (l *llmobsSpanAdapter) LocalRootTag(key string) string {
+	root := l.span.Root()
+	if root == nil {
+		return ""
+	}
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	v, _ := root.meta.Get(key)
+	return v
+}
+
 func (l *llmobsSpanAdapter) BaggageItem(key string) string {
 	return l.span.BaggageItem(key)
 }
