@@ -7,6 +7,8 @@ package openfeature
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -174,24 +176,33 @@ type allocation struct {
 	invalidActivation bool
 	// Splits define how to distribute traffic among variants
 	Splits []*split `json:"splits"`
-	// DoLog indicates whether to log events for this allocation (defaults to true)
+	// DoLog indicates whether to log events for this allocation. UnmarshalJSON
+	// requires a JSON boolean, so a parsed allocation always sets it; nil (only in
+	// allocations built in code) logs events.
 	DoLog *bool `json:"doLog,omitempty"`
 }
 
 // UnmarshalJSON prepares activation independently of the other allocation fields.
 // Invalid activation remains distinct from missing metadata without rejecting
-// evaluations that do not use an activation cutoff. Other decoding errors retain
-// their existing per-flag rejection behavior.
+// evaluations that do not use an activation cutoff. A missing, null, or
+// non-boolean doLog is an error, which rejects the whole flag. Other decoding
+// errors retain their existing per-flag rejection behavior.
 func (a *allocation) UnmarshalJSON(data []byte) error {
 	type plain allocation
 	var raw struct {
 		*plain
 		RandomizationActivatedAt json.RawMessage `json:"randomizationActivatedAt"`
+		DoLog                    json.RawMessage `json:"doLog"`
 	}
 	raw.plain = (*plain)(a)
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	doLog, err := parseRequiredBool(raw.DoLog)
+	if err != nil {
+		return fmt.Errorf("allocation %q: doLog %w", a.Key, err)
+	}
+	a.DoLog = &doLog
 	a.RandomizationActivatedAt = nil
 	a.invalidActivation = false
 	if len(raw.RandomizationActivatedAt) > 0 {
@@ -203,6 +214,19 @@ func (a *allocation) UnmarshalJSON(data []byte) error {
 		}
 	}
 	return nil
+}
+
+// parseRequiredBool decodes a JSON boolean without coercion. Absent and null
+// values are errors.
+func parseRequiredBool(data json.RawMessage) (bool, error) {
+	if len(data) == 0 || string(data) == "null" {
+		return false, errors.New("is required")
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return false, fmt.Errorf("must be a boolean: %w", err)
+	}
+	return b, nil
 }
 
 // rule represents a targeting rule containing conditions.

@@ -529,7 +529,8 @@ func TestInvalidSemverComparandReturnsParseError(t *testing.T) {
 						"operator": "SEMVER_EQ",
 						"value": "not-a-version"
 					}]}],
-					"splits": [{"shards": [], "variationKey": "on"}]
+					"splits": [{"shards": [], "variationKey": "on"}],
+					"doLog": true
 				}]
 			}
 		}
@@ -545,6 +546,54 @@ func TestInvalidSemverComparandReturnsParseError(t *testing.T) {
 	require.Equal(t, "ERROR", string(result.Reason))
 	require.ErrorIs(t, result.Error, errParseError)
 	require.ErrorIs(t, result.Error, errInvalidSemverComparand)
+}
+
+func TestAllocationDoLogIsRequired(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		doLog string // JSON text after `"doLog":`; empty omits the field
+		want  *bool
+	}{
+		{name: "true", doLog: `true`, want: new(true)},
+		{name: "false", doLog: `false`, want: new(false)},
+		{name: "missing"},
+		{name: "null", doLog: `null`},
+		{name: "string true", doLog: `"true"`},
+		{name: "number one", doLog: `1`},
+		{name: "array", doLog: `[]`},
+		{name: "object", doLog: `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doLog := ""
+			if tc.doLog != "" {
+				doLog = `,"doLog":` + tc.doLog
+			}
+			data := []byte(`{"format":"SERVER","flags":{
+				"checked":{"key":"checked","enabled":true,"variationType":"STRING",
+					"variations":{"on":{"key":"on","value":"on"}},
+					"allocations":[{"key":"a","splits":[{"variationKey":"on","shards":[]}]` + doLog + `}]},
+				"sibling":{"key":"sibling","enabled":true,"variationType":"STRING",
+					"variations":{"on":{"key":"on","value":"on"}},
+					"allocations":[{"key":"a","splits":[{"variationKey":"on","shards":[]}],"doLog":true}]}}}`)
+
+			var config universalFlagsConfiguration
+			require.NoError(t, json.Unmarshal(data, &config))
+			require.Contains(t, config.Flags, "sibling", "an invalid doLog must not reject other flags")
+
+			result := evaluateConfiguredFlag(&config, "checked", "default", map[string]any{"targetingKey": "subject"}, time.Now(), experimentationExclusion{})
+			if tc.want == nil {
+				require.NotContains(t, config.Flags, "checked")
+				require.Equal(t, "default", result.Value)
+				require.Equal(t, "ERROR", string(result.Reason))
+				require.ErrorIs(t, result.Error, errParseError)
+				return
+			}
+			require.Contains(t, config.Flags, "checked")
+			require.NoError(t, result.Error)
+			require.Equal(t, "on", result.Value)
+			require.Equal(t, *tc.want, result.Metadata[metadataDoLogKey])
+		})
+	}
 }
 
 func TestProcessConfigUpdate(t *testing.T) {
@@ -605,7 +654,8 @@ func TestProcessConfigUpdate(t *testing.T) {
 					"allocations": [{
 						"key": "static",
 						"rules": [],
-						"splits": [{"shards": [], "variationKey": "on"}]
+						"splits": [{"shards": [], "variationKey": "on"}],
+						"doLog": true
 					}]
 				},
 				"invalid-flag": {
@@ -619,7 +669,8 @@ func TestProcessConfigUpdate(t *testing.T) {
 						"splits": [{
 							"shards": [{"totalShards": 8192, "ranges": [null]}],
 							"variationKey": "on"
-						}]
+						}],
+						"doLog": true
 					}]
 				}
 			}
