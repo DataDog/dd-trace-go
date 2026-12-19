@@ -216,8 +216,8 @@ func TestUnaryClient(t *testing.T) {
 		})
 	}
 
-	// The protocol is only tagged once the transport has reported it: before, the call span has
-	// none of its tags.
+	// The protocol and the peer are only tagged once the transport has reported them: before, the
+	// call span has none of their tags.
 	for _, test := range []struct {
 		name string
 		// open makes the panicking interceptor open the stream first.
@@ -251,6 +251,13 @@ func TestUnaryClient(t *testing.T) {
 			if test.wantSystem == nil {
 				assert.Nil(t, spans[0].Tag(tagConnectErrorCode))
 				assert.Nil(t, spans[0].Tag(tagGRPCStatusCode))
+				for _, key := range peerTagKeys {
+					assert.Nil(t, spans[0].Tag(key), key)
+				}
+			} else {
+				assert.Equal(t, "localhost", spans[0].Tag(ext.NetworkDestinationName))
+				assert.EqualValues(t, 8080, spans[0].Tag(ext.NetworkDestinationPort))
+				assert.Nil(t, spans[0].Tag(ext.NetworkDestinationIP))
 			}
 			assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "unary panic")
 		})
@@ -2901,6 +2908,8 @@ func TestClientOpenError(t *testing.T) {
 			return nil, connectrpc.NewError(connectrpc.CodeUnavailable, "rejected")
 		}
 	}
+	peerServer := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(peerServer.Close)
 	for _, test := range []struct {
 		name      string
 		transport connectrpc.Transport
@@ -2909,6 +2918,8 @@ func TestClientOpenError(t *testing.T) {
 		system any
 		grpc   bool
 		code   connectrpc.Code
+		// peer holds the expected peer tags: a transport that carried the call tags its address.
+		peer map[string]any
 	}{
 		{name: "bad base URL", transport: connecthttp.NewTransport(http.DefaultClient, "://bad"), code: connectrpc.CodeUnavailable},
 		{name: "gRPC bad base URL", transport: connecthttp.NewTransport(http.DefaultClient, "://bad", connecthttp.WithGRPC()), code: connectrpc.CodeUnavailable},
@@ -2925,6 +2936,20 @@ func TestClientOpenError(t *testing.T) {
 			system:    ext.RPCSystemGRPC,
 			grpc:      true,
 			code:      connectrpc.CodeUnavailable,
+			peer:      map[string]any{ext.NetworkDestinationName: "localhost", ext.NetworkDestinationPort: 8080},
+		},
+		{
+			// connecthttp takes the address from the URL as it opens the stream. Before v2.1.0, the
+			// Close of rejectOpened sends the request.
+			name:      "Connect stream rejected by an inner interceptor",
+			transport: connecthttp.NewTransport(peerServer.Client(), peerServer.URL),
+			inner:     rejectOpened,
+			system:    ext.RPCSystemConnectRPC,
+			code:      connectrpc.CodeUnavailable,
+			peer: map[string]any{
+				ext.NetworkDestinationIP:   "127.0.0.1",
+				ext.NetworkDestinationPort: peerServer.Listener.Addr().(*net.TCPAddr).Port,
+			},
 		},
 		{
 			// connectinprocess reports no protocol, but it carried the call.
@@ -2969,8 +2994,13 @@ func TestClientOpenError(t *testing.T) {
 				}
 				// The call returns the error that the stream failed to open with.
 				assert.Equal(t, err.Error(), span.Tag(ext.ErrorMsg))
-				assert.Nil(t, span.Tag(ext.NetworkDestinationIP))
-				assert.Nil(t, span.Tag(ext.NetworkDestinationName))
+				for _, key := range peerTagKeys {
+					if want, ok := test.peer[key]; ok {
+						assert.EqualValues(t, want, span.Tag(key), key)
+					} else {
+						assert.Nil(t, span.Tag(key), key)
+					}
+				}
 			})
 		}
 	}

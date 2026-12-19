@@ -90,7 +90,7 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 	defer cfg.core.FinishOnOpenAbort(&guard, &span, func() *connecttrace.Protocol {
 		if protocol == nil {
 			// next didn't return a stream.
-			protocol = openedProtocol(span, spec, info, nil)
+			protocol, _ = openedCall(span, spec, info, nil)
 		}
 		return protocol
 	}, spec.Procedure)
@@ -118,15 +118,11 @@ func (cfg *config) traceClientCall(ctx context.Context, spec connectrpc.Spec, in
 			// No stream, so no Close: connect.Client returns the error as is.
 			stream = nil
 		}
-		protocol = openedProtocol(span, spec, info, stream)
+		var peer connecttrace.PeerTags
+		protocol, peer = openedCall(span, spec, info, stream)
 		if err != nil {
 			return
 		}
-		var peer connecttrace.PeerTags
-		if describes(spec, info, stream) {
-			peer = connecttrace.NewPeerTags(info.PeerAddr)
-		}
-		peer.Set(span)
 		// An interceptor within this one, or a call that it made sharing the CallInfo, may have
 		// changed the trace headers. The transport sends them when the stream opens, at its first
 		// SendHeaders, Send, CloseSend or Receive (see prepare). Without a call span, they are the
@@ -209,23 +205,27 @@ func (t *injectedTarget) InjectPassedThrough() {
 	keepAddedBaggage(t.header, func() { restoreInjected(t.header, t.injected) })
 }
 
-// openedProtocol returns the protocol of the call that next opened stream for, or failed or
-// panicked opening one if stream is nil, and sets its tags on span. It is read once, by the
-// goroutine that opens the stream: a later call that reuses the CallInfo resets it. A call that
-// failed to open has a protocol only if a transport carried it: an interceptor within this one may
-// fail it before the transport runs, or after it opened the stream. A stream of connectinprocess's
-// own types has its protocol whatever the CallInfo describes (see describes); a stream of
-// connecthttp's that the CallInfo doesn't describe has an unknown one.
-func openedProtocol(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) *connecttrace.Protocol {
+// openedCall returns the protocol and the peer of the call that next opened stream for, or failed
+// or panicked opening one if stream is nil, and sets their tags on span. They are read once, by the
+// goroutine that opens the stream: a later call that reuses the CallInfo resets them. A call that
+// failed to open has them only if a transport carried it: an interceptor within this one may fail
+// it before the transport runs, or after it opened the stream. A stream of connectinprocess's own
+// types has its protocol whatever the CallInfo describes (see describes); a stream of connecthttp's
+// that the CallInfo doesn't describe has an unknown one. Only a call that the CallInfo describes
+// has a peer.
+func openedCall(span *tracer.Span, spec connectrpc.Spec, info *connectrpc.CallInfo, stream connectrpc.ClientStream) (*connecttrace.Protocol, connecttrace.PeerTags) {
 	protocol := connecttrace.ProtocolFor("")
+	var peer connecttrace.PeerTags
 	switch {
 	case describes(spec, info, stream):
 		protocol = transportProtocol(info)
+		peer = connecttrace.NewPeerTags(info.PeerAddr)
 	case streamPackage(stream) == inProcessPackage:
 		protocol = connecttrace.InProcessProtocol()
 	}
 	connecttrace.SetProtocolTags(span, protocol, spec.Procedure)
-	return protocol
+	peer.Set(span)
+	return protocol, peer
 }
 
 // carried reports whether the transport fields of info, which the transport that carries a call
