@@ -511,6 +511,11 @@ type agentFeatures struct {
 	// simply be unreachable due to a transient startup issue, so the telemetry
 	// client should still attempt the agent URL to avoid silently dropping data.
 	reachable bool
+
+	// infoUnsupported reports that the trace-agent answered 404 on /info at
+	// startup. Such an agent is older than 7.28.0: it is up, but has none of
+	// the features that /info advertises.
+	infoUnsupported bool
 }
 
 // HasFlag reports whether the agent has set the feat feature flag.
@@ -698,6 +703,7 @@ func loadAgentFeatures(agentDisabled bool, agentURL *url.URL, httpClient *http.C
 	features, err := fetchAgentFeatures(context.Background(), agentURL, httpClient)
 	if err != nil {
 		if errors.Is(err, errAgentFeaturesNotSupported) {
+			features.infoUnsupported = true
 			return features, protoV04
 		}
 		if decodeErr, ok := errors.AsType[*agentFeaturesDecodeError](err); ok {
