@@ -404,11 +404,12 @@ func (s *clientStream) Receive(message any) (err error) {
 	// outcome is the error that the spans see.
 	var outcome error
 	response := s.singleResponse && !s.receiveStarted.Swap(true)
+	var guard connecttrace.Guard
 	finish, end := &s.messageFinish, s.endReceive
 	if response {
-		finish, end = &s.singleFinish, s.endResponse
+		finish = &s.singleFinish
+		end = func(err error, isPanic bool) { s.endResponse(err, isPanic, guard.Exited()) }
 	}
-	var guard connecttrace.Guard
 	defer s.cfg.core.FinishOnReturn(&guard, &span, &outcome, finish, end)
 	guard.Run(func() {
 		if traced && s.traceMessages {
@@ -523,8 +524,14 @@ func (s *clientStream) endReceive(err error, isPanic bool) {
 // connecttrace.ClientCall.EndUnaryReceive): connect.Client.CallUnary always calls Close, and
 // returns its error too. A Receive whose error Close made it drop read no response either: it ends
 // the stream as Close does, so that the end of the context while it ran is still recorded.
-func (s *clientStream) endResponse(err error, isPanic bool) {
+//
+// exited reports that the Receive's traced code called runtime.Goexit, as t.FailNow does in a fake
+// transport: it returned no response, so it gives no verdict, and Close or the end of the context
+// ends the stream.
+func (s *clientStream) endResponse(err error, isPanic, exited bool) {
 	switch {
+	case exited:
+		s.call.EndReceive(err, isPanic, false)
 	case s.responseDropped:
 		s.endAlways(err, isPanic)
 	case s.spec.StreamType == connectrpc.StreamTypeUnary:

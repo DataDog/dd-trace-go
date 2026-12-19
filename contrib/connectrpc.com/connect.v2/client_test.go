@@ -1804,6 +1804,78 @@ func TestClientRequestGoexit(t *testing.T) {
 	}
 }
 
+// TestClientResponseGoexit checks that the Receive of the response of a unary or client-streaming
+// RPC gives no verdict when it calls runtime.Goexit, as t.FailNow does in a fake transport: it read
+// no response, so the call span records what ends the stream afterwards, the end of the context
+// while it ran or the error of Close, which CallUnary calls as the goroutine exits.
+func TestClientResponseGoexit(t *testing.T) {
+	closeFailed := connectrpc.NewError(connectrpc.CodeUnavailable, "close failed")
+	for _, test := range []struct {
+		name string
+		// expire makes the context's deadline expire while Receive runs.
+		expire    bool
+		close     func() error
+		wantCode  connectrpc.Code
+		wantError string
+	}{
+		{name: "deadline expires during Receive", expire: true, wantCode: connectrpc.CodeDeadlineExceeded, wantError: "deadline"},
+		{name: "Close fails", close: returns(closeFailed), wantCode: connectrpc.CodeUnavailable, wantError: "close failed"},
+	} {
+		for _, rpc := range []struct {
+			name, kind string
+			// call makes the RPC: its Receive calls runtime.Goexit. It returns the stream that the
+			// caller still has to close, if any.
+			call func(t *testing.T, ctx context.Context, client *connectrpc.Client) connectrpc.ClientStream
+		}{
+			{name: "unary", kind: methodKindUnary, call: func(t *testing.T, ctx context.Context, client *connectrpc.Client) connectrpc.ClientStream {
+				assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() {
+					_ = client.CallUnary(ctx, unarySpec, wrapperspb.String("hello"), new(wrapperspb.StringValue))
+				}))
+				return nil
+			}},
+			{name: "client stream", kind: methodKindClientStream, call: func(t *testing.T, ctx context.Context, client *connectrpc.Client) connectrpc.ClientStream {
+				stream, err := client.CallClientStream(ctx, clientStreamSpec)
+				require.NoError(t, err)
+				require.NoError(t, stream.CloseSend())
+				assert.Equal(t, callOutcome{goexit: true}, outcomeOf(t, func() { _ = stream.Receive(new(wrapperspb.StringValue)) }))
+				return stream
+			}},
+		} {
+			t.Run(test.name+"/"+rpc.name, func(t *testing.T) {
+				mt := startMockTracer(t)
+				ctx, cancel := context.WithCancel(context.Background())
+				if test.expire {
+					ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
+				}
+				defer cancel()
+				fake := &fakeClientStream{close: test.close, receive: func() error {
+					if test.expire {
+						<-ctx.Done()
+					}
+					runtime.Goexit()
+					return nil
+				}}
+				client := connectrpc.NewClient(fakeTransport(fakeClientFunc(fake, connectrpc.ProtocolNameConnect, fakePeerAddr)), NewClientInterceptor())
+				if stream := rpc.call(t, ctx, client); stream != nil {
+					err := stream.Close()
+					if test.close != nil {
+						assert.ErrorIs(t, err, closeFailed)
+					}
+				}
+
+				// The context watcher may finish the call span on its own goroutine.
+				require.Eventually(t, func() bool { return len(spansNamed(mt.FinishedSpans(), operationClient)) > 0 }, 5*time.Second, time.Millisecond)
+				clients := spansNamed(mt.FinishedSpans(), operationClient)
+				require.Len(t, clients, 1)
+				assert.Empty(t, mt.OpenSpans())
+				assert.Equal(t, rpc.kind, clients[0].Tag(tagMethodKind))
+				assert.Equal(t, test.wantCode.String(), clients[0].Tag(tagConnectErrorCode))
+				assert.Contains(t, clients[0].Tag(ext.ErrorMsg), test.wantError)
+			})
+		}
+	}
+}
+
 // resettingListener tracks the connections that it accepts, so that a test can reset them.
 type resettingListener struct {
 	net.Listener
