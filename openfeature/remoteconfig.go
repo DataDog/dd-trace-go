@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 
 	rc "github.com/DataDog/datadog-agent/pkg/remoteconfig/state"
 
@@ -124,7 +125,10 @@ func validateConfiguration(config *universalFlagsConfiguration) error {
 		return fmt.Errorf("unsupported format %q, expected SERVER (Is the remote config payload the right format ?)", config.Format)
 	}
 
-	hasFlags := len(config.Flags) > 0
+	// Decoding already moves flags that fail to parse or validate into
+	// invalidFlags, so they count as delivered flags here: a payload whose
+	// every flag was rejected must not replace the last good configuration.
+	hasFlags := len(config.Flags) > 0 || len(config.invalidFlags) > 0
 
 	// Validate each flag and delete invalid ones from the map
 	// Collect errors for reporting
@@ -137,6 +141,9 @@ func validateConfiguration(config *universalFlagsConfiguration) error {
 
 	if hasFlags && len(config.Flags) == 0 {
 		errs = append(errs, errors.New("all flags are invalid"))
+		for _, flagKey := range slices.Sorted(maps.Keys(config.invalidFlags)) {
+			errs = append(errs, fmt.Errorf("flag %q: %w", flagKey, config.invalidFlags[flagKey]))
+		}
 	}
 
 	return errors.Join(errs...)
