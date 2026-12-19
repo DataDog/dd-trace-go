@@ -25,23 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var testBatch = batch{
-	seq:   23,
-	start: time.Now().Add(-10 * time.Second),
-	end:   time.Now(),
-	host:  "my-host",
-	profiles: []*profile{
-		{
-			name: CPUProfile.Filename(),
-			data: []byte("my-cpu-profile"),
-		},
-		{
-			name: HeapProfile.Filename(),
-			data: []byte("my-heap-profile"),
-		},
-	},
-}
-
 func TestTryUploadUDS(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Unix domain sockets are non-functional on windows.")
