@@ -30,6 +30,7 @@ func init() {
 
 type datadogHook struct {
 	*params
+	marks bool
 	// replaced is set in an otelc build when the application wraps the client
 	// again, so that only the newer hook traces it.
 	replaced atomic.Bool
@@ -70,7 +71,8 @@ func WrapClient(client redis.UniversalClient, opts ...ClientOption) {
 	}
 	hookParams.spanCfg = newSpanConfig(cfg, additionalTagOptions(client))
 
-	h := &datadogHook{params: hookParams}
+	_, isClient := client.(*redis.Client)
+	h := &datadogHook{params: hookParams, marks: !isClient}
 	replaceHook(client, h)
 	client.AddHook(h)
 }
