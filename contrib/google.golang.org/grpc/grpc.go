@@ -816,13 +816,18 @@ func explicitStatePriority(state string, priority int) (present, matches bool) {
 		for field := range strings.SplitSeq(fields, ";") {
 			if value, ok := strings.CutPrefix(field, "s:"); ok {
 				present = true
-				if p, err := strconv.Atoi(value); err == nil && p == priority {
-					return true, true
+				if p, err := strconv.Atoi(value); err == nil {
+					// The extractor locks a manual decision, but a later
+					// numeric field can supersede an automatic one.
+					matches = p == priority
+					if matches && (p == ext.PriorityUserKeep || p == ext.PriorityUserReject) {
+						return true, true
+					}
 				}
 			}
 		}
 	}
-	return present, false
+	return present, matches
 }
 
 // When varying all changed items filters the marker, retry only the
@@ -890,7 +895,12 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 	forwarded, known := forwardedPriority(out)
 	// Compare decisions, not serialized headers: adding vendor metadata
 	// does not change the sampling direction of the staged trace.
-	restrict := known && c.previous != nil && (forwarded > 0) != (*c.previous > 0)
+	// previous is set only when the live priority has changed since staging.
+	staged, stagedKnown := span.Context().SamplingPriority()
+	if c.previous != nil {
+		staged, stagedKnown = *c.previous, true
+	}
+	restrict := known && stagedKnown && (forwarded > 0) != (staged > 0)
 	fields := replaySelectors(span, next, out, func(priority *int, md metadata.MD) {
 		p, _ := span.Context().SamplingPriority()
 		if priority != nil {
@@ -927,10 +937,11 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, out metadata.MD,
 				if isolated == nil {
 					isolated = make(map[string]metadata.MD)
 				}
-				if _, ok := isolated[value]; !ok {
-					isolated[value] = probeMatchingLabels(span, priority, next, probe, value)
+				label := strings.ToLower(value)
+				if _, ok := isolated[label]; !ok {
+					isolated[label] = probeMatchingLabels(span, priority, next, probe, value)
 				}
-				values = isolated[value][key]
+				values = isolated[label][key]
 			}
 			switch {
 			case len(values) == 0:

@@ -2896,7 +2896,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if tenant != "blue" && tenant != "" {
 			return nil
 		}
-	case "opposite-word", "independent", "independent-vendor":
+	case "opposite-word", "opposite-service", "independent", "independent-vendor":
 		if tenant != "blue" {
 			tenant = "keep"
 		}
@@ -2930,7 +2930,7 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if priority == ext.PriorityAutoKeep {
 			tenant = ""
 		}
-	case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "invalid-hint", "conflicting-hint":
+	case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "invalid-hint", "conflicting-hint", "superseded":
 		if priority == ext.PriorityUserKeep && tenant != "blue" {
 			tenant = "yes"
 		}
@@ -2949,6 +2949,8 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 	w.Set("audit-keep", tenant)
 	return nil
 }
+
+var forwardedLabels = [...]string{"keep", "KEEP", "Keep", "kEep", "keEp", "keeP", "KEep", "KeEp", "keep"}
 
 type forwardedAliases struct {
 	tracer.Propagator
@@ -2980,8 +2982,8 @@ func (p forwardedAliases) Inject(sc *tracer.SpanContext, carrier any) error {
 	if region != "keep" {
 		p.isolated[priority]++
 	}
-	for i := range 9 {
-		carrier.(tracer.TextMapWriter).Set("audit-"+strconv.Itoa(i), "keep")
+	for i, label := range forwardedLabels {
+		carrier.(tracer.TextMapWriter).Set("audit-"+strconv.Itoa(i), label)
 	}
 	return nil
 }
@@ -2996,10 +2998,10 @@ func TestUnaryMarkerForwardedAliases(t *testing.T) {
 	snapshot := samplingSnapshot{items: map[string]string{"tenant": "blue"}}
 	out := metadata.Pairs("baggage", "tenant=green,region=keep")
 	rewritten := make(map[string]string)
-	for i := range 9 {
+	for i, label := range forwardedLabels {
 		key := "audit-" + strconv.Itoa(i)
-		rewritten[key] = "keep"
-		out.Set(key, "keep")
+		rewritten[key] = label
+		out.Set(key, label)
 	}
 	assert.True(t, snapshot.forwardedDecision(span, out, rewritten))
 	assert.Equal(t, map[string]int{"1": 1, "2": 1}, p.isolated)
@@ -3014,13 +3016,19 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
-		"independent-vendor", "invalid-hint", "conflicting-hint",
+		"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-service",
 		"append-incomplete", "append-mixed", "append-reversed",
 	} {
 		t.Run(mode, func(t *testing.T) {
 			p := forwardedAudit{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
 			writer := composedDecisions{p, "audit-id", "audit-parent", "", true}
-			require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)))
+			opts := []tracer.StartOption{tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)}
+			cfg := new(config)
+			if mode == "opposite-service" {
+				opts = append(opts, tracer.WithSamplingRules(tracer.TraceSamplingRules(tracer.Rule{ServiceGlob: "payments", Rate: 1})))
+				WithService("payments").apply(cfg)
+			}
+			require.NoError(t, tracer.Start(opts...))
 			defer tracer.Stop()
 			span, ctx := tracer.StartSpanFromContext(t.Context(), "kratos.request")
 			defer span.Finish()
@@ -3088,11 +3096,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					}
 					md.Set("ot-baggage-region", marker)
 					md.Set("audit-keep", marker)
-				case "opposite", "opposite-word":
+				case "opposite", "opposite-word", "opposite-service":
 					md.Set("traceparent", strings.TrimSuffix(md.Get("traceparent")[0], "-01")+"-00")
 					md.Set("tracestate", "dd=s:-1")
 					md.Set("audit-keep", "")
-					if mode == "opposite-word" {
+					if mode != "opposite" {
 						md.Set("audit-keep", "keep")
 					}
 				case "empty-copy":
@@ -3123,13 +3131,15 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					require.Equal(t, ext.PriorityUserKeep, actual)
 				case "literal", "literal-filtered":
 					md.Set("audit-keep", "2")
-				case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "repeated-state", "reversed-state", "invalid-hint", "conflicting-hint":
+				case "priority-keep", "auto-yes", "bad-state", "bad-orphan", "vendor-only", "repeated-state", "reversed-state", "invalid-hint", "conflicting-hint", "superseded":
 					md.Set("baggage", "tenant=yes")
 					md.Set("audit-keep", "yes")
 					switch mode {
 					case "vendor-only":
 						md.Set(tracer.DefaultPriorityHeader, "1")
 						md.Set("tracestate", "vendor=abc")
+					case "superseded":
+						md.Set("tracestate", "dd=s:0;s:1;s:0")
 					case "invalid-hint", "conflicting-hint":
 						md.Set(tracer.DefaultPriorityHeader, "1")
 						md.Set("tracestate", "dd=s:invalid")
@@ -3179,19 +3189,21 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				span.SetTag(ext.ManualKeep, true)
 			} else if mode == "manual" || opposite {
 				require.Equal(t, ext.PriorityAutoKeep, priority)
-				span.SetTag(ext.ManualKeep, true)
+				if mode != "opposite-service" {
+					span.SetTag(ext.ManualKeep, true)
+				}
 			} else {
 				span.SetTag(ext.ManualDrop, true)
 			}
-			got, _ := new(config).matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
+			got, _ := cfg.matchKratos(metadata.NewOutgoingContext(ctx, md), ext.SpanKindClient, method)
 			out, _ := metadata.FromOutgoingContext(got)
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
 			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged",
 				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent",
-				"independent-vendor", "invalid-hint", "conflicting-hint":
+				"independent-vendor", "invalid-hint", "conflicting-hint", "superseded":
 				assert.Equal(t, md, out)
-			case "opposite", "opposite-word":
+			case "opposite", "opposite-word", "opposite-service":
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate", "auto-yes", "upper-filtered", "stale-state", "empty-copy", "bad-orphan",
 				"vendor-only", "repeated-state", "reversed-state":
