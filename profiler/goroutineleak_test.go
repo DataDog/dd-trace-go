@@ -74,36 +74,19 @@ func runGoroutineLeakProgram(t *testing.T, withExperiment, explicit bool) (profi
 		profileType = "profiler.GoroutineLeakProfile"
 	}
 	source := strings.Replace(goroutineLeakSource, "PROFILE_TYPE", profileType, 1)
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(source), 0644); err != nil {
+	mainFile := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(mainFile, []byte(source), 0644); err != nil {
 		t.Fatalf("writing test source: %s", err)
-	}
-
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("getting repo root: %s", err)
-	}
-
-	for _, cmd := range []*exec.Cmd{
-		exec.Command("go", "mod", "init", "goroutineleak_test_app"),
-		exec.Command("go", "mod", "edit",
-			"-require=github.com/DataDog/dd-trace-go/v2@v2.0.0",
-			"-replace=github.com/DataDog/dd-trace-go/v2@v2.0.0="+repoRoot,
-		),
-		exec.Command("go", "mod", "tidy"),
-	} {
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: %s", cmd.String(), out)
-		}
 	}
 
 	binPath := filepath.Join(dir, "app")
 	if runtime.GOOS == "windows" {
 		binPath += ".exe"
 	}
-	build := exec.Command("go", "build", "-o", binPath, ".")
-	build.Dir = dir
+	// Build against the repository's own go.mod/go.sum rather than initializing
+	// a throwaway module with `go mod tidy`, which makes live proxy/sumdb calls
+	// and flakes on network errors or unindexed pseudo-versions.
+	build := exec.Command("go", "build", "-o", binPath, mainFile)
 	build.Env = append(os.Environ(), "GOWORK=off")
 	if withExperiment {
 		build.Env = append(build.Env, "GOEXPERIMENT=goroutineleakprofile")
