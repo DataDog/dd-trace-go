@@ -158,6 +158,14 @@ func TestParseUFCEnvelope_Rejections(t *testing.T) {
 				"flags": {}
 			}`),
 		},
+		"every flag is invalid": {
+			body: wrapUFCEnvelope(t, ufcResourceType, json.RawMessage(`{
+				"createdAt": "2024-04-17T19:40:53.716Z",
+				"format": "SERVER",
+				"environment": {"name": "Test"},
+				"flags": {"bad": {"key": "bad", "enabled": true, "variationType": "NOT_A_TYPE", "variations": {}, "allocations": []}}
+			}`)),
+		},
 		"mock's exact malformed bytes": {
 			body: []byte(`{"flags": [`),
 		},
