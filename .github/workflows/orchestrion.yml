@@ -259,12 +259,13 @@ jobs:
              "coverage":"${{ inputs.collect-coverage && 'atomic' || 'none' }}",
              "workspace":"off"}
 
-      # Deliberately not tools-cache: this repository is checked out beneath
-      # dd-trace-go/, while tools-cache hashes and installs from the workspace
-      # root, and `make tools-install` also installs checkmake, which the
-      # cache does not cover.
-      - name: Install development tools
-        run: make -C ${{ github.workspace }}/dd-trace-go tools-install
+      - name: Restore and install development tools
+        id: tools
+        uses: ./dd-trace-go/.github/actions/tools-cache
+        with:
+          repo-root: dd-trace-go
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       - name: Set up orchestrion
         if: inputs.orchestrion-version != ''
@@ -343,7 +344,6 @@ jobs:
       - name: Run Tests
         shell: bash
         run: |-
-          export PATH="${{ github.workspace }}/dd-trace-go/bin:${PATH}"
           echo "PATH: ${PATH}"
           echo "Working directory: ${PWD}"
           orchestrion version
@@ -420,7 +420,6 @@ jobs:
         if: matrix.runs-on == 'ubuntu' && matrix.mode == 'DRIVER' && matrix.go-version == 'stable'
         shell: bash
         run: |-
-          export PATH="${{ github.workspace }}/dd-trace-go/bin:${PATH}"
           # ORCHESTRION_PACKAGE_NAMES is the selection of the Run Tests step.
           PACKAGE_NAMES="$(tr ' ' '\n' <<< "${ORCHESTRION_PACKAGE_NAMES}" | grep -E '/confluent-kafka-go\.v[12]$' || true)"
           if [[ -z "${PACKAGE_NAMES}" ]]; then
