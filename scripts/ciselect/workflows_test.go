@@ -135,6 +135,62 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	}
 }
 
+func TestParametricTestsSharding(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "parametric-tests.yml"))
+	jobs, ok := doc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no jobs")
+	}
+	job, ok := jobs["parametric-tests"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no parametric-tests job")
+	}
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	shards, ok := matrix["shard"].([]any)
+	if !ok || len(shards) < 2 {
+		t.Fatalf("matrix.shard = %v, want at least 2 shards", matrix["shard"])
+	}
+	var wantShards []int
+	for i := 1; i <= len(shards); i++ {
+		wantShards = append(wantShards, i)
+	}
+	if got := fmt.Sprint(shards); got != fmt.Sprint(wantShards) {
+		t.Errorf("matrix.shard = %s, want %v", got, wantShards)
+	}
+	steps, ok := job["steps"].([]any)
+	if !ok {
+		t.Fatal("parametric-tests job has no steps")
+	}
+	var foundSetupGo, foundRun bool
+	for _, raw := range steps {
+		step, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if uses, _ := step["uses"].(string); strings.HasPrefix(uses, "actions/setup-go@") {
+			foundSetupGo = true
+			with, _ := step["with"].(map[string]any)
+			if got := with["cache"]; got != false {
+				t.Errorf("setup-go cache = %v, want false", got)
+			}
+		}
+		if step["name"] == "Run" {
+			foundRun = true
+			runCmd, _ := step["run"].(string)
+			for _, flag := range []string{"--splits=${{ strategy.job-total }}", "--group=${{ matrix.shard }}"} {
+				if !strings.Contains(runCmd, flag) {
+					t.Errorf("Run step %q is missing %q", runCmd, flag)
+				}
+			}
+		}
+	}
+	if !foundSetupGo || !foundRun {
+		t.Fatal("parametric-tests must keep the setup-go and Run steps")
+	}
+}
+
 // setupGoStep returns the `with` mapping of the job's Setup Go step, the
 // step that uses the repository's setup-go composite action.
 func setupGoStep(t *testing.T, path, jobID string) map[string]any {
