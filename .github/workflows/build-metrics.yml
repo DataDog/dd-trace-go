@@ -1,28 +1,9 @@
 name: Build Metrics
 
-# Build Metrics Workflow
-#
-# Measures build time and binary size for representative Orchestrion integration samples
-# built three ways from identical source:
-#   - Standard Go toolchain (go test -c)
-#   - Orchestrion (go test -c -toolexec='orchestrion toolexec')
-#   - otelc (otelc -rules="$REPO_ROOT" go test -c)
-#
-# Key features:
-# - Cold cache measurement: cleans build cache before each measurement to capture full compilation cost
-# - Warm module cache: runs go mod download (untimed) so measurement reflects compilation, not network
-# - Dependency attribution (standard mode only): go-size-analyzer breaks the binary down by
-#   vendor package, published as go.build.dependency_size_bytes.<dependency>, so a size
-#   regression can be traced to which dependency grew instead of just the binary total
-# - Tool binary cache: go-size-analyzer is restored from the actions cache, so
-#   the flaky GitHub-release download only runs on a cache miss; utilization
-#   is published as ci.cache.*.hit measures for hit-rate tracking
-# - Datadog CI Visibility: publishes metrics and tags to job spans for dashboard trending and regression monitoring
-# - Runs on: Pull requests (when this file, scripts/*, an aspect orchestrion.yml, an otelc.yaml, or any go.mod changes) and pushes to main
-# - Tags metrics by: build.toolchain, build.sample, build.cache, go.version, orchestrion.version, otelc.version
-#
-# Dashboard: View trends in Datadog CI Visibility (filter @git.branch:main, split by build.toolchain)
-# Monitor: Alerts on binary size or build time regressions >5% (size) or >25% (duration) vs main baseline
+# Compare toolchain build time and size from identical integration samples.
+# Pull requests reuse integration caches. Main builds measure cold compilation.
+# Manual runs can select cache policy, samples, modes, and repeats.
+# Module downloads stay outside timed builds. Restores never seed pools.
 
 on:
   pull_request:
@@ -32,8 +13,7 @@ on:
       - scripts/publish_build_metrics.sh
       - '**/orchestrion.yml'
       # '**/orchestrion.yml' also matches .github/workflows/orchestrion.yml, so
-      # editing that workflow fired this 107-job matrix for nothing. Later
-      # patterns win, so exclude it. Aspect files still match.
+      # exclude workflow-only edits. Aspect files still match.
       - '!.github/workflows/orchestrion.yml'
       - '**/go.mod'
       - '**/*otelc.yaml'
@@ -46,15 +26,32 @@ on:
       - scripts/publish_build_metrics.sh
       - '**/orchestrion.yml'
       # '**/orchestrion.yml' also matches .github/workflows/orchestrion.yml, so
-      # editing that workflow fired this 107-job matrix for nothing. Later
-      # patterns win, so exclude it. Aspect files still match.
+      # exclude workflow-only edits. Aspect files still match.
       - '!.github/workflows/orchestrion.yml'
       - '**/go.mod'
       - '**/*otelc.yaml'
   workflow_dispatch:
+    inputs:
+      cache:
+        description: Build cache policy
+        type: choice
+        options: [cold, warm]
+        default: cold
+      samples:
+        description: Comma-separated sample names (empty selects all)
+        type: string
+        default: ""
+      modes:
+        description: Comma-separated modes (empty selects all)
+        type: string
+        default: ""
+      repeats:
+        description: Repeats (empty selects the cache policy default)
+        type: string
+        default: ""
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -70,21 +67,17 @@ permissions:
   contents: read
 
 jobs:
-  # Primes the Go module cache once, so the 106 build-metrics jobs below restore it instead of
-  # each re-downloading the workspace dependency set from proxy.golang.org. Before this job
-  # existed, those cold downloads were the repo's single largest source of module-proxy traffic
-  # and the dominant cause of this workflow's failures (HTTP/2 stream resets from
-  # proxy.golang.org / sum.golang.org part-way through `go mod download`).
-  #
-  # `measure_build.sh` runs inside internal/orchestrion/_integration, which is a `go.work` member
-  # and the workflow does not set GOWORK=off — so resolution spans the whole workspace and the
-  # cache key has to cover every go.sum plus go.work.sum, not just the sample's module.
+  # Prime modules once for builds that cannot restore an integration cache.
   go-mod-caching:
     name: Prepare Go modules cache
     runs-on: ubuntu-latest
     outputs:
       key: ${{ steps.cfg.outputs.key }}
       path: ${{ steps.cfg.outputs.path }}
+      cache_mode: ${{ steps.cfg.outputs.cache_mode }}
+      repeats: ${{ steps.cfg.outputs.repeats }}
+      samples: ${{ steps.cfg.outputs.samples }}
+      modes: ${{ steps.cfg.outputs.modes }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -92,18 +85,75 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
-      - name: Compute cache configuration
-        id: cfg
-        run: |
-          echo "key=go-pkg-mod-build-metrics-${{ hashFiles('**/go.sum', 'go.work.sum') }}" >> "$GITHUB_OUTPUT"
-          echo "path=go_pkg_mod_cache" >> "$GITHUB_OUTPUT"
-
       - name: Setup Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: stable
           cache: false # we manage the module cache ourselves
           check-latest: true
+
+      - name: Compute cache configuration
+        id: cfg
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_CACHE: ${{ inputs.cache || 'cold' }}
+          INPUT_SAMPLES: ${{ inputs.samples }}
+          INPUT_MODES: ${{ inputs.modes }}
+          INPUT_REPEATS: ${{ inputs.repeats }}
+        run: |
+          source ./.github/workflows/apps/go-retry.sh
+          samples_file="$(mktemp)"
+          trap 'rm -f "$samples_file"' EXIT
+          retry_on_corruption_to_file "$samples_file" \
+            go run ./scripts/ciselect -list-otelc-suites
+          key="go-pkg-mod-build-metrics-v2-"
+          key+="${{ hashFiles('**/go.sum', 'go.work.sum') }}"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "path=go_pkg_mod_cache" >> "$GITHUB_OUTPUT"
+          SAMPLES_FILE="$samples_file" python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+
+          with open(os.environ["SAMPLES_FILE"]) as f:
+              samples = [line.strip() for line in f if line.strip()]
+          if not samples:
+              raise SystemExit("ciselect returned no integration samples")
+          modes = ["standard", "orchestrion", "otelc"]
+
+          def select(value, allowed):
+              if not value:
+                  return allowed
+              selected = [name.strip() for name in value.split(",")]
+              if (any(name not in allowed for name in selected)
+                      or len(set(selected)) != len(selected)):
+                  raise SystemExit(f"Invalid selection: {value}")
+              return selected
+
+          cache_mode = {"pull_request": "warm", "push": "cold"}.get(
+              os.environ["EVENT_NAME"], os.environ["INPUT_CACHE"])
+          if cache_mode not in ("cold", "warm"):
+              raise SystemExit(f"Invalid cache policy: {cache_mode}")
+          repeats = (os.environ["INPUT_REPEATS"]
+                     or ("1" if cache_mode == "warm" else "3"))
+          if not re.fullmatch(r"[1-9][0-9]*", repeats):
+              raise SystemExit(f"Invalid repeats: {repeats}")
+          selected_samples = select(os.environ["INPUT_SAMPLES"], samples)
+          selected_modes = select(os.environ["INPUT_MODES"], modes)
+          total_jobs = len(selected_samples) * len(selected_modes)
+          if total_jobs > 256:
+              raise SystemExit(
+                  f"Matrix size {total_jobs} exceeds GitHub 256-job limit")
+          outputs = {
+              "cache_mode": cache_mode,
+              "repeats": repeats,
+              "samples": json.dumps(selected_samples),
+              "modes": json.dumps(selected_modes),
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              for name, value in outputs.items():
+                  print(f"{name}={value}", file=output)
+          PYTHON
 
       - name: Cache Go modules
         id: cache
@@ -119,7 +169,8 @@ jobs:
           GOMODCACHE: ${{ github.workspace }}/${{ steps.cfg.outputs.path }}
         run: |
           source ./.github/workflows/apps/go-retry.sh
-          retry_on_corruption go mod download -x
+          GOWORK=off retry_on_corruption \
+            go -C internal/orchestrion/_integration mod download -x
 
   build-metrics:
     needs:
@@ -127,61 +178,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [standard, orchestrion, otelc]
-        sample:
-          - 99designs.gqlgen
-          - aerospike.v7
-          - aws.v1
-          - aws.v2
-          - chi.v5
-          - civisibility
-          - civisibility_failnow
-          - civisibility_failnow_benchmark
-          - civisibility_failnow_retry
-          - confluent-kafka-go.v1
-          - confluent-kafka-go.v2
-          - dd-span
-          - echo.v4
-          - fiber.v2
-          - gcp_pubsub.v1
-          - gcp_pubsub.v2
-          - gin
-          - gls
-          - gls-leak
-          - go-elasticsearch
-          - go-redis.v0
-          - go-redis.v7
-          - go-redis.v8
-          - go-redis.v9
-          - gocql
-          - gorilla_mux
-          - gorm
-          - graph-gophers
-          - graphql-go
-          - grpc
-          - ibm_sarama
-          - julienschmidt_httprouter
-          - k8s_client_go
-          - logrus
-          - mongo
-          - mongo.v2
-          - net_http
-          - os
-          - parallel_testing_retries
-          - pgx
-          - redigo
-          - rueidis
-          - segmentio_kafka.v0
-          - shopify_sarama
-          - slog
-          - sql
-          - twirp
-          - twirp_quantize
-          - twmb_franz_go
-          - valkey-go
-          - valyala_fasthttp
-          - vault
-          - zerolog
+        mode: ${{ fromJSON(needs.go-mod-caching.outputs.modes) }}
+        sample: ${{ fromJSON(needs.go-mod-caching.outputs.samples) }}
     runs-on: ubuntu-latest
     name: Build Metrics (${{ matrix.sample }}, ${{ matrix.mode }})
     steps:
@@ -191,26 +189,70 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Resolve warm build-cache variant
+        id: cache-variant
+        if: >-
+          needs.go-mod-caching.outputs.cache_mode == 'warm' &&
+          matrix.mode != 'standard'
+        env:
+          MODE: ${{ matrix.mode }}
+          OTELC_REF: ${{ env.OTELC_REF }}
+        run: |
+          if [[ "$MODE" == "orchestrion" ]]; then
+            version="$(awk '
+              !/=>/ {
+                if ($1 == "require") $0 = substr($0, index($0, $2))
+              }
+              !/=>/ && $1 == "github.com/DataDog/orchestrion" { print $2; exit }
+            ' internal/orchestrion/_integration/go.mod)"
+            test -n "$version"
+            variant="$(jq -cn --arg v "$version" '{
+              runner: "ubuntu",
+              mode: "DRIVER",
+              instrumentation: "orchestrion",
+              version: $v,
+              coverage: "none",
+              workspace: "off"
+            }')"
+          else
+            variant="$(jq -cn --arg v "$OTELC_REF" '{
+              runner: "ubuntu",
+              instrumentation: "otelc",
+              version: $v,
+              workspace: "off"
+            }')"
+          fi
+          printf 'variant=%s\n' "$variant" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Go
+        id: setup-go
+        uses: ./.github/actions/setup-go
+        with:
+          go-version: stable
+          check-latest: "true"
+          seed: "false"
+          cache: >-
+            ${{ needs.go-mod-caching.outputs.cache_mode == 'warm' &&
+                matrix.mode != 'standard' }}
+          workload: >-
+            ${{ needs.go-mod-caching.outputs.cache_mode == 'warm' &&
+                matrix.mode != 'standard' &&
+                format('{0}-integration', matrix.mode) || 'build-metrics' }}
+          variant: ${{ steps.cache-variant.outputs.variant }}
+
       - name: Restore Go modules cache
         id: go-mod-cache
+        if: >-
+          steps.setup-go.outputs.restore-source == 'none' ||
+          steps.setup-go.outputs.restore-source == ''
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ needs.go-mod-caching.outputs.path }}
           key: ${{ needs.go-mod-caching.outputs.key }}
-          restore-keys: go-pkg-mod-build-metrics-
+          restore-keys: go-pkg-mod-build-metrics-v2-
           # A cache-service miss must not fail the job: falling back to a cold fetch is slower and
           # proxy-dependent, but still correct.
           fail-on-cache-miss: false
-
-      - name: Setup Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: stable
-          # We manage the module cache ourselves (restored above). This does NOT weaken the cold
-          # build-cache guarantee the measurements rely on: measure_build.sh runs `go clean -cache`
-          # inside do_build, before every timed build.
-          cache: false
-          check-latest: true
 
       - name: Cache go-size-analyzer
         if: matrix.mode == 'standard'
@@ -242,7 +284,11 @@ jobs:
 
       - name: Install otelc binary
         if: matrix.mode == 'otelc' && steps.otelc-cache.outputs.cache-hit != 'true'
-        run: GOBIN="${{ github.workspace }}/.otelc-bin" go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_REF}"
+        run: |
+          source ./.github/workflows/apps/go-retry.sh
+          GOWORK=off GOCACHEPROG="" GOBIN="${{ github.workspace }}/.otelc-bin" \
+            retry_on_corruption go install \
+              "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_REF}"
 
       - name: Add otelc to PATH
         if: matrix.mode == 'otelc'
@@ -251,9 +297,31 @@ jobs:
       - name: Measure build
         id: measure
         env:
-          GOMODCACHE: ${{ github.workspace }}/${{ needs.go-mod-caching.outputs.path }}
           OTELC_VERSION: ${{ env.OTELC_REF }}
-        run: ./scripts/measure_build.sh --sample ${{ matrix.sample }} --mode ${{ matrix.mode }} --output "$RUNNER_TEMP/metrics.json"
+          GO_MOD_CACHE_OUTCOME: ${{ steps.go-mod-cache.outcome }}
+          GO_MOD_CACHE_REL: ${{ needs.go-mod-caching.outputs.path }}
+          REQUESTED_CACHE_MODE: ${{ needs.go-mod-caching.outputs.cache_mode }}
+          BUILD_MODE: ${{ matrix.mode }}
+          BUILD_SAMPLE: ${{ matrix.sample }}
+          BUILD_REPEATS: ${{ needs.go-mod-caching.outputs.repeats }}
+          RESTORE_SOURCE: ${{ steps.setup-go.outputs.restore-source }}
+        run: |
+          if [[ "$GO_MOD_CACHE_OUTCOME" == "success" ]]; then
+            export GOMODCACHE="${GITHUB_WORKSPACE}/${GO_MOD_CACHE_REL}"
+          fi
+          cache_mode=cold
+          if [[ "$REQUESTED_CACHE_MODE" == "warm" &&
+                "$BUILD_MODE" != "standard" &&
+                -n "$RESTORE_SOURCE" &&
+                "$RESTORE_SOURCE" != "none" ]]
+          then
+            cache_mode=warm
+          fi
+          ./scripts/measure_build.sh \
+            --sample "$BUILD_SAMPLE" --mode "$BUILD_MODE" \
+            --cache "$cache_mode" \
+            --repeats "$BUILD_REPEATS" \
+            --output "$RUNNER_TEMP/metrics.json"
 
       - name: Upload metrics artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -303,12 +371,15 @@ jobs:
           DATADOG_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
           DATADOG_SITE: datadoghq.com
           METRICS_FILE: ${{ runner.temp }}/metrics.json
+          GO_BUILD_CACHE_SOURCE: ${{ steps.setup-go.outputs.restore-source }}
           # Per-cache step outcome and hit flags, published as ci.cache.*.hit
           # measures by the script below. actions/cache emits an empty
           # cache-hit on a miss, so the outcome separates misses from skipped
           # steps (gsa in orchestrion mode).
           GO_MOD_CACHE_OUTCOME: ${{ steps.go-mod-cache.outcome }}
           GO_MOD_CACHE_HIT: ${{ steps.go-mod-cache.outputs.cache-hit }}
+          OTELC_CACHE_OUTCOME: ${{ steps.otelc-cache.outcome }}
+          OTELC_CACHE_HIT: ${{ steps.otelc-cache.outputs.cache-hit }}
           GSA_CACHE_OUTCOME: ${{ steps.gsa-cache.outcome }}
           GSA_CACHE_HIT: ${{ steps.gsa-cache.outputs.cache-hit }}
           DATADOG_CI_CACHE_OUTCOME: ${{ steps.dd-ci-cli-cache.outcome }}

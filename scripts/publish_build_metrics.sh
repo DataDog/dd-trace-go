@@ -14,7 +14,7 @@ set -euo pipefail
 #   METRICS_FILE         Path to metrics JSON file (required)
 #   DATADOG_API_KEY      Datadog API key (required)
 #   DATADOG_SITE         Datadog site (default: datadoghq.com)
-# Cache utilization flags (optional; prefixes GO_MOD_, GSA_, DATADOG_CI_):
+# Cache utilization flags (optional; prefixes GO_MOD_, GSA_, OTELC_, DATADOG_CI_):
 #   <prefix>CACHE_OUTCOME  outcome of this job's actions/cache step ('skipped'
 #                          or empty means the step did not run)
 #   <prefix>CACHE_HIT      its cache-hit output: 'true' exact match, 'false'
@@ -55,6 +55,7 @@ fi
 # Parse JSON
 message "Reading metrics from $METRICS_FILE"
 SAMPLE=$(jq -r '.sample' "$METRICS_FILE")
+CACHE_MODE=$(jq -r '.cache_mode // "cold"' "$METRICS_FILE")
 MODE=$(jq -r '.mode' "$METRICS_FILE")
 SIZE=$(jq -r '.metrics.binary_size_bytes' "$METRICS_FILE")
 GO_VERSION=$(jq -r '.go_version' "$METRICS_FILE")
@@ -142,6 +143,7 @@ publish_cache_measure() {
 
 CACHE_REPORTS=()
 publish_cache_measure go_modules "${GO_MOD_CACHE_OUTCOME:-}" "${GO_MOD_CACHE_HIT:-}"
+publish_cache_measure otelc "${OTELC_CACHE_OUTCOME:-}" "${OTELC_CACHE_HIT:-}"
 publish_cache_measure gsa "${GSA_CACHE_OUTCOME:-}" "${GSA_CACHE_HIT:-}"
 publish_cache_measure datadog_ci "${DATADOG_CI_CACHE_OUTCOME:-}" "${DATADOG_CI_CACHE_HIT:-}"
 message "  Cache utilization: ${CACHE_REPORTS[*]:-none reported}"
@@ -159,7 +161,7 @@ message "Publishing tags to Datadog CI Visibility..."
 TAGS=(
   "build.toolchain:${MODE}"
   "build.sample:${SAMPLE}"
-  "build.cache:cold"
+  "build.cache:${CACHE_MODE}"
   "go.version:${GO_VERSION}"
   "build.failed:${BUILD_FAILED}"
 )
@@ -170,6 +172,10 @@ fi
 
 if [[ -n "$OTELC_VERSION" ]]; then
   TAGS+=("otelc.version:${OTELC_VERSION}")
+fi
+
+if [[ -n "${GO_BUILD_CACHE_SOURCE:-}" ]]; then
+  TAGS+=("build.cache.restore_source:${GO_BUILD_CACHE_SOURCE}")
 fi
 
 for i in "${!DEP_NAMES[@]}"; do
