@@ -1968,10 +1968,11 @@ func TestGoFloorPinsMatchGoModDirective(t *testing.T) {
 }
 
 // TestGoRCMatrixOnlyRunsOnNonGatingEvents pins that both instrumentation lanes
-// keep upcoming Go release candidates off pull_request and push (release-v*,
-// mq-working-branch-**) runs. A freshly tagged Go RC frequently changes
-// compiler/export internals ahead of upstream Orchestrion and OTelc support, so
-// gating PRs or the merge queue on RCs blocks merges across the repository.
+// keep upcoming Go release candidates off pull_request, push (release-v*,
+// mq-working-branch-**), and schedule runs. A freshly tagged Go RC frequently
+// changes compiler and export internals ahead of upstream Orchestrion and OTelc
+// support. Keeping RCs off these events avoids blocking merges and avoids
+// polluting default-branch test health.
 func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 	root, _ := workflowPaths(t)
 
@@ -1982,13 +1983,13 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 	}{
 		{
 			name:         "orchestrion.yml",
-			wantExpr:     "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}",
-			wantTriggers: []string{"schedule", "workflow_dispatch", "inputs.orchestrion-version != ''"},
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}",
+			wantTriggers: []string{"workflow_dispatch", "inputs.orchestrion-version != ''"},
 		},
 		{
 			name:         "otelc.yml",
-			wantExpr:     "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
-			wantTriggers: []string{"schedule", "workflow_dispatch"},
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' }}",
+			wantTriggers: []string{"workflow_dispatch"},
 		},
 	}
 
@@ -2020,7 +2021,7 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 		if !strings.Contains(run, `"-include-rc=${INCLUDE_RC}"`) {
 			t.Errorf("%s matrix step run does not pass -include-rc=${INCLUDE_RC}: %q", lane.name, run)
 		}
-		for _, forbidden := range []string{"pull_request", "push", "workflow_call"} {
+		for _, forbidden := range []string{"pull_request", "push", "schedule", "workflow_call"} {
 			if strings.Contains(gotExpr, forbidden) {
 				t.Errorf("%s matrix step INCLUDE_RC must not check %q: %q", lane.name, forbidden, gotExpr)
 			}
