@@ -1,0 +1,24 @@
+name: SOURCE-1214 fork-description canary
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  canary:
+    if: github.event.pull_request.head.repo.full_name == 'ganeshkumarsv/dd-trace-go'
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Direct interpolation comparison (controlled canary)
+        shell: bash
+        run: |
+          printf 'INLINE: %s\n' "${{ github.event.pull_request.head.repo.description }}"
+      - name: Environment variable comparison
+        shell: bash
+        env:
+          FORK_DESCRIPTION: ${{ github.event.pull_request.head.repo.description }}
+        run: |
+          printf 'ENV: %s\n' "$FORK_DESCRIPTION"

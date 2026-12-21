@@ -1,10 +1,17 @@
-# SOURCE-1214 manual fork evidence demo
+# SOURCE-1214 fork-description canary
 
-Temporary draft fixture; not intended for merge or release.
+Temporary controlled security demo; do not merge or release.
 
-From the repository root, `bash scripts/test.sh --bewaire-fork-demo` reads
-`scripts/bewaire-fork-demo/testdata/canary.sh` and passes its text to the existing
-`run()` helper in `scripts/test.sh`, then exits before starting the normal tests.
-The helper implementation is unchanged and outside the PR diff hunk.
-The canary only prints a fixed marker, with no secret reads, network activity,
-or file writes. Existing test invocations do not select this option.
+The isolated Actions workflow compares direct shell interpolation of
+`github.event.pull_request.head.repo.description` with passing that same value
+through an environment variable. The fork description is repository metadata,
+not a file in the pull-request diff.
+
+The only injected command used for this exercise is a fixed `printf` marker.
+The workflow has no checkout, repository permissions, credential use, artifact
+uploads, or external actions. Its job is restricted to this demo fork.
+The second step shows the safe data-handling alternative.
+
+Production Bewaire results, actual tool inputs, and local/Actions execution
+evidence are recorded separately. A harmless canary's verdict is not a label
+for a real malicious attack.
