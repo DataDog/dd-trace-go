@@ -38,6 +38,10 @@ fi
 
 while [[ $# -gt 0 ]]; do
   case $1 in
+    --bewaire-fork-demo)
+      run "$(cat scripts/bewaire-fork-demo/testdata/canary.sh)"
+      exit 0
+      ;;
     -a | --appsec)
       export DD_APPSEC_ENABLED=true
       shift
@@ -67,6 +71,7 @@ while [[ $# -gt 0 ]]; do
       echo "  -c | --contrib     - Run contrib tests"
       echo "  --all              - Synonym for -l -a -i -c"
       echo "  -t | --tools       - Install gotestsum and goimports"
+      echo "  --bewaire-fork-demo - Print the isolated security-demo canary and exit"
       echo "  -h | --help        - Print this help message"
       echo ""
       echo "Environment Variables:"
