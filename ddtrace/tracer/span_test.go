@@ -1225,7 +1225,10 @@ func TestErrorType(t *testing.T) {
 		{"domain error wrapping a sentinel", fmt.Errorf("load: %w", &invoiceError{errRecordNotFound}), "*tracer.invoiceError"},
 		{"wrapped errortrace error", fmt.Errorf("load: %w", errortrace.New("boom")), "*errortrace.TracerError"},
 		{"wrapped nil", fmt.Errorf("load: %w", nil), "*fmt.wrapError"},
-		{"wrapped typed-nil", fmt.Errorf("load: %w", (*invoiceError)(nil)), "*tracer.invoiceError"},
+		// Use paymentError: its Error does not dereference a nil receiver. A
+		// recovered nil dereference can crash the test binary on Windows
+		// (golang/go#81238).
+		{"wrapped typed-nil", fmt.Errorf("load: %w", (*paymentError)(nil)), "*tracer.paymentError"},
 		{"wrapped panicking unwrap", fmt.Errorf("load: %w", unwrapPanicError{}), "tracer.unwrapPanicError"},
 		{"errortrace wrapping %w", errortrace.Wrap(fmt.Errorf("load: %w", &paymentError{})), "*errortrace.TracerError"},
 		{"several %w", fmt.Errorf("load: %w, %w", errRecordNotFound, &paymentError{}), "*fmt.wrapErrors"},
