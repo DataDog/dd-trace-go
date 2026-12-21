@@ -117,7 +117,8 @@ func TestBeforeHandleRecordsPanic(t *testing.T) {
 			name:      "error",
 			handler:   func(http.ResponseWriter, *http.Request) { panic(errors.New("cart not loaded")) },
 			errorType: "*errors.errorString",
-			errorMsg:  "cart not loaded",
+			errorMsg:  "handler panicked",
+			recovered: "cart not loaded",
 		},
 		{
 			name:             "nil pointer",
