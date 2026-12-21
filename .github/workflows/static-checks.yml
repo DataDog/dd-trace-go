@@ -408,10 +408,17 @@ jobs:
         uses: reviewdog/action-shellcheck@950c9d71535c8c49e5c029c33a438ade63b9009c # v1.35.1
         with:
           github_token: ${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}
-          reporter: github-pr-review
+          # A pull request gets review comments. Other events (merge-queue and
+          # release pushes) get log annotations, because github-pr-review does
+          # not check anything when there is no pull request.
+          reporter: ${{ github.event_name == 'pull_request' && 'github-pr-review' || 'github-pr-annotations' }}
           fail_level: warning
-          path: ./scripts
-          pattern: "**/*.sh"
+          # Keep these roots and flags the same as in scripts/shellcheck.sh.
+          path: |
+            ./scripts
+            ./.github
+          pattern: "*.sh"
+          shellcheck_flags: --external-sources --severity=warning
           filter_mode: nofilter
 
   check-supported-config:

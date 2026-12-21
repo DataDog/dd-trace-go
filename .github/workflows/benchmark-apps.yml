@@ -13,8 +13,10 @@ on:
 permissions:
   contents: read
 
+# pull_request_target runs with the base branch's ref (usually main), so the
+# PR number must come first to keep one group per PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 env:

@@ -51,8 +51,9 @@ env:
     ./contrib/valyala/fasthttp
 
 concurrency:
-  # Automatically cancel previous runs if a new one is triggered to conserve resources.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Automatically cancel previous runs if a new one is triggered to conserve resources,
+  # except on main, where each run gets its own group so none is cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
 
 permissions:
   id-token: write

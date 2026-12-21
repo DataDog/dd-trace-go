@@ -27,7 +27,7 @@ aspects:
             gocqltrace: github.com/DataDog/dd-trace-go/contrib/gocql/gocql/v2
           template: |-
             func(cluster *gocql.ClusterConfig) *gocql.ClusterConfig {
-              obs := gocqltrace.NewObserver(cluster)
+              obs := gocqltrace.NewAutomaticObserver(cluster)
               cluster.QueryObserver = obs
               cluster.BatchObserver = obs
               cluster.ConnectObserver = obs
@@ -50,7 +50,7 @@ aspects:
             gocqltrace: github.com/DataDog/dd-trace-go/contrib/gocql/gocql/v2
           template: |-
             func(cluster gocql.ClusterConfig) gocql.ClusterConfig {
-              obs := gocqltrace.NewObserver(&cluster)
+              obs := gocqltrace.NewAutomaticObserver(&cluster)
               cluster.QueryObserver = obs
               cluster.BatchObserver = obs
               cluster.ConnectObserver = obs

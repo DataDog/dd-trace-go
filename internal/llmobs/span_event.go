@@ -147,7 +147,20 @@ func SetSpanErrorMeta(meta map[string]any, msg *transport.ErrorMessage) {
 }
 
 func (l *LLMObs) submitLLMObsSpan(span *Span) {
-	l.spanEventsCh <- l.llmobsSpanEvent(span)
+	// Return early if the run loop has already exited
+	select {
+	case <-l.stoppedCh:
+		log.Debug("llmobs: LLMObs is stopped, dropping span event")
+		return
+	default:
+	}
+	ev := l.llmobsSpanEvent(span)
+
+	select {
+	case l.spanEventsCh <- ev:
+	case <-l.stoppedCh:
+		log.Debug("llmobs: LLMObs is stopped, dropping span event")
+	}
 }
 
 func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
