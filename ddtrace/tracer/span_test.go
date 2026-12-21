@@ -1112,6 +1112,140 @@ func TestErrorStack(t *testing.T) {
 	})
 }
 
+type unwrapPanicError struct{}
+
+func (unwrapPanicError) Error() string { return "unwrap panic" }
+func (unwrapPanicError) Unwrap() error { panic("unwrapPanicError.Unwrap") }
+
+// TestErrorStackTracerError checks that error.stack holds the stack that
+// errortrace recorded for the error, not only its message.
+func TestErrorStackTracerError(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	traced := errortrace.New("Something wrong")
+	require.NotEmpty(t, traced.Format())
+
+	t.Run("SetTag", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, traced)
+		span.Finish()
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("NoDebugStack", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced), NoDebugStack())
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("wrapped", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(fmt.Errorf("loading: %w", traced)))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("plain error", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(errors.New("plain")))
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("Unwrap panics", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		assert.NotPanics(t, func() { span.Finish(WithError(unwrapPanicError{})) })
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("no frames replaces an earlier stack", func(t *testing.T) {
+		empty := errortrace.WrapN(errors.New("no frames"), 1000)
+		require.Empty(t, empty.Format())
+
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, traced)
+		span.Finish(WithError(empty))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Empty(t, stack)
+	})
+}
+
+type invoiceError struct{ err error }
+
+func (e *invoiceError) Error() string { return "invoice: " + e.err.Error() }
+func (e *invoiceError) Unwrap() error { return e.err }
+
+type paymentError struct{}
+
+func (*paymentError) Error() string { return "payment declined" }
+
+// TestErrorType checks that error.type skips errors created by fmt.Errorf with
+// a single %w, so wrapping an error does not change its type.
+func TestErrorType(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	errType := func(t *testing.T, err error) string {
+		t.Helper()
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, err)
+		span.Finish()
+		v, _ := span.meta.Get(ext.ErrorType)
+		return v
+	}
+
+	errRecordNotFound := errors.New("record not found")
+
+	t.Run("wrap verb does not change the type", func(t *testing.T) {
+		withV := fmt.Errorf("load invoice: %v", errRecordNotFound)
+		withW := fmt.Errorf("load invoice: %w", errRecordNotFound)
+		require.Equal(t, withV.Error(), withW.Error())
+		assert.Equal(t, "*errors.errorString", errType(t, withV))
+		assert.Equal(t, "*errors.errorString", errType(t, withW))
+	})
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unwrapped", errRecordNotFound, "*errors.errorString"},
+		{"wrapped twice", fmt.Errorf("handler: %w", fmt.Errorf("load invoice: %w", errRecordNotFound)), "*errors.errorString"},
+		{"wrapped domain error", fmt.Errorf("load: %w", &paymentError{}), "*tracer.paymentError"},
+		{"domain error wrapping a sentinel", fmt.Errorf("load: %w", &invoiceError{errRecordNotFound}), "*tracer.invoiceError"},
+		{"wrapped errortrace error", fmt.Errorf("load: %w", errortrace.New("boom")), "*errortrace.TracerError"},
+		{"wrapped nil", fmt.Errorf("load: %w", nil), "*fmt.wrapError"},
+		{"wrapped typed-nil", fmt.Errorf("load: %w", (*invoiceError)(nil)), "*tracer.invoiceError"},
+		{"wrapped panicking unwrap", fmt.Errorf("load: %w", unwrapPanicError{}), "tracer.unwrapPanicError"},
+		{"errortrace wrapping %w", errortrace.Wrap(fmt.Errorf("load: %w", &paymentError{})), "*errortrace.TracerError"},
+		{"several %w", fmt.Errorf("load: %w, %w", errRecordNotFound, &paymentError{}), "*fmt.wrapErrors"},
+		{"wrapped several %w", fmt.Errorf("load: %w", fmt.Errorf("%w, %w", errRecordNotFound, &paymentError{})), "*fmt.wrapErrors"},
+		{"errors.Join", errors.Join(errRecordNotFound, &paymentError{}), "*errors.joinError"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, errType(t, tt.err))
+		})
+	}
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(fmt.Errorf("load invoice: %w", errRecordNotFound)))
+		v, _ := span.meta.Get(ext.ErrorType)
+		assert.Equal(t, "*errors.errorString", v)
+	})
+}
+
 func TestSpanError(t *testing.T) {
 	assert := assert.New(t)
 	tracer, err := newTracer(withTransport(newDefaultTransport()))
@@ -1297,6 +1431,38 @@ func TestSpanErrorNoStackTrace(t *testing.T) {
 		assert.Equal("", errStack)
 		assert.Equal("test", errMsg)
 		assert.Equal("*errors.errorString", errType)
+	})
+}
+
+func TestSpanStatusError(t *testing.T) {
+	statusErr := sharedinternal.StatusError{Err: errors.New("500: Internal Server Error"), ErrorType: "500"}
+
+	t.Run("no error yet", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		_, hasStack := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "500: Internal Server Error", errMsg)
+		assert.Equal(t, "500", errType)
+		assert.False(t, hasStack)
+	})
+
+	t.Run("keeps the existing error", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.Error, errors.New("charge declined"))
+		wantStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		errStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "charge declined", errMsg)
+		assert.Equal(t, "*errors.errorString", errType)
+		assert.Equal(t, wantStack, errStack)
 	})
 }
 

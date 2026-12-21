@@ -49,6 +49,14 @@ func init() {
 // Use [Wrap] for whole-app instrumentation. A global Middleware runs before
 // Fiber matches the endpoint and can only check its path parameters afterward;
 // it cannot prevent handler side effects from a path-parameter attack.
+//
+// When AppSec blocks a hijacked request, it sends the block through
+// fasthttp's RequestCtx.TimeoutErrorWithResponse so fasthttp does not reuse
+// the context while the hijacked handler may still read it. Response changes
+// made by middleware registered before this middleware do not apply to that
+// detached block response. Register this middleware first or use [Wrap]. Do
+// not enable [tracer.WithSpanPool] with hijacked requests, because the hijacked
+// handler may still read the finished span from the context.
 func Middleware(opts ...Option) func(c *fiber.Ctx) error {
 	cfg := new(config)
 	defaults(cfg)
@@ -59,8 +67,21 @@ func Middleware(opts ...Option) func(c *fiber.Ctx) error {
 }
 
 func middleware(cfg *config) fiber.Handler {
-	instr.Logger().Debug("gofiber/fiber.v2: Middleware: %#v", cfg)
+	run := middlewareWithDetach(cfg)
 	return func(c *fiber.Ctx) error {
+		return run(c, nil)
+	}
+}
+
+func middlewareWithDetach(cfg *config) func(c *fiber.Ctx, detached *bool) error {
+	instr.Logger().Debug(
+		"gofiber/fiber.v2: Middleware configured (span_opts=%d, has_resource_namer=%t, has_ignore_request=%t, analytics_enabled=%t)",
+		len(cfg.spanOpts),
+		cfg.resourceNamer != nil,
+		cfg.ignoreRequest != nil,
+		!math.IsNaN(cfg.analyticsRate),
+	)
+	return func(c *fiber.Ctx, detached *bool) error {
 		if cfg.ignoreRequest(c) {
 			return c.Next()
 		}
@@ -115,7 +136,7 @@ func middleware(cfg *config) fiber.Handler {
 		var err error
 		var handledResponse bool
 		if instr.AppSecEnabled() {
-			err, handledResponse = useAppSec(c, span, c.Next)
+			err, handledResponse = useAppSec(c, span, c.Next, detached)
 		} else {
 			err = c.Next()
 		}

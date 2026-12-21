@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -299,8 +300,10 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applyTraceRuleSampling applies trace rule sampling to the span.
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
+// If trace sampling is already decided, it reuses the existing decision and limiter rate.
+// A nil rule uses the global rate path.
 // Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -308,41 +311,80 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		return false
 	}
 
+	if s.context == nil {
+		return true
+	}
+	if s.context.trace == nil {
+		s.context.trace = newTrace()
+	}
+	s.applyTraceRuleSamplingLocked(s.context.trace, rule, rate, sampler, limiter, now)
+	return true
+}
+
+// +checklocks:s.mu
+func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	reuse := rule != nil && t.matchedSamplingRule == rule
+	if t.locked || reuse {
+		if reuse {
+			s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
+			delete(s.metrics, keySamplingPriorityRate)
+			s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
+			if t.matchedLimiterRateSet {
+				s.setMetricLocked(keyRulesSamplerLimiterRate, t.matchedLimiterRate)
+			}
+		}
+		return
+	}
+
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
-	trace := s.context.trace
+
+	var (
+		priority       int
+		limiterRate    float64
+		limiterRateSet bool
+		setOtel        bool
+	)
 	if !sampledByRate(s.traceID, rate) {
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	if limiter == nil {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	sampled, limiterRate := limiter.AllowOne(now)
-	if sampled {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
+		priority = ext.PriorityUserReject
+		setOtel = true
+	} else if limiter == nil {
+		priority = ext.PriorityUserKeep
+		setOtel = true
 	} else {
-		// The Knuth rate would have kept this trace; the limiter is what dropped
-		// it. That is a non-probability outcome, so erase any threshold rather
-		// than encode the configured rate.
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.clearOtelProbability()
+		var sampled bool
+		sampled, limiterRate = limiter.AllowOne(now)
+		limiterRateSet = true
+		if sampled {
+			priority = ext.PriorityUserKeep
+			setOtel = true
+		} else {
+			// The Knuth rate would have kept this trace; the limiter is what dropped
+			// it. That is a non-probability outcome, so erase any threshold rather
+			// than encode the configured rate.
+			priority = ext.PriorityUserReject
 		}
 	}
-	s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
-	return true
+
+	s.setMetricLocked(keySamplingPriority, float64(priority))
+	if t.setSamplingPriorityLocked(priority, sampler) {
+		s.context.updated = true
+	}
+	if setOtel {
+		t.setOtelProbabilityLocked(s.traceID, rate)
+	} else {
+		t.clearOtelProbabilityLocked()
+	}
+	if limiterRateSet {
+		s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
+	}
+	t.matchedSamplingRule = rule
+	t.matchedLimiterRate = limiterRate
+	t.matchedLimiterRateSet = limiterRateSet
 }
 
 // applySingleSpanSamplingWithLock applies single-span sampling rule to the span with the lock held.
@@ -458,6 +500,41 @@ func safeErrorMessage(err error) (msg string) {
 	return strings.Clone(err.Error())
 }
 
+// safeWrappedTracerError returns the first *errortrace.TracerError in the
+// chain of err, or nil. errors.AsType calls the Unwrap and As methods of the
+// errors in the chain, so it returns nil when one of them panics.
+func safeWrappedTracerError(err error) (traced *errortrace.TracerError) {
+	defer func() {
+		if recover() != nil {
+			traced = nil
+		}
+	}()
+	traced, _ = errors.AsType[*errortrace.TracerError](err)
+	return traced
+}
+
+var wrapErrorType = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
+
+// errorType returns the type of the first error in the chain of err that
+// fmt.Errorf did not create with a single %w verb.
+func errorType(err error) string {
+	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
+	for t == wrapErrorType {
+		if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			break
+		}
+		err, t = inner, reflect.TypeOf(inner)
+	}
+	return t.String()
+}
+
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
 // Format, but re-panics when rendering the panic value itself panics. In that
 // case it returns a placeholder naming the error type.
@@ -554,6 +631,18 @@ func (s *Span) setTagLocked(key string, value any) {
 		})
 		return
 	case ext.ErrorNoStackTrace:
+		if se, ok := value.(sharedinternal.StatusError); ok {
+			if s.error != 0 {
+				return
+			}
+			s.setTagErrorLocked(se.Err, errorConfig{
+				noDebugStack: true,
+			})
+			if se.ErrorType != "" {
+				s.setMetaLocked(ext.ErrorType, se.ErrorType)
+			}
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: true,
 		})
@@ -828,13 +917,21 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
 		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
-		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
+		s.setMetaLocked(ext.ErrorType, errorType(v))
 		if cfg.noDebugStack {
 			return
 		}
-		switch v.(type) {
-		case xerrors.Formatter, fmt.Formatter, *errortrace.TracerError:
+		// A TracerError holds the stack recorded where it was created. It is
+		// not a fmt.Formatter, so %+v would print only its message.
+		switch err := v.(type) {
+		case *errortrace.TracerError:
+			s.setMetaLocked(ext.ErrorStack, err.Format())
+		case xerrors.Formatter, fmt.Formatter:
 			s.setMetaLocked(ext.ErrorStack, safeErrorDetails(v))
+		default:
+			if traced := safeWrappedTracerError(v); traced != nil {
+				s.setMetaLocked(ext.ErrorStack, traced.Format())
+			}
 		}
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)
 		s.setMetaLocked(ext.ErrorHandlingStack, handlingStack)

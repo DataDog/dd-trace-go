@@ -877,10 +877,9 @@ func TestJoinJobsRejectDependencyInducedSkips(t *testing.T) {
 			job:      "system-tests-done",
 			strict:   []string{"needs.changes.outputs.system-tests == 'true'"},
 			deps: []string{
-				"changes", "warm-repo-cache", "build-weblog-images",
+				"changes", "build-system-tests-binaries",
 				"build-service-extensions-callout", "build-haproxy",
-				"build-apim-callout", "system-tests", "build-system-tests-binaries",
-				"tracer-release",
+				"build-apim-callout", "system-tests",
 			},
 		},
 		{
@@ -1963,6 +1962,73 @@ func TestGoFloorPinsMatchGoModDirective(t *testing.T) {
 		for _, match := range m {
 			if match[1] != floor {
 				t.Errorf("%s floor pin %q does not match the go.mod directive %q", name, match[1], floor)
+			}
+		}
+	}
+}
+
+// TestGoRCMatrixOnlyRunsOnNonGatingEvents pins that both instrumentation lanes
+// keep upcoming Go release candidates off pull_request, push (release-v*,
+// mq-working-branch-**), and schedule runs. A freshly tagged Go RC frequently
+// changes compiler and export internals ahead of upstream Orchestrion and OTelc
+// support. Keeping RCs off these events avoids blocking merges and avoids
+// polluting default-branch test health.
+func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
+	root, _ := workflowPaths(t)
+
+	lanes := []struct {
+		name         string
+		wantExpr     string
+		wantTriggers []string
+	}{
+		{
+			name:         "orchestrion.yml",
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}",
+			wantTriggers: []string{"workflow_dispatch", "inputs.orchestrion-version != ''"},
+		},
+		{
+			name:         "otelc.yml",
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' }}",
+			wantTriggers: []string{"workflow_dispatch"},
+		},
+	}
+
+	for _, lane := range lanes {
+		doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, lane.name))
+		jobs, _ := doc["jobs"].(map[string]any)
+		job, _ := jobs["go-versions-matrix"].(map[string]any)
+		if job == nil {
+			t.Fatalf("%s has no go-versions-matrix job", lane.name)
+		}
+		steps, _ := job["steps"].([]any)
+		var matrixStep map[string]any
+		for _, raw := range steps {
+			step, _ := raw.(map[string]any)
+			if step["id"] == "matrix" {
+				matrixStep = step
+				break
+			}
+		}
+		if matrixStep == nil {
+			t.Fatalf("%s go-versions-matrix has no step with id 'matrix'", lane.name)
+		}
+		env, _ := matrixStep["env"].(map[string]any)
+		gotExpr, _ := env["INCLUDE_RC"].(string)
+		if gotExpr != lane.wantExpr {
+			t.Errorf("%s matrix step INCLUDE_RC = %q, want %q", lane.name, gotExpr, lane.wantExpr)
+		}
+		run, _ := matrixStep["run"].(string)
+		if !strings.Contains(run, `"-include-rc=${INCLUDE_RC}"`) {
+			t.Errorf("%s matrix step run does not pass -include-rc=${INCLUDE_RC}: %q", lane.name, run)
+		}
+		for _, forbidden := range []string{"pull_request", "push", "schedule", "workflow_call"} {
+			if strings.Contains(gotExpr, forbidden) {
+				t.Errorf("%s matrix step INCLUDE_RC must not check %q: %q", lane.name, forbidden, gotExpr)
+			}
+		}
+		for _, trigger := range lane.wantTriggers {
+			if !strings.Contains(gotExpr, trigger) {
+				t.Errorf("%s matrix step INCLUDE_RC must enable RCs on %q: %q", lane.name, trigger, gotExpr)
 			}
 		}
 	}
