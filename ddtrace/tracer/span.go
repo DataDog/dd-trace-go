@@ -20,6 +20,7 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"runtime"
 	"runtime/pprof"
 	rt "runtime/trace"
 	"slices"
@@ -548,14 +549,14 @@ func safeErrorDetails(err error) (details string) {
 	return fmt.Sprintf("%+v", err)
 }
 
-// safePanicMessage returns the error.message of a recovered panic value v. An
-// error, which every runtime.Error is, keeps its own message through
-// safeErrorMessage; any other value becomes a fixed "handler panicked",
-// matching the message fasthttp records, because a panic value can carry
-// request data or credentials that must not reach the span tags. error.type
-// and the stack still identify the panic.
+// safePanicMessage returns the error.message of a recovered panic value v. A
+// runtime.Error keeps its own message through safeErrorMessage; any other
+// value, other errors included, becomes a fixed "handler panicked", matching
+// the message fasthttp records, because a panic value can carry request data
+// or credentials that must not reach the span tags. error.type and the stack
+// still identify the panic.
 func safePanicMessage(v any) string {
-	if err, ok := v.(error); ok {
+	if err, ok := v.(runtime.Error); ok {
 		return safeErrorMessage(err)
 	}
 	return "handler panicked"

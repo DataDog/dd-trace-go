@@ -138,8 +138,8 @@ func TestSpanSetTagWithPanickingError(t *testing.T) {
 	}
 }
 
-// A recovered panic value follows the message policy of safePanicMessage: an
-// error, which every runtime.Error is, keeps its own message; any other value
+// A recovered panic value follows the message policy of safePanicMessage: a
+// runtime.Error keeps its own message; any other value, other errors included,
 // hides behind a fixed message, because it can carry request data or
 // credentials that must not reach the span tags.
 func TestSpanSetTagPanicValueMessage(t *testing.T) {
@@ -160,9 +160,9 @@ func TestSpanSetTagPanicValueMessage(t *testing.T) {
 			want: "assignment to entry in nil map",
 		},
 		{
-			name:  "error keeps its message",
-			value: errors.New("cart not loaded"),
-			want:  "cart not loaded",
+			name:  "error gets the fixed message",
+			value: errors.New("dial postgres://app:" + secret + "@db"),
+			want:  "handler panicked",
 		},
 		{
 			name:  "string gets the fixed message",
@@ -175,9 +175,9 @@ func TestSpanSetTagPanicValueMessage(t *testing.T) {
 			want:  "handler panicked",
 		},
 		{
-			name:  "typed-nil error pointer gets a placeholder",
+			name:  "typed-nil error pointer gets the fixed message",
 			value: (*nilPtrError)(nil),
-			want:  "<error message unavailable: *tracer.nilPtrError.Error panicked>",
+			want:  "handler panicked",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -191,7 +191,7 @@ func TestSpanSetTagPanicValueMessage(t *testing.T) {
 	}
 
 	// The panic value never reaches a span tag.
-	for _, value := range []any{secret, credentials{Token: secret}} {
+	for _, value := range []any{secret, credentials{Token: secret}, errors.New("token " + secret)} {
 		s := newBasicSpan("op")
 		s.SetTag(ext.Error, sharedinternal.PanicError{Value: value})
 		s.mu.RLock()
