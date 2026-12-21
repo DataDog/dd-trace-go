@@ -23,6 +23,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace"
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
 	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
@@ -1191,6 +1192,7 @@ func (*paymentError) Error() string { return "payment declined" }
 // TestErrorType checks that error.type skips errors created by fmt.Errorf with
 // a single %w, so wrapping an error does not change its type.
 func TestErrorType(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	tracer, err := newTracer()
 	require.NoError(t, err)
 	defer tracer.Stop()
@@ -1432,6 +1434,93 @@ func TestSpanErrorNoStackTrace(t *testing.T) {
 		assert.Equal("test", errMsg)
 		assert.Equal("*errors.errorString", errType)
 	})
+}
+
+//go:noinline
+func indexPastEnd(s []int, i int) int { return s[i] }
+
+func TestSpanPanicError(t *testing.T) {
+	for _, debugStack := range []bool{true, false} {
+		t.Run(fmt.Sprintf("debug stack %t", debugStack), func(t *testing.T) {
+			tracer, _, _, stop, err := startTestTracer(t, WithDebugStack(debugStack))
+			require.NoError(t, err)
+			defer stop()
+
+			span := tracer.StartSpan("web.request")
+			func() {
+				defer func() {
+					span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+				}()
+				indexPastEnd([]int{1, 2, 3}, 5)
+			}()
+
+			errMsg, _ := getMeta(span, ext.ErrorMsg)
+			errType, _ := getMeta(span, ext.ErrorType)
+			errStack, _ := getMeta(span, ext.ErrorStack)
+			handlingStack, _ := getMeta(span, ext.ErrorHandlingStack)
+			assert.Equal(t, int32(1), span.error)
+			assert.Equal(t, "runtime error: index out of range [5] with length 3", errMsg)
+			assert.Equal(t, "runtime.boundsError", errType)
+			if !debugStack {
+				assert.Empty(t, errStack)
+				assert.Empty(t, handlingStack)
+				return
+			}
+			assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+			assert.Equal(t, errStack, handlingStack)
+		})
+	}
+}
+
+// A NoStack panic error, set for a handler that configured NoDebugStack,
+// records the message and type without capturing any stack.
+func TestSpanPanicErrorNoStack(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	span.SetTag(ext.Error, sharedinternal.PanicError{Value: "boom", NoStack: true})
+
+	assert.Equal(t, int32(1), span.error)
+	errMsg, _ := getMeta(span, ext.ErrorMsg)
+	assert.Equal(t, "handler panicked", errMsg)
+	errType, _ := getMeta(span, ext.ErrorType)
+	assert.Equal(t, "string", errType)
+	_, ok := getMeta(span, ext.ErrorStack)
+	assert.False(t, ok, "error.stack must not be captured")
+	_, ok = getMeta(span, ext.ErrorHandlingStack)
+	assert.False(t, ok, "error.handling_stack must not be captured")
+}
+
+// A panic that enough middleware layers recover and raise again pushes the
+// first runtime.gopanic boundary past what a depth-limited capture keeps, so
+// the recorded stack must still be attributed to the original panic site.
+func TestSpanPanicErrorDeepRepanic(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	func() {
+		defer func() {
+			span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+		}()
+		repanicThroughLayers(12)
+	}()
+
+	errStack, _ := getMeta(span, ext.ErrorStack)
+	assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+}
+
+//go:noinline
+func repanicThroughLayers(depth int) {
+	if depth == 0 {
+		indexPastEnd([]int{1, 2, 3}, 5)
+		return
+	}
+	defer func() { panic(recover()) }()
+	repanicThroughLayers(depth - 1)
 }
 
 func TestSpanStatusError(t *testing.T) {
