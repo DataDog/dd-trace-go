@@ -265,7 +265,7 @@ func TestAdaptiveCIWait(t *testing.T) {
 
 	t.Run("handles large check-runs payload exceeding 128 KiB without E2BIG", func(t *testing.T) {
 		padding := strings.Repeat("x", 4096)
-		var items []string
+		items := make([]string, 0, 45)
 		for i := range 45 {
 			items = append(items, fmt.Sprintf(`{"name": "job-%d", "status": "completed", "conclusion": "success", "output": {"text": %q}}`, i, padding))
 		}
