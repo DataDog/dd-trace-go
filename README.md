@@ -22,6 +22,7 @@ The package [`github.com/DataDog/dd-trace-go/v2/profiler`](https://pkg.go.dev/gi
 ### Installing
 
 This module contains many packages, but most users should probably install the two packages below:
+This module contains many packages, but most users should probably install the two packages below:
 
 ```bash
 go get github.com/DataDog/dd-trace-go/v2/ddtrace/tracer
