@@ -42,10 +42,11 @@ jobs:
       - name: Run Ensure CI Success
         uses: DataDog/ensure-ci-success@c81123e3564e2474642c8c7337372b304d731c1b
         with:
-          # The adaptive wait step checks at half the average running time of
-          # the repo's longest jobs and halves the interval down to 5 minutes.
-          # Once at 5 minutes, ensure-ci-success polls every 5 minutes until
-          # the 3-hour ceiling is reached.
+          # The adaptive wait step first checks at half the average running
+          # time of the repo's longest jobs. It halves the interval until it
+          # reaches MIN_WAIT_SECONDS. Then ensure-ci-success polls every
+          # MIN_WAIT_SECONDS until MAX_TOTAL_WAIT_SECONDS in
+          # adaptive-ci-wait.sh has passed.
           initial-delay-seconds: ${{ steps.adaptive-wait.outputs.next-delay-seconds }}
           polling-interval-seconds: ${{ steps.adaptive-wait.outputs.polling-interval-seconds }}
           max-retries: ${{ steps.adaptive-wait.outputs.remaining-retries }}
