@@ -1127,3 +1127,25 @@ func TestEmptyAnswerAfterNewProduct(t *testing.T) {
 		})
 	}
 }
+
+// TestFailedUpdateAfterNewProduct checks that a poll whose update fails to
+// apply does not count as answered: the next request must ask for all targets
+// again, or the configs of the newly added product would be skipped.
+func TestFailedUpdateAfterNewProduct(t *testing.T) {
+	agent, poll := newFakeAgentClient(t)
+	subscribeCounting(t, state.ProductAPMTracing)
+	poll()
+
+	ffeUpdates := subscribeCounting(t, "FFE_FLAGS")
+	agent.answer = []byte(`{"targets":"bm90IGEgdGFyZ2V0cyBmaWxl"}`)
+	client := clientSingleton.Load()
+	client.Lock()
+	client.updateState()
+	require.Error(t, client.lastError)
+	client.Unlock()
+
+	agent.answer = nil
+	poll()
+	require.Equal(t, 1, *ffeUpdates, "FFE_FLAGS config not received after a failed update")
+	require.Equal(t, []uint64{0, 0, 0}, agent.requestedVersions)
+}
