@@ -181,6 +181,7 @@ type exposureWriter struct {
 	// until start runs. stop does not wait on it, so a periodic send may
 	// still be in flight when stop returns. stop cannot join it: the
 	// worker's panic path calls stop itself, so joining would deadlock.
+	// shutdown, which the worker never calls, waits on it.
 	workerDone    chan struct{}
 	stopped       bool
 	featureValues featureValuesCache
@@ -231,6 +232,13 @@ func (w *exposureWriter) start() {
 		for {
 			select {
 			case <-w.ticker.C:
+				// A tick that races stop is left to shutdown, which sends
+				// the buffer; flushing a stopped writer reports a failure.
+				select {
+				case <-w.stopChan:
+					return
+				default:
+				}
 				w.periodicFlush()
 			case <-w.stopChan:
 				return
@@ -315,18 +323,56 @@ func (w *exposureWriter) flush() (int, error) {
 		return n, errors.New("exposure writer already stopped")
 	}
 
-	// Move buffer to local variable and create new buffer
+	events := w.takeBufferLocked()
+	w.mu.Unlock()
+	return len(events), w.send(events)
+}
+
+// shutdown sends every pending event, stops the writer, and sends what was
+// accepted meanwhile. It returns how many events were sent and how many
+// were not, with the reason. Appends are accepted until stop, so an event
+// appended during the first send is sent by the second. Before the second
+// send, shutdown waits for the worker, so a periodic send in flight ends
+// before shutdown returns. It must not be called from the worker.
+func (w *exposureWriter) shutdown() (sent, failed int, err error) {
+	sendPending := func() {
+		w.mu.Lock()
+		events := w.takeBufferLocked()
+		w.mu.Unlock()
+		if sendErr := w.send(events); sendErr != nil {
+			failed += len(events)
+			err = errors.Join(err, sendErr)
+			return
+		}
+		sent += len(events)
+	}
+	sendPending()
+	w.stop()
+	if w.workerDone != nil {
+		<-w.workerDone
+	}
+	sendPending()
+	return sent, failed, err
+}
+
+// takeBufferLocked moves the buffered events out and starts a new buffer.
+// The caller holds w.mu.
+func (w *exposureWriter) takeBufferLocked() []exposureEvent {
 	events := w.buffer
 	w.buffer = make([]exposureEvent, 0, len(events)/2)
 	w.featureValues = nil
-	w.mu.Unlock()
+	return events
+}
 
-	// Send to agent
-	err := w.sendToAgent(exposurePayload{
+// send sends events to the agent. It sends nothing when events is empty.
+func (w *exposureWriter) send(events []exposureEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	return w.sendToAgent(exposurePayload{
 		Context:   w.context,
 		Exposures: events,
 	})
-	return len(events), err
 }
 
 // sendToAgent sends the exposure payload to the Datadog Agent via EVP proxy
@@ -334,8 +380,8 @@ func (w *exposureWriter) sendToAgent(payload exposurePayload) error {
 	return w.evp.post(exposureEndpoint, "exposure", payload)
 }
 
-// stop stops the exposure writer. The shutdown teardown flushes pending events
-// separately, before calling stop.
+// stop stops the exposure writer. Pending events stay in the buffer; the
+// shutdown teardown calls shutdown, which sends them.
 func (w *exposureWriter) stop() {
 	w.mu.Lock()
 	if w.stopped {

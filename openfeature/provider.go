@@ -722,13 +722,12 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 		// No lock is needed: these fields are set at construction, and
 		// setConfiguration starts the writers only under p.mu before
 		// shutdownCalled is set, so nothing can start them again from here on.
-		// Stop the exposure writer
-		var flushed int
+		// Send the pending exposures and stop the exposure writer.
+		var sent, failed int
 		var flushErr, metricsErr error
 		hasExposureWriter := p.exposureWriter != nil
 		if hasExposureWriter {
-			flushed, flushErr = p.exposureWriter.flush()
-			p.exposureWriter.stop()
+			sent, failed, flushErr = p.exposureWriter.shutdown()
 		}
 		// Stop the EVP flag evaluation writer (nil when killswitch disabled).
 		if p.flagEvalLoggingWriter != nil {
@@ -745,12 +744,12 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 			switch {
 			case flushErr != nil:
 				containLoggerPanic(func() {
-					log.Error("openfeature: failed to send %d pending exposure events at shutdown, dropping them: %v", flushed, flushErr.Error()) //errtrack:ignore remote request failure
+					log.Error("openfeature: failed to send %d pending exposure events at shutdown, dropping them: %v", failed, flushErr.Error()) //errtrack:ignore remote request failure
 				})
-			case flushed == 0:
+			case sent == 0:
 				logOnboarding("shutdown found no pending exposure events to flush")
 			default:
-				logOnboarding("shutdown sent %d pending exposure event(s)", flushed)
+				logOnboarding("shutdown sent %d pending exposure event(s)", sent)
 			}
 		}
 		if metricsErr != nil {
