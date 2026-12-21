@@ -49,6 +49,10 @@ var rcState struct {
 	// capabilityUnregistered records that the last provider detached and
 	// unregistered FFE_FLAGS evaluation, so the next one registers it again.
 	capabilityUnregistered bool
+	// generation identifies the current subscription. Each subscription's
+	// callback carries the generation it was subscribed with, so an update
+	// from a poll of a stopped client is told apart from the current one.
+	generation uint64
 }
 
 // SubscribeRC subscribes to the FFE_FLAGS RC product using a forwarding
@@ -74,29 +78,69 @@ func SubscribeRC() error {
 		return nil
 	}
 
-	if _, err := remoteconfig.Subscribe(FFEProductName, forwardingCallback, remoteconfig.FFEFlagEvaluation); err != nil {
+	if err := subscribeLocked(); err != nil {
+		return err
+	}
+	log.Debug("openfeature: subscribed to RC product %s via tracer", FFEProductName)
+	return nil
+}
+
+// subscribeLocked subscribes the forwarding callback on the current RC client
+// and starts a new generation. The caller holds rcState.
+func subscribeLocked() error {
+	// The evaluation capability is registered on its own rather than with the
+	// subscription: the client reports a subscription's capabilities for as
+	// long as the subscription exists, so the last detach could not withdraw
+	// it. It is registered first so that the poll Subscribe starts carries it.
+	if err := remoteconfig.RegisterCapability(remoteconfig.FFEFlagEvaluation); err != nil {
+		return err
+	}
+	generation := rcState.generation + 1
+	if _, err := remoteconfig.Subscribe(FFEProductName, forwardingCallbackFor(generation)); err != nil {
+		_ = remoteconfig.UnregisterCapability(remoteconfig.FFEFlagEvaluation)
 		return err
 	}
 
+	rcState.generation = generation
 	rcState.subscribed = true
 	rcState.capabilityUnregistered = false
 	// A new client resends every current path and never reports deletions for
 	// paths only the previous client delivered, so drop them.
 	rcState.buffered = nil
-	log.Debug("openfeature: subscribed to RC product %s via tracer", FFEProductName)
 	return nil
 }
 
-// forwardingCallback is the RC callback registered by SubscribeRC or
-// SubscribeProvider. It forwards the update to every attached provider and
-// keeps what they accepted for providers that attach later. A path is
-// acknowledged unless a provider reports another state for it; a path a
-// provider rejected keeps its previous replay value, as the providers keep
-// their last known configuration.
+// forwardingCallbackFor returns the RC callback that SubscribeRC or
+// SubscribeProvider registers for the given generation. It ignores updates
+// once a newer subscription exists: after remoteconfig.Stop, a poll of the
+// stopped client can still finish after a new client subscribed, and its
+// update must neither reach the providers nor refill the buffer the new
+// subscription cleared.
+func forwardingCallbackFor(generation uint64) remoteconfig.ProductCallback {
+	return func(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
+		rcState.Lock()
+		defer rcState.Unlock()
+		if generation != rcState.generation {
+			return nil
+		}
+		return forwardLocked(update)
+	}
+}
+
+// forwardingCallback forwards an update as the current subscription's
+// callback does.
 func forwardingCallback(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
 	rcState.Lock()
 	defer rcState.Unlock()
+	return forwardLocked(update)
+}
 
+// forwardLocked forwards the update to every attached provider and keeps what
+// they accepted for providers that attach later. A path is acknowledged
+// unless a provider reports another state for it; a path a provider rejected
+// keeps its previous replay value, as the providers keep their last known
+// configuration. The caller holds rcState.
+func forwardLocked(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
 	statuses := make(map[string]rc.ApplyStatus, len(update))
 	for path := range update {
 		statuses[path] = rc.ApplyStatus{State: rc.ApplyStateAcknowledged}
@@ -209,14 +253,9 @@ func SubscribeProvider() error {
 		return fmt.Errorf("RC product %s already subscribed", FFEProductName)
 	}
 
-	if _, err := remoteconfig.Subscribe(FFEProductName, forwardingCallback, remoteconfig.FFEFlagEvaluation); err != nil {
+	if err := subscribeLocked(); err != nil {
 		return err
 	}
-
-	rcState.subscribed = true
-	rcState.capabilityUnregistered = false
-	// See SubscribeRC: the new client's paths replace the previous client's.
-	rcState.buffered = nil
 	log.Debug("openfeature: provider subscribed to RC product %s", FFEProductName)
 	return nil
 }
