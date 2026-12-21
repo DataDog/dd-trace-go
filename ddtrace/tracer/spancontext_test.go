@@ -1798,6 +1798,101 @@ func TestFromGenericCtxSamplingDecision(t *testing.T) {
 	})
 }
 
+// genericCtxIDs is a minimal ddtrace.SpanContext with configurable IDs and
+// baggage. With zero IDs and no baggage it behaves like the v1 shim's
+// SpanContextV1Adapter{Ctx: NoopSpanContext{}}, which reaches FromGenericCtx
+// when v1 code passes the context of the NoopSpan returned by SpanFromContext
+// to ChildOf.
+type genericCtxIDs struct {
+	traceID [16]byte
+	spanID  uint64
+	baggage map[string]string
+}
+
+func (g genericCtxIDs) SpanID() uint64         { return g.spanID }
+func (g genericCtxIDs) TraceIDBytes() [16]byte { return g.traceID }
+func (g genericCtxIDs) TraceIDLower() uint64   { return binary.BigEndian.Uint64(g.traceID[8:]) }
+func (g genericCtxIDs) TraceID() string        { return fmt.Sprintf("%032x", g.traceID) }
+func (g genericCtxIDs) ForeachBaggageItem(handler func(k, v string) bool) {
+	for k, v := range g.baggage {
+		if !handler(k, v) {
+			return
+		}
+	}
+}
+
+// TestFromGenericCtxWithoutTraceID verifies that a generic parent context with
+// no usable trace ID starts a new trace instead of producing spans with trace
+// ID 0, which the Agent drops (reason:trace_id_zero).
+func TestFromGenericCtxWithoutTraceID(t *testing.T) {
+	for name, parent := range map[string]genericCtxIDs{
+		"noop":        {},
+		"span ID set": {spanID: 42},
+		"baggage":     {baggage: map[string]string{"user.id": "u1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tracer, transport, flush, stop, err := startTestTracer(t)
+			require.NoError(t, err)
+			defer stop()
+
+			child := tracer.StartSpan("child", ChildOf(FromGenericCtx(parent)))
+			grandchild := tracer.StartSpan("grandchild", ChildOf(child.Context()))
+
+			assert.NotZero(t, child.Context().TraceIDLower(), "child span has trace ID 0")
+			assert.Zero(t, child.parentID, "child should not have a parent")
+			assert.Same(t, child, child.Root(), "child should be the local root")
+
+			got := map[string]string{}
+			child.Context().ForeachBaggageItem(func(k, v string) bool {
+				got[k] = v
+				return true
+			})
+			if parent.baggage == nil {
+				assert.Empty(t, got)
+			} else {
+				assert.Equal(t, parent.baggage, got, "baggage should be kept")
+			}
+
+			grandchild.Finish()
+			child.Finish()
+			flush(1)
+			traces := transport.Traces()
+			require.Len(t, traces, 1)
+			require.Len(t, traces[0], 2)
+			for _, s := range traces[0] {
+				assert.NotZerof(t, s.traceID, "flushed span %q has trace ID 0", s.name)
+			}
+		})
+	}
+}
+
+// TestFromGenericCtxWithTraceIDIsParent guards against the zero-trace-ID
+// handling above treating valid generic parents as new traces. That includes
+// 128-bit IDs with only upper bits set, which are valid W3C/OTel trace IDs.
+func TestFromGenericCtxWithTraceIDIsParent(t *testing.T) {
+	var full, upperOnly [16]byte
+	binary.BigEndian.PutUint64(full[:8], 0x1234)
+	binary.BigEndian.PutUint64(full[8:], 0x5678)
+	binary.BigEndian.PutUint64(upperOnly[:8], 0x1234)
+
+	for name, id := range map[string][16]byte{
+		"full 128-bit":    full,
+		"upper bits only": upperOnly,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tracer, _, _, stop, err := startTestTracer(t)
+			require.NoError(t, err)
+			defer stop()
+
+			child := tracer.StartSpan("child", ChildOf(FromGenericCtx(genericCtxIDs{traceID: id, spanID: 42})))
+			defer child.Finish()
+
+			assert.Equal(t, id, child.Context().TraceIDBytes())
+			assert.Equal(t, uint64(42), child.parentID)
+		})
+	}
+}
+
 // TestChildInheritsUpdatedParentService verifies that when a parent span's service
 // is changed via SetTag after creation, a subsequently-started child inherits the
 // updated service name from the parent's span snapshot.
