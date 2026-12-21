@@ -462,7 +462,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		require.Len(t, spans, 1)
 		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
 		assert.Equal(t, "*errors.errorString", spans[0].Tag(ext.ErrorType))
-		assert.Equal(t, "kaboom", spans[0].Tag(ext.ErrorMsg))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg), "only a runtime.Error keeps its message")
 	})
 
 	t.Run("broken connection keeps the staged status", func(t *testing.T) {
@@ -488,6 +488,7 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 				spans := mt.FinishedSpans()
 				require.Len(t, spans, 1)
 				assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+				assert.Equal(t, http.StatusNoContent, w.Code, "gin.Recovery sends no 500 for a broken connection")
 			})
 		}
 	})
@@ -511,6 +512,13 @@ func TestPanicWithRecoveryMiddleware(t *testing.T) {
 		spans := mt.FinishedSpans()
 		require.Len(t, spans, 1)
 		assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+		// Before gin v1.12, gin.Recovery recognizes only an unwrapped
+		// *net.OpError, so it answers this wrapped one with a 500.
+		wantCode := http.StatusNoContent
+		if ginBefore112 {
+			wantCode = http.StatusInternalServerError
+		}
+		assert.Equal(t, wantCode, w.Code)
 	})
 
 	t.Run("http.ErrAbortHandler keeps the status and records no error", func(t *testing.T) {
@@ -1207,3 +1215,13 @@ func TestTracerStartedMultipleTimes(t *testing.T) {
 	span := agent.RequireSpan(t, agenttest.With().Service("global_service"))
 	assert.NotNil(span)
 }
+
+// ginBefore112 tells if the gin under test is older than v1.12, whose
+// gin.Recovery started to find a broken connection anywhere in the error chain.
+var ginBefore112 = func() bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(gin.Version, "v%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major < 1 || (major == 1 && minor < 12)
+}()

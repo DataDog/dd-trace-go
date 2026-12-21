@@ -136,6 +136,12 @@ func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFun
 		// Nothing has been sent yet, so the response is going to be a 500. A
 		// recovery middleware further out that answers with another status is
 		// not seen here: this runs while the panic is still unwinding.
+		//
+		// isBrokenConnection matches gin.Recovery from gin v1.12, which finds a
+		// broken connection anywhere in the error chain. Before v1.12,
+		// gin.Recovery recognizes only an unwrapped *net.OpError, so it answers
+		// a wrapped broken connection with a 500 while the span keeps the
+		// staged status.
 		status = http.StatusInternalServerError
 	}
 	statusError := cfg.isStatusError != nil && cfg.isStatusError(status)
