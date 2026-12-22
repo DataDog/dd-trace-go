@@ -374,6 +374,7 @@ func TestInvalidInputs(t *testing.T) {
 
 	t.Run("invalid percent-encoding in OTEL_RESOURCE_ATTRIBUTES discards the entire value", func(t *testing.T) {
 		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=50%,b=c")
+		t.Setenv("DD_TAGS", "")
 
 		res, err := buildResource(context.Background())
 		require.NoError(t, err)
