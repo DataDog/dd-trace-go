@@ -174,20 +174,35 @@ fi
 GO_VERSION="$(go version | awk '{print $3}' | sed 's/go//')"
 message "  Go version: $GO_VERSION"
 
+if [[ "$CACHE_MODE" == "warm" ]]; then
+  GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+  export GOCACHE
+fi
+
 # Build function
 do_build() {
   local bin_path="$OUT_DIR/$SAMPLE-$MODE.test"
 
-  rm -f "$bin_path"
+  if ! rm -f "$bin_path"; then
+    message "  Failed to remove previous binary; recording null metrics for this run"
+    echo "null null"
+    return 1
+  fi
   if [[ "$CACHE_MODE" == "cold" ]]; then
     message "Cleaning build cache..."
-    go clean -cache
-  else
-    export GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+    if ! go clean -cache >&2; then
+      message "  Failed to clean build cache; recording null metrics for this run"
+      echo "null null"
+      return 1
+    fi
   fi
   # Invocation artifacts must not carry over, even when Go's build cache does.
   local otelc_work="$OUT_DIR/otelc-work"
-  rm -rf "$otelc_work"
+  if ! rm -rf "$otelc_work"; then
+    message "  Failed to clean otelc work directory; recording null metrics for this run"
+    echo "null null"
+    return 1
+  fi
 
   # Timed build
   message "Building $SAMPLE with $MODE toolchain..."
@@ -224,7 +239,11 @@ do_build() {
 
   message "  Duration: ${duration}s"
   message "  Size: $size bytes"
-  mv -f "$bin_path" "$OUT_DIR/last-good.test"
+  if ! mv -f "$bin_path" "$OUT_DIR/last-good.test"; then
+    message "  Failed to preserve built binary; recording null size for this run"
+    echo "$duration null"
+    return 1
+  fi
 
   echo "$duration $size"
 }

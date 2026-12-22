@@ -1,7 +1,7 @@
 name: Build Metrics
 
 # Compare toolchain build time and size from identical integration samples.
-# Pull requests reuse integration caches. Main builds measure cold compilation.
+# Pull requests run one cold build. Main builds run three cold repeats.
 # Manual runs can select cache policy, samples, modes, and repeats.
 # Module downloads stay outside timed builds. Restores never seed pools.
 
@@ -107,7 +107,7 @@ jobs:
           retry_on_corruption_to_file "$samples_file" \
             go run ./scripts/ciselect -list-otelc-suites
           key="go-pkg-mod-build-metrics-v2-"
-          key+="${{ hashFiles('**/go.sum', 'go.work.sum') }}"
+          key+="${{ hashFiles('internal/orchestrion/_integration/go.sum') }}"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "path=go_pkg_mod_cache" >> "$GITHUB_OUTPUT"
           SAMPLES_FILE="$samples_file" python3 - <<'PYTHON'
@@ -130,12 +130,17 @@ jobs:
                   raise SystemExit(f"Invalid selection: {value}")
               return selected
 
-          cache_mode = {"pull_request": "warm", "push": "cold"}.get(
-              os.environ["EVENT_NAME"], os.environ["INPUT_CACHE"])
+          event_name = os.environ["EVENT_NAME"]
+          cache_mode = (
+              "cold" if event_name in ("pull_request", "push")
+              else os.environ["INPUT_CACHE"]
+          )
           if cache_mode not in ("cold", "warm"):
               raise SystemExit(f"Invalid cache policy: {cache_mode}")
-          repeats = (os.environ["INPUT_REPEATS"]
-                     or ("1" if cache_mode == "warm" else "3"))
+          repeats = os.environ["INPUT_REPEATS"] or (
+              "1" if event_name == "pull_request" or cache_mode == "warm"
+              else "3"
+          )
           if not re.fullmatch(r"[1-9][0-9]*", repeats):
               raise SystemExit(f"Invalid repeats: {repeats}")
           selected_samples = select(os.environ["INPUT_SAMPLES"], samples)
@@ -205,7 +210,10 @@ jobs:
               }
               !/=>/ && $1 == "github.com/DataDog/orchestrion" { print $2; exit }
             ' internal/orchestrion/_integration/go.mod)"
-            test -n "$version"
+            if [[ -z "$version" ]]; then
+              echo "::error::Could not extract github.com/DataDog/orchestrion version from internal/orchestrion/_integration/go.mod" >&2
+              exit 1
+            fi
             variant="$(jq -cn --arg v "$version" '{
               runner: "ubuntu",
               mode: "DRIVER",
@@ -230,7 +238,6 @@ jobs:
         with:
           go-version: stable
           check-latest: "true"
-          seed: "false"
           cache: >-
             ${{ needs.go-mod-caching.outputs.cache_mode == 'warm' &&
                 matrix.mode != 'standard' }}

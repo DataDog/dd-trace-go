@@ -11,9 +11,10 @@ set -euo pipefail
 # custom measures and tags on the current CI job span using datadog-ci.
 #
 # Environment variables:
-#   METRICS_FILE         Path to metrics JSON file (required)
-#   DATADOG_API_KEY      Datadog API key (required)
-#   DATADOG_SITE         Datadog site (default: datadoghq.com)
+#   METRICS_FILE           Path to metrics JSON file (required)
+#   DATADOG_API_KEY        Datadog API key (required)
+#   DATADOG_SITE           Datadog site (default: datadoghq.com)
+#   GO_BUILD_CACHE_SOURCE  Optional setup-go restore-source (sets build.cache.restore_source)
 # Cache utilization flags (optional; prefixes GO_MOD_, GSA_, OTELC_, DATADOG_CI_):
 #   <prefix>CACHE_OUTCOME  outcome of this job's actions/cache step ('skipped'
 #                          or empty means the step did not run)

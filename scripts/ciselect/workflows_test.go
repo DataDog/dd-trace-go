@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -222,14 +223,14 @@ func inspectBuildMetricsSteps(t *testing.T, jobs map[string]any) (cfgRun, varian
 			with, _ := step["with"].(map[string]any)
 			if strings.HasPrefix(uses, "./") && strings.HasSuffix(uses, "actions/setup-go") {
 				localSetupGoSteps++
-				if got := fmt.Sprint(with["seed"]); got != "false" {
-					t.Errorf("build-metrics job %s setup-go seed = %q, want explicit false", jobID, got)
+				if _, hasSeed := with["seed"]; hasSeed {
+					t.Errorf("build-metrics job %s setup-go sets seed=%v, must omit seed to rely on setup-go default", jobID, with["seed"])
 				}
 				if jobID == "build-metrics" {
 					workloadExpr, _ = with["workload"].(string)
 				}
-			} else if seed, ok := with["seed"]; ok && fmt.Sprint(seed) != "false" {
-				t.Errorf("build-metrics job %s sets seed to %v, want false", jobID, seed)
+			} else if _, hasSeed := with["seed"]; hasSeed {
+				t.Errorf("build-metrics job %s sets seed=%v, must omit seed", jobID, with["seed"])
 			}
 			switch step["id"] {
 			case "cfg":
@@ -243,6 +244,142 @@ func inspectBuildMetricsSteps(t *testing.T, jobs map[string]any) (cfgRun, varian
 		t.Fatal("build-metrics has no local setup-go step")
 	}
 	return cfgRun, variantRun, workloadExpr
+}
+
+var pythonHeredoc = regexp.MustCompile(`(?s)python3\s+-\s+<<'PYTHON'\n(.*?)\nPYTHON`)
+
+func verifyBuildMetricsCfgScript(t *testing.T, cfgRun string) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	m := pythonHeredoc.FindStringSubmatch(cfgRun)
+	if len(m) != 2 {
+		t.Fatalf("build-metrics cfg step has no python3 <<'PYTHON' heredoc")
+	}
+	script := m[1]
+
+	dir := t.TempDir()
+	samplesFile := filepath.Join(dir, "samples.txt")
+	if err := os.WriteFile(samplesFile, []byte("net_http\ngin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCfg := func(t *testing.T, env map[string]string) (map[string]string, error) {
+		t.Helper()
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		cmd := exec.CommandContext(t.Context(), "python3", "-")
+		cmd.Stdin = strings.NewReader(script)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SAMPLES_FILE=" + samplesFile,
+			"GITHUB_OUTPUT=" + outFile,
+			"EVENT_NAME=" + env["EVENT_NAME"],
+			"INPUT_CACHE=" + env["INPUT_CACHE"],
+			"INPUT_SAMPLES=" + env["INPUT_SAMPLES"],
+			"INPUT_MODES=" + env["INPUT_MODES"],
+			"INPUT_REPEATS=" + env["INPUT_REPEATS"],
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("%w: %s", err, out)
+		}
+		raw, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]string)
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			k, v, ok := strings.Cut(line, "=")
+			if ok {
+				got[k] = v
+			}
+		}
+		return got, nil
+	}
+
+	cases := []struct {
+		name        string
+		env         map[string]string
+		wantCache   string
+		wantRepeats string
+		wantSamples string
+		wantModes   string
+		wantErr     bool
+	}{
+		{
+			name:        "pull_request defaults to cold with 1 repeat",
+			env:         map[string]string{"EVENT_NAME": "pull_request", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "1",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "push defaults to cold with 3 repeats",
+			env:         map[string]string{"EVENT_NAME": "push", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors warm input and subset selection",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "warm", "INPUT_SAMPLES": "net_http", "INPUT_MODES": "standard,otelc", "INPUT_REPEATS": "2"},
+			wantCache:   "warm",
+			wantRepeats: "2",
+			wantSamples: `["net_http"]`,
+			wantModes:   `["standard", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors cold input",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:    "rejects invalid cache policy",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects invalid mode",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_MODES": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects zero repeats",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_REPEATS": "0"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runCfg(t, tc.env)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got outputs %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("cfg python failed: %v", err)
+			}
+			if got["cache_mode"] != tc.wantCache {
+				t.Errorf("cache_mode = %q, want %q", got["cache_mode"], tc.wantCache)
+			}
+			if got["repeats"] != tc.wantRepeats {
+				t.Errorf("repeats = %q, want %q", got["repeats"], tc.wantRepeats)
+			}
+			if got["samples"] != tc.wantSamples {
+				t.Errorf("samples = %q, want %q", got["samples"], tc.wantSamples)
+			}
+			if got["modes"] != tc.wantModes {
+				t.Errorf("modes = %q, want %q", got["modes"], tc.wantModes)
+			}
+		})
+	}
 }
 
 func TestBuildMetricsNeverSeedsAndMatchesSeededVariants(t *testing.T) {
@@ -260,11 +397,19 @@ func TestBuildMetricsNeverSeedsAndMatchesSeededVariants(t *testing.T) {
 	if !strings.Contains(cfgRun, `go run ./scripts/ciselect -list-otelc-suites`) {
 		t.Error("build-metrics must discover samples via ciselect -list-otelc-suites instead of hardcoding them")
 	}
-	if !strings.Contains(cfgRun, `cache_mode = {"pull_request": "warm", "push": "cold"}.get(`) {
-		t.Error("build-metrics must select warm on pull requests and cold on main pushes")
-	}
+	t.Run("cfg script", func(t *testing.T) {
+		verifyBuildMetricsCfgScript(t, cfgRun)
+	})
 	if !strings.Contains(workloadExpr, "format('{0}-integration', matrix.mode)") {
 		t.Errorf("build-metrics setup-go workload = %q, must format '<mode>-integration'", workloadExpr)
+	}
+
+	suites, err := loadOtelcSuitesOnly(root)
+	if err != nil {
+		t.Fatalf("loadOtelcSuitesOnly() = %v", err)
+	}
+	if got := len(suites) * 3; got > 256 {
+		t.Errorf("build-metrics matrix has %d jobs, exceeds GitHub 256-job cap", got)
 	}
 
 	jqVariants := parseJQVariantObjects(t, variantRun)
