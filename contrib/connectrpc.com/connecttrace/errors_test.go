@@ -31,7 +31,7 @@ const (
 )
 
 // testError is the *connect.Error of the connect major version that testLibrary describes. Like
-// connect's, its methods dereference their receiver.
+// connect's, its methods dereference their receiver, so they panic on a nil receiver.
 type testError struct {
 	code        Code
 	message     string
@@ -64,13 +64,27 @@ func newTestError(code Code, message string) *testError {
 }
 
 func (e *testError) Error() string {
+	if e == nil {
+		panicNilDeref()
+	}
 	if e.message == "" {
 		return e.code.String()
 	}
 	return e.code.String() + ": " + e.message
 }
 
-func (e *testError) Unwrap() error { return e.cause }
+func (e *testError) Unwrap() error {
+	if e == nil {
+		panicNilDeref()
+	}
+	return e.cause
+}
+
+// panicNilDeref panics as a nil pointer dereference does. Test errors call it instead of
+// dereferencing nil. On Windows, a real nil dereference raises an exception that Windows
+// dispatches on the goroutine's stack. Near the stack bottom, that crashes the test binary with
+// "exception dispatched below goroutine stack bottom" (see golang/go#70288).
+func panicNilDeref() { panic("invalid memory address or nil pointer dereference") }
 
 func (e *testError) withCause(cause error) *testError {
 	clone := *e
@@ -148,17 +162,35 @@ type nilTestErrorWrapper struct{}
 func (nilTestErrorWrapper) Error() string { return "wrapped nil connect error" }
 func (nilTestErrorWrapper) Unwrap() error { return (*testError)(nil) }
 
-// derefError dereferences its receiver in every method, like a typed-nil custom error would.
+// derefError dereferences its receiver in every method, like a typed-nil custom error would. Its
+// Error method also dereferences its cause.
 type derefError struct{ cause error }
 
-func (e *derefError) Error() string { return e.cause.Error() }
-func (e *derefError) Unwrap() error { return e.cause }
+func (e *derefError) Error() string {
+	if e == nil || e.cause == nil {
+		panicNilDeref()
+	}
+	return e.cause.Error()
+}
+
+func (e *derefError) Unwrap() error {
+	if e == nil {
+		panicNilDeref()
+	}
+	return e.cause
+}
 
 // derefIsError dereferences its receiver only in its Is method.
 type derefIsError struct{ target error }
 
-func (*derefIsError) Error() string          { return "deref is" }
-func (e *derefIsError) Is(target error) bool { return target == e.target }
+func (*derefIsError) Error() string { return "deref is" }
+
+func (e *derefIsError) Is(target error) bool {
+	if e == nil {
+		panicNilDeref()
+	}
+	return target == e.target
+}
 
 // wrappedDerefError and wrappedDerefIsError have a typed-nil error in their chain, so walking the
 // chain panics.
