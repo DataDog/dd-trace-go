@@ -207,6 +207,10 @@ func main() {
 		excludeDirsInput    string
 		remote              string
 		disablePush         bool
+		checkTags           bool
+		baseRef             string
+		headRef             string
+		fork                bool
 	)
 
 	flag.StringVar(&root, "root", ".", "Path to the root directory (defaults to current directory)")
@@ -219,26 +223,22 @@ func main() {
 	flag.StringVar(&excludeDirsInput, "exclude-dirs", "", "Comma-separated list of directories to exclude. Paths are relative to the root directory")
 	flag.StringVar(&remote, "remote", "origin", "Git remote name")
 	flag.BoolVar(&disablePush, "disable-push", false, "Disable pushing tags to remote")
+	flag.BoolVar(&checkTags, "check-required-tags", false, "Check that every module required by a public module at the base branch version has its tag on the remote")
+	flag.StringVar(&baseRef, "base", "", "Base git ref for -check-required-tags (e.g. origin/main)")
+	flag.StringVar(&headRef, "head", "HEAD", "Head git ref for -check-required-tags")
+	flag.BoolVar(&fork, "fork", false, "PR comes from a fork (adjusts instructions in -check-required-tags)")
 	flag.Parse()
 
-	if version == "" {
+	if !checkTags && version == "" {
 		fmt.Fprintln(os.Stderr, "ERROR: --version is required")
 		os.Exit(1)
 	}
 
-	_ = initLogger(logLevel, dryRun)
-
-	slog.Info("Starting autoreleasetagger")
-	if dryRun {
-		slog.Debug("Running in dry-run mode, skipping actual operations")
-	}
-
 	root, err := filepath.Abs(root)
 	if err != nil {
-		slog.Error("Failed to convert root path to absolute", "error", err)
+		fmt.Fprintf(os.Stderr, "ERROR: failed to convert root path to absolute: %v\n", err)
 		os.Exit(1)
 	}
-	slog.Info("Using root directory", "root", root)
 
 	excludedModules := append([]string{}, defaultExcludedModules...)
 	if excludeModulesInput != "" {
@@ -268,6 +268,28 @@ func main() {
 			excludedDirs = append(excludedDirs, filepath.Join(root, strings.TrimSpace(d)))
 		}
 	}
+
+	if checkTags {
+		os.Exit(runCheckRequiredTags(checkOptions{
+			root:            root,
+			base:            baseRef,
+			head:            headRef,
+			remote:          remote,
+			version:         version,
+			fork:            fork,
+			excludedModules: excludedModules,
+			untaggedModules: untaggedModules,
+			excludedDirs:    excludedDirs,
+		}, os.Stdout))
+	}
+
+	_ = initLogger(logLevel, dryRun)
+
+	slog.Info("Starting autoreleasetagger")
+	if dryRun {
+		slog.Debug("Running in dry-run mode, skipping actual operations")
+	}
+	slog.Info("Using root directory", "root", root)
 
 	if err := run(dryRun, remote, disablePush, root, version, excludedModules, untaggedModules, excludedDirs); err != nil {
 		renderError(os.Stderr, err, format)

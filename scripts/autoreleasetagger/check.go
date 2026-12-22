@@ -1,0 +1,622 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// checkOptions configures the required-module-tags check.
+type checkOptions struct {
+	root            string
+	base            string
+	head            string
+	remote          string
+	version         string
+	fork            bool
+	excludedModules []string
+	untaggedModules []string
+	excludedDirs    []string
+}
+
+type tagProblemKind int
+
+const (
+	problemMissing tagProblemKind = iota
+	problemTreeMismatch
+)
+
+type tagProblem struct {
+	dir        string
+	tag        string
+	kind       tagProblemKind
+	tagSHA     string
+	headSHA    string
+	requiredBy []string
+}
+
+type checkResult struct {
+	version      string
+	headSHA      string
+	trackedCount int
+	problems     []tagProblem
+}
+
+type moduleEntry struct {
+	dir string // slash-separated path relative to root, or "." for the root module
+	mod GoMod
+}
+
+var (
+	// majorVersionSuffixRe strips a Go module major-version suffix (/v2, /v3, ...).
+	majorVersionSuffixRe = regexp.MustCompile(`/v\d+$`)
+
+	// versionTagValueRe extracts the quoted value of var Tag in version.go.
+	versionTagValueRe = regexp.MustCompile(`(?m)^\s*var\s+Tag\s*=\s*"([^"]+)"`)
+)
+
+// runCheckRequiredTags checks that every in-repo module reachable from a public
+// module at the base branch's version.Tag has its tag on the remote. For any
+// module added since base, the tag's directory tree must also match head.
+//
+// It returns exit code 0 when all checks pass, 1 when a required tag is missing
+// or has a mismatched tree, and 2 on an operational error.
+func runCheckRequiredTags(opts checkOptions, w io.Writer) int {
+	res, err := checkRequiredTags(opts)
+	if err != nil {
+		fmt.Fprintf(w, "error: %v\n", err)
+		return 2
+	}
+	writeCheckResult(w, opts, res)
+	if len(res.problems) > 0 {
+		return 1
+	}
+	return 0
+}
+
+func checkRequiredTags(opts checkOptions) (checkResult, error) {
+	if opts.base == "" {
+		return checkResult{}, errors.New("-base is required with -check-required-tags")
+	}
+	if opts.head == "" {
+		opts.head = "HEAD"
+	}
+	if opts.remote == "" {
+		opts.remote = "origin"
+	}
+
+	version := opts.version
+	if version == "" {
+		v, err := readBaseVersionTag(opts.root, opts.base)
+		if err != nil {
+			return checkResult{}, err
+		}
+		version = v
+	}
+
+	headSHA, err := gitOutput(opts.root, "rev-parse", "--verify", opts.head+"^{commit}")
+	if err != nil {
+		return checkResult{}, fmt.Errorf("resolve head %q: %w", opts.head, err)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+
+	entries, rootEntry, err := discoverModulesFast(opts.root, opts.excludedDirs, opts.excludedModules)
+	if err != nil {
+		return checkResult{}, err
+	}
+
+	tracked, requiredBy := findTrackedModules(entries, rootEntry.mod.Module.Path, version, opts.excludedModules, opts.untaggedModules)
+	if len(tracked) == 0 {
+		return checkResult{version: version, headSHA: headSHA}, nil
+	}
+
+	baseDirs, err := goModDirsAtRef(opts.root, opts.base)
+	if err != nil {
+		return checkResult{}, err
+	}
+
+	remoteTags, err := listRemoteTagCommits(opts.root, opts.remote)
+	if err != nil {
+		return checkResult{}, err
+	}
+
+	dirs := make([]string, 0, len(tracked))
+	for dir := range tracked {
+		dirs = append(dirs, dir)
+	}
+	slices.Sort(dirs)
+
+	var problems []tagProblem
+	for _, dir := range dirs {
+		tag := moduleTagName(dir, version)
+		tagSHA, ok := remoteTags[tag]
+		if !ok {
+			problems = append(problems, tagProblem{
+				dir:        dir,
+				tag:        tag,
+				kind:       problemMissing,
+				headSHA:    headSHA,
+				requiredBy: requiredBy[dir],
+			})
+			continue
+		}
+
+		// For modules that the PR adds, verify that the tagged directory tree
+		// matches the PR head. A rebase that does not touch the module keeps
+		// the same tree hash and still passes without moving the tag.
+		_, existedOnBase := baseDirs[dir]
+		if !existedOnBase && tagSHA != headSHA {
+			match, err := moduleTreeMatches(opts.root, opts.remote, tagSHA, headSHA, dir)
+			if err != nil {
+				return checkResult{}, fmt.Errorf("compare tree for %s: %w", tag, err)
+			}
+			if !match {
+				problems = append(problems, tagProblem{
+					dir:        dir,
+					tag:        tag,
+					kind:       problemTreeMismatch,
+					tagSHA:     tagSHA,
+					headSHA:    headSHA,
+					requiredBy: requiredBy[dir],
+				})
+			}
+		}
+	}
+
+	return checkResult{
+		version:      version,
+		headSHA:      headSHA,
+		trackedCount: len(tracked),
+		problems:     problems,
+	}, nil
+}
+
+// moduleNamespace returns the import-path prefix shared by all modules in the
+// repository, derived by stripping any major-version suffix from rootModulePath.
+func moduleNamespace(rootModulePath string) string {
+	return majorVersionSuffixRe.ReplaceAllString(rootModulePath, "") + "/"
+}
+
+// isPublicModule reports whether an external Go module can download this module
+// directly. It shares autoreleasetagger's exclusion and untagged module lists
+// so the two tools stay aligned.
+func isPublicModule(relDir, modPath, rootModulePath string, excludedModules, untaggedModules []string) bool {
+	if modPath != rootModulePath && !strings.HasPrefix(modPath, moduleNamespace(rootModulePath)) {
+		return false
+	}
+	if slices.Contains(excludedModules, modPath) || slices.Contains(untaggedModules, modPath) {
+		return false
+	}
+	if relDir == "." {
+		return true
+	}
+	parts := strings.Split(relDir, "/")
+	if parts[0] == "scripts" || parts[0] == "tools" {
+		return false
+	}
+	for _, seg := range parts {
+		if seg == "internal" || seg == "testdata" || seg == "test" {
+			return false
+		}
+		if strings.HasPrefix(seg, "_") || strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+	return true
+}
+
+// findTrackedModules walks requirement edges at version starting from all
+// public modules. It returns the set of reached in-repo module directories and
+// the sorted list of modules that require each one.
+func findTrackedModules(
+	entries map[string]moduleEntry,
+	rootModulePath, version string,
+	excludedModules, untaggedModules []string,
+) (map[string]moduleEntry, map[string][]string) {
+	queue := make([]moduleEntry, 0, len(entries))
+	visited := make(map[string]bool, len(entries))
+
+	for _, e := range entries {
+		if isPublicModule(e.dir, e.mod.Module.Path, rootModulePath, excludedModules, untaggedModules) {
+			queue = append(queue, e)
+			visited[e.dir] = true
+		}
+	}
+
+	tracked := make(map[string]moduleEntry)
+	reqSets := make(map[string]map[string]struct{})
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		for _, req := range curr.mod.Require {
+			if req.Version != version {
+				continue
+			}
+			target, ok := entries[req.Path]
+			if !ok {
+				continue
+			}
+			tracked[target.dir] = target
+			if reqSets[target.dir] == nil {
+				reqSets[target.dir] = make(map[string]struct{})
+			}
+			reqSets[target.dir][curr.dir] = struct{}{}
+			if !visited[target.dir] {
+				visited[target.dir] = true
+				queue = append(queue, target)
+			}
+		}
+	}
+
+	requiredBy := make(map[string][]string, len(reqSets))
+	for dir, set := range reqSets {
+		list := make([]string, 0, len(set))
+		for r := range set {
+			list = append(list, r)
+		}
+		slices.Sort(list)
+		requiredBy[dir] = list
+	}
+	return tracked, requiredBy
+}
+
+func moduleTagName(relDir, version string) string {
+	if relDir == "." {
+		return version
+	}
+	return relDir + "/" + version
+}
+
+// discoverModulesFast walks root using the same exclusion rules as findModules,
+// parsing each go.mod directly in Go instead of spawning a go subprocess per
+// file.
+func discoverModulesFast(root string, excludedDirs, excludedModules []string) (map[string]moduleEntry, moduleEntry, error) {
+	entries := make(map[string]moduleEntry)
+	var rootEntry moduleEntry
+	var foundRoot bool
+
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() && (containsPath(excludedDirs, p) || d.Name() == ".git") {
+			return filepath.SkipDir
+		}
+		if d.IsDir() && p != root {
+			if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
+				return filepath.SkipDir
+			}
+		}
+		if d.Name() != "go.mod" {
+			return nil
+		}
+
+		mod, err := parseGoModFile(p)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", p, err)
+		}
+		if slices.Contains(excludedModules, mod.Module.Path) {
+			return nil
+		}
+
+		rel, err := filepath.Rel(root, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		entry := moduleEntry{dir: rel, mod: mod}
+		entries[mod.Module.Path] = entry
+		if rel == "." {
+			rootEntry = entry
+			foundRoot = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, moduleEntry{}, fmt.Errorf("walk modules: %w", err)
+	}
+	if !foundRoot {
+		return nil, moduleEntry{}, fmt.Errorf("root go.mod not found in %s", root)
+	}
+	return entries, rootEntry, nil
+}
+
+// parseGoModFile extracts the module path and require directives from a go.mod
+// file without spawning an external process.
+func parseGoModFile(filePath string) (GoMod, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return GoMod{}, err
+	}
+	defer f.Close()
+
+	mod, err := parseGoMod(f)
+	if err != nil {
+		return GoMod{}, err
+	}
+	mod.dir = filepath.Dir(filePath)
+	return mod, nil
+}
+
+func parseGoMod(r io.Reader) (GoMod, error) {
+	var mod GoMod
+	inRequireBlock := false
+
+	scanner := bufio.NewScanner(r)
+	for scanner.Scan() {
+		line := stripGoModComment(scanner.Text())
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+
+		if inRequireBlock {
+			if line == ")" {
+				inRequireBlock = false
+				continue
+			}
+			req, ok, err := parseRequireSpec(line)
+			if err != nil {
+				return GoMod{}, err
+			}
+			if ok {
+				mod.Require = append(mod.Require, req)
+			}
+			continue
+		}
+
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "module":
+			if len(fields) < 2 {
+				return GoMod{}, fmt.Errorf("malformed module directive: %q", line)
+			}
+			p, err := unquoteGoModToken(fields[1])
+			if err != nil {
+				return GoMod{}, err
+			}
+			mod.Module.Path = p
+		case "require":
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "require"))
+			if rest == "(" {
+				inRequireBlock = true
+				continue
+			}
+			if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+				inner := strings.TrimSpace(rest[1 : len(rest)-1])
+				if inner != "" {
+					req, ok, err := parseRequireSpec(inner)
+					if err != nil {
+						return GoMod{}, err
+					}
+					if ok {
+						mod.Require = append(mod.Require, req)
+					}
+				}
+				continue
+			}
+			req, ok, err := parseRequireSpec(rest)
+			if err != nil {
+				return GoMod{}, err
+			}
+			if ok {
+				mod.Require = append(mod.Require, req)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return GoMod{}, err
+	}
+	if mod.Module.Path == "" {
+		return GoMod{}, errors.New("missing module directive")
+	}
+	return mod, nil
+}
+
+func stripGoModComment(line string) string {
+	inQuote := byte(0)
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' && i+1 < len(line) {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '`' {
+			inQuote = c
+			continue
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+	}
+	return line
+}
+
+func parseRequireSpec(spec string) (Require, bool, error) {
+	fields := strings.Fields(spec)
+	if len(fields) < 2 {
+		return Require{}, false, nil
+	}
+	p, err := unquoteGoModToken(fields[0])
+	if err != nil {
+		return Require{}, false, err
+	}
+	v, err := unquoteGoModToken(fields[1])
+	if err != nil {
+		return Require{}, false, err
+	}
+	return Require{Path: p, Version: v}, true, nil
+}
+
+func unquoteGoModToken(tok string) (string, error) {
+	if len(tok) >= 2 && (tok[0] == '"' || tok[0] == '`') {
+		return strconv.Unquote(tok)
+	}
+	return tok, nil
+}
+
+func readBaseVersionTag(root, baseRef string) (string, error) {
+	spec := baseRef + ":" + filepath.ToSlash(versionFileRelPath)
+	out, err := gitOutput(root, "show", spec)
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", spec, err)
+	}
+	m := versionTagValueRe.FindStringSubmatch(out)
+	if m == nil {
+		return "", fmt.Errorf("var Tag not found in %s", spec)
+	}
+	return m[1], nil
+}
+
+func goModDirsAtRef(root, ref string) (map[string]struct{}, error) {
+	out, err := gitOutput(root, "ls-tree", "-r", "--name-only", ref)
+	if err != nil {
+		return nil, fmt.Errorf("list files at %s: %w", ref, err)
+	}
+	dirs := make(map[string]struct{})
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if path.Base(line) != "go.mod" {
+			continue
+		}
+		dirs[path.Dir(line)] = struct{}{}
+	}
+	return dirs, nil
+}
+
+func listRemoteTagCommits(root, remote string) (map[string]string, error) {
+	out, err := gitOutput(root, "ls-remote", "--tags", remote)
+	if err != nil {
+		return nil, fmt.Errorf("list remote tags on %s: %w", remote, err)
+	}
+	tags := make(map[string]string)
+	peeled := make(map[string]bool)
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		sha, ref, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		name, ok := strings.CutPrefix(ref, "refs/tags/")
+		if !ok {
+			continue
+		}
+		if base, isPeeled := strings.CutSuffix(name, "^{}"); isPeeled {
+			tags[base] = sha
+			peeled[base] = true
+			continue
+		}
+		if !peeled[name] {
+			tags[name] = sha
+		}
+	}
+	return tags, nil
+}
+
+func moduleTreeMatches(root, remote, tagSHA, headSHA, dir string) (bool, error) {
+	if _, err := gitOutput(root, "cat-file", "-e", tagSHA+"^{commit}"); err != nil {
+		if _, fetchErr := gitOutput(root, "fetch", "--depth=1", remote, tagSHA); fetchErr != nil {
+			return false, fmt.Errorf("fetch tagged commit %s: %w", tagSHA, fetchErr)
+		}
+	}
+	tagTree, err := gitOutput(root, "rev-parse", "--verify", treeSpec(tagSHA, dir))
+	if err != nil {
+		// The tagged commit may not even contain dir yet; treat that as a mismatch.
+		return false, nil
+	}
+	headTree, err := gitOutput(root, "rev-parse", "--verify", treeSpec(headSHA, dir))
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(tagTree) == strings.TrimSpace(headTree), nil
+}
+
+func treeSpec(commit, dir string) string {
+	if dir == "." {
+		return commit + "^{tree}"
+	}
+	return commit + ":" + dir
+}
+
+func gitOutput(dir string, args ...string) (string, error) {
+	return runCommandWithOutput(dir, "git", args...)
+}
+
+func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
+	if len(res.problems) == 0 {
+		fmt.Fprintf(w, "ok: all %d required %s module tags exist on %s\n", res.trackedCount, res.version, opts.remote)
+		return
+	}
+
+	var missing, mismatched []tagProblem
+	for _, p := range res.problems {
+		reqList := strings.Join(p.requiredBy, ", ")
+		switch p.kind {
+		case problemMissing:
+			missing = append(missing, p)
+			fmt.Fprintf(w, "::error::missing tag %s on %s (required by %s)\n", p.tag, opts.remote, reqList)
+		case problemTreeMismatch:
+			mismatched = append(mismatched, p)
+			fmt.Fprintf(w, "::error::tag %s on %s points at %s, whose %s tree differs from %s (required by %s)\n",
+				p.tag, opts.remote, shortSHA(p.tagSHA), p.dir, shortSHA(p.headSHA), reqList)
+		}
+	}
+
+	if len(missing) > 0 {
+		fmt.Fprintln(w)
+		if opts.fork {
+			fmt.Fprintln(w, "This pull request comes from a fork. Ask a maintainer to run these commands, then re-run this check and all-jobs-are-green:")
+			fmt.Fprintf(w, "  git fetch %s %s\n", opts.remote, res.headSHA)
+		} else {
+			fmt.Fprintln(w, "Run these commands, then re-run this check and all-jobs-are-green:")
+		}
+		for _, p := range missing {
+			fmt.Fprintf(w, "  git tag -am %s %s %s\n", p.tag, p.tag, res.headSHA)
+			fmt.Fprintf(w, "  git push --no-atomic %s refs/tags/%s\n", opts.remote, p.tag)
+		}
+	}
+
+	if len(mismatched) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "One or more tags already exist on the remote with a different module tree.")
+		fmt.Fprintln(w, "Do not move a tag that Go's module proxy or checksum database may have cached.")
+		fmt.Fprintln(w, "Either revert the changes to the module directory so it matches the tag, or update the tag only if you are sure no consumer has fetched it.")
+	}
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}

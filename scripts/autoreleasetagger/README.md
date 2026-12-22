@@ -210,3 +210,13 @@ git list-local-tags
 # Remove local-only tags
 git remove-local-tags
 ```
+
+## Checking Required Module Tags
+
+Pass `-check-required-tags` to verify that every in-repo module reachable from a public module at the base branch's `version.Tag` has its tag on the remote. For modules added since `-base`, the check also verifies that the tagged module tree matches `-head`.
+
+```sh
+go run ./scripts/autoreleasetagger -check-required-tags -base origin/main -head HEAD -remote origin
+```
+
+The `Required Module Tags` workflow (`.github/workflows/required-module-tags.yml`) runs this check on pull requests that touch any `go.mod`. It shares `autoreleasetagger`'s exclusion and untagged module lists so the two stay in sync.
