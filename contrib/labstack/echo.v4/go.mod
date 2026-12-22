@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/DataDog/dd-trace-go/contrib/net/http/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/v2 v2.14.0-dev
-	github.com/labstack/echo/v4 v4.16.1
+	github.com/labstack/echo/v4 v4.16.3
 	github.com/stretchr/testify v1.12.1
 )
 
