@@ -499,5 +499,5 @@ jobs:
         env:
           PORTS: ${{ matrix.ports }}
         run: |
-          read -r -a ports <<< "$PORTS"
+          read -r -a ports <<< "${PORTS//$'\n'/ }"
           ./scripts/cross_build.sh "${ports[@]}"
