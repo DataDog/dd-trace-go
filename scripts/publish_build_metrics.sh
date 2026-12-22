@@ -37,7 +37,7 @@ die() {
 }
 
 mean() {
-  awk 'BEGIN { s = 0 } { for (i = 1; i <= NF; i++) s += $i } END { print s / NF }' <<<"$*"
+  awk 'BEGIN { s = 0 } { for (i = 1; i <= NF; i++) s += $i } END { print s / NF }' <<< "$*"
 }
 
 # Validate environment
@@ -68,19 +68,31 @@ ORCHESTRION_VERSION=$(jq_raw_lf '.orchestrion_version // empty' "$METRICS_FILE")
 OTELC_VERSION=$(jq_raw_lf '.otelc_version // empty' "$METRICS_FILE")
 
 # Read all duration samples into a bash array
-mapfile -t DURATIONS < <(jq_raw_lf '.metrics.build_duration_samples[]' "$METRICS_FILE")
+DURATIONS=()
+while IFS= read -r line; do
+  DURATIONS+=("$line")
+done < <(jq_raw_lf '.metrics.build_duration_samples[]' "$METRICS_FILE")
 
 # Read dependency size attribution (standard mode only; empty otherwise).
 # Sorted descending by size (see measure_build.sh), so index 0 is the single
 # largest dependency, index 1 the second largest, etc.
-mapfile -t DEP_NAMES < <(jq_raw_lf '.metrics.dependency_sizes[]?.name' "$METRICS_FILE")
-mapfile -t DEP_KEYS < <(jq_raw_lf '.metrics.dependency_sizes[]?.metric_key' "$METRICS_FILE")
-mapfile -t DEP_SIZES < <(jq_raw_lf '.metrics.dependency_sizes[]?.size_bytes' "$METRICS_FILE")
+DEP_NAMES=()
+while IFS= read -r line; do
+  DEP_NAMES+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.name' "$METRICS_FILE")
+DEP_KEYS=()
+while IFS= read -r line; do
+  DEP_KEYS+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.metric_key' "$METRICS_FILE")
+DEP_SIZES=()
+while IFS= read -r line; do
+  DEP_SIZES+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.size_bytes' "$METRICS_FILE")
 
 message "Parsed metrics:"
 message "  Sample: $SAMPLE"
 message "  Mode: $MODE"
-message "  Durations: ${DURATIONS[*]}s"
+message "  Durations: ${DURATIONS[*]:-}s"
 message "  Size: $SIZE bytes"
 message "  Dependencies attributed: ${#DEP_KEYS[@]}"
 message "  Go version: $GO_VERSION"
@@ -110,7 +122,7 @@ fi
 # Indexed per-sample durations, plus a flat mean over the numeric samples only
 # (repeated samples of the same build, so a mean is meaningful).
 NUMERIC_DURATIONS=()
-for i in "${!DURATIONS[@]}"; do
+for ((i = 0; i < ${#DURATIONS[@]}; i++)); do
   if [[ "${DURATIONS[$i]}" != "null" ]]; then
     MEASURE_ARGS+=(--measures "go.build.duration_seconds.${i}:${DURATIONS[$i]}")
     NUMERIC_DURATIONS+=("${DURATIONS[$i]}")
@@ -124,7 +136,7 @@ if [[ "${#NUMERIC_DURATIONS[@]}" -gt 0 ]]; then
   MEASURE_ARGS+=(--measures "go.build.duration_seconds:${MEAN_DURATION}")
 fi
 
-for i in "${!DEP_KEYS[@]}"; do
+for ((i = 0; i < ${#DEP_KEYS[@]}; i++)); do
   [[ "$SIZE" != "null" ]] || break
   MEASURE_ARGS+=(--measures "go.build.dependency_size_bytes.${DEP_KEYS[$i]}:${DEP_SIZES[$i]}")
   # Publish dependency size bytes by rank (0 = single largest dependency in this build)
@@ -155,8 +167,8 @@ message "  Cache utilization: ${CACHE_REPORTS[*]:-none reported}"
 
 if [[ "${#MEASURE_ARGS[@]}" -gt 0 ]]; then
   DATADOG_SITE="${DATADOG_SITE:-datadoghq.com}" datadog-ci measure --level job \
-    "${MEASURE_ARGS[@]}" \
-    || die "Failed to publish measures"
+    "${MEASURE_ARGS[@]}" ||
+    die "Failed to publish measures"
 else
   message "No numeric measures to publish (all builds failed); skipping measure publish"
 fi
@@ -183,7 +195,7 @@ if [[ -n "${GO_BUILD_CACHE_SOURCE:-}" ]]; then
   TAGS+=("build.cache.restore_source:${GO_BUILD_CACHE_SOURCE}")
 fi
 
-for i in "${!DEP_NAMES[@]}"; do
+for ((i = 0; i < ${#DEP_NAMES[@]}; i++)); do
   TAGS+=("build.top_dependency_name.${i}:${DEP_NAMES[$i]}")
 done
 
@@ -193,7 +205,7 @@ for tag in "${TAGS[@]}"; do
   TAG_ARGS+=(--tags "$tag")
 done
 
-DATADOG_SITE="${DATADOG_SITE:-datadoghq.com}" datadog-ci tag --level job "${TAG_ARGS[@]}" \
-  || die "Failed to publish tags"
+DATADOG_SITE="${DATADOG_SITE:-datadoghq.com}" datadog-ci tag --level job "${TAG_ARGS[@]}" ||
+  die "Failed to publish tags"
 
 message "Successfully published metrics and tags"
