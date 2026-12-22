@@ -67,21 +67,23 @@ func TestSearchCommitsResponseMissingCommitsReturnsEmptyWhenAllLocalCommitsAreRe
 func TestUploadRepositoryChangesSkipsUploadWhenNoCommitsAreMissing(t *testing.T) {
 	resetCIVisibilityStateForTesting()
 
-	getSearchCommitsFunc = func() (*searchCommitsResponse, error) {
-		return newSearchCommitsResponse(
-			[]string{"remote-1", "remote-2"},
-			[]string{"remote-2", "remote-1"},
-			true,
-		), nil
-	}
-	unshallowGitRepositoryFunc = func() (bool, error) {
-		t.Fatal("unshallow should not run when all commits are already known")
-		return false, nil
-	}
-	sendObjectsPackFileFunc = func(_ string, _ []string, _ []string) (int64, error) {
-		t.Fatal("packfile upload should not run when all commits are already known")
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		getSearchCommits: func() (*searchCommitsResponse, error) {
+			return newSearchCommitsResponse(
+				[]string{"remote-1", "remote-2"},
+				[]string{"remote-2", "remote-1"},
+				true,
+			), nil
+		},
+		unshallowGitRepository: func() (bool, error) {
+			t.Fatal("unshallow should not run when all commits are already known")
+			return false, nil
+		},
+		sendObjectsPackFile: func(_ string, _ []string, _ []string) (int64, error) {
+			t.Fatal("packfile upload should not run when all commits are already known")
+			return 0, nil
+		},
+	})
 
 	bytes, err := uploadRepositoryChanges()
 
@@ -92,26 +94,27 @@ func TestUploadRepositoryChangesSkipsUploadWhenNoCommitsAreMissing(t *testing.T)
 func TestUploadRepositoryChangesReusesInitialMissingCommitsWhenUnshallowIsUnavailable(t *testing.T) {
 	resetCIVisibilityStateForTesting()
 
-	getSearchCommitsFunc = func() (*searchCommitsResponse, error) {
-		return newSearchCommitsResponse(
-			[]string{"local-1", "remote-1", "local-2"},
-			[]string{"remote-1"},
-			true,
-		), nil
-	}
-	unshallowGitRepositoryFunc = func() (bool, error) {
-		return false, nil
-	}
-
 	var uploadedCommit string
 	var uploadedIncludes []string
 	var uploadedExcludes []string
-	sendObjectsPackFileFunc = func(commitSha string, commitsToInclude []string, commitsToExclude []string) (int64, error) {
-		uploadedCommit = commitSha
-		uploadedIncludes = append([]string(nil), commitsToInclude...)
-		uploadedExcludes = append([]string(nil), commitsToExclude...)
-		return 42, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		getSearchCommits: func() (*searchCommitsResponse, error) {
+			return newSearchCommitsResponse(
+				[]string{"local-1", "remote-1", "local-2"},
+				[]string{"remote-1"},
+				true,
+			), nil
+		},
+		unshallowGitRepository: func() (bool, error) {
+			return false, nil
+		},
+		sendObjectsPackFile: func(commitSha string, commitsToInclude []string, commitsToExclude []string) (int64, error) {
+			uploadedCommit = commitSha
+			uploadedIncludes = append([]string(nil), commitsToInclude...)
+			uploadedExcludes = append([]string(nil), commitsToExclude...)
+			return 42, nil
+		},
+	})
 
 	bytes, err := uploadRepositoryChanges()
 
@@ -130,21 +133,23 @@ func TestUploadRepositoryChangesUsesHookSnapshot(t *testing.T) {
 	uploadRelease := make(chan struct{})
 	getSearchCalls := 0
 
-	getSearchCommitsFunc = func() (*searchCommitsResponse, error) {
-		getSearchCalls++
-		if getSearchCalls == 1 {
-			close(uploadStarted)
-			<-uploadRelease
-			return newSearchCommitsResponse([]string{"local-1"}, nil, true), nil
-		}
-		return newSearchCommitsResponse([]string{"local-1"}, []string{"local-1"}, true), nil
-	}
-	unshallowGitRepositoryFunc = func() (bool, error) {
-		return true, nil
-	}
-	sendObjectsPackFileFunc = func(_ string, _ []string, _ []string) (int64, error) {
-		return 42, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		getSearchCommits: func() (*searchCommitsResponse, error) {
+			getSearchCalls++
+			if getSearchCalls == 1 {
+				close(uploadStarted)
+				<-uploadRelease
+				return newSearchCommitsResponse([]string{"local-1"}, nil, true), nil
+			}
+			return newSearchCommitsResponse([]string{"local-1"}, []string{"local-1"}, true), nil
+		},
+		unshallowGitRepository: func() (bool, error) {
+			return true, nil
+		},
+		sendObjectsPackFile: func(_ string, _ []string, _ []string) (int64, error) {
+			return 42, nil
+		},
+	})
 
 	done := make(chan struct{})
 	var bytes int64
@@ -164,6 +169,38 @@ func TestUploadRepositoryChangesUsesHookSnapshot(t *testing.T) {
 	assert.Equal(t, 2, getSearchCalls)
 }
 
+func TestSetRepositoryUploadHooksForTestingDoesNotRaceWithSnapshot(t *testing.T) {
+	resetCIVisibilityStateForTesting()
+	t.Cleanup(resetCIVisibilityStateForTesting)
+
+	const goroutines = 8
+	const iterations = 100
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				_ = snapshotRepositoryUploadHooks()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+					uploadRepositoryChanges: func() (int64, error) { return 0, nil },
+					getSearchCommits: func() (*searchCommitsResponse, error) {
+						return newSearchCommitsResponse(nil, nil, false), nil
+					},
+					unshallowGitRepository: func() (bool, error) { return false, nil },
+					sendObjectsPackFile:    func(_ string, _ []string, _ []string) (int64, error) { return 0, nil },
+				})
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 func TestEnsureSettingsInitializationNilClientFactoryDoesNotStartUpload(t *testing.T) {
 	resetCIVisibilityStateForTesting()
 	t.Cleanup(resetCIVisibilityStateForTesting)
@@ -171,10 +208,12 @@ func TestEnsureSettingsInitializationNilClientFactoryDoesNotStartUpload(t *testi
 	newCIVisibilityClientWithServiceNameFunc = func(_ string) civisibilitynet.Client {
 		return nil
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		t.Fatal("repository upload should not start without a CI Visibility client")
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			t.Fatal("repository upload should not start without a CI Visibility client")
+			return 0, nil
+		},
+	})
 
 	require.NotPanics(t, func() {
 		ensureSettingsInitialization("service")
@@ -197,10 +236,12 @@ func TestEnsureSettingsInitializationGitUploadDisabledDoesNotStartUploadOrRetryS
 			},
 		}
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		t.Fatal("repository upload should not start when git upload is disabled")
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			t.Fatal("repository upload should not start when git upload is disabled")
+			return 0, nil
+		},
+	})
 
 	require.NotPanics(t, func() {
 		ensureSettingsInitialization("service")
@@ -225,10 +266,12 @@ func TestEnsureSettingsInitializationFlakyRetryEnvironmentOverrideEnablesRetries
 			},
 		}
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		t.Fatal("repository upload should not start when git upload is disabled")
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			t.Fatal("repository upload should not start when git upload is disabled")
+			return 0, nil
+		},
+	})
 
 	ensureSettingsInitialization("service")
 	ensureAdditionalFeaturesInitialization("service")
@@ -334,10 +377,12 @@ func TestEnsureSettingsInitializationGitUploadDisabledSettingsErrorDoesNotRegist
 			},
 		}
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		t.Fatal("repository upload should not start when git upload is disabled")
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			t.Fatal("repository upload should not start when git upload is disabled")
+			return 0, nil
+		},
+	})
 
 	require.NotPanics(t, func() {
 		ensureSettingsInitialization("service")
@@ -359,11 +404,13 @@ func TestEnsureSettingsInitializationHandlesNilInitialSettingsResponse(t *testin
 			},
 		}
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		close(uploadStarted)
-		<-uploadRelease
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			close(uploadStarted)
+			<-uploadRelease
+			return 0, nil
+		},
+	})
 
 	require.NotPanics(t, func() {
 		ensureSettingsInitialization("service")
@@ -392,9 +439,11 @@ func TestEnsureSettingsInitializationHandlesNilRetrySettingsResponse(t *testing.
 			},
 		}
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			return 0, nil
+		},
+	})
 
 	require.NotPanics(t, func() {
 		ensureSettingsInitialization("service")
