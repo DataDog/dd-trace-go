@@ -178,12 +178,13 @@ func (h measureHarness) run(t *testing.T, args []string, extraEnv map[string]str
 		t.Fatal(absErr)
 	}
 	cmd := exec.CommandContext(t.Context(), "bash", append([]string{script}, args...)...)
-	env := []string{
-		"PATH=" + h.binDir + ":" + os.Getenv("PATH"),
-		"FAKE_REPO_ROOT=" + h.repoRoot,
-		"STUB_LOG=" + h.logFile,
-		"STUB_STATE=" + h.stateDir,
-	}
+	env := make([]string, 0, 4+len(extraEnv))
+	env = append(env,
+		"PATH="+h.binDir+":"+os.Getenv("PATH"),
+		"FAKE_REPO_ROOT="+h.repoRoot,
+		"STUB_LOG="+h.logFile,
+		"STUB_STATE="+h.stateDir,
+	)
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)
 	}
@@ -500,12 +501,13 @@ func runPublishBuildMetrics(t *testing.T, metricsJSON string, extraEnv map[strin
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), "bash", script)
-	env := []string{
-		"PATH=" + binDir + ":" + os.Getenv("PATH"),
-		"DDCI_LOG=" + logFile,
-		"METRICS_FILE=" + metricsFile,
+	env := make([]string, 0, 4+len(extraEnv))
+	env = append(env,
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"DDCI_LOG="+logFile,
+		"METRICS_FILE="+metricsFile,
 		"DATADOG_API_KEY=test-api-key",
-	}
+	)
 	for k, v := range extraEnv {
 		env = append(env, k+"="+v)
 	}
