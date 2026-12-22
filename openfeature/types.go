@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -160,8 +161,8 @@ type variant struct {
 }
 
 // UnmarshalJSON decodes the value without losing JSON number precision: an
-// integer literal that fits in int64 becomes an int64, and every other number
-// becomes a float64. Integers above 2^53 therefore stay exact.
+// integer literal that fits in int64 becomes an int64, and every other number,
+// including -0, becomes a float64. Integers above 2^53 therefore stay exact.
 func (v *variant) UnmarshalJSON(data []byte) error {
 	var raw struct {
 		Key   string          `json:"key"`
@@ -183,6 +184,9 @@ func decodeVariantValue(data json.RawMessage) (any, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
+	if err := checkJSONNumbers(data); err != nil {
+		return nil, err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var value any
@@ -192,18 +196,50 @@ func decodeVariantValue(data json.RawMessage) (any, error) {
 	return convertJSONNumbers(value)
 }
 
+// checkJSONNumbers rejects a value that holds a number no float64 can hold,
+// such as 1e400. It reads every literal, so a number under a duplicate object
+// key is checked even though decoding keeps only the last value for that key.
+func checkJSONNumbers(data json.RawMessage) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if number, ok := token.(json.Number); ok {
+			if _, err := parseJSONNumber(number); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// parseJSONNumber returns an int64 for an integer literal that fits in int64,
+// and a float64 otherwise. The literal -0 stays a float64 negative zero, as
+// encoding/json decodes it.
+func parseJSONNumber(number json.Number) (any, error) {
+	literal := number.String()
+	if literal != "-0" {
+		if i, err := strconv.ParseInt(literal, 10, 64); err == nil {
+			return i, nil
+		}
+	}
+	f, err := strconv.ParseFloat(literal, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON number %s: %w", literal, err)
+	}
+	return f, nil
+}
+
 // convertJSONNumbers replaces each json.Number with an int64 or a float64.
 func convertJSONNumbers(value any) (any, error) {
 	switch v := value.(type) {
 	case json.Number:
-		if i, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
-			return i, nil
-		}
-		f, err := strconv.ParseFloat(v.String(), 64)
-		if err != nil {
-			return nil, fmt.Errorf("invalid JSON number %s: %w", v, err)
-		}
-		return f, nil
+		return parseJSONNumber(v)
 	case map[string]any:
 		for key, item := range v {
 			converted, err := convertJSONNumbers(item)

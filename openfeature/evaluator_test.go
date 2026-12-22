@@ -363,7 +363,7 @@ func TestVariantValuesKeepJSONNumberPrecision(t *testing.T) {
 			"variations":{"v":{"key":"v","value":{
 				"small":5,"aboveMaxSafeInteger":9007199254740993,
 				"int64Max":9223372036854775807,"int64Min":-9223372036854775808,
-				"aboveInt64":18446744073709551616,"float":5.0,"fraction":0.25,"exponent":1e2,
+				"aboveInt64":18446744073709551616,"float":5.0,"fraction":0.25,"exponent":1e2,"negativeZero":-0,
 				"nested":{"ids":[9007199254740993,-3]}}}},
 			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
 		"integer":{"key":"integer","enabled":true,"variationType":"INTEGER",
@@ -374,10 +374,15 @@ func TestVariantValuesKeepJSONNumberPrecision(t *testing.T) {
 			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
 		"out-of-range":{"key":"out-of-range","enabled":true,"variationType":"NUMERIC",
 			"variations":{"v":{"key":"v","value":1e400}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
+		"out-of-range-duplicate-key":{"key":"out-of-range-duplicate-key","enabled":true,"variationType":"JSON",
+			"variations":{"v":{"key":"v","value":{"x":1e400,"x":1}}},
 			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]}}}`)
 	var cfg universalFlagsConfiguration
 	require.NoError(t, json.Unmarshal(data, &cfg))
 	require.Contains(t, cfg.invalidFlags, "out-of-range", "a number no float64 can hold rejects its flag")
+	require.Contains(t, cfg.invalidFlags, "out-of-range-duplicate-key",
+		"a number no float64 can hold rejects its flag even when a later duplicate key replaces it")
 
 	provider := newDatadogProvider(ProviderConfig{})
 	cleanupProvider(t, provider)
@@ -396,8 +401,12 @@ func TestVariantValuesKeepJSONNumberPrecision(t *testing.T) {
 		"float":               float64(5),
 		"fraction":            0.25,
 		"exponent":            float64(100),
+		"negativeZero":        math.Copysign(0, -1),
 		"nested":              map[string]any{"ids": []any{int64(9007199254740993), int64(-3)}},
 	}, object.Value)
+	negativeZero, ok := object.Value.(map[string]any)["negativeZero"].(float64)
+	require.True(t, ok, "-0 decodes to a float64")
+	assert.True(t, math.Signbit(negativeZero), "-0 keeps its sign")
 
 	integer := provider.IntEvaluation(ctx, "integer", 0, evalCtx)
 	require.Empty(t, integer.ResolutionDetail().ErrorCode)
