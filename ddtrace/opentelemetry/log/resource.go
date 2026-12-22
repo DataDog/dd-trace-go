@@ -15,6 +15,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/otel"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -62,7 +63,13 @@ func buildResource(ctx context.Context, opts ...resource.Option) (*resource.Reso
 	// Step 1: Parse OTEL_RESOURCE_ATTRIBUTES as base layer
 	otelAttrs := make(map[string]string)
 	if otelAttrStr := env.Get(envOtelResourceAttributes); otelAttrStr != "" {
-		otelAttrs = parseOtelResourceAttributes(otelAttrStr)
+		// A malformed value is discarded entirely. The parser error is logged and counted
+		// when the config loads DD_TAGS from the same variable.
+		if attrs, err := otel.ParseResourceAttributes(otelAttrStr); err == nil {
+			for _, attr := range attrs {
+				otelAttrs[attr[0]] = attr[1]
+			}
+		}
 	}
 	if v := cmp.Or(otelAttrs[deploymentEnvironmentNameKey], otelAttrs[deploymentEnvironmentKey]); v != "" {
 		otelAttrs[deploymentEnvironmentNameKey] = v
@@ -182,15 +189,4 @@ func resolveHostname() (string, bool) {
 
 	// Could not determine hostname
 	return "", false
-}
-
-// parseOtelResourceAttributes parses OTEL_RESOURCE_ATTRIBUTES string into a map.
-// Format: key1=value1,key2=value2
-// Invalid entries are silently ignored (best-effort parsing).
-func parseOtelResourceAttributes(str string) map[string]string {
-	res := make(map[string]string)
-	internal.ForEachStringTag(str, internal.OtelTagsDelimeter, func(key, val string) {
-		res[key] = val
-	})
-	return res
 }
