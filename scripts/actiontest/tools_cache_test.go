@@ -27,8 +27,7 @@ func runToolsCacheStep(t *testing.T, workspace, stepName, stepRun string, env []
 	cmd.Env = append(append(os.Environ(), "BASH_ENV=", "SHELLOPTS="), env...)
 	out, err := cmd.Output()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			t.Fatalf("%s: %v\nstdout:\n%s\nstderr:\n%s", stepName, err, out, exitErr.Stderr)
 		}
 		t.Fatalf("%s: %v\nstdout:\n%s", stepName, err, out)
