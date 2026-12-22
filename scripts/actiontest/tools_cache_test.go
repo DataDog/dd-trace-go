@@ -6,6 +6,7 @@
 package actiontest
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,26 @@ import (
 
 	"go.yaml.in/yaml/v3"
 )
+
+func runToolsCacheStep(t *testing.T, workspace, stepName, stepRun string, env []string) []byte {
+	t.Helper()
+	script := filepath.Join(workspace, "step.sh")
+	if err := os.WriteFile(script, []byte(stepRun), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), "bash", "--norc", "--noprofile", "-euo", "pipefail", script)
+	cmd.Dir = workspace
+	cmd.Env = append(append(os.Environ(), "BASH_ENV=", "SHELLOPTS="), env...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			t.Fatalf("%s: %v\nstdout:\n%s\nstderr:\n%s", stepName, err, out, exitErr.Stderr)
+		}
+		t.Fatalf("%s: %v\nstdout:\n%s", stepName, err, out)
+	}
+	return out
+}
 
 func TestToolsCacheRepoRoot(t *testing.T) {
 	if _, err := exec.LookPath("bash"); err != nil {
@@ -50,17 +71,14 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 				if step.Name != "Resolve tools directory" && step.Name != "Install development tools" {
 					continue
 				}
-				script := filepath.Join(workspace, "step.sh")
-				if err := os.WriteFile(script, []byte(step.Run), 0o600); err != nil {
-					t.Fatal(err)
-				}
-				cmd := exec.CommandContext(t.Context(), "bash", "-euo", "pipefail", script)
-				cmd.Dir = workspace
-				cmd.Env = append(os.Environ(), "GITHUB_WORKSPACE="+workspace, "GITHUB_OUTPUT="+output, "BIN_DIR=", "REPO_ROOT="+repoRoot, "TOOLS_BIN="+wantToolsBin)
-				out, err := cmd.CombinedOutput()
-				if err != nil {
-					t.Fatalf("%s: %v\n%s", step.Name, err, out)
-				}
+				out := runToolsCacheStep(t, workspace, step.Name, step.Run, []string{
+					"GITHUB_WORKSPACE=" + workspace,
+					"GITHUB_OUTPUT=" + output,
+					"BIN_DIR=",
+					"RUNNER_OS=Linux",
+					"REPO_ROOT=" + repoRoot,
+					"TOOLS_BIN=" + wantToolsBin,
+				})
 				if step.Name == "Install development tools" {
 					installed = true
 					lines := strings.Split(strings.TrimSpace(string(out)), "\n")
@@ -86,4 +104,32 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("windows-default-tools-bin", func(t *testing.T) {
+		var resolveStep actionStep
+		for _, step := range action.Runs.Steps {
+			if step.Name == "Resolve tools directory" {
+				resolveStep = step
+				break
+			}
+		}
+		if resolveStep.Run == "" {
+			t.Fatal("Resolve tools directory step not found")
+		}
+		for _, ghWorkspace := range []string{"D:/a/dd-trace-go/dd-trace-go", "C:/a/dd-trace-go/dd-trace-go"} {
+			workspace := t.TempDir()
+			output := filepath.Join(workspace, "output")
+			runToolsCacheStep(t, workspace, resolveStep.Name, resolveStep.Run, []string{
+				"GITHUB_WORKSPACE=" + ghWorkspace,
+				"GITHUB_OUTPUT=" + output,
+				"BIN_DIR=",
+				"RUNNER_OS=Windows",
+			})
+			resolved, err := os.ReadFile(output)
+			const want = "tools-bin=C:/Users/Public/dd-trace-go-tools-bin"
+			if err != nil || strings.TrimSpace(string(resolved)) != want {
+				t.Fatalf("workspace=%s resolved = %q, want %q, err=%v", ghWorkspace, resolved, want, err)
+			}
+		}
+	})
 }

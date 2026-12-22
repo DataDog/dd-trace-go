@@ -47,7 +47,9 @@ inputs:
     default: ""
     description: >-
       Directory for the tool binaries. Defaults to bin/ under the
-      workspace; a relative value is resolved against the workspace.
+      workspace on Unix, or a workspace-independent path on Windows so
+      runners with different workspace drives share one cache version; a
+      relative value is resolved against the workspace.
   cache-metrics:
     required: false
     default: ""
@@ -71,10 +73,18 @@ runs:
       shell: bash
       env:
         BIN_DIR: ${{ inputs.tools-bin }}
+        RUNNER_OS: ${{ runner.os }}
       run: |
         set -euo pipefail
 
-        tools_bin="${BIN_DIR:-bin}"
+        tools_bin="${BIN_DIR:-}"
+        if [[ -z "$tools_bin" ]]; then
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            tools_bin="C:/Users/Public/dd-trace-go-tools-bin"
+          else
+            tools_bin="bin"
+          fi
+        fi
         case "$tools_bin" in
           /* | [A-Za-z]:[\\/]*) ;;
           *) tools_bin="${GITHUB_WORKSPACE}/${tools_bin}" ;;

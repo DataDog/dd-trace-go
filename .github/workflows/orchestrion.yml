@@ -491,6 +491,14 @@ jobs:
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
+      - name: Report cache metrics to Datadog
+        if: always()
+        continue-on-error: true
+        uses: ./dd-trace-go/.github/actions/cache-metrics
+        with:
+          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
+          measure-sizes: ${{ github.event_name != 'pull_request' }}
   # This is a simple join point to make it easy to set up branch protection rules in GitHub.
   integration-test-done:
     name: Orchestrion Integration Tests
