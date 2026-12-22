@@ -98,13 +98,14 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 				t.Fatal("install step not found")
 			}
 			resolved, err := os.ReadFile(output)
-			if err != nil || strings.TrimSpace(string(resolved)) != "tools-bin="+wantToolsBin {
-				t.Fatalf("resolved tools directory = %q, want tools-bin=%s, err=%v", resolved, wantToolsBin, err)
+			wantOutput := "tools-bin=" + wantToolsBin + "\ncache-path=" + wantToolsBin
+			if err != nil || strings.TrimSpace(string(resolved)) != wantOutput {
+				t.Fatalf("resolved tools directory = %q, want %q, err=%v", resolved, wantOutput, err)
 			}
 		})
 	}
 
-	t.Run("windows-default-tools-bin", func(t *testing.T) {
+	t.Run("windows-relative-cache-path", func(t *testing.T) {
 		var resolveStep actionStep
 		for _, step := range action.Runs.Steps {
 			if step.Name == "Resolve tools directory" {
@@ -125,7 +126,7 @@ func TestToolsCacheRepoRoot(t *testing.T) {
 				"RUNNER_OS=Windows",
 			})
 			resolved, err := os.ReadFile(output)
-			const want = "tools-bin=C:/Users/Public/dd-trace-go-tools-bin"
+			want := "tools-bin=" + ghWorkspace + "/bin\ncache-path=bin"
 			if err != nil || strings.TrimSpace(string(resolved)) != want {
 				t.Fatalf("workspace=%s resolved = %q, want %q, err=%v", ghWorkspace, resolved, want, err)
 			}

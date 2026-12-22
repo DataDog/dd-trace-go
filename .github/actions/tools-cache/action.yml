@@ -47,9 +47,9 @@ inputs:
     default: ""
     description: >-
       Directory for the tool binaries. Defaults to bin/ under the
-      workspace on Unix, or a workspace-independent path on Windows so
-      runners with different workspace drives share one cache version; a
-      relative value is resolved against the workspace.
+      workspace; a relative value is resolved against the workspace and
+      passed as a workspace-relative path to actions/cache on Windows so
+      runners on different drives share one cache entry.
   cache-metrics:
     required: false
     default: ""
@@ -77,28 +77,34 @@ runs:
       run: |
         set -euo pipefail
 
-        tools_bin="${BIN_DIR:-}"
-        if [[ -z "$tools_bin" ]]; then
-          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
-            tools_bin="C:/Users/Public/dd-trace-go-tools-bin"
-          else
-            tools_bin="bin"
-          fi
-        fi
+        raw_bin="${BIN_DIR:-bin}"
+        tools_bin="$raw_bin"
+        is_relative=0
         case "$tools_bin" in
           /* | [A-Za-z]:[\\/]*) ;;
-          *) tools_bin="${GITHUB_WORKSPACE}/${tools_bin}" ;;
+          *)
+            is_relative=1
+            tools_bin="${GITHUB_WORKSPACE}/${tools_bin}"
+            ;;
         esac
         if command -v cygpath > /dev/null; then
           tools_bin="$(cygpath -m "$tools_bin")"
         fi
+        # Pass a workspace-relative path to actions/cache on Windows so
+        # runners on different drives (C:\a vs D:\a) share one cache
+        # version and extract into their own workspace under tar -P -C.
+        cache_path="$tools_bin"
+        if [[ "${RUNNER_OS:-}" == "Windows" && "$is_relative" == "1" ]]; then
+          cache_path="${raw_bin//\\//}"
+        fi
         echo "tools-bin=${tools_bin}" >> "$GITHUB_OUTPUT"
+        echo "cache-path=${cache_path}" >> "$GITHUB_OUTPUT"
 
     - name: Restore tools cache
       id: cache-tools-restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.tools-dir.outputs.tools-bin }}
+        path: ${{ steps.tools-dir.outputs.cache-path }}
         # Key on the resolved Go MINOR (setup-go's go-version-key output):
         # `stable` silently changes meaning when a new Go minor ships, and
         # the exact patch would invalidate every tools cache on each patch
@@ -140,7 +146,7 @@ runs:
       if: success() && steps.cache-tools-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.tools-dir.outputs.tools-bin }}
+        path: ${{ steps.tools-dir.outputs.cache-path }}
         key: ${{ steps.cache-tools-restore.outputs.cache-primary-key }}
 
     # Additive convenience: later steps find the binaries on PATH. Jobs
