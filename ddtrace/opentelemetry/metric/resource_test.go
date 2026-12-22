@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
 )
 
@@ -130,6 +131,46 @@ func TestBuildDatadogResource_DeprecatedEnvironmentOnExport(t *testing.T) {
 	assert.Equal(t, "dd-env", attrMap["deployment.environment"])
 }
 
+func TestBuildDatadogResource_MalformedOtelResourceAttributes(t *testing.T) {
+	t.Setenv(envOtelResourceAttributes, "service.name=svc,invalid")
+
+	res, err := buildDatadogResource(context.Background())
+	require.NoError(t, err)
+
+	built := attributesByKey(res)
+	assert.NotContains(t, built, "invalid")
+	assert.NotEqual(t, "svc", built["service.name"])
+
+	mp, reader := newTestMeterProvider(sdkmetric.WithResource(res))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	exported := attributesByKey(collectResourceMetrics(t, reader).Resource)
+	assert.NotContains(t, exported, "invalid")
+}
+
+func TestBuildDatadogResource_PercentEncodedOtelResourceAttributes(t *testing.T) {
+	t.Setenv(envOtelResourceAttributes, "resource.test=comma%2Cequals%3Dvalue")
+
+	res, err := buildDatadogResource(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, "comma,equals=value", attributesByKey(res)["resource.test"])
+
+	mp, reader := newTestMeterProvider(sdkmetric.WithResource(res))
+	t.Cleanup(func() { _ = mp.Shutdown(context.Background()) })
+
+	exported := attributesByKey(collectResourceMetrics(t, reader).Resource)
+	assert.Equal(t, "comma,equals=value", exported["resource.test"])
+}
+
+func attributesByKey(res *resource.Resource) map[string]string {
+	attrs := make(map[string]string)
+	for _, attr := range res.Attributes() {
+		attrs[string(attr.Key)] = attr.Value.AsString()
+	}
+	return attrs
+}
+
 // TestBuildDatadogResource_Hostname verifies hostname resolution priority:
 // 1. OTEL_RESOURCE_ATTRIBUTES[host.name] (always wins)
 // 2. DD_HOSTNAME (only if DD_TRACE_REPORT_HOSTNAME=true)
@@ -230,54 +271,6 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 
 // TestParseOtelResourceAttributes verifies parsing of OTEL_RESOURCE_ATTRIBUTES
 // format (key1=value1,key2=value2) with proper handling of spaces and empty strings.
-func TestParseOtelResourceAttributes(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    string
-		expected map[string]string
-	}{
-		{
-			name:  "single attribute",
-			input: "key1=value1",
-			expected: map[string]string{
-				"key1": "value1",
-			},
-		},
-		{
-			name:  "multiple attributes",
-			input: "key1=value1,key2=value2,key3=value3",
-			expected: map[string]string{
-				"key1": "value1",
-				"key2": "value2",
-				"key3": "value3",
-			},
-		},
-		{
-			name:  "with spaces",
-			input: "key1=value1, key2=value2 , key3=value3",
-			expected: map[string]string{
-				"key1": "value1",
-				"key2": "value2",
-				"key3": "value3",
-			},
-		},
-		{
-			name:     "empty string",
-			input:    "",
-			expected: map[string]string{},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := parseOtelResourceAttributes(tt.input)
-			assert.Equal(t, tt.expected, result)
-		})
-	}
-}
-
-// TestGetHostname verifies the hostname() function's logic for determining
-// whether to add hostname and what value to use based on env vars and OTEL attrs.
 func TestGetHostname(t *testing.T) {
 	tests := []struct {
 		name              string
