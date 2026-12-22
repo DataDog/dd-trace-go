@@ -148,6 +148,15 @@ func TestBuildDatadogResource_MalformedOtelResourceAttributes(t *testing.T) {
 	assert.NotContains(t, exported, "invalid")
 }
 
+func TestBuildDatadogResource_InvalidPercentEncodingOtelResourceAttributes(t *testing.T) {
+	t.Setenv(envOtelResourceAttributes, "a=50%,b=c")
+
+	res, err := buildDatadogResource(context.Background())
+	require.NoError(t, err)
+
+	assert.NotContains(t, attributesByKey(res), "b")
+}
+
 func TestBuildDatadogResource_PercentEncodedOtelResourceAttributes(t *testing.T) {
 	t.Setenv(envOtelResourceAttributes, "resource.test=comma%2Cequals%3Dvalue")
 
@@ -269,8 +278,8 @@ func TestBuildDatadogResource_Hostname(t *testing.T) {
 	})
 }
 
-// TestParseOtelResourceAttributes verifies parsing of OTEL_RESOURCE_ATTRIBUTES
-// format (key1=value1,key2=value2) with proper handling of spaces and empty strings.
+// TestGetHostname verifies the hostname() function's logic for determining
+// whether to add hostname and what value to use based on env vars and OTEL attrs.
 func TestGetHostname(t *testing.T) {
 	tests := []struct {
 		name              string
