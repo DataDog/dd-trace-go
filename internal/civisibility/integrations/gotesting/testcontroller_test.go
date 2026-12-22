@@ -176,20 +176,27 @@ type testControllerScenario struct {
 }
 
 func runTestControllerScenarios(sequential, parallel []testControllerScenario, workers int) int {
-	profileTarget := flag.Lookup("test.coverprofile").Value.String()
-	var profileDir string
-	var profiles []string
-	if profileTarget != "" {
-		if !filepath.IsAbs(profileTarget) {
-			profileTarget = filepath.Join(flag.Lookup("test.outputdir").Value.String(), profileTarget)
+	outputDir := flag.Lookup("test.outputdir").Value.String()
+	resolveOutput := func(flagName string) string {
+		target := flag.Lookup(flagName).Value.String()
+		if target != "" && !filepath.IsAbs(target) {
+			return filepath.Join(outputDir, target)
 		}
+		return target
+	}
+	profileTarget := resolveOutput("test.coverprofile")
+	testLogTarget := resolveOutput("test.testlogfile")
+	var tempDir string
+	var profiles []string
+	var testLogs []string
+	if profileTarget != "" || testLogTarget != "" {
 		var err error
-		profileDir, err = os.MkdirTemp("", "gotesting-cover-*")
+		tempDir, err = os.MkdirTemp("", "gotesting-pool-*")
 		if err != nil {
-			fmt.Printf("create scenario coverage directory: %v\n", err)
+			fmt.Printf("create scenario artifacts directory: %v\n", err)
 			return 1
 		}
-		defer func() { _ = os.RemoveAll(profileDir) }()
+		defer func() { _ = os.RemoveAll(tempDir) }()
 	}
 	run := func(scenarios []testControllerScenario, limit int, disableGitUpload bool) int {
 		type result struct {
@@ -201,14 +208,19 @@ func runTestControllerScenarios(sequential, parallel []testControllerScenario, w
 		args := make([][]string, len(scenarios))
 		for i, scenario := range scenarios {
 			extraArgs := slices.Clone(scenario.extraArgs)
-			if profileDir != "" {
-				profile := filepath.Join(profileDir, fmt.Sprintf("%d.out", len(profiles)))
+			if profileTarget != "" {
+				profile := filepath.Join(tempDir, fmt.Sprintf("%d.out", len(profiles)))
 				profiles = append(profiles, profile)
 				if err := os.Mkdir(profile+".covdata", 0o700); err != nil {
 					fmt.Printf("create scenario runtime coverage directory: %v\n", err)
 					return 1
 				}
 				extraArgs = append(extraArgs, "-test.coverprofile="+profile, "-test.gocoverdir="+profile+".covdata")
+			}
+			if testLogTarget != "" {
+				testLog := filepath.Join(tempDir, fmt.Sprintf("%d.testlog", len(testLogs)))
+				testLogs = append(testLogs, testLog)
+				extraArgs = append(extraArgs, "-test.testlogfile="+testLog)
 			}
 			args[i] = buildTestControllerSubprocessArgs(os.Args[1:], scenario.runFilter, extraArgs...)
 		}
@@ -267,7 +279,60 @@ func runTestControllerScenarios(sequential, parallel []testControllerScenario, w
 			}
 		}
 	}
+	if testLogTarget != "" {
+		if err := mergeTestControllerTestLogs(testLogTarget, testLogs); err != nil {
+			fmt.Printf("merge scenario test logs: %v\n", err)
+			if code == 0 {
+				code = 1
+			}
+		}
+	}
 	return code
+}
+
+func mergeTestControllerTestLogs(target string, paths []string) error {
+	const header = "# test log\n"
+	wd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	var combined bytes.Buffer
+	combined.WriteString(header)
+	needResetWD := false
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		body, ok := bytes.CutPrefix(data, []byte(header))
+		if !ok {
+			if len(bytes.TrimSpace(data)) == 0 {
+				continue
+			}
+			return fmt.Errorf("%s: missing test log header", path)
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			continue
+		}
+		if needResetWD {
+			fmt.Fprintf(&combined, "chdir %s\n", wd)
+			needResetWD = false
+		}
+		for line := range bytes.SplitSeq(body, []byte("\n")) {
+			if len(line) == 0 {
+				continue
+			}
+			if bytes.HasPrefix(line, []byte("chdir ")) {
+				needResetWD = true
+			}
+			combined.Write(line)
+			combined.WriteByte('\n')
+		}
+	}
+	return os.WriteFile(target, combined.Bytes(), 0o600)
 }
 
 func mergeTestControllerCoverprofiles(target, mode string, paths []string) error {
@@ -2114,5 +2179,45 @@ func TestProcessRetryControllerMergeCoverprofiles(t *testing.T) {
 				t.Fatalf("empty profiles: %v, %v", profiles, err)
 			}
 		})
+	}
+}
+
+func TestProcessRetryControllerMergeTestLogs(t *testing.T) {
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := filepath.Join(dir, "0.testlog")
+	second := filepath.Join(dir, "1.testlog")
+	empty := filepath.Join(dir, "2.testlog")
+	missing := filepath.Join(dir, "missing.testlog")
+	if err := os.WriteFile(first, []byte("# test log\ngetenv FOO\nchdir /tmp\nstat rel.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte("# test log\nopen pkg.go\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "merged.testlog")
+	if err := mergeTestControllerTestLogs(target, []string{first, empty, missing, second}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "# test log\ngetenv FOO\nchdir /tmp\nstat rel.txt\nchdir " + wd + "\nopen pkg.go\n"
+	if string(got) != want {
+		t.Fatalf("merged test log:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	bad := filepath.Join(dir, "bad.testlog")
+	if err := os.WriteFile(bad, []byte("getenv FOO\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mergeTestControllerTestLogs(target, []string{bad}); err == nil {
+		t.Fatal("expected error for test log without header")
 	}
 }
