@@ -26,7 +26,7 @@ import (
 func TestITRCoverageBackfillManualFixture(t *testing.T) {
 	fixtureDir := filepath.Join("..", "fixtures", "itrbackfill", "manual")
 	goCache := sharedFixtureGoCache(t)
-	binaryPath := buildFixture(t, fixtureDir, goCache, "count", false, "")
+	binaryPath := buildFixture(t, fixtureDir, t.TempDir(), goCache, "count", false, "")
 	for _, test := range []struct {
 		name              string
 		extraEnv          []string
@@ -70,9 +70,16 @@ func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
 		t.Logf("using the exported orchestrion binary %s", orchestrionPath)
 	}
 
+	binDir := t.TempDir()
 	binaries := make(map[string]string, 3)
-	for _, coverMode := range []string{"count", "atomic", "set"} {
-		binaries[coverMode] = buildFixture(t, fixtureDir, goCache, coverMode, true, orchestrionPath)
+	binaryForMode := func(t *testing.T, coverMode string) string {
+		t.Helper()
+		if path, ok := binaries[coverMode]; ok {
+			return path
+		}
+		path := buildFixture(t, fixtureDir, binDir, goCache, coverMode, true, orchestrionPath)
+		binaries[coverMode] = path
+		return path
 	}
 	for _, test := range []struct {
 		name              string
@@ -115,7 +122,7 @@ func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
 				args = append(args, "-test.coverprofile="+profile)
 			}
 			args = append(args, test.extraTestArgs...)
-			runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, test.extraEnv, false, 5*time.Minute, binaries[test.coverMode], args...)
+			runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, test.extraEnv, false, 5*time.Minute, binaryForMode(t, test.coverMode), args...)
 			if test.withProfile && !test.skipProfileAssert {
 				profilePaths := test.profilePaths
 				if len(profilePaths) == 0 {
@@ -187,14 +194,14 @@ func sharedFixtureGoCache(t *testing.T) string {
 	return goCache
 }
 
-func buildFixture(t *testing.T, fixtureDir, goCache, coverMode string, orchestrion bool, orchestrionPath string) string {
+func buildFixture(t *testing.T, fixtureDir, outDir, goCache, coverMode string, orchestrion bool, orchestrionPath string) string {
 	t.Helper()
 
 	binaryName := "itrbackfill-" + coverMode + ".test"
 	if runtime.GOOS == "windows" {
 		binaryName += ".exe"
 	}
-	binaryPath, err := filepath.Abs(filepath.Join(t.TempDir(), binaryName))
+	binaryPath, err := filepath.Abs(filepath.Join(outDir, binaryName))
 	if err != nil {
 		t.Fatal(err)
 	}
