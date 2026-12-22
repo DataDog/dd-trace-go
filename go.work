@@ -63,6 +63,8 @@ use (
 	./contrib/gocql/gocql
 	./contrib/gocql/gocql/otelc
 	./contrib/gofiber/fiber.v2
+	./contrib/go-kratos/kratos.v3
+	./contrib/go-kratos/kratos.v3/otelc
 	./contrib/gofiber/fiber.v2/otelc
 	./contrib/gomodule/redigo
 	./contrib/gomodule/redigo/otelc

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"weak"
 
 	"golang.org/x/time/rate"
 
@@ -144,7 +145,8 @@ func (sr *SamplingRule) AllowOne(now time.Time) (bool, float64) {
 	if sr.limiter == nil {
 		return true, 1.0
 	}
-	return sr.limiter.AllowOne(now)
+	decision, effective := sr.limiter.decide(now, false)
+	return decision.Allowed, effective
 }
 
 // EqualsFalseNegative compares two SamplingRules. The result may be false
@@ -500,36 +502,194 @@ type RateLimiter struct {
 	Seen        float64   // +checklocks:mu
 	PrevAllowed float64   // +checklocks:mu
 	PrevSeen    float64   // +checklocks:mu
+	tokens      float64   // +checklocks:mu
+	tail        *debit    // +checklocks:mu
+	refilledAt  uint64    // +checklocks:mu
+	tracking    bool      // +checklocks:mu
+	lastDebit   time.Time // +checklocks:mu
+	sequence    uint64    // +checklocks:mu
+	currentFrom uint64    // +checklocks:mu
+	prevFrom    uint64    // +checklocks:mu
 }
 
 // AllowOne returns whether a single event is allowed and the effective rate.
 func (r *RateLimiter) AllowOne(now time.Time) (bool, float64) {
+	decision, effective := r.decide(now, false)
+	return decision.Allowed, effective
+}
+
+// Decision identifies one limiter attempt. The span owns it until the
+// sampling rule is finalized; do not copy it after handing it to the span.
+type Decision struct {
+	limiter *RateLimiter
+	debit   *debit
+	id      uint64
+	Allowed bool
+	// EffectiveRate belongs to this attempt, even if a child samples the same trace.
+	EffectiveRate float64
+}
+
+// From reports whether this is a live decision from the given limiter.
+func (d Decision) From(r *RateLimiter) bool {
+	return r != nil && d.limiter == r
+}
+
+// Decide records a sampling attempt that may be canceled by a later rule.
+func (r *RateLimiter) Decide(now time.Time) (Decision, float64) {
+	return r.decide(now, true)
+}
+
+func (r *RateLimiter) decide(now time.Time, reversible bool) (Decision, float64) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if d := now.Sub(r.PrevTime); d >= time.Second {
 		if d.Truncate(time.Second) == time.Second && r.Seen > 0 {
+			r.prevFrom = r.currentFrom
 			r.PrevAllowed = r.Allowed
 			r.PrevSeen = r.Seen
 		} else {
+			r.prevFrom = r.sequence + 1
 			r.PrevAllowed = 0
 			r.PrevSeen = 0
 		}
+		r.currentFrom = r.sequence + 1
 		r.PrevTime = now
 		r.Allowed = 0
 		r.Seen = 0
 	}
 	r.Seen++
-	var sampled bool
-	if r.Limiter.AllowN(now, 1) {
+	r.sequence++
+	d := Decision{limiter: r, id: r.sequence}
+	d.Allowed = r.allowLocked(now, reversible, &d)
+	if d.Allowed {
 		r.Allowed++
-		sampled = true
 	}
-	er := (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
-	return sampled, er
+	d.EffectiveRate = (r.PrevAllowed + r.Allowed) / (r.PrevSeen + r.Seen)
+	return d, d.EffectiveRate
+}
+
+// Commit releases the refund checkpoint when a span's decision is final.
+func (d *Decision) Commit() {
+	if d.debit != nil {
+		r := d.limiter
+		r.mu.Lock()
+		r.releaseLocked(d, false)
+		r.mu.Unlock()
+	}
+	*d = Decision{}
+}
+
+// Cancel removes a discarded attempt from its original statistics window.
+// Once the bucket has refilled, its old debits cannot create new capacity.
+func (d *Decision) Cancel() {
+	r := d.limiter
+	if r == nil {
+		return
+	}
+	d.limiter = nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.releaseLocked(d, true)
+	switch {
+	case d.id >= r.currentFrom:
+		r.Seen--
+		if d.Allowed {
+			r.Allowed--
+		}
+	case d.id >= r.prevFrom:
+		r.PrevSeen--
+		if d.Allowed {
+			r.PrevAllowed--
+		}
+	}
+}
+
+// Each live decision needs just the largest pre-draw balance until the
+// next reversible decision. Earlier decisions own the forward chain; a
+// limiter's tail must not keep abandoned decisions alive.
+type debit struct {
+	prev weak.Pointer[debit]
+	next *debit
+	peak float64
+}
+
+// +checklocks:r.mu
+func (r *RateLimiter) releaseLocked(d *Decision, cancel bool) {
+	node := d.debit
+	d.debit = nil
+	if node == nil || d.id < r.refilledAt {
+		return
+	}
+	if cancel {
+		// The highest later balance limits how much of this token
+		// survives intervening refills, including fractional refunds.
+		var peak float64
+		for p := node; p != nil; p = p.next {
+			peak = max(peak, p.peak)
+		}
+		refund := min(1, float64(r.Limiter.Burst())-peak)
+		r.tokens += refund
+		for p := node; p != nil; p = p.next {
+			p.peak += refund
+		}
+	}
+	// Merge this interval into its predecessor without losing a peak
+	// needed for an older, still reversible decision.
+	prev := node.prev.Value()
+	if prev != nil {
+		prev.peak = max(prev.peak, node.peak)
+		prev.next = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		r.tail = prev
+	}
+}
+
+// +checklocks:r.mu
+func (r *RateLimiter) allowLocked(now time.Time, reversible bool, d *Decision) bool {
+	if !reversible && !r.tracking {
+		return r.Limiter.AllowN(now, 1)
+	}
+	limit := r.Limiter.Limit()
+	if limit == rate.Inf {
+		return true
+	}
+	burst := float64(r.Limiter.Burst())
+	var tokens float64
+	if r.tracking {
+		elapsed := max(0, now.Sub(r.lastDebit).Seconds())
+		tokens = min(burst, r.tokens+elapsed*float64(limit))
+	} else {
+		tokens = r.Limiter.TokensAt(now)
+	}
+	if tokens < 1 {
+		return false
+	}
+	if tokens == burst {
+		r.refilledAt = r.sequence
+		r.tail = nil
+	} else if r.tail != nil {
+		r.tail.peak = max(r.tail.peak, tokens)
+	}
+	if reversible {
+		d.debit = &debit{prev: weak.Make(r.tail)}
+		if r.tail != nil {
+			r.tail.next = d.debit
+		}
+		r.tail = d.debit
+	}
+	r.tracking = true
+	r.tokens = tokens - 1
+	r.lastDebit = now
+	return true
 }
 
 // Limit returns the configured rate limit in events per second.
 func (r *RateLimiter) Limit() float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return float64(r.Limiter.Limit())
 }
 

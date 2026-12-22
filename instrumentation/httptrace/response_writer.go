@@ -55,7 +55,7 @@ func (w *responseWriter) Status() int {
 }
 
 // Committed tells if the response is started, so that a block response cannot
-// replace it. It is true after a Write, after a WriteHeader with a status,
+// replace it. It is true after a Write, after a WriteHeader with a final status,
 // after a Flush that is known to be on the wire, and after a successful
 // Hijack. It exists because a Hijack commits with the status 0, which Status()
 // cannot express.
@@ -88,6 +88,11 @@ func (w *responseWriter) WriteHeader(status int) {
 		return
 	}
 	w.ResponseWriter.WriteHeader(status)
+	// net/http permits multiple informational responses before the final
+	// header. Only 101 switches protocols and ends the HTTP exchange.
+	if status >= 100 && status < 200 && status != http.StatusSwitchingProtocols {
+		return
+	}
 	// net/http only allows the statuses 100 to 999, so the clamp is for
 	// writers that allow anything: a wrap-around must not give status 0.
 	w.status = int32(min(max(status, math.MinInt32), math.MaxInt32))

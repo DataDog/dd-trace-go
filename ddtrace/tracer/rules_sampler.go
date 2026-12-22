@@ -93,7 +93,7 @@ func (r *rulesSampler) SampleTrace(s *Span) bool {
 	if s == nil {
 		return false
 	}
-	return r.traces.sampleRules(s)
+	return r.traces.sampleRules(s, false)
 }
 
 func (r *rulesSampler) SampleTraceGlobalRate(s *Span) bool {
@@ -173,11 +173,11 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	if math.IsNaN(rate) {
 		return false
 	}
-	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
+	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now(), false)
 	return true
 }
 
-func (rs *traceRulesSampler) sampleRules(span *Span) bool {
+func (rs *traceRulesSampler) sampleRules(span *Span, staged bool) bool {
 	rs.mu.RLock()
 	rules := rs.rules
 	rs.mu.RUnlock()
@@ -203,7 +203,7 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	case Dynamic:
 		sampler = samplernames.RemoteDynamicRule
 	}
-	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now())
+	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now(), staged)
 	return true
 }
 

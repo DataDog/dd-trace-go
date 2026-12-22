@@ -48,6 +48,7 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go-chi/chi/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/go-kratos/kratos.v3/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v7/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go-redis/redis.v8/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/go-redis/redis/otelc/v2"
