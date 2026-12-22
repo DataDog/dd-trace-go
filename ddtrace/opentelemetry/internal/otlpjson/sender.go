@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -55,6 +57,9 @@ type SenderConfig struct {
 	// RejectedField is the partialSuccess member counting rejected items
 	// ("rejectedLogRecords" or "rejectedDataPoints").
 	RejectedField string
+	// TLS sets the server CA and the client certificate. Nil keeps the system trust
+	// store and no client certificate. It requires an https URL.
+	TLS *tls.Config
 }
 
 // Sender POSTs OTLP/JSON bodies, retrying the failures the OTLP spec marks as retryable.
@@ -85,15 +90,26 @@ func (s *Sender) Buffer() (buf *[]byte, release func()) {
 func (s *Sender) Close() { s.client.CloseIdleConnections() }
 
 // NewSender returns a Sender using dd-trace-go's default HTTP client settings:
-// proxy from the environment and the system trust store.
-func NewSender(cfg SenderConfig) *Sender {
+// proxy from the environment, and the system trust store unless cfg.TLS says otherwise.
+//
+// It fails when cfg.TLS is set and the URL is plain http, since the TLS settings
+// would silently never be used. The error does not contain the URL, which can hold credentials.
+func NewSender(cfg SenderConfig) (*Sender, error) {
+	client := internal.DefaultHTTPClient(cfg.Timeout, false)
+	if cfg.TLS != nil {
+		if u, err := url.Parse(cfg.URL); err == nil && u.Scheme == "http" {
+			return nil, fmt.Errorf("OTLP %s exporter: OTEL_EXPORTER_OTLP_*CERTIFICATE/CLIENT_CERTIFICATE/CLIENT_KEY are set but the endpoint is not https", cfg.Signal)
+		}
+		// DefaultHTTPClient always returns an *http.Transport.
+		client.Transport.(*http.Transport).TLSClientConfig = cfg.TLS
+	}
 	return &Sender{
 		cfg:             cfg,
-		client:          internal.DefaultHTTPClient(cfg.Timeout, false),
+		client:          client,
 		initialInterval: defaultInitialInterval,
 		maxInterval:     defaultMaxInterval,
 		maxElapsedTime:  defaultMaxElapsedTime,
-	}
+	}, nil
 }
 
 // Send posts body, an encoded OTLP/JSON request. It retries on 429, 502, 503
