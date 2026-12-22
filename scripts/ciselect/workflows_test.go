@@ -289,7 +289,7 @@ func verifyBuildMetricsCfgScript(t *testing.T, cfgRun string) {
 		}
 		got := make(map[string]string)
 		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
-			k, v, ok := strings.Cut(line, "=")
+			k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
 			if ok {
 				got[k] = v
 			}

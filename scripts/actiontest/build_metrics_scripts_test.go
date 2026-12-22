@@ -523,6 +523,7 @@ func runPublishBuildMetrics(t *testing.T, metricsJSON string, extraEnv map[strin
 	var calls []datadogCICall
 	var cur *datadogCICall
 	for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+		line = strings.TrimRight(line, "\r")
 		switch {
 		case strings.HasPrefix(line, "CALL SITE="):
 			calls = append(calls, datadogCICall{Site: strings.TrimPrefix(line, "CALL SITE=")})
