@@ -303,6 +303,43 @@ func TestLogWriterProcessTags(t *testing.T) {
 	}
 }
 
+func TestLogWriterLineLimit(t *testing.T) {
+	var out bytes.Buffer
+	h := &logTraceWriter{w: &out}
+	h.resetBuffer()
+	first := newSpan("first", "service", "resource", 1, 2, 3)
+	last := newSpan("last", "service", "", 4, 2, 1)
+	trace := []*Span{first, last}
+	h.add(trace)
+	h.flush()
+	padding := logBufferLimit - out.Len()
+
+	for _, extra := range []int{0, 1} {
+		out.Reset()
+		trace[1] = newSpan("last", "service", strings.Repeat("x", padding+extra), 4, 2, 1)
+		h.add(trace)
+		h.flush()
+
+		lines := bytes.Split(bytes.TrimSuffix(out.Bytes(), []byte("\n")), []byte("\n"))
+		require.Len(t, lines, 1+extra)
+		if extra == 0 {
+			require.Equal(t, logBufferLimit, out.Len())
+		}
+		var names []string
+		for _, line := range lines {
+			require.LessOrEqual(t, len(line)+1, logBufferLimit)
+			var payload struct{ Traces [][]struct{ Name string } }
+			require.NoError(t, json.Unmarshal(line, &payload))
+			for _, spans := range payload.Traces {
+				for _, span := range spans {
+					names = append(names, span.Name)
+				}
+			}
+		}
+		require.Equal(t, []string{"first", "last"}, names)
+	}
+}
+
 func TestLogWriterOverflow(t *testing.T) {
 	log.UseLogger(new(log.RecordLogger))
 	t.Run("single-too-big", func(t *testing.T) {
