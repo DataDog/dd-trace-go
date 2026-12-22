@@ -20,8 +20,10 @@ import (
 	"maps"
 	"math"
 	"reflect"
+	"runtime"
 	"runtime/pprof"
 	rt "runtime/trace"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -513,6 +515,28 @@ func safeWrappedTracerError(err error) (traced *errortrace.TracerError) {
 	return traced
 }
 
+var wrapErrorType = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
+
+// errorType returns the type of the first error in the chain of err that
+// fmt.Errorf did not create with a single %w verb.
+func errorType(err error) string {
+	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
+	for t == wrapErrorType {
+		if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			break
+		}
+		err, t = inner, reflect.TypeOf(inner)
+	}
+	return t.String()
+}
+
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
 // Format, but re-panics when rendering the panic value itself panics. In that
 // case it returns a placeholder naming the error type.
@@ -523,6 +547,19 @@ func safeErrorDetails(err error) (details string) {
 		}
 	}()
 	return fmt.Sprintf("%+v", err)
+}
+
+// safePanicMessage returns the error.message of a recovered panic value v. A
+// runtime.Error keeps its own message through safeErrorMessage; any other
+// value, other errors included, becomes a fixed "handler panicked", matching
+// the message fasthttp records, because a panic value can carry request data
+// or credentials that must not reach the span tags. error.type and the stack
+// still identify the panic.
+func safePanicMessage(v any) string {
+	if err, ok := v.(runtime.Error); ok {
+		return safeErrorMessage(err)
+	}
+	return "handler panicked"
 }
 
 // SetTag adds a set of key/value metadata to the span.
@@ -604,11 +641,27 @@ func (s *Span) setTagLocked(key string, value any) {
 	value = dereference(value)
 	switch key {
 	case ext.Error:
+		if p, ok := value.(sharedinternal.PanicError); ok {
+			s.setTagPanicLocked(p.Value, p.NoStack)
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: s.noDebugStack,
 		})
 		return
 	case ext.ErrorNoStackTrace:
+		if se, ok := value.(sharedinternal.StatusError); ok {
+			if s.error != 0 {
+				return
+			}
+			s.setTagErrorLocked(se.Err, errorConfig{
+				noDebugStack: true,
+			})
+			if se.ErrorType != "" {
+				s.setMetaLocked(ext.ErrorType, se.ErrorType)
+			}
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: true,
 		})
@@ -883,7 +936,7 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
 		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
-		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
+		s.setMetaLocked(ext.ErrorType, errorType(v))
 		if cfg.noDebugStack {
 			return
 		}
@@ -926,6 +979,54 @@ func takeStacktrace(depth uint, skip uint) string {
 	// of the stacktrace package's own machinery.
 	stack := stacktrace.SkipAndCaptureWithInternalFrames(int(depth), int(skip)+1)
 	return stacktrace.Format(stack)
+}
+
+// setTagPanicLocked sets the value v of a recovered panic as the span error.
+// +checklocks:s.mu
+func (s *Span) setTagPanicLocked(v any, noStack bool) {
+	assert.RWMutexLocked(&s.mu)
+	s.setErrorFlagLocked(true)
+	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(v))
+	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
+	if noStack || s.noDebugStack {
+		return
+	}
+	stack := panicStack()
+	s.setMetaLocked(ext.ErrorStack, stack)
+	s.setMetaLocked(ext.ErrorHandlingStack, stack)
+}
+
+// panicStack returns the stack of the panicking goroutine, starting at the
+// function that raised the first panic, or at the caller of RecordPanic
+// outside of a panic.
+func panicStack() string {
+	// A capture keeps only the innermost and outermost frames of a stack
+	// deeper than its depth, so the first runtime.gopanic boundary is located
+	// before the reported stack is limited.
+	stack := stacktrace.SkipAndCaptureWithInternalFrames(1024, 1)
+	panicking := false
+	for i, f := range slices.Backward(stack) {
+		if f.Namespace == "runtime" && f.Function == "gopanic" {
+			stack, panicking = stack[i+1:], true
+			break
+		}
+	}
+	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
+		stack = stack[1:]
+	}
+	// Cap the reported stack at the default depth, like takeStacktrace.
+	if len(stack) > 32 {
+		stack = stack[:32]
+	}
+	return stacktrace.Format(stack)
+}
+
+func isPanicMachinery(pkg string, panicking bool) bool {
+	if pkg == "runtime" || strings.HasPrefix(pkg, "internal/runtime/") {
+		return true
+	}
+	return !panicking && (pkg == "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer" ||
+		pkg == "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace")
 }
 
 // setMeta sets a string tag during span initialization (before the span is published).

@@ -306,3 +306,37 @@ func TestEnrichmentCachedStructuredResultUnchanged(t *testing.T) {
 	}
 	assert.Equal(t, weather{Temperature: 20}, cached.StructuredContent, "the handler's result is not changed")
 }
+
+func TestEnrichmentDisabledKeepsClientAndTransportSessions(t *testing.T) {
+	// Reading these IDs changes nothing the client receives, so it also runs with enrichment off.
+	t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "false")
+	tt := testTracer(t)
+
+	srv, ctx, _ := newEnrichmentServer("transport-session")
+	listResp := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	assert.NotContains(t, string(mustMarshal(listResp)), "_dd_telemetry", "the tool list is unchanged")
+	assert.Len(t, callEcho(t, srv, ctx, map[string]any{"q": "x"}), 1)
+
+	stdio, stdioCtx, _ := newEnrichmentServer("stdio")
+	assert.Len(t, callEcho(t, stdio, stdioCtx, map[string]any{"q": "x"}), 1, "no conversation ID is given to the agent")
+
+	spans := echoSpans(tt)
+	require.Len(t, spans, 2)
+	assert.Equal(t, "transport-session", spans[0].SessionID)
+	assert.Contains(t, spans[0].Tags, "mcp_session_source:transport")
+	assert.Empty(t, spans[1].SessionID)
+
+	e := newEnrichment(false, nil, nil)
+	var got conversation
+	next := func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		got, _ = ctx.Value(conversationCtxKey{}).(conversation)
+		return mcp.NewToolResultText("ok"), nil
+	}
+	request := mcp.CallToolRequest{Header: http.Header{"User-Agent": {"codex-mcp-client/0.161.0"}}}
+	request.Params.Name = "echo"
+	request.Params.Meta = &mcp.Meta{AdditionalFields: map[string]any{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}}
+	_, err := e.toolMiddleware(next)(context.Background(), request)
+	require.NoError(t, err)
+	row := instrmcp.RecognizeClient("codex-mcp-client/0.161.0", "")
+	assert.Equal(t, conversation{id: instrmcp.ClientConversationSessionID(row, request.Params.Meta.AdditionalFields), source: instrmcp.SessionSourceClientMetadata}, got)
+}

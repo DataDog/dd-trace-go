@@ -2165,6 +2165,27 @@
         "default": "1000"
       }
     ],
+    "OTEL_EXPORTER_OTLP_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_CLIENT_KEY": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
     "OTEL_EXPORTER_OTLP_COMPRESSION": [
       {
         "implementation": "A",
@@ -2192,6 +2213,27 @@
         "implementation": "A",
         "type": "boolean",
         "default": "false"
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION": [
@@ -2228,6 +2270,27 @@
         "implementation": "A",
         "type": "int",
         "default": "10000"
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
+      }
+    ],
+    "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY": [
+      {
+        "implementation": "A",
+        "type": "string",
+        "default": null
       }
     ],
     "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION": [
@@ -2381,7 +2444,7 @@
     ],
     "OTEL_TRACES_EXPORTER": [
       {
-        "implementation": "D",
+        "implementation": "G",
         "type": "string",
         "default": null
       }

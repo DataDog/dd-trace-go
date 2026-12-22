@@ -65,7 +65,10 @@ func BeforeServeHTTP(ictx hook.HookContext, r *httprouter.Router, w http.Respons
 }
 
 // AfterServeHTTP finishes the span BeforeServeHTTP started. It also runs when a
-// handler panics, and the panic goes on to the caller.
+// handler panics, and the panic goes on to the caller. The panic is not
+// recorded on the span: otelc calls this hook from its own deferred
+// trampoline, so the recover in afterHandle is not called directly by a
+// deferred function and returns nil, and hook.HookContext exposes no panic.
 func AfterServeHTTP(ictx hook.HookContext) {
 	if afterHandle, ok := ictx.GetData().(func()); ok {
 		afterHandle()

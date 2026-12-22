@@ -210,7 +210,8 @@ func TestJSONExporterHistogramAggregation(t *testing.T) {
 			t.Setenv("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", value)
 			internalconfig.CreateNew()
 		}
-		exp := newJSONExporter(nil)
+		exp, err := newJSONExporter(nil)
+		require.NoError(t, err)
 		defer exp.Shutdown(t.Context())
 		return exp.Aggregation(sdkmetric.InstrumentKindHistogram), strings.Join(logger.Logs(), "\n")
 	}
@@ -237,7 +238,8 @@ func TestJSONExporterHistogramAggregation(t *testing.T) {
 func TestJSONExporterFailsAfterShutdown(t *testing.T) {
 	url, requests := newCollector(t, nil)
 	useJSONProtocol(t, url)
-	exp := newJSONExporter(nil)
+	exp, err := newJSONExporter(nil)
+	require.NoError(t, err)
 	require.NoError(t, exp.Shutdown(t.Context()))
 
 	assert.ErrorIs(t, exp.Export(t.Context(), oneMetric()), errShutdown)
@@ -268,7 +270,8 @@ func BenchmarkJSONExport(b *testing.B) {
 	b.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json")
 	b.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", srv.URL)
 	internalconfig.CreateNew()
-	exp := newJSONExporter(nil)
+	exp, err := newJSONExporter(nil)
+	require.NoError(b, err)
 	defer exp.Shutdown(b.Context())
 	rm := metricWithPoints(1000)
 
