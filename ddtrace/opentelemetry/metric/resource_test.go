@@ -150,6 +150,7 @@ func TestBuildDatadogResource_MalformedOtelResourceAttributes(t *testing.T) {
 
 func TestBuildDatadogResource_InvalidPercentEncodingOtelResourceAttributes(t *testing.T) {
 	t.Setenv(envOtelResourceAttributes, "a=50%,b=c")
+	t.Setenv(envDDTags, "")
 
 	res, err := buildDatadogResource(context.Background())
 	require.NoError(t, err)
