@@ -75,8 +75,12 @@ func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
 	binaryForMode := func(t *testing.T, coverMode string) string {
 		t.Helper()
 		if path, ok := binaries[coverMode]; ok {
+			if path == "" {
+				t.Skipf("fixture build already failed for %s coverage mode", coverMode)
+			}
 			return path
 		}
+		binaries[coverMode] = ""
 		path := buildFixture(t, fixtureDir, binDir, goCache, coverMode, true, orchestrionPath)
 		binaries[coverMode] = path
 		return path
