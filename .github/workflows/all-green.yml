@@ -9,54 +9,37 @@ permissions:
   # for ignore-check-runs-from-other-pull-requests.
   actions: read
   checks: read
-  contents: read
   statuses: read
 
 jobs:
   all-jobs-are-green:
     runs-on: ubuntu-latest
-    env:
-      MIN_WAIT_SECONDS: "300"
-      IGNORED_NAME_PATTERNS: |
-        devflow/merge
-        devflow/mergegate
-        label_issues
-        check-title
-        dd-gitlab/.*
-        DDCI Status
-        errtrack-audit
     steps:
-      - name: Checkout adaptive wait script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          sparse-checkout: .github/workflows/apps/adaptive-ci-wait.sh
-          sparse-checkout-cone-mode: false
-      - name: Adaptive CI Wait
-        id: adaptive-wait
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          TARGET_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          CURRENT_JOB_NAME: ${{ github.job }}
-        run: bash .github/workflows/apps/adaptive-ci-wait.sh
       - name: Run Ensure CI Success
         uses: DataDog/ensure-ci-success@c81123e3564e2474642c8c7337372b304d731c1b
         with:
-          # The adaptive wait step first checks at half the average running
-          # time of the repo's longest jobs. It halves the interval until it
-          # reaches MIN_WAIT_SECONDS. Then ensure-ci-success polls every
-          # MIN_WAIT_SECONDS until MAX_TOTAL_WAIT_SECONDS in
-          # adaptive-ci-wait.sh has passed.
-          initial-delay-seconds: ${{ steps.adaptive-wait.outputs.next-delay-seconds }}
-          polling-interval-seconds: ${{ steps.adaptive-wait.outputs.polling-interval-seconds }}
-          max-retries: ${{ steps.adaptive-wait.outputs.remaining-retries }}
+          # The action evaluates only the checks that exist when it polls.
+          # The initial delay must outlast the GitHub fan-out of the trigger
+          # event. polling-interval-seconds and max-retries together set the
+          # wait ceiling so long integration matrices can finish before the
+          # check times out.
+          initial-delay-seconds: "300"
+          polling-interval-seconds: "300"
+          max-retries: "36"
           # A fork PR and its shadow PR share the head commit, so both report
           # check runs with equal names. The action keeps one run per name and
           # can keep the fork run, which fails on permission-gated steps
           # because the fork GITHUB_TOKEN is read-only. This option ignores
           # the check runs of the fork PR.
           ignore-check-runs-from-other-pull-requests: "true"
-          ignored-name-patterns: ${{ env.IGNORED_NAME_PATTERNS }}
+          ignored-name-patterns: |
+            devflow/merge
+            devflow/mergegate
+            label_issues
+            check-title
+            dd-gitlab/.*
+            DDCI Status
+            errtrack-audit
 
 # Reason for ignored-name-patterns:
 #
