@@ -230,7 +230,7 @@ func WrapProducer(p *kafka.Producer, opts ...Option) *Producer {
 		tracer:   newKafkaTracer(opts...),
 		events:   p.Events(),
 	}
-	instr.Logger().Debug("%s: Wrapping Producer: %#v", pkgPath, wrapped.tracer)
+	instr.Logger().Debug("%s: Wrapping Producer", pkgPath)
 	// The cluster ID is fetched asynchronously for the span tags and data
 	// streams monitoring. Close cancels the fetch and waits for it, up to the
 	// 2s lookup timeout, because the librdkafka call ignores cancellation.
