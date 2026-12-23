@@ -332,16 +332,14 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache, goModCache string) []st
 	env := make([]string, 0, len(os.Environ())+18)
 	for _, item := range os.Environ() {
 		key, _, _ := strings.Cut(item, "=")
-		if strings.HasPrefix(key, "DD_") ||
-			strings.HasPrefix(key, "OTEL_") ||
-			strings.HasPrefix(key, "CI") ||
-			key == "GOFLAGS" ||
-			key == "GOWORK" ||
-			key == "HOME" ||
-			key == "XDG_CACHE_HOME" ||
-			key == "GOCACHE" ||
-			key == "GOMODCACHE" ||
-			key == "GOCOVERDIR" {
+		switch {
+		case strings.HasPrefix(key, "DD_"), strings.HasPrefix(key, "OTEL_"), strings.HasPrefix(key, "CI"):
+			continue
+		case key == "HOME" && scenario != "build":
+			continue
+		}
+		switch key {
+		case "GOFLAGS", "GOWORK", "XDG_CACHE_HOME", "GOCACHE", "GOMODCACHE", "GOCOVERDIR":
 			continue
 		}
 		env = append(env, item)
@@ -359,13 +357,15 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache, goModCache string) []st
 		"DD_ITR_BACKFILL_SCENARIO="+scenario,
 		"DD_SERVICE=itr-backfill-"+scenario,
 		"DD_ENV=itr-backfill-"+scenario,
-		"HOME="+filepath.Join(tempRoot, "home"),
 		"XDG_CACHE_HOME="+filepath.Join(tempRoot, "xdg"),
 		"GOCACHE="+goCache,
 		"GOMODCACHE="+goModCache,
 		"GOWORK=off",
 		"GOFLAGS=",
 	)
+	if scenario != "build" {
+		env = append(env, "HOME="+filepath.Join(tempRoot, "home"))
+	}
 	return env
 }
 
@@ -376,14 +376,34 @@ func TestIsolatedFixtureEnvStripsGOCOVERDIR(t *testing.T) {
 	}
 }
 
-func envHasKey(env []string, key string) bool {
+func TestIsolatedFixtureEnvPreservesHomeForBuild(t *testing.T) {
+	hostHome := t.TempDir()
+	t.Setenv("HOME", hostHome)
+
+	buildHome, ok := envValue(isolatedFixtureEnv(t, "build", "/tmp/gocache", "/tmp/gomodcache"), "HOME")
+	if !ok || buildHome != hostHome {
+		t.Fatalf("build HOME = (%q, %v), want (%q, true)", buildHome, ok, hostHome)
+	}
+
+	runHome, ok := envValue(isolatedFixtureEnv(t, "manual-count", "/tmp/gocache", "/tmp/gomodcache"), "HOME")
+	if !ok || runHome == hostHome || runHome == "" {
+		t.Fatalf("scenario HOME = (%q, %v), want isolated non-empty path != %q", runHome, ok, hostHome)
+	}
+}
+
+func envValue(env []string, key string) (string, bool) {
 	prefix := key + "="
 	for _, item := range env {
-		if strings.HasPrefix(item, prefix) {
-			return true
+		if value, ok := strings.CutPrefix(item, prefix); ok {
+			return value, true
 		}
 	}
-	return false
+	return "", false
+}
+
+func envHasKey(env []string, key string) bool {
+	_, ok := envValue(env, key)
+	return ok
 }
 
 func goEnv(t *testing.T, goCommand, name string) string {
