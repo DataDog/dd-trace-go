@@ -60,7 +60,7 @@ env:
   # and the cache key below both derive from it, so they cannot drift apart
   # (a stale key would silently serve an old binary).
   GSA_VERSION: "1.13.0"
-  OTELC_REF: "v1.3.1-0.20261216103027-ba10033bdf68"
+  OTELC_REF: "v1.3.1-0.20261223141546-40d59f27664b"
 
 permissions:
   id-token: write
