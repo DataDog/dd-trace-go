@@ -607,6 +607,15 @@ func TestNativeSpanPropagation(t *testing.T) {
 					w.Set("x-datadog-parent-id", "not-a-span-id")
 				},
 			},
+			{
+				name: "cleared datadog trace id with matching legacy baggage",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					_ = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"}).Inject(ctx, w)
+					w.Set("x-datadog-trace-id", "")
+					traceBytes := ctx.TraceIDBytes()
+					w.Set(tracer.DefaultBaggageHeaderPrefix+"id", strconv.FormatUint(binary.BigEndian.Uint64(traceBytes[8:]), 10))
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
