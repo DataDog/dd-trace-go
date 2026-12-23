@@ -586,6 +586,27 @@ func TestNativeSpanPropagation(t *testing.T) {
 					w.Set("x-b3-traceid", ctx.TraceID())
 				},
 			},
+			{
+				name: "cleared traceparent mixed case",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					_ = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "tracecontext"}).Inject(ctx, w)
+					w.Set("Traceparent", "   ")
+				},
+			},
+			{
+				name: "cleared datadog headers",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					_ = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"}).Inject(ctx, w)
+					w.Set("X-Datadog-Trace-Id", "")
+				},
+			},
+			{
+				name: "overwritten datadog header",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					_ = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog"}).Inject(ctx, w)
+					w.Set("x-datadog-parent-id", "not-a-span-id")
+				},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -603,6 +624,26 @@ func TestNativeSpanPropagation(t *testing.T) {
 				assert.False(t, ok)
 			})
 		}
+	})
+
+	t.Run("surviving format after another format is cleared", func(t *testing.T) {
+		prop := funcPropagator(func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+			_ = tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}).Inject(ctx, w)
+			w.Set("Traceparent", "")
+		})
+		require.NoError(t, tracer.Start(
+			tracer.WithPropagator(prop),
+			tracer.WithLogStartup(false),
+			tracer.WithLogger(testutils.DiscardLogger()),
+		))
+		defer tracer.Stop()
+
+		span := tracer.StartSpan("clickhouse.query")
+		defer span.Finish()
+
+		sc, ok := injectedSpanContext(span.Context())
+		require.True(t, ok)
+		assert.Equal(t, oteltrace.TraceID(span.Context().TraceIDBytes()), sc.TraceID())
 	})
 
 	t.Run("skips injection when unused", func(t *testing.T) {
@@ -628,6 +669,22 @@ func TestNativeSpanPropagation(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { assert.NoError(t, rawHTTP.Close()) })
 		_ = Wrap(rawHTTP).Exec(canceledCtx, "SELECT 1")
+
+		// Custom DialStrategy can override transport to HTTP, so Open, raw Wrap, and re-wrap skip injection.
+		customDialOpts := &clickhouse.Options{
+			Protocol:     clickhouse.Native,
+			DialStrategy: clickhouse.DefaultDialStrategy,
+		}
+		dialOpen, err := Open(customDialOpts)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, dialOpen.Close()) })
+		_ = dialOpen.Exec(canceledCtx, "SELECT 1")
+		_ = Wrap(dialOpen, WithService("rewrapped")).Exec(canceledCtx, "SELECT 1")
+
+		rawDial, err := clickhouse.Open(customDialOpts)
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rawDial.Close()) })
+		_ = Wrap(rawDial).Exec(canceledCtx, "SELECT 1")
 
 		// Opaque/decorated connections skip injection because their transport is unknown.
 		require.NoError(t, Wrap(&mockConn{}).Exec(t.Context(), "SELECT 1"))

@@ -40,7 +40,7 @@ func Open(opt *clickhouse.Options, opts ...Option) (clickhouse.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	native := opt == nil || opt.Protocol == clickhouse.Native
+	native := opt == nil || (opt.Protocol == clickhouse.Native && opt.DialStrategy == nil)
 	return wrap(conn, native, append(optionsFrom(opt), opts...)...), nil
 }
 
@@ -183,7 +183,12 @@ func isNativeClickHouseConn(conn clickhouse.Conn) bool {
 	if !optField.IsValid() || optField.Type() != clickhouseOptionsType || optField.IsNil() {
 		return false
 	}
-	protocolField := optField.Elem().FieldByName("Protocol")
+	optElem := optField.Elem()
+	dialStrategyField := optElem.FieldByName("DialStrategy")
+	if !dialStrategyField.IsValid() || dialStrategyField.Kind() != reflect.Func || !dialStrategyField.IsNil() {
+		return false
+	}
+	protocolField := optElem.FieldByName("Protocol")
 	if !protocolField.IsValid() || !protocolField.CanInt() {
 		return false
 	}
@@ -219,104 +224,88 @@ func hasClickHouseSpan(o *clickhouse.QueryOptions) bool {
 	return !reflect.ValueOf(o).Elem().FieldByIndex(queryOptionsSpanFieldIndex).IsZero()
 }
 
-// traceparentCarrier captures outbound headers written by tracer.Inject so
-// native ClickHouse propagation honors DD_TRACE_PROPAGATION_STYLE_INJECT and
-// custom tracer propagators without allocating a map.
-type traceparentCarrier struct {
-	ddTrace     string
-	ddSpan      string
-	hexTrace128 string
-	hexTrace64  string
-	hexSpan     string
+// traceHeaderCarrier records the final lowercased header values written by
+// tracer.Inject so native ClickHouse propagation honors
+// DD_TRACE_PROPAGATION_STYLE_INJECT and custom tracer propagators.
+type traceHeaderCarrier map[string]string
 
-	traceparent string
-	tracestate  string
-
-	b3TraceMatched bool
-	b3SpanMatched  bool
-	b3SingleValid  bool
-
-	ddTraceKey string
-	ddSpanKey  string
-	ddMatched  bool
+func (c *traceHeaderCarrier) Set(key, val string) {
+	lowerKey := strings.ToLower(key)
+	val = strings.TrimSpace(val)
+	if val == "" {
+		delete(*c, lowerKey)
+		return
+	}
+	if *c == nil {
+		*c = make(traceHeaderCarrier, 4)
+	}
+	(*c)[lowerKey] = val
 }
 
-func newTraceparentCarrier(sctx *tracer.SpanContext) traceparentCarrier {
+func (c traceHeaderCarrier) hasCompleteTrace(sctx *tracer.SpanContext) bool {
+	if len(c) == 0 {
+		return false
+	}
 	traceBytes := sctx.TraceIDBytes()
 	lowerTrace := binary.BigEndian.Uint64(traceBytes[8:])
 	var spanBytes [8]byte
 	binary.BigEndian.PutUint64(spanBytes[:], sctx.SpanID())
 	hexTrace128 := hex.EncodeToString(traceBytes[:])
-	return traceparentCarrier{
-		ddTrace:     strconv.FormatUint(lowerTrace, 10),
-		ddSpan:      strconv.FormatUint(sctx.SpanID(), 10),
-		hexTrace128: hexTrace128,
-		hexTrace64:  hexTrace128[16:],
-		hexSpan:     hex.EncodeToString(spanBytes[:]),
-	}
-}
+	hexTrace64 := hexTrace128[16:]
+	hexSpan := hex.EncodeToString(spanBytes[:])
 
-func (c *traceparentCarrier) Set(key, val string) {
-	val = strings.TrimSpace(val)
-	if val == "" {
-		return
+	if b3, ok := c["b3"]; ok && matchesB3Single(b3, hexTrace128, hexTrace64, hexSpan) {
+		return true
 	}
-	lowerKey := strings.ToLower(key)
-	switch lowerKey {
-	case "traceparent":
-		c.traceparent = val
-	case "tracestate":
-		c.tracestate = val
-	case "baggage", "x-datadog-sampling-priority", "x-b3-sampled", "x-datadog-origin", "x-datadog-tags":
-		// Baggage and sampling/metadata headers alone do not propagate trace/span IDs.
-	case "x-b3-traceid":
-		c.b3TraceMatched = c.matchesHexTraceID(val)
-	case "x-b3-spanid":
-		c.b3SpanMatched = strings.EqualFold(val, c.hexSpan)
-	case "b3":
-		c.b3SingleValid = c.matchesB3Single(val)
-	default:
-		// Datadog propagators always emit both decimal lower-64 trace ID and
-		// decimal span ID under distinct keys, even with custom header names.
-		if val == c.ddTrace {
-			if c.ddSpanKey != "" && c.ddSpanKey != lowerKey {
-				c.ddMatched = true
-			}
-			if c.ddTraceKey == "" {
-				c.ddTraceKey = lowerKey
-			}
+	if matchesHexTraceID(c["x-b3-traceid"], hexTrace128, hexTrace64) && strings.EqualFold(c["x-b3-spanid"], hexSpan) {
+		return true
+	}
+
+	// Datadog propagators always emit both decimal lower-64 trace ID and
+	// decimal span ID under distinct keys, even with custom header names.
+	ddTrace := strconv.FormatUint(lowerTrace, 10)
+	ddSpan := strconv.FormatUint(sctx.SpanID(), 10)
+	var traceOnly, spanOnly, both int
+	for k, v := range c {
+		switch k {
+		case "traceparent", "tracestate", "baggage",
+			"x-b3-traceid", "x-b3-spanid", "b3",
+			"x-datadog-sampling-priority", "x-b3-sampled",
+			"x-datadog-origin", "x-datadog-tags":
+			continue
 		}
-		if val == c.ddSpan {
-			if c.ddTraceKey != "" && c.ddTraceKey != lowerKey {
-				c.ddMatched = true
-			}
-			if c.ddSpanKey == "" {
-				c.ddSpanKey = lowerKey
-			}
+		matchTrace := v == ddTrace
+		matchSpan := v == ddSpan
+		switch {
+		case matchTrace && matchSpan:
+			both++
+		case matchTrace:
+			traceOnly++
+		case matchSpan:
+			spanOnly++
 		}
 	}
+	return (traceOnly > 0 && spanOnly > 0) ||
+		(both > 0 && (traceOnly > 0 || spanOnly > 0)) ||
+		both >= 2
 }
 
-func (c *traceparentCarrier) matchesHexTraceID(val string) bool {
-	return strings.EqualFold(val, c.hexTrace128) || strings.EqualFold(val, c.hexTrace64)
+func matchesHexTraceID(val, hexTrace128, hexTrace64 string) bool {
+	return strings.EqualFold(val, hexTrace128) || strings.EqualFold(val, hexTrace64)
 }
 
-func (c *traceparentCarrier) matchesB3Single(val string) bool {
+func matchesB3Single(val, hexTrace128, hexTrace64, hexSpan string) bool {
 	parts := strings.Split(val, "-")
 	if len(parts) < 2 || len(parts) > 4 {
 		return false
 	}
-	if !c.matchesHexTraceID(parts[0]) || !strings.EqualFold(parts[1], c.hexSpan) {
+	if !matchesHexTraceID(parts[0], hexTrace128, hexTrace64) || !strings.EqualFold(parts[1], hexSpan) {
 		return false
 	}
 	if len(parts) >= 3 && parts[2] != "0" && parts[2] != "1" && parts[2] != "d" {
 		return false
 	}
 	return true
-}
-
-func (c *traceparentCarrier) hasCompleteTrace() bool {
-	return c.ddMatched || (c.b3TraceMatched && c.b3SpanMatched) || c.b3SingleValid
 }
 
 // injectedSpanContext invokes tracer.Inject so disabled outbound propagation
@@ -326,16 +315,16 @@ func injectedSpanContext(sctx *tracer.SpanContext) (oteltrace.SpanContext, bool)
 	if sctx == nil {
 		return oteltrace.SpanContext{}, false
 	}
-	carrier := newTraceparentCarrier(sctx)
+	var carrier traceHeaderCarrier
 	if err := tracer.Inject(sctx, &carrier); err != nil {
 		return oteltrace.SpanContext{}, false
 	}
-	if carrier.traceparent != "" {
-		if sc, ok := parseTraceparent(carrier.traceparent, carrier.tracestate); ok {
+	if tp := carrier["traceparent"]; tp != "" {
+		if sc, ok := parseTraceparent(tp, carrier["tracestate"]); ok {
 			return sc, true
 		}
 	}
-	if !carrier.hasCompleteTrace() {
+	if !carrier.hasCompleteTrace(sctx) {
 		return oteltrace.SpanContext{}, false
 	}
 	sc := otelSpanContext(sctx)
