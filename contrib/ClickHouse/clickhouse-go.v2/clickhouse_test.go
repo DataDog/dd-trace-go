@@ -523,31 +523,90 @@ func TestNativeSpanPropagation(t *testing.T) {
 		})
 	}
 
-	callerSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
-		TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-		SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
-		TraceFlags: oteltrace.FlagsSampled,
-	})
-	ddSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
-		TraceID:    oteltrace.TraceID{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
-		SpanID:     oteltrace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
-		TraceFlags: oteltrace.FlagsSampled,
+	t.Run("custom datadog trace header", func(t *testing.T) {
+		prop := tracer.NewPropagator(&tracer.PropagatorConfig{
+			TraceHeader:    "x-custom-trace-id",
+			ParentHeader:   "x-custom-parent-id",
+			PriorityHeader: "x-custom-priority",
+			InjectStyle:    "datadog",
+		})
+		require.NoError(t, tracer.Start(
+			tracer.WithPropagator(prop),
+			tracer.WithLogStartup(false),
+			tracer.WithLogger(testutils.DiscardLogger()),
+		))
+		defer tracer.Stop()
+
+		span := tracer.StartSpan("clickhouse.query")
+		defer span.Finish()
+
+		sc, ok := injectedSpanContext(span.Context())
+		require.True(t, ok)
+		assert.Equal(t, oteltrace.TraceID(span.Context().TraceIDBytes()), sc.TraceID())
+		var wantSpanID oteltrace.SpanID
+		binary.BigEndian.PutUint64(wantSpanID[:], span.Context().SpanID())
+		assert.Equal(t, wantSpanID, sc.SpanID())
 	})
 
-	t.Run("preserves caller WithSpan", func(t *testing.T) {
-		var opts, want clickhouse.QueryOptions
-		require.NoError(t, clickhouse.WithSpan(callerSpan)(&opts))
-		require.NoError(t, clickhouse.WithSpan(callerSpan)(&want))
-		require.NoError(t, withSpanIfUnset(ddSpan)(&opts))
-		assert.Equal(t, want, opts)
-	})
+	t.Run("skips injection when unused", func(t *testing.T) {
+		prop := &countingPropagator{Propagator: tracer.NewPropagator(nil)}
+		require.NoError(t, tracer.Start(
+			tracer.WithPropagator(prop),
+			tracer.WithLogStartup(false),
+			tracer.WithLogger(testutils.DiscardLogger()),
+		))
+		defer tracer.Stop()
 
-	t.Run("sets span when unset", func(t *testing.T) {
-		var opts, want clickhouse.QueryOptions
-		require.NoError(t, clickhouse.WithSpan(ddSpan)(&want))
-		require.NoError(t, withSpanIfUnset(ddSpan)(&opts))
-		assert.Equal(t, want, opts)
+		httpConn, err := Open(&clickhouse.Options{Protocol: clickhouse.HTTP})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, httpConn.Close()) })
+		assert.True(t, httpConn.(*tracedConn).cfg.skipNativePropagation)
+
+		httpMock := &mockConn{}
+		require.NoError(t, Wrap(httpMock, optionsFrom(&clickhouse.Options{Protocol: clickhouse.HTTP})...).Exec(t.Context(), "SELECT 1"))
+		assert.Zero(t, prop.injects)
+
+		formatMock := &mockConn{}
+		formatConn := Wrap(formatMock)
+		_, err = formatConn.QueryFormat(t.Context(), "CSV", "SELECT 1")
+		require.NoError(t, err)
+		require.NoError(t, formatConn.InsertFormat(t.Context(), "CSV", "INSERT INTO t", nil))
+		assert.Zero(t, prop.injects)
+
+		callerSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+			TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+			TraceFlags: oteltrace.FlagsSampled,
+		})
+		callerCtx := clickhouse.Context(t.Context(), clickhouse.WithSpan(callerSpan))
+		callerMock := &mockConn{}
+		require.NoError(t, Wrap(callerMock).Exec(callerCtx, "SELECT 1"))
+		assert.Zero(t, prop.injects)
+		var gotOpts, wantOpts clickhouse.QueryOptions
+		clickhouse.Context(callerMock.ctx, func(o *clickhouse.QueryOptions) error {
+			gotOpts = *o
+			return nil
+		})
+		clickhouse.Context(callerCtx, func(o *clickhouse.QueryOptions) error {
+			wantOpts = *o
+			return nil
+		})
+		assert.Equal(t, wantOpts, gotOpts)
+
+		nativeMock := &mockConn{}
+		require.NoError(t, Wrap(nativeMock, optionsFrom(&clickhouse.Options{Protocol: clickhouse.Native})...).Exec(t.Context(), "SELECT 1"))
+		assert.Equal(t, 1, prop.injects)
 	})
+}
+
+type countingPropagator struct {
+	tracer.Propagator
+	injects int
+}
+
+func (p *countingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	p.injects++
+	return p.Propagator.Inject(ctx, carrier)
 }
 
 type panickingConn struct {

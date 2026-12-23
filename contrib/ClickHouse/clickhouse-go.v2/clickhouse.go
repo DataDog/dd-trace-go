@@ -48,6 +48,11 @@ func optionsFrom(opt *clickhouse.Options) []Option {
 		return nil
 	}
 	opts := []Option{WithDatabase(opt.Auth.Database), WithUser(opt.Auth.Username)}
+	if opt.Protocol == clickhouse.HTTP {
+		opts = append(opts, OptionFn(func(cfg *config) {
+			cfg.skipNativePropagation = true
+		}))
+	}
 	// With several addresses, the driver chooses one per connection.
 	if len(opt.Addr) == 1 {
 		host, port, err := net.SplitHostPort(opt.Addr[0])
@@ -135,6 +140,9 @@ func startSpan(ctx context.Context, cfg *config, queryType, query string, extraO
 // preserving any existing clickhouse.QueryOptions on ctx.
 func startQuerySpan(ctx context.Context, cfg *config, queryType, query string) (*tracer.Span, context.Context) {
 	span, spanCtx := startSpan(ctx, cfg, queryType, query)
+	if cfg.skipNativePropagation {
+		return span, spanCtx
+	}
 	return span, withClickHouseSpan(spanCtx, span.Context())
 }
 
@@ -151,22 +159,22 @@ var queryOptionsSpanFieldIndex = func() []int {
 // outbound trace propagation is enabled and the caller did not already supply a
 // ClickHouse span context, preserving all other clickhouse.QueryOptions.
 func withClickHouseSpan(ctx context.Context, sctx *tracer.SpanContext) context.Context {
-	otelCtx, ok := injectedSpanContext(sctx)
-	if !ok {
-		return ctx
-	}
-	return clickhouse.Context(ctx, withSpanIfUnset(otelCtx))
-}
-
-// withSpanIfUnset returns a clickhouse.QueryOption that sets span only when no
-// caller-supplied span context is already present in QueryOptions.
-func withSpanIfUnset(span oteltrace.SpanContext) clickhouse.QueryOption {
-	return func(o *clickhouse.QueryOptions) error {
+	injected := false
+	nextCtx := clickhouse.Context(ctx, func(o *clickhouse.QueryOptions) error {
 		if hasClickHouseSpan(o) {
 			return nil
 		}
-		return clickhouse.WithSpan(span)(o)
+		otelCtx, ok := injectedSpanContext(sctx)
+		if !ok {
+			return nil
+		}
+		injected = true
+		return clickhouse.WithSpan(otelCtx)(o)
+	})
+	if !injected {
+		return ctx
 	}
+	return nextCtx
 }
 
 func hasClickHouseSpan(o *clickhouse.QueryOptions) bool {
@@ -186,13 +194,18 @@ type traceparentCarrier struct {
 }
 
 func (c *traceparentCarrier) Set(key, val string) {
+	if val == "" {
+		return
+	}
 	switch strings.ToLower(key) {
 	case "traceparent":
 		c.traceparent = val
 		c.hasTrace = true
 	case "tracestate":
 		c.tracestate = val
-	case "x-datadog-trace-id", "x-b3-traceid", "b3":
+	case "baggage":
+		// W3C baggage does not propagate trace context.
+	default:
 		c.hasTrace = true
 	}
 }
@@ -339,14 +352,14 @@ func (c *tracedConn) AsyncInsert(ctx context.Context, query string, wait bool, a
 
 // QueryFormat traces the call that opens the reader; later reads are untraced.
 func (c *tracedConn) QueryFormat(ctx context.Context, format, query string, args ...any) (_ io.ReadCloser, err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Query", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.QueryFormat(spanCtx, format, query, args...)
 }
 
 // InsertFormat traces the driver call, including its reads from data.
 func (c *tracedConn) InsertFormat(ctx context.Context, format, query string, data io.Reader) (err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Exec", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.InsertFormat(spanCtx, format, query, data)
 }
