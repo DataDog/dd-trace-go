@@ -439,6 +439,7 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 		// If incomingCtx is nil, no extraction has run yet
 		firstExtraction := (ctx == nil)
 		extractedCtx, err := v.Extract(carrier)
+		reportExtractionOutcome(v, extractedCtx, err)
 
 		if firstExtraction {
 			// Hard errors always bail immediately, regardless of onlyExtractFirst.
@@ -473,6 +474,7 @@ func (p *chainedPropagator) extractIncomingSpanContext(carrier any) (*SpanContex
 					}
 				}
 			} else if extractedCtx != nil { // Trace IDs do not match - create span links
+				reportExtractionMismatch(v)
 				link := SpanLink{TraceID: extractedCtx.TraceIDLower(), SpanID: extractedCtx.SpanID(), TraceIDHigh: extractedCtx.TraceIDUpper(), Attributes: map[string]string{"reason": "terminated_context", "context_headers": getPropagatorName(v)}}
 				if trace := extractedCtx.trace; trace != nil {
 					if p := trace.priority.Load(); p != nil && uint32(*p) > 0 { // +checklocksignore - Initialization time, freshly extracted trace not yet shared.
