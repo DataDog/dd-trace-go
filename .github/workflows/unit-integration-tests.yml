@@ -352,6 +352,12 @@ jobs:
 
   test-core:
     name: test-core (${{ matrix.shard }})
+    # Isolate internal/civisibility/integrations/gotesting on PR, push, and
+    # merge-queue runs because it dominates root-module wall clock and needs
+    # neither Docker nor the orchestrion binary. Schedule and workflow_dispatch
+    # run a single unsharded "all" job so one runner seeds the shared unit-core
+    # cache. Remove this split once gotesting no longer dominates test-core wall
+    # clock (https://github.com/DataDog/dd-trace-go/pull/6185).
     strategy:
       fail-fast: false
       matrix:
@@ -408,8 +414,9 @@ jobs:
           go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
-      # The gotesting fixture tests invoke this binary directly; without it
-      # they pay `go run` module resolution inside their per-test timeouts.
+      # The gotesting fixture subpackages (run in the other and all shards)
+      # invoke this binary directly; without it they pay `go run` module
+      # resolution inside their per-test timeouts.
       - name: Install orchestrion binary
         id: orchestrion
         if: matrix.shard != 'gotesting'

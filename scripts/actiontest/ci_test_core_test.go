@@ -110,7 +110,6 @@ exit 0
 		"coverage-noshuffle.txt":              noShuffle,
 		"internal/exectracetest/coverage.txt": {"./..."},
 	}
-	union := make(map[string]bool)
 	for _, shard := range []string{"all", "", "unset", "gotesting", "other"} {
 		t.Run(shard, func(t *testing.T) {
 			got, output, err := run(t, shard)
@@ -131,25 +130,32 @@ exit 0
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("invocations = %v, want %v", got, want)
 			}
-			if shard == "gotesting" || shard == "other" {
-				for _, selected := range got {
-					for _, pkg := range selected {
-						if union[pkg] {
-							t.Errorf("package %s appears in multiple shards", pkg)
-						}
-						union[pkg] = true
-					}
-				}
-			}
 		})
 	}
-	for _, selected := range all {
-		for _, pkg := range selected {
-			if !union[pkg] {
-				t.Errorf("package %s is missing from shards", pkg)
+	t.Run("partition", func(t *testing.T) {
+		union := make(map[string]bool)
+		for _, shard := range []string{"gotesting", "other"} {
+			got, output, err := run(t, shard)
+			if err != nil {
+				t.Fatalf("shard %s failed: %v\n%s", shard, err, output)
+			}
+			for _, selected := range got {
+				for _, pkg := range selected {
+					if union[pkg] {
+						t.Errorf("package %s appears in multiple shards", pkg)
+					}
+					union[pkg] = true
+				}
 			}
 		}
-	}
+		for _, selected := range all {
+			for _, pkg := range selected {
+				if !union[pkg] {
+					t.Errorf("package %s is missing from shards", pkg)
+				}
+			}
+		}
+	})
 	for _, tc := range []struct {
 		name, shard, packages string
 	}{
