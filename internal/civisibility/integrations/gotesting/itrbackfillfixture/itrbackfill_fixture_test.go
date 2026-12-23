@@ -10,11 +10,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -24,9 +26,14 @@ import (
 )
 
 func TestITRCoverageBackfillManualFixture(t *testing.T) {
+	goCommand := fixtureGoCommand()
 	fixtureDir := filepath.Join("..", "fixtures", "itrbackfill", "manual")
-	goCache := sharedFixtureGoCache(t)
-	binaryPath := buildFixture(t, fixtureDir, t.TempDir(), goCache, "count", false, "")
+	goCache := goEnv(t, goCommand, "GOCACHE")
+	goModCache := goEnv(t, goCommand, "GOMODCACHE")
+	binaryPath, err := buildFixture(t, goCommand, fixtureDir, t.TempDir(), goCache, goModCache, "count", false, "")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name              string
 		extraEnv          []string
@@ -43,26 +50,29 @@ func TestITRCoverageBackfillManualFixture(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			profile := filepath.Join(t.TempDir(), test.name+".out")
-			output := runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, test.extraEnv, test.expectFailure, 5*time.Minute,
+			output := runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, goModCache, test.extraEnv, test.expectFailure, 5*time.Minute,
 				binaryPath, "-test.count=1", "-test.timeout=2m", "-test.coverprofile="+profile)
 			if test.expectFailure && !strings.Contains(output, "process coverage merge failure publication suppressed") {
 				t.Fatalf("fixture did not verify failed-merge publication behavior:\n%s", output)
 			}
 			if !test.skipProfileAssert {
-				assertProfileContainsPositiveCounts(t, profile, "count", "fixtures/itrbackfill/manual/lib/lib.go")
+				assertProfileMode(t, profile, "count")
+				assertProfileContainsPositiveCounts(t, profile, "fixtures/itrbackfill/manual/lib/lib.go")
 			}
 		})
 	}
 }
 
 func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
-	if goTipCommand(os.Getenv("GO_CMD")) {
+	goCommand := fixtureGoCommand()
+	if goTipCommand(goCommand) {
 		t.Skip("waiting for an Orchestrion release with support for Go tip's -exportfd compiler flag: https://github.com/DataDog/orchestrion/pull/899")
 	}
 
 	fixtureDir := filepath.Join("..", "fixtures", "itrbackfill", "orchestrion")
 	assertOrchestrionFixtureDoesNotUseManualRunM(t, fixtureDir)
-	goCache := sharedFixtureGoCache(t)
+	goCache := goEnv(t, goCommand, "GOCACHE")
+	goModCache := goEnv(t, goCommand, "GOMODCACHE")
 	orchestrionPath := orchtool.Locate()
 	if orchestrionPath == "" {
 		t.Logf("%s is unset; using the go run fallback", orchtool.OrchestrionBinEnv)
@@ -71,19 +81,22 @@ func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
 	}
 
 	binDir := t.TempDir()
-	binaries := make(map[string]string, 3)
+	type buildResult struct {
+		path string
+		err  error
+	}
+	binaries := make(map[string]buildResult, 3)
 	binaryForMode := func(t *testing.T, coverMode string) string {
 		t.Helper()
-		if path, ok := binaries[coverMode]; ok {
-			if path == "" {
-				t.Skipf("fixture build already failed for %s coverage mode", coverMode)
-			}
-			return path
+		res, ok := binaries[coverMode]
+		if !ok {
+			res.path, res.err = buildFixture(t, goCommand, fixtureDir, binDir, goCache, goModCache, coverMode, true, orchestrionPath)
+			binaries[coverMode] = res
 		}
-		binaries[coverMode] = ""
-		path := buildFixture(t, fixtureDir, binDir, goCache, coverMode, true, orchestrionPath)
-		binaries[coverMode] = path
-		return path
+		if res.err != nil {
+			t.Fatalf("fixture build failed for %s coverage mode: %v", coverMode, res.err)
+		}
+		return res.path
 	}
 	for _, test := range []struct {
 		name              string
@@ -126,16 +139,26 @@ func TestITRCoverageBackfillOrchestrionFixture(t *testing.T) {
 				args = append(args, "-test.coverprofile="+profile)
 			}
 			args = append(args, test.extraTestArgs...)
-			runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, test.extraEnv, false, 5*time.Minute, binaryForMode(t, test.coverMode), args...)
-			if test.withProfile && !test.skipProfileAssert {
-				profilePaths := test.profilePaths
-				if len(profilePaths) == 0 {
-					profilePaths = []string{"fixtures/itrbackfill/orchestrion/lib/lib.go"}
+			runFixtureCommand(t, filepath.Join(fixtureDir, "app"), test.name, profile, goCache, goModCache, test.extraEnv, false, 5*time.Minute, binaryForMode(t, test.coverMode), args...)
+			if test.withProfile {
+				assertProfileMode(t, profile, test.coverMode)
+				if !test.skipProfileAssert {
+					profilePaths := test.profilePaths
+					if len(profilePaths) == 0 {
+						profilePaths = []string{"fixtures/itrbackfill/orchestrion/lib/lib.go"}
+					}
+					assertProfileContainsPositiveCounts(t, profile, profilePaths...)
 				}
-				assertProfileContainsPositiveCounts(t, profile, test.coverMode, profilePaths...)
 			}
 		})
 	}
+}
+
+func fixtureGoCommand() string {
+	if command := os.Getenv("GO_CMD"); command != "" {
+		return command
+	}
+	return "go"
 }
 
 // goTipCommand reports whether the Go command runs a Go tip toolchain. The
@@ -160,25 +183,66 @@ func TestGoTipCommand(t *testing.T) {
 	} {
 		t.Run(test.command, func(t *testing.T) {
 			t.Setenv("GO_CMD", test.command)
-			if got := goTipCommand(os.Getenv("GO_CMD")); got != test.want {
+			wantCommand := test.command
+			if wantCommand == "" {
+				wantCommand = "go"
+			}
+			if got := fixtureGoCommand(); got != wantCommand {
+				t.Fatalf("fixtureGoCommand() = %q, want %q", got, wantCommand)
+			}
+			if got := goTipCommand(fixtureGoCommand()); got != test.want {
 				t.Fatalf("Go tip detection for %q = %v, want %v", test.command, got, test.want)
 			}
 		})
 	}
 }
 
+func TestFixtureBuildCommand(t *testing.T) {
+	binaryPath := filepath.Join("tmp", "itrbackfill-count.test")
+	wantGoTest := []string{"test", "-c", "-mod=readonly", "-o", binaryPath, "./app", "-cover", "-covermode=count", "-coverpkg", "./..."}
+
+	t.Run("manual", func(t *testing.T) {
+		gotExec, gotArgs := fixtureBuildCommand("custom-go", "", "count", binaryPath, false)
+		if gotExec != "custom-go" || !slices.Equal(gotArgs, wantGoTest) {
+			t.Fatalf("manual build = (%q, %q), want (%q, %q)", gotExec, gotArgs, "custom-go", wantGoTest)
+		}
+	})
+
+	t.Run("orchestrion-binary", func(t *testing.T) {
+		gotExec, gotArgs := fixtureBuildCommand("custom-go", "/bin/orchestrion", "count", binaryPath, true)
+		wantArgs := append([]string{"go"}, wantGoTest...)
+		if gotExec != "/bin/orchestrion" || !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("orchestrion binary build = (%q, %q), want (%q, %q)", gotExec, gotArgs, "/bin/orchestrion", wantArgs)
+		}
+	})
+
+	t.Run("orchestrion-fallback", func(t *testing.T) {
+		gotExec, gotArgs := fixtureBuildCommand("custom-go", "", "atomic", binaryPath, true)
+		wantArgs := []string{"run", "-mod=readonly", "github.com/DataDog/orchestrion", "go", "test", "-c", "-mod=readonly", "-o", binaryPath, "./app", "-cover", "-covermode=atomic", "-coverpkg", "./..."}
+		if gotExec != "custom-go" || !slices.Equal(gotArgs, wantArgs) {
+			t.Fatalf("orchestrion fallback build = (%q, %q), want (%q, %q)", gotExec, gotArgs, "custom-go", wantArgs)
+		}
+	})
+}
+
 func TestITRCoverageBackfillFixtureTestPackages(t *testing.T) {
+	goCommand := fixtureGoCommand()
+	goCache := goEnv(t, goCommand, "GOCACHE")
+	goModCache := goEnv(t, goCommand, "GOMODCACHE")
 	for _, mode := range []string{"manual", "orchestrion"} {
 		t.Run(mode, func(t *testing.T) {
 			fixtureDir := filepath.Join("..", "fixtures", "itrbackfill", mode)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "go", "list", "-mod=readonly", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./...")
+			cmd := exec.CommandContext(ctx, goCommand, "list", "-mod=readonly", "-f", "{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}", "./...")
 			cmd.Dir = fixtureDir
-			cmd.Env = isolatedFixtureEnv(t, "build", "")
+			cmd.Env = isolatedFixtureEnv(t, "build", goCache, goModCache)
+			cmd.WaitDelay = 10 * time.Second
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
 			output, err := cmd.Output()
 			if err != nil {
-				t.Fatalf("list fixture test packages: %v", err)
+				t.Fatalf("list fixture test packages (ctx=%v): %v\n%s", ctx.Err(), err, stderr.String())
 			}
 			packages := strings.Fields(string(output))
 			if len(packages) != 1 || !strings.HasSuffix(packages[0], "/"+mode+"/app") {
@@ -188,17 +252,16 @@ func TestITRCoverageBackfillFixtureTestPackages(t *testing.T) {
 	}
 }
 
-func sharedFixtureGoCache(t *testing.T) string {
-	t.Helper()
-
-	goCache := filepath.Join(t.TempDir(), "gocache")
-	if err := os.MkdirAll(goCache, 0o755); err != nil {
-		t.Fatalf("create fixture Go cache: %v", err)
+func fixtureBuildCommand(goCommand, orchestrionPath, coverMode, binaryPath string, orchestrion bool) (string, []string) {
+	args := []string{"test", "-c", "-mod=readonly", "-o", binaryPath, "./app",
+		"-cover", "-covermode=" + coverMode, "-coverpkg", "./..."}
+	if orchestrion {
+		return orchtool.Command(orchestrionPath, goCommand, append([]string{"go"}, args...)...)
 	}
-	return goCache
+	return goCommand, args
 }
 
-func buildFixture(t *testing.T, fixtureDir, outDir, goCache, coverMode string, orchestrion bool, orchestrionPath string) string {
+func buildFixture(t *testing.T, goCommand, fixtureDir, outDir, goCache, goModCache, coverMode string, orchestrion bool, orchestrionPath string) (string, error) {
 	t.Helper()
 
 	binaryName := "itrbackfill-" + coverMode + ".test"
@@ -207,53 +270,62 @@ func buildFixture(t *testing.T, fixtureDir, outDir, goCache, coverMode string, o
 	}
 	binaryPath, err := filepath.Abs(filepath.Join(outDir, binaryName))
 	if err != nil {
-		t.Fatal(err)
+		return "", err
 	}
-	args := []string{"test", "-c", "-mod=readonly", "-o", binaryPath, "./app",
-		"-cover", "-covermode=" + coverMode, "-coverpkg", "./..."}
-	executable := "go"
-	if orchestrion {
-		executable, args = orchtool.Command(orchestrionPath, "go", append([]string{"go"}, args...)...)
+	executable, args := fixtureBuildCommand(goCommand, orchestrionPath, coverMode, binaryPath, orchestrion)
+	if _, err := execFixtureCommand(t, fixtureDir, "build", "", goCache, goModCache, nil, false, 10*time.Minute, executable, args...); err != nil {
+		return "", err
 	}
-	runFixtureCommand(t, fixtureDir, "build", "", goCache, nil, false, 10*time.Minute, executable, args...)
-	return binaryPath
+	return binaryPath, nil
 }
 
-func runFixtureCommand(t *testing.T, fixtureDir, scenario, profile, goCache string, extraEnv []string, expectFailure bool, timeout time.Duration, executable string, args ...string) string {
+func execFixtureCommand(t *testing.T, dir, scenario, profile, goCache, goModCache string, extraEnv []string, expectFailure bool, timeout time.Duration, executable string, args ...string) (string, error) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.WaitDelay = 10 * time.Second
-	cmd.Dir = fixtureDir
-	cmd.Env = isolatedFixtureEnv(t, scenario, goCache)
+	cmd.Dir = dir
+	cmd.Env = isolatedFixtureEnv(t, scenario, goCache, goModCache)
 	cmd.Env = append(cmd.Env, extraEnv...)
 
 	var output bytes.Buffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output
 	err := cmd.Run()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return output.String(), fmt.Errorf("fixture command timed out after %s (%w): %s\n%s", timeout, err, strings.Join(cmd.Args, " "), output.String())
+	}
 	if ctx.Err() != nil {
-		t.Fatalf("fixture command timed out: %v\n%s", ctx.Err(), output.String())
+		return output.String(), fmt.Errorf("fixture command canceled (%v, %w): %s\n%s", ctx.Err(), err, strings.Join(cmd.Args, " "), output.String())
 	}
 	if expectFailure {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
-			t.Fatalf("fixture command exit = %v, want 1\n%s", err, output.String())
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
+			return output.String(), fmt.Errorf("fixture command exit = %v, want 1\n%s", err, output.String())
 		}
 	} else if err != nil {
-		t.Fatalf("fixture command failed: %v\n%s", err, output.String())
+		return output.String(), fmt.Errorf("fixture command failed: %w\n%s", err, output.String())
 	}
 	if profile != "" {
 		if _, err := os.Stat(profile); err != nil {
-			t.Fatalf("expected coverprofile %s: %v\n%s", profile, err, output.String())
+			return output.String(), fmt.Errorf("expected coverprofile %s: %w\n%s", profile, err, output.String())
 		}
 	}
-	return output.String()
+	return output.String(), nil
 }
 
-func isolatedFixtureEnv(t *testing.T, scenario, goCache string) []string {
+func runFixtureCommand(t *testing.T, dir, scenario, profile, goCache, goModCache string, extraEnv []string, expectFailure bool, timeout time.Duration, executable string, args ...string) string {
+	t.Helper()
+
+	output, err := execFixtureCommand(t, dir, scenario, profile, goCache, goModCache, extraEnv, expectFailure, timeout, executable, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return output
+}
+
+func isolatedFixtureEnv(t *testing.T, scenario, goCache, goModCache string) []string {
 	t.Helper()
 
 	tempRoot := t.TempDir()
@@ -268,14 +340,15 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache string) []string {
 			key == "HOME" ||
 			key == "XDG_CACHE_HOME" ||
 			key == "GOCACHE" ||
+			key == "GOMODCACHE" ||
 			key == "GOCOVERDIR" {
 			continue
 		}
 		env = append(env, item)
 	}
 
-	if !envHasKey(env, "GOMODCACHE") {
-		env = append(env, "GOMODCACHE="+goEnv(t, "GOMODCACHE"))
+	if goModCache == "" {
+		goModCache = goEnv(t, fixtureGoCommand(), "GOMODCACHE")
 	}
 	if goCache == "" {
 		goCache = filepath.Join(tempRoot, "gocache")
@@ -289,6 +362,7 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache string) []string {
 		"HOME="+filepath.Join(tempRoot, "home"),
 		"XDG_CACHE_HOME="+filepath.Join(tempRoot, "xdg"),
 		"GOCACHE="+goCache,
+		"GOMODCACHE="+goModCache,
 		"GOWORK=off",
 		"GOFLAGS=",
 	)
@@ -297,7 +371,7 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache string) []string {
 
 func TestIsolatedFixtureEnvStripsGOCOVERDIR(t *testing.T) {
 	t.Setenv("GOCOVERDIR", t.TempDir())
-	if envHasKey(isolatedFixtureEnv(t, "build", ""), "GOCOVERDIR") {
+	if envHasKey(isolatedFixtureEnv(t, "build", "/tmp/gocache", "/tmp/gomodcache"), "GOCOVERDIR") {
 		t.Fatal("fixture environment contains GOCOVERDIR")
 	}
 }
@@ -312,17 +386,41 @@ func envHasKey(env []string, key string) bool {
 	return false
 }
 
-func goEnv(t *testing.T, name string) string {
+func goEnv(t *testing.T, goCommand, name string) string {
 	t.Helper()
 
-	output, err := exec.Command("go", "env", name).Output()
+	output, err := exec.Command(goCommand, "env", name).Output()
 	if err != nil {
-		t.Fatalf("go env %s failed: %v", name, err)
+		t.Fatalf("%s env %s failed: %v", goCommand, name, err)
 	}
 	return strings.TrimSpace(string(output))
 }
 
-func assertProfileContainsPositiveCounts(t *testing.T, profile, wantMode string, pathContains ...string) {
+func assertProfileMode(t *testing.T, profile, wantMode string) {
+	t.Helper()
+
+	file, err := os.Open(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	var header string
+	for scanner.Scan() {
+		if header = scanner.Text(); strings.TrimSpace(header) != "" {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if header != "mode: "+wantMode {
+		t.Fatalf("profile header = %q, want %q", header, "mode: "+wantMode)
+	}
+}
+
+func assertProfileContainsPositiveCounts(t *testing.T, profile string, pathContains ...string) {
 	t.Helper()
 
 	if len(pathContains) == 0 {
@@ -337,17 +435,13 @@ func assertProfileContainsPositiveCounts(t *testing.T, profile, wantMode string,
 
 	found := make(map[string]bool, len(pathContains))
 	scanner := bufio.NewScanner(file)
-	var header string
 	for scanner.Scan() {
-		if header = scanner.Text(); strings.TrimSpace(header) != "" {
+		if strings.TrimSpace(scanner.Text()) != "" {
 			break
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		t.Fatal(err)
-	}
-	if header != "mode: "+wantMode {
-		t.Fatalf("profile header = %q, want %q", header, "mode: "+wantMode)
 	}
 	for scanner.Scan() {
 		line := scanner.Text()
