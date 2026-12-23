@@ -28,32 +28,31 @@ type tracedBatch struct {
 }
 
 // Send traces the batch send using the context passed to PrepareBatch.
-func (b *tracedBatch) Send() error {
+func (b *tracedBatch) Send() (err error) {
 	span, _ := startSpan(b.ctx, b.cfg, "BatchSend", b.query)
-	err := b.Batch.Send()
-	finishSpan(span, b.cfg, err)
-	return err
+	defer func() { finishSpan(span, b.cfg, err) }()
+	return b.Batch.Send()
 }
 
 // Flush traces a batch flush using the context passed to PrepareBatch.
-func (b *tracedBatch) Flush() error {
+func (b *tracedBatch) Flush() (err error) {
 	span, _ := startSpan(b.ctx, b.cfg, "BatchFlush", b.query)
-	err := b.Batch.Flush()
-	finishSpan(span, b.cfg, err)
-	return err
+	defer func() { finishSpan(span, b.cfg, err) }()
+	return b.Batch.Flush()
 }
 
 // Abort traces a batch abort unless the driver returns ErrBatchAlreadySent,
 // which indicates cleanup after Send rather than another database operation.
-func (b *tracedBatch) Abort() error {
+func (b *tracedBatch) Abort() (err error) {
 	start := time.Now()
-	err := b.Batch.Abort()
-	// A deferred Abort after Send is cleanup, not a database operation.
-	if errors.Is(err, clickhouse.ErrBatchAlreadySent) {
-		return err
-	}
-	finishTime := time.Now()
-	span, _ := startSpan(b.ctx, b.cfg, "BatchAbort", b.query, tracer.StartTime(start))
-	finishSpanAt(span, b.cfg, err, finishTime)
-	return err
+	defer func() {
+		// A deferred Abort after Send is cleanup, not a database operation.
+		if errors.Is(err, clickhouse.ErrBatchAlreadySent) {
+			return
+		}
+		finishTime := time.Now()
+		span, _ := startSpan(b.ctx, b.cfg, "BatchAbort", b.query, tracer.StartTime(start))
+		finishSpanAt(span, b.cfg, err, finishTime)
+	}()
+	return b.Batch.Abort()
 }

@@ -10,6 +10,9 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"reflect"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -135,13 +138,113 @@ func startQuerySpan(ctx context.Context, cfg *config, queryType, query string) (
 	return span, withClickHouseSpan(spanCtx, span.Context())
 }
 
-// withClickHouseSpan attaches sctx to ctx using clickhouse.WithSpan when sctx
-// represents a valid trace and span ID, preserving existing QueryOptions.
-func withClickHouseSpan(ctx context.Context, sctx *tracer.SpanContext) context.Context {
-	if otelCtx := otelSpanContext(sctx); otelCtx.IsValid() {
-		return clickhouse.Context(ctx, clickhouse.WithSpan(otelCtx))
+// queryOptionsSpanFieldIndex caches the field index of clickhouse.QueryOptions.span
+// so withSpanIfUnset can detect caller-supplied WithSpan contexts without unsafe.
+var queryOptionsSpanFieldIndex = func() []int {
+	if field, ok := reflect.TypeFor[clickhouse.QueryOptions]().FieldByName("span"); ok {
+		return field.Index
 	}
-	return ctx
+	return nil
+}()
+
+// withClickHouseSpan attaches sctx to ctx using clickhouse.WithSpan when
+// outbound trace propagation is enabled and the caller did not already supply a
+// ClickHouse span context, preserving all other clickhouse.QueryOptions.
+func withClickHouseSpan(ctx context.Context, sctx *tracer.SpanContext) context.Context {
+	otelCtx, ok := injectedSpanContext(sctx)
+	if !ok {
+		return ctx
+	}
+	return clickhouse.Context(ctx, withSpanIfUnset(otelCtx))
+}
+
+// withSpanIfUnset returns a clickhouse.QueryOption that sets span only when no
+// caller-supplied span context is already present in QueryOptions.
+func withSpanIfUnset(span oteltrace.SpanContext) clickhouse.QueryOption {
+	return func(o *clickhouse.QueryOptions) error {
+		if hasClickHouseSpan(o) {
+			return nil
+		}
+		return clickhouse.WithSpan(span)(o)
+	}
+}
+
+func hasClickHouseSpan(o *clickhouse.QueryOptions) bool {
+	if o == nil || len(queryOptionsSpanFieldIndex) == 0 {
+		return false
+	}
+	return !reflect.ValueOf(o).Elem().FieldByIndex(queryOptionsSpanFieldIndex).IsZero()
+}
+
+// traceparentCarrier captures outbound headers written by tracer.Inject so
+// native ClickHouse propagation honors DD_TRACE_PROPAGATION_STYLE_INJECT and
+// custom tracer propagators without allocating a map.
+type traceparentCarrier struct {
+	traceparent string
+	tracestate  string
+	hasTrace    bool
+}
+
+func (c *traceparentCarrier) Set(key, val string) {
+	switch strings.ToLower(key) {
+	case "traceparent":
+		c.traceparent = val
+		c.hasTrace = true
+	case "tracestate":
+		c.tracestate = val
+	case "x-datadog-trace-id", "x-b3-traceid", "b3":
+		c.hasTrace = true
+	}
+}
+
+// injectedSpanContext invokes tracer.Inject so disabled outbound propagation
+// (such as DD_TRACE_PROPAGATION_STYLE_INJECT=none) suppresses ClickHouse native
+// span propagation, and converts the injected context to an OpenTelemetry SpanContext.
+func injectedSpanContext(sctx *tracer.SpanContext) (oteltrace.SpanContext, bool) {
+	if sctx == nil {
+		return oteltrace.SpanContext{}, false
+	}
+	var carrier traceparentCarrier
+	if err := tracer.Inject(sctx, &carrier); err != nil || !carrier.hasTrace {
+		return oteltrace.SpanContext{}, false
+	}
+	if sc, ok := parseTraceparent(carrier.traceparent, carrier.tracestate); ok {
+		return sc, true
+	}
+	sc := otelSpanContext(sctx)
+	return sc, sc.IsValid()
+}
+
+func parseTraceparent(traceparent, tracestate string) (oteltrace.SpanContext, bool) {
+	parts := strings.Split(strings.TrimSpace(traceparent), "-")
+	if len(parts) != 4 || parts[0] != "00" || len(parts[3]) != 2 {
+		return oteltrace.SpanContext{}, false
+	}
+	traceID, err := oteltrace.TraceIDFromHex(parts[1])
+	if err != nil {
+		return oteltrace.SpanContext{}, false
+	}
+	spanID, err := oteltrace.SpanIDFromHex(parts[2])
+	if err != nil {
+		return oteltrace.SpanContext{}, false
+	}
+	flags, err := strconv.ParseUint(parts[3], 16, 8)
+	if err != nil {
+		return oteltrace.SpanContext{}, false
+	}
+	var state oteltrace.TraceState
+	if tracestate != "" {
+		if parsed, err := oteltrace.ParseTraceState(tracestate); err == nil {
+			state = parsed
+		}
+	}
+	sc := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     spanID,
+		TraceFlags: oteltrace.TraceFlags(flags),
+		TraceState: state,
+	})
+	return sc, sc.IsValid()
 }
 
 // otelSpanContext converts a Datadog SpanContext to an OpenTelemetry
@@ -180,36 +283,39 @@ func finishSpanAt(span *tracer.Span, cfg *config, err error, finishTime time.Tim
 }
 
 // Select traces the full Select call, including its decoding into dest.
-func (c *tracedConn) Select(ctx context.Context, dest any, query string, args ...any) error {
+func (c *tracedConn) Select(ctx context.Context, dest any, query string, args ...any) (err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
-	err := c.Conn.Select(spanCtx, dest, query, args...)
-	finishSpan(span, c.cfg, err)
-	return err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.Select(spanCtx, dest, query, args...)
 }
 
 // Query traces the call that opens rows; later iteration and scans are untraced.
-func (c *tracedConn) Query(ctx context.Context, query string, args ...any) (driver.Rows, error) {
+func (c *tracedConn) Query(ctx context.Context, query string, args ...any) (_ driver.Rows, err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
-	rows, err := c.Conn.Query(spanCtx, query, args...)
-	finishSpan(span, c.cfg, err)
-	return rows, err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.Query(spanCtx, query, args...)
 }
 
 // QueryRow reports an error already available from Row.Err when the call returns.
 // A later Scan call is outside the span.
-func (c *tracedConn) QueryRow(ctx context.Context, query string, args ...any) driver.Row {
+func (c *tracedConn) QueryRow(ctx context.Context, query string, args ...any) (row driver.Row) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
-	row := c.Conn.QueryRow(spanCtx, query, args...)
-	finishSpan(span, c.cfg, row.Err())
-	return row
+	defer func() {
+		var err error
+		if row != nil {
+			err = row.Err()
+		}
+		finishSpan(span, c.cfg, err)
+	}()
+	return c.Conn.QueryRow(spanCtx, query, args...)
 }
 
 // PrepareBatch traces preparation and returns a batch whose Send, Flush, and
 // Abort calls are traced separately. The batch uses ctx for those later spans.
-func (c *tracedConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (driver.Batch, error) {
+func (c *tracedConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (_ driver.Batch, err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Prepare", query)
+	defer func() { finishSpan(span, c.cfg, err) }()
 	batch, err := c.Conn.PrepareBatch(spanCtx, query, opts...)
-	finishSpan(span, c.cfg, err)
 	if err != nil {
 		return nil, err
 	}
@@ -217,42 +323,37 @@ func (c *tracedConn) PrepareBatch(ctx context.Context, query string, opts ...dri
 }
 
 // Exec traces the driver call and returns its error unchanged.
-func (c *tracedConn) Exec(ctx context.Context, query string, args ...any) error {
+func (c *tracedConn) Exec(ctx context.Context, query string, args ...any) (err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
-	err := c.Conn.Exec(spanCtx, query, args...)
-	finishSpan(span, c.cfg, err)
-	return err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.Exec(spanCtx, query, args...)
 }
 
 // AsyncInsert traces the driver call as an Exec operation. The wait argument is
 // passed through unchanged; with wait false, the span does not await insertion.
-func (c *tracedConn) AsyncInsert(ctx context.Context, query string, wait bool, args ...any) error {
+func (c *tracedConn) AsyncInsert(ctx context.Context, query string, wait bool, args ...any) (err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
-	err := c.Conn.AsyncInsert(spanCtx, query, wait, args...)
-	finishSpan(span, c.cfg, err)
-	return err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.AsyncInsert(spanCtx, query, wait, args...)
 }
 
 // QueryFormat traces the call that opens the reader; later reads are untraced.
-func (c *tracedConn) QueryFormat(ctx context.Context, format, query string, args ...any) (io.ReadCloser, error) {
+func (c *tracedConn) QueryFormat(ctx context.Context, format, query string, args ...any) (_ io.ReadCloser, err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
-	rc, err := c.Conn.QueryFormat(spanCtx, format, query, args...)
-	finishSpan(span, c.cfg, err)
-	return rc, err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.QueryFormat(spanCtx, format, query, args...)
 }
 
 // InsertFormat traces the driver call, including its reads from data.
-func (c *tracedConn) InsertFormat(ctx context.Context, format, query string, data io.Reader) error {
+func (c *tracedConn) InsertFormat(ctx context.Context, format, query string, data io.Reader) (err error) {
 	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
-	err := c.Conn.InsertFormat(spanCtx, format, query, data)
-	finishSpan(span, c.cfg, err)
-	return err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.InsertFormat(spanCtx, format, query, data)
 }
 
 // Ping traces a connectivity check with "Ping" as its default resource.
-func (c *tracedConn) Ping(ctx context.Context) error {
+func (c *tracedConn) Ping(ctx context.Context) (err error) {
 	span, spanCtx := startSpan(ctx, c.cfg, "Ping", "")
-	err := c.Conn.Ping(spanCtx)
-	finishSpan(span, c.cfg, err)
-	return err
+	defer func() { finishSpan(span, c.cfg, err) }()
+	return c.Conn.Ping(spanCtx)
 }

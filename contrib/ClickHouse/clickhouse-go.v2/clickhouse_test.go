@@ -556,3 +556,176 @@ func TestOTelSpanContext(t *testing.T) {
 		})
 	}
 }
+
+func TestInjectedSpanContextPropagationStyles(t *testing.T) {
+	tests := []struct {
+		name       string
+		injectEnv  string
+		wantInject bool
+	}{
+		{name: "default tracecontext", injectEnv: "", wantInject: true},
+		{name: "datadog only", injectEnv: "datadog", wantInject: true},
+		{name: "disabled none", injectEnv: "none", wantInject: false},
+		{name: "baggage only", injectEnv: "baggage", wantInject: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", tt.injectEnv)
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			span := tracer.StartSpan("clickhouse.query", tracer.Tag(ext.ManualKeep, true))
+			defer span.Finish()
+
+			sc, ok := injectedSpanContext(span.Context())
+			assert.Equal(t, tt.wantInject, ok)
+			if tt.wantInject {
+				require.True(t, sc.IsValid())
+				assert.Equal(t, oteltrace.TraceID(span.Context().TraceIDBytes()), sc.TraceID())
+				var wantSpanID oteltrace.SpanID
+				binary.BigEndian.PutUint64(wantSpanID[:], span.Context().SpanID())
+				assert.Equal(t, wantSpanID, sc.SpanID())
+				assert.Equal(t, oteltrace.FlagsSampled, sc.TraceFlags())
+			} else {
+				ctx := t.Context()
+				assert.Equal(t, ctx, withClickHouseSpan(ctx, span.Context()))
+			}
+		})
+	}
+
+	t.Run("parseTraceparent invalid inputs", func(t *testing.T) {
+		for _, raw := range []string{
+			"",
+			"01-0102030405060708090a0b0c0d0e0f10-0102030405060708-01",
+			"00-nothex-0102030405060708-01",
+			"00-0102030405060708090a0b0c0d0e0f10-nothex-01",
+			"00-0102030405060708090a0b0c0d0e0f10-0102030405060708-zz",
+			"00-0102030405060708090a0b0c0d0e0f10-0102030405060708-1",
+		} {
+			_, ok := parseTraceparent(raw, "")
+			assert.False(t, ok, raw)
+		}
+	})
+}
+
+func TestPreserveCallerClickHouseSpan(t *testing.T) {
+	callerSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+	ddSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1},
+		SpanID:     oteltrace.SpanID{8, 7, 6, 5, 4, 3, 2, 1},
+		TraceFlags: oteltrace.FlagsSampled,
+	})
+
+	t.Run("preserves existing span", func(t *testing.T) {
+		var opts clickhouse.QueryOptions
+		require.NoError(t, clickhouse.WithSpan(callerSpan)(&opts))
+		require.True(t, hasClickHouseSpan(&opts))
+		require.NoError(t, withSpanIfUnset(ddSpan)(&opts))
+		// Confirm withSpanIfUnset left opts equal to a QueryOptions with only callerSpan.
+		var want clickhouse.QueryOptions
+		require.NoError(t, clickhouse.WithSpan(callerSpan)(&want))
+		assert.Equal(t, want, opts)
+	})
+
+	t.Run("sets span when unset", func(t *testing.T) {
+		var opts clickhouse.QueryOptions
+		require.False(t, hasClickHouseSpan(&opts))
+		require.NoError(t, withSpanIfUnset(ddSpan)(&opts))
+		require.True(t, hasClickHouseSpan(&opts))
+		var want clickhouse.QueryOptions
+		require.NoError(t, clickhouse.WithSpan(ddSpan)(&want))
+		assert.Equal(t, want, opts)
+	})
+
+	t.Run("nil QueryOptions", func(t *testing.T) {
+		assert.False(t, hasClickHouseSpan(nil))
+	})
+}
+
+type panickingConn struct {
+	clickhouse.Conn
+	batch driver.Batch
+}
+
+func (*panickingConn) Exec(context.Context, string, ...any) error { panic("exec callback boom") }
+func (*panickingConn) QueryRow(context.Context, string, ...any) driver.Row {
+	panic("queryrow callback boom")
+}
+
+func (p *panickingConn) PrepareBatch(context.Context, string, ...driver.PrepareBatchOption) (driver.Batch, error) {
+	return p.batch, nil
+}
+
+type panickingBatch struct {
+	driver.Batch
+}
+
+func (*panickingBatch) Send() error  { panic("batch send boom") }
+func (*panickingBatch) Abort() error { panic("batch abort boom") }
+
+func TestPanicFinishesSpan(t *testing.T) {
+	tests := []struct {
+		name      string
+		wantPanic string
+		wantOp    string
+		wantCount int
+		run       func(t *testing.T, conn clickhouse.Conn)
+	}{
+		{
+			name:      "Exec",
+			wantPanic: "exec callback boom",
+			wantOp:    "Exec",
+			wantCount: 1,
+			run:       func(t *testing.T, conn clickhouse.Conn) { _ = conn.Exec(t.Context(), "SELECT 1") },
+		},
+		{
+			name:      "QueryRow",
+			wantPanic: "queryrow callback boom",
+			wantOp:    "Query",
+			wantCount: 1,
+			run:       func(t *testing.T, conn clickhouse.Conn) { _ = conn.QueryRow(t.Context(), "SELECT 1") },
+		},
+		{
+			name:      "Batch.Send",
+			wantPanic: "batch send boom",
+			wantOp:    "BatchSend",
+			wantCount: 2,
+			run: func(t *testing.T, conn clickhouse.Conn) {
+				b, err := conn.PrepareBatch(t.Context(), "INSERT INTO t")
+				require.NoError(t, err)
+				_ = b.Send()
+			},
+		},
+		{
+			name:      "Batch.Abort",
+			wantPanic: "batch abort boom",
+			wantOp:    "BatchAbort",
+			wantCount: 2,
+			run: func(t *testing.T, conn clickhouse.Conn) {
+				b, err := conn.PrepareBatch(t.Context(), "INSERT INTO t")
+				require.NoError(t, err)
+				_ = b.Abort()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			conn := Wrap(&panickingConn{batch: &panickingBatch{}})
+			assert.PanicsWithValue(t, tt.wantPanic, func() {
+				tt.run(t, conn)
+			})
+
+			assert.Empty(t, mt.OpenSpans())
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, tt.wantCount)
+			assert.Equal(t, tt.wantOp, spans[len(spans)-1].Tag("sql.query_type"))
+		})
+	}
+}
