@@ -469,7 +469,8 @@ func TestMeasureBuildFetchDisablesHTTP2(t *testing.T) {
 
 // pathWithout returns the host PATH with tool hidden. A folder that holds an
 // executable named tool is replaced by a temp folder with links to all its
-// other entries. Tools that share the folder with tool stay on PATH.
+// other entries. Tools that share the folder with tool stay on PATH. If the
+// folder cannot be listed, it is dropped, and its other tools are lost.
 func pathWithout(t *testing.T, tool string) string {
 	t.Helper()
 	var dirs []string
@@ -479,16 +480,24 @@ func pathWithout(t *testing.T, tool string) string {
 			dirs = append(dirs, dir)
 			continue
 		}
-		entries, err := os.ReadDir(dir)
+		// Link targets must be absolute. A relative target resolves from the
+		// temp folder, not from the folder in PATH.
+		abs, err := filepath.Abs(dir)
 		if err != nil {
 			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			// A folder can allow lookup by name but deny listing.
+			t.Logf("dropping %s from PATH: %v", dir, err)
+			continue
 		}
 		shadow := t.TempDir()
 		for _, e := range entries {
 			if e.Name() == tool {
 				continue
 			}
-			if err := os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(shadow, e.Name())); err != nil {
+			if err := os.Symlink(filepath.Join(abs, e.Name()), filepath.Join(shadow, e.Name())); err != nil {
 				t.Fatal(err)
 			}
 		}
