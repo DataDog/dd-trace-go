@@ -361,7 +361,7 @@ func isolatedFixtureEnv(t *testing.T, scenario, goCache, goModCache string) []st
 		"GOCACHE="+goCache,
 		"GOMODCACHE="+goModCache,
 		"GOWORK=off",
-		"GOFLAGS=",
+		"GOFLAGS= ",
 	)
 	if scenario != "build" {
 		env = append(env, "HOME="+filepath.Join(tempRoot, "home"))
@@ -388,6 +388,21 @@ func TestIsolatedFixtureEnvPreservesHomeForBuild(t *testing.T) {
 	runHome, ok := envValue(isolatedFixtureEnv(t, "manual-count", "/tmp/gocache", "/tmp/gomodcache"), "HOME")
 	if !ok || runHome == hostHome || runHome == "" {
 		t.Fatalf("scenario HOME = (%q, %v), want isolated non-empty path != %q", runHome, ok, hostHome)
+	}
+
+	writeEnv := exec.Command(fixtureGoCommand(), "env", "-w", "GOFLAGS=-race")
+	writeEnv.Env = append(os.Environ(), "HOME="+hostHome, "XDG_CONFIG_HOME="+filepath.Join(hostHome, ".config"), "GOENV=")
+	if out, err := writeEnv.CombinedOutput(); err != nil {
+		t.Fatalf("go env -w GOFLAGS=-race failed: %v\n%s", err, out)
+	}
+	readEnv := exec.Command(fixtureGoCommand(), "env", "GOFLAGS")
+	readEnv.Env = append(isolatedFixtureEnv(t, "build", "/tmp/gocache", "/tmp/gomodcache"), "XDG_CONFIG_HOME="+filepath.Join(hostHome, ".config"), "GOENV=")
+	out, err := readEnv.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go env GOFLAGS failed: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "" {
+		t.Fatalf("build GOFLAGS = %q, want empty (saved go env -w GOFLAGS must not leak)", got)
 	}
 }
 
