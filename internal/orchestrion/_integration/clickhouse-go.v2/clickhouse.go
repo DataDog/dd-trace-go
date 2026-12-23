@@ -22,50 +22,55 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion/_integration/internal/trace"
 )
 
-type TestCase struct {
-	conn     clickhouse.Conn
+type base struct {
+	addr     string
 	host     string
 	port     string
 	database string
 	user     string
+	password string
+	conn     clickhouse.Conn
 }
 
-func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
+// PreBootstrap starts ClickHouse before the tracer, so Docker API calls from
+// testcontainers stay out of the span count.
+func (b *base) PreBootstrap(_ context.Context, t *testing.T) {
 	containers.SkipIfProviderIsNotHealthy(t)
 	container, addr, _ := containers.StartClickHouseTestContainer(t)
 
 	var err error
-	tc.host, tc.port, err = net.SplitHostPort(addr)
+	b.addr = addr
+	b.host, b.port, err = net.SplitHostPort(addr)
 	require.NoError(t, err)
-	tc.database, tc.user = container.DbName, container.User
-
-	tc.conn, err = clickhouse.Open(&clickhouse.Options{
-		Addr: []string{addr},
-		Auth: clickhouse.Auth{Database: container.DbName, Username: container.User, Password: container.Password},
-	})
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, tc.conn.Close()) })
+	b.database, b.user, b.password = container.DbName, container.User, container.Password
 }
 
-func (tc *TestCase) Run(ctx context.Context, t *testing.T) {
+func (b *base) options() *clickhouse.Options {
+	return &clickhouse.Options{
+		Addr: []string{b.addr},
+		Auth: clickhouse.Auth{Database: b.database, Username: b.user, Password: b.password},
+	}
+}
+
+func (b *base) Run(ctx context.Context, t *testing.T) {
 	span, ctx := tracer.StartSpanFromContext(ctx, "test.root")
 	defer span.Finish()
 
 	var value uint8
-	require.NoError(t, tc.conn.QueryRow(ctx, "SELECT toUInt8(1)").Scan(&value))
+	require.NoError(t, b.conn.QueryRow(ctx, "SELECT toUInt8(1)").Scan(&value))
 	require.Equal(t, uint8(1), value)
-	require.NoError(t, tc.conn.Exec(ctx, "SELECT 2"))
+	require.NoError(t, b.conn.Exec(ctx, "SELECT 2"))
 }
 
-func (tc *TestCase) ExpectedTraces() trace.Traces {
+func (b *base) ExpectedTraces() trace.Traces {
 	meta := map[string]string{
 		"component": "ClickHouse/clickhouse-go.v2",
 		"span.kind": "client",
 		"db.system": "clickhouse",
-		"db.name":   tc.database,
-		"db.user":   tc.user,
-		"out.host":  tc.host,
-		"out.port":  tc.port,
+		"db.name":   b.database,
+		"db.user":   b.user,
+		"out.host":  b.host,
+		"out.port":  b.port,
 	}
 	return trace.Traces{
 		{
@@ -96,8 +101,25 @@ func (tc *TestCase) ExpectedTraces() trace.Traces {
 	}
 }
 
+// ExpectedSpanCount is the root span plus the QueryRow and Exec spans.
+func (*base) ExpectedSpanCount() int {
+	return 3
+}
+
 func withQueryType(meta map[string]string, queryType string) map[string]string {
 	out := maps.Clone(meta)
 	out["sql.query_type"] = queryType
 	return out
+}
+
+// TestCase checks that a connection opened with clickhouse.Open is traced once.
+type TestCase struct {
+	base
+}
+
+func (tc *TestCase) Setup(_ context.Context, t *testing.T) {
+	var err error
+	tc.conn, err = clickhouse.Open(tc.options())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, tc.conn.Close()) })
 }

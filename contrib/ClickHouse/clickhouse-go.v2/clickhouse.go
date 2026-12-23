@@ -67,6 +67,9 @@ func Wrap(conn clickhouse.Conn, opts ...Option) clickhouse.Conn {
 	if conn == nil {
 		return nil
 	}
+	if tc, ok := conn.(*tracedConn); ok {
+		conn = tc.Conn
+	}
 	cfg := newConfig(opts...)
 	spanOpts := []tracer.StartSpanOption{
 		tracer.SpanType(ext.SpanTypeSQL),
@@ -109,7 +112,8 @@ func trace(ctx context.Context, cfg *config, queryType, query string, startTime 
 		resource = queryType
 	}
 
-	span, _ := tracer.StartSpanFromContext(ctx, "clickhouse.query",
+	span, _ := tracer.StartSpanFromContext(
+		ctx, "clickhouse.query",
 		tracer.WithTags(map[string]any{
 			ext.ResourceName: resource,
 			"sql.query_type": queryType,

@@ -1,0 +1,12 @@
+_v: 1
+name: github.com/ClickHouse/clickhouse-go/v2
+display_name: clickhouse-go v2
+description: Instruments clickhouse-go v2 native and HTTP connections, tracing queries, selects, executions, async inserts,
+  batches, formatted operations, and pings.
+packages:
+- name: github.com/ClickHouse/clickhouse-go/v2
+category:
+- db.client
+systems:
+- clickhouse
+creation_date: '2026-09-30'
