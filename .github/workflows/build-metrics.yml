@@ -352,12 +352,14 @@ jobs:
       # Install datadog-ci using the same pattern as dd-ci-upload action
       - name: Set datadog-ci platform
         if: steps.dd-wif.outcome == 'success'
-        run: echo "DD_CI_CLI_BUILD=linux-x64" >> "$GITHUB_ENV"
+        run: >-
+          echo "DD_CI_CLI_BUILD=${{ runner.arch == 'ARM64' &&
+          'linux-arm64' || 'linux-x64' }}" >> "$GITHUB_ENV"
 
       - name: Cache datadog-ci
         if: steps.dd-wif.outcome == 'success'
         id: dd-ci-cli-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ./datadog-ci
           key: datadog-ci-cli-${{ env.DD_CI_CLI_BUILD }}
@@ -367,6 +369,17 @@ jobs:
         run: |
           curl -L --fail --retry 5 --retry-all-errors --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 "https://github.com/DataDog/datadog-ci/releases/latest/download/datadog-ci_${{ env.DD_CI_CLI_BUILD }}" --output datadog-ci
           chmod +x datadog-ci
+
+      - name: Save datadog-ci cache
+        if: >-
+          steps.dd-wif.outcome == 'success' &&
+          steps.dd-ci-cli-cache.outputs.cache-hit != 'true' &&
+          (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with:
+          path: ./datadog-ci
+          key: ${{ steps.dd-ci-cli-cache.outputs.cache-primary-key }}
 
       - name: Add datadog-ci to PATH
         if: steps.dd-wif.outcome == 'success'

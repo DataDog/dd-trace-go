@@ -2333,7 +2333,7 @@ func TestToolsCacheVersionKeyComesFromRepoAction(t *testing.T) {
 						filepath.Base(file), jobName, m[1])
 					continue
 				}
-				if !strings.HasPrefix(source, "./.github/actions/setup-go") {
+				if source != "./.github/actions/setup-go" && source != "./dd-trace-go/.github/actions/setup-go" {
 					t.Errorf("%s job %s: tools-cache reads go-version-key from %q, want the repository's setup-go action",
 						filepath.Base(file), jobName, source)
 				}
@@ -2442,5 +2442,40 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 				t.Errorf("%s matrix step INCLUDE_RC must enable RCs on %q: %q", lane.name, trigger, gotExpr)
 			}
 		}
+	}
+}
+
+func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
+	root, _ := workflowPaths(t)
+	makefileRaw, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRe := regexp.MustCompile(`(?m)^([A-Za-z0-9_./-]+):`)
+	targets := make(map[string]bool)
+	for _, m := range targetRe.FindAllStringSubmatch(string(makefileRaw), -1) {
+		targets[m[1]] = true
+	}
+
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	makeOldRe := regexp.MustCompile(`make\s+-o\s+([A-Za-z0-9_./-]+)`)
+	var found int
+	for jobID, rawJob := range jobs {
+		job, _ := rawJob.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			run, _ := step["run"].(string)
+			for _, m := range makeOldRe.FindAllStringSubmatch(run, -1) {
+				found++
+				if !targets[m[1]] {
+					t.Errorf("static-checks.yml job %s references make -o %s, which does not exist in Makefile", jobID, m[1])
+				}
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("static-checks.yml has no make -o targets to verify")
 	}
 }
