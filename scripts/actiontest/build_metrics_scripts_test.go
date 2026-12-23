@@ -87,8 +87,8 @@ exit 1
 `)
 
 	writeStub("go", `#!/usr/bin/env bash
-printf 'go GOWORK=%s GOCACHEPROG=%s GOCACHE=%s ARGS=%s\n' \
-  "${GOWORK-<unset>}" "${GOCACHEPROG-<unset>}" "${GOCACHE-<unset>}" "$*" >> "$STUB_LOG"
+printf 'go GOWORK=%s GOCACHEPROG=%s GOCACHE=%s GODEBUG=%s ARGS=%s\n' \
+  "${GOWORK-<unset>}" "${GOCACHEPROG-<unset>}" "${GOCACHE-<unset>}" "${GODEBUG-<unset>}" "$*" >> "$STUB_LOG"
 
 case "$1" in
   version)
@@ -358,6 +358,95 @@ func TestMeasureBuildColdAndWarmModes(t *testing.T) {
 		}
 		if !sawOtelc {
 			t.Errorf("otelc mode did not invoke otelc --work-dir")
+		}
+	})
+}
+
+func TestMeasureBuildFetchDisablesHTTP2(t *testing.T) {
+	t.Run("sets GODEBUG=http2client=0 on go mod download only when GODEBUG is unset", func(t *testing.T) {
+		h := newMeasureHarness(t)
+		_, stderr, err := h.run(t, []string{
+			"--sample", "net_http", "--mode", "standard", "--cache", "cold", "--repeats", "1",
+		}, nil)
+		if err != nil {
+			t.Fatalf("measure_build.sh failed: %v\n%s", err, stderr)
+		}
+		sawDownload := false
+		sawBuild := false
+		for _, line := range h.readLog(t) {
+			if strings.Contains(line, "ARGS=mod download") {
+				sawDownload = true
+				if !strings.Contains(line, "GODEBUG=http2client=0 ") {
+					t.Errorf("go mod download did not set GODEBUG=http2client=0: %s", line)
+				}
+			}
+			if strings.Contains(line, "ARGS=test -c") {
+				sawBuild = true
+				if !strings.Contains(line, "GODEBUG=<unset> ") {
+					t.Errorf("go test -c should not inherit GODEBUG=http2client=0: %s", line)
+				}
+			}
+		}
+		if !sawDownload || !sawBuild {
+			t.Fatalf("sawDownload=%v sawBuild=%v, want both true", sawDownload, sawBuild)
+		}
+	})
+
+	t.Run("preserves existing GODEBUG on orchestrion module fetches", func(t *testing.T) {
+		h := newMeasureHarness(t)
+		_, stderr, err := h.run(t, []string{
+			"--sample", "net_http", "--mode", "orchestrion", "--cache", "warm", "--repeats", "1",
+		}, map[string]string{"GODEBUG": "gctrace=1"})
+		if err != nil {
+			t.Fatalf("measure_build.sh failed: %v\n%s", err, stderr)
+		}
+		sawDownload := false
+		sawInstall := false
+		sawBuild := false
+		for _, line := range h.readLog(t) {
+			if strings.Contains(line, "ARGS=mod download") {
+				sawDownload = true
+				if !strings.Contains(line, "GODEBUG=http2client=0,gctrace=1 ") {
+					t.Errorf("go mod download did not preserve GODEBUG: %s", line)
+				}
+			}
+			if strings.Contains(line, "ARGS=install github.com/DataDog/orchestrion") {
+				sawInstall = true
+				if !strings.Contains(line, "GODEBUG=http2client=0,gctrace=1 ") {
+					t.Errorf("go install orchestrion did not preserve GODEBUG: %s", line)
+				}
+			}
+			if strings.Contains(line, "ARGS=test -c") {
+				sawBuild = true
+				if !strings.Contains(line, "GODEBUG=gctrace=1 ") {
+					t.Errorf("go test -c should keep original GODEBUG: %s", line)
+				}
+			}
+		}
+		if !sawDownload || !sawInstall || !sawBuild {
+			t.Fatalf("sawDownload=%v sawInstall=%v sawBuild=%v, want all true", sawDownload, sawInstall, sawBuild)
+		}
+	})
+
+	t.Run("sets GODEBUG=http2client=0 when installing missing otelc binary", func(t *testing.T) {
+		h := newMeasureHarness(t)
+		if err := os.Remove(filepath.Join(h.binDir, "otelc")); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _ = h.run(t, []string{
+			"--sample", "net_http", "--mode", "otelc", "--cache", "cold", "--repeats", "1",
+		}, map[string]string{"OTELC_VERSION": "v1.3.1-test"})
+		sawInstall := false
+		for _, line := range h.readLog(t) {
+			if strings.Contains(line, "ARGS=install go.opentelemetry.io/otelc/tool/cmd/otelc@v1.3.1-test") {
+				sawInstall = true
+				if !strings.Contains(line, "GODEBUG=http2client=0 ") {
+					t.Errorf("go install otelc did not set GODEBUG=http2client=0: %s", line)
+				}
+			}
+		}
+		if !sawInstall {
+			t.Fatalf("expected go install otelc call in logs:\n%s", strings.Join(h.readLog(t), "\n"))
 		}
 	})
 }
