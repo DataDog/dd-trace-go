@@ -9,22 +9,29 @@ variables:
   if: $CI_COMMIT_BRANCH =~ /^mq-working-branch\/.*$/
   when: never
 
-.on-main-or-release-always-and-not-interruptible: &on-main-or-release-always-and-not-interruptible
-  if: $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/
+.on-main-always-and-interruptible: &on-main-always-and-interruptible
+  if: $CI_COMMIT_BRANCH == "main"
+  when: always
+  interruptible: true
+
+.on-release-always-and-not-interruptible: &on-release-always-and-not-interruptible
+  if: $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/
   when: always
   interruptible: false
 
 .macrobenchmarks-rules: &macrobenchmarks-rules
   - <<: *on-graphite-never
   - <<: *on-mq-never
-  - <<: *on-main-or-release-always-and-not-interruptible
+  - <<: *on-main-always-and-interruptible
+  - <<: *on-release-always-and-not-interruptible
   - when: manual
     interruptible: true
 
 .pre-release-performance-quality-gates-rules: &pre-release-performance-quality-gates-rules
   - <<: *on-graphite-never
   - <<: *on-mq-never
-  - <<: *on-main-or-release-always-and-not-interruptible
+  - <<: *on-main-always-and-interruptible
+  - <<: *on-release-always-and-not-interruptible
   # Unlike in "main" or release branches, in development branches there's
   # no strict requirement to run the check unconditionally with "when: always".
   - interruptible: true
@@ -37,6 +44,11 @@ variables:
   stage: macrobenchmarks
   needs: []
   tags: ["runner:apm-k8s-same-cpu"]
+  # Cap concurrent jobs on the shared runner:apm-k8s-same-cpu pool across
+  # pipelines so bursts on main wait in GitLab instead of timing out during
+  # Kubernetes pod scheduling. Kept separate from the proxy suites so
+  # check-slo-breaches is not queued behind them.
+  resource_group: macrobenchmarks-go-prof-app
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
@@ -289,6 +301,9 @@ notify-slo-breaches:
   stage: macrobenchmarks
   needs: []
   tags: ["runner:apm-k8s-same-cpu"]
+  # Shared with .benchmarks-haproxy_spoa to cap concurrent pods on
+  # runner:apm-k8s-same-cpu across pipelines.
+  resource_group: macrobenchmarks-envoy-haproxy
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
@@ -387,6 +402,9 @@ se-no-tracer-no-ext_proc:
   stage: macrobenchmarks
   needs: []
   tags: ["runner:apm-k8s-same-cpu"]
+  # Shared with .benchmarks-serviceextensions to cap concurrent pods on
+  # runner:apm-k8s-same-cpu across pipelines.
+  resource_group: macrobenchmarks-envoy-haproxy
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
