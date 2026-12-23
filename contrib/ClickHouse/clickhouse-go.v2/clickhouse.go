@@ -8,6 +8,7 @@ package clickhouse
 import (
 	"context"
 	"encoding/binary"
+	"encoding/hex"
 	"io"
 	"net"
 	"reflect"
@@ -39,7 +40,8 @@ func Open(opt *clickhouse.Options, opts ...Option) (clickhouse.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return Wrap(conn, append(optionsFrom(opt), opts...)...), nil
+	native := opt == nil || opt.Protocol == clickhouse.Native
+	return wrap(conn, native, append(optionsFrom(opt), opts...)...), nil
 }
 
 // optionsFrom returns options for the connection tags available in opt.
@@ -48,11 +50,6 @@ func optionsFrom(opt *clickhouse.Options) []Option {
 		return nil
 	}
 	opts := []Option{WithDatabase(opt.Auth.Database), WithUser(opt.Auth.Username)}
-	if opt.Protocol == clickhouse.HTTP {
-		opts = append(opts, OptionFn(func(cfg *config) {
-			cfg.skipNativePropagation = true
-		}))
-	}
 	// With several addresses, the driver chooses one per connection.
 	if len(opt.Addr) == 1 {
 		host, port, err := net.SplitHostPort(opt.Addr[0])
@@ -77,10 +74,19 @@ func Wrap(conn clickhouse.Conn, opts ...Option) clickhouse.Conn {
 	if conn == nil {
 		return nil
 	}
+	var native bool
 	if tc, ok := conn.(*tracedConn); ok {
+		native = tc.cfg.nativePropagation
 		conn = tc.Conn
+	} else {
+		native = isNativeClickHouseConn(conn)
 	}
+	return wrap(conn, native, opts...)
+}
+
+func wrap(conn clickhouse.Conn, nativePropagation bool, opts ...Option) clickhouse.Conn {
 	cfg := newConfig(opts...)
+	cfg.nativePropagation = nativePropagation
 	spanOpts := []tracer.StartSpanOption{
 		tracer.SpanType(ext.SpanTypeSQL),
 		tracer.Tag(ext.Component, string(instrumentation.PackageClickHouseV2)),
@@ -140,20 +146,49 @@ func startSpan(ctx context.Context, cfg *config, queryType, query string, extraO
 // preserving any existing clickhouse.QueryOptions on ctx.
 func startQuerySpan(ctx context.Context, cfg *config, queryType, query string) (*tracer.Span, context.Context) {
 	span, spanCtx := startSpan(ctx, cfg, queryType, query)
-	if cfg.skipNativePropagation {
+	if !cfg.nativePropagation {
 		return span, spanCtx
 	}
 	return span, withClickHouseSpan(spanCtx, span.Context())
 }
 
-// queryOptionsSpanFieldIndex caches the field index of clickhouse.QueryOptions.span
-// so withSpanIfUnset can detect caller-supplied WithSpan contexts without unsafe.
-var queryOptionsSpanFieldIndex = func() []int {
-	if field, ok := reflect.TypeFor[clickhouse.QueryOptions]().FieldByName("span"); ok {
-		return field.Index
+var (
+	clickhouseOptionsType = reflect.TypeFor[*clickhouse.Options]()
+	clickhousePkgPath     = reflect.TypeFor[clickhouse.Options]().PkgPath()
+
+	// queryOptionsSpanFieldIndex caches the field index of clickhouse.QueryOptions.span
+	// so withClickHouseSpan can detect caller-supplied WithSpan contexts without unsafe.
+	queryOptionsSpanFieldIndex = func() []int {
+		if field, ok := reflect.TypeFor[clickhouse.QueryOptions]().FieldByName("span"); ok {
+			return field.Index
+		}
+		return nil
+	}()
+)
+
+// isNativeClickHouseConn reports whether conn is a *clickhouse connection from
+// clickhouse-go/v2 configured for the native TCP protocol. Unknown or decorated
+// connections return false so Wrap never locks trace sampling for HTTP queries.
+func isNativeClickHouseConn(conn clickhouse.Conn) bool {
+	v := reflect.ValueOf(conn)
+	if !v.IsValid() || v.Kind() != reflect.Pointer || v.IsNil() {
+		return false
 	}
-	return nil
-}()
+	elem := v.Elem()
+	t := elem.Type()
+	if t.Kind() != reflect.Struct || t.PkgPath() != clickhousePkgPath || t.Name() != "clickhouse" {
+		return false
+	}
+	optField := elem.FieldByName("opt")
+	if !optField.IsValid() || optField.Type() != clickhouseOptionsType || optField.IsNil() {
+		return false
+	}
+	protocolField := optField.Elem().FieldByName("Protocol")
+	if !protocolField.IsValid() || !protocolField.CanInt() {
+		return false
+	}
+	return clickhouse.Protocol(protocolField.Int()) == clickhouse.Native
+}
 
 // withClickHouseSpan attaches sctx to ctx using clickhouse.WithSpan when
 // outbound trace propagation is enabled and the caller did not already supply a
@@ -188,26 +223,100 @@ func hasClickHouseSpan(o *clickhouse.QueryOptions) bool {
 // native ClickHouse propagation honors DD_TRACE_PROPAGATION_STYLE_INJECT and
 // custom tracer propagators without allocating a map.
 type traceparentCarrier struct {
+	ddTrace     string
+	ddSpan      string
+	hexTrace128 string
+	hexTrace64  string
+	hexSpan     string
+
 	traceparent string
 	tracestate  string
-	hasTrace    bool
+
+	b3TraceMatched bool
+	b3SpanMatched  bool
+	b3SingleValid  bool
+
+	ddTraceKey string
+	ddSpanKey  string
+	ddMatched  bool
+}
+
+func newTraceparentCarrier(sctx *tracer.SpanContext) traceparentCarrier {
+	traceBytes := sctx.TraceIDBytes()
+	lowerTrace := binary.BigEndian.Uint64(traceBytes[8:])
+	var spanBytes [8]byte
+	binary.BigEndian.PutUint64(spanBytes[:], sctx.SpanID())
+	hexTrace128 := hex.EncodeToString(traceBytes[:])
+	return traceparentCarrier{
+		ddTrace:     strconv.FormatUint(lowerTrace, 10),
+		ddSpan:      strconv.FormatUint(sctx.SpanID(), 10),
+		hexTrace128: hexTrace128,
+		hexTrace64:  hexTrace128[16:],
+		hexSpan:     hex.EncodeToString(spanBytes[:]),
+	}
 }
 
 func (c *traceparentCarrier) Set(key, val string) {
+	val = strings.TrimSpace(val)
 	if val == "" {
 		return
 	}
-	switch strings.ToLower(key) {
+	lowerKey := strings.ToLower(key)
+	switch lowerKey {
 	case "traceparent":
 		c.traceparent = val
-		c.hasTrace = true
 	case "tracestate":
 		c.tracestate = val
-	case "baggage":
-		// W3C baggage does not propagate trace context.
+	case "baggage", "x-datadog-sampling-priority", "x-b3-sampled", "x-datadog-origin", "x-datadog-tags":
+		// Baggage and sampling/metadata headers alone do not propagate trace/span IDs.
+	case "x-b3-traceid":
+		c.b3TraceMatched = c.matchesHexTraceID(val)
+	case "x-b3-spanid":
+		c.b3SpanMatched = strings.EqualFold(val, c.hexSpan)
+	case "b3":
+		c.b3SingleValid = c.matchesB3Single(val)
 	default:
-		c.hasTrace = true
+		// Datadog propagators always emit both decimal lower-64 trace ID and
+		// decimal span ID under distinct keys, even with custom header names.
+		if val == c.ddTrace {
+			if c.ddSpanKey != "" && c.ddSpanKey != lowerKey {
+				c.ddMatched = true
+			}
+			if c.ddTraceKey == "" {
+				c.ddTraceKey = lowerKey
+			}
+		}
+		if val == c.ddSpan {
+			if c.ddTraceKey != "" && c.ddTraceKey != lowerKey {
+				c.ddMatched = true
+			}
+			if c.ddSpanKey == "" {
+				c.ddSpanKey = lowerKey
+			}
+		}
 	}
+}
+
+func (c *traceparentCarrier) matchesHexTraceID(val string) bool {
+	return strings.EqualFold(val, c.hexTrace128) || strings.EqualFold(val, c.hexTrace64)
+}
+
+func (c *traceparentCarrier) matchesB3Single(val string) bool {
+	parts := strings.Split(val, "-")
+	if len(parts) < 2 || len(parts) > 4 {
+		return false
+	}
+	if !c.matchesHexTraceID(parts[0]) || !strings.EqualFold(parts[1], c.hexSpan) {
+		return false
+	}
+	if len(parts) >= 3 && parts[2] != "0" && parts[2] != "1" && parts[2] != "d" {
+		return false
+	}
+	return true
+}
+
+func (c *traceparentCarrier) hasCompleteTrace() bool {
+	return c.ddMatched || (c.b3TraceMatched && c.b3SpanMatched) || c.b3SingleValid
 }
 
 // injectedSpanContext invokes tracer.Inject so disabled outbound propagation
@@ -217,12 +326,17 @@ func injectedSpanContext(sctx *tracer.SpanContext) (oteltrace.SpanContext, bool)
 	if sctx == nil {
 		return oteltrace.SpanContext{}, false
 	}
-	var carrier traceparentCarrier
-	if err := tracer.Inject(sctx, &carrier); err != nil || !carrier.hasTrace {
+	carrier := newTraceparentCarrier(sctx)
+	if err := tracer.Inject(sctx, &carrier); err != nil {
 		return oteltrace.SpanContext{}, false
 	}
-	if sc, ok := parseTraceparent(carrier.traceparent, carrier.tracestate); ok {
-		return sc, true
+	if carrier.traceparent != "" {
+		if sc, ok := parseTraceparent(carrier.traceparent, carrier.tracestate); ok {
+			return sc, true
+		}
+	}
+	if !carrier.hasCompleteTrace() {
+		return oteltrace.SpanContext{}, false
 	}
 	sc := otelSpanContext(sctx)
 	return sc, sc.IsValid()

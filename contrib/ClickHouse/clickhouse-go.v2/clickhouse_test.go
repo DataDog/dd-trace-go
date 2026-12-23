@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -489,6 +490,8 @@ func TestNativeSpanPropagation(t *testing.T) {
 		{name: "default unsampled", priority: "0", wantInject: true, wantFlags: 0},
 		{name: "datadog sampled", injectEnv: "datadog", priority: "1", wantInject: true, wantFlags: oteltrace.FlagsSampled},
 		{name: "datadog unsampled", injectEnv: "datadog", priority: "0", wantInject: true, wantFlags: 0},
+		{name: "b3 multi sampled", injectEnv: "b3multi", priority: "1", wantInject: true, wantFlags: oteltrace.FlagsSampled},
+		{name: "b3 single sampled", injectEnv: "b3 single header", priority: "1", wantInject: true, wantFlags: oteltrace.FlagsSampled},
 		{name: "disabled none", injectEnv: "none", priority: "1", wantInject: false},
 		{name: "baggage only", injectEnv: "baggage", priority: "1", wantInject: false},
 	}
@@ -548,6 +551,60 @@ func TestNativeSpanPropagation(t *testing.T) {
 		assert.Equal(t, wantSpanID, sc.SpanID())
 	})
 
+	t.Run("rejects non-trace and incomplete custom propagators", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			inject func(ctx *tracer.SpanContext, w tracer.TextMapWriter)
+		}{
+			{
+				name: "metadata only",
+				inject: func(_ *tracer.SpanContext, w tracer.TextMapWriter) {
+					w.Set("x-request-id", "req-123")
+				},
+			},
+			{
+				name: "single coinciding trace id header",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					w.Set("x-request-id", strconv.FormatUint(ctx.SpanID(), 10))
+				},
+			},
+			{
+				name: "malformed traceparent only",
+				inject: func(_ *tracer.SpanContext, w tracer.TextMapWriter) {
+					w.Set("traceparent", "not-a-traceparent")
+				},
+			},
+			{
+				name: "b3 sampling only",
+				inject: func(_ *tracer.SpanContext, w tracer.TextMapWriter) {
+					w.Set("b3", "1")
+				},
+			},
+			{
+				name: "b3 trace id without span id",
+				inject: func(ctx *tracer.SpanContext, w tracer.TextMapWriter) {
+					w.Set("x-b3-traceid", ctx.TraceID())
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, tracer.Start(
+					tracer.WithPropagator(funcPropagator(tc.inject)),
+					tracer.WithLogStartup(false),
+					tracer.WithLogger(testutils.DiscardLogger()),
+				))
+				defer tracer.Stop()
+
+				span := tracer.StartSpan("clickhouse.query")
+				defer span.Finish()
+
+				_, ok := injectedSpanContext(span.Context())
+				assert.False(t, ok)
+			})
+		}
+	})
+
 	t.Run("skips injection when unused", func(t *testing.T) {
 		prop := &countingPropagator{Propagator: tracer.NewPropagator(nil)}
 		require.NoError(t, tracer.Start(
@@ -557,22 +614,33 @@ func TestNativeSpanPropagation(t *testing.T) {
 		))
 		defer tracer.Stop()
 
-		httpConn, err := Open(&clickhouse.Options{Protocol: clickhouse.HTTP})
-		require.NoError(t, err)
-		t.Cleanup(func() { assert.NoError(t, httpConn.Close()) })
-		assert.True(t, httpConn.(*tracedConn).cfg.skipNativePropagation)
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
 
-		httpMock := &mockConn{}
-		require.NoError(t, Wrap(httpMock, optionsFrom(&clickhouse.Options{Protocol: clickhouse.HTTP})...).Exec(t.Context(), "SELECT 1"))
+		// HTTP via Open, raw Wrap, and re-wrapped tracedConn must all skip tracer.Inject.
+		httpOpen, err := Open(&clickhouse.Options{Protocol: clickhouse.HTTP})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, httpOpen.Close()) })
+		_ = httpOpen.Exec(canceledCtx, "SELECT 1")
+		_ = Wrap(httpOpen, WithService("rewrapped")).Exec(canceledCtx, "SELECT 1")
+
+		rawHTTP, err := clickhouse.Open(&clickhouse.Options{Protocol: clickhouse.HTTP})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rawHTTP.Close()) })
+		_ = Wrap(rawHTTP).Exec(canceledCtx, "SELECT 1")
+
+		// Opaque/decorated connections skip injection because their transport is unknown.
+		require.NoError(t, Wrap(&mockConn{}).Exec(t.Context(), "SELECT 1"))
+
+		// Format methods are HTTP-only and skip injection even on native connections.
+		nativeOpen, err := Open(&clickhouse.Options{Protocol: clickhouse.Native})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, nativeOpen.Close()) })
+		_, _ = nativeOpen.QueryFormat(canceledCtx, "CSV", "SELECT 1")
+		_ = nativeOpen.InsertFormat(canceledCtx, "CSV", "INSERT INTO t", nil)
 		assert.Zero(t, prop.injects)
 
-		formatMock := &mockConn{}
-		formatConn := Wrap(formatMock)
-		_, err = formatConn.QueryFormat(t.Context(), "CSV", "SELECT 1")
-		require.NoError(t, err)
-		require.NoError(t, formatConn.InsertFormat(t.Context(), "CSV", "INSERT INTO t", nil))
-		assert.Zero(t, prop.injects)
-
+		// Caller-supplied clickhouse.WithSpan skips injection and is preserved unchanged.
 		callerSpan := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
 			TraceID:    oteltrace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
 			SpanID:     oteltrace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
@@ -580,7 +648,7 @@ func TestNativeSpanPropagation(t *testing.T) {
 		})
 		callerCtx := clickhouse.Context(t.Context(), clickhouse.WithSpan(callerSpan))
 		callerMock := &mockConn{}
-		require.NoError(t, Wrap(callerMock).Exec(callerCtx, "SELECT 1"))
+		require.NoError(t, wrap(callerMock, true).Exec(callerCtx, "SELECT 1"))
 		assert.Zero(t, prop.injects)
 		var gotOpts, wantOpts clickhouse.QueryOptions
 		clickhouse.Context(callerMock.ctx, func(o *clickhouse.QueryOptions) error {
@@ -593,9 +661,18 @@ func TestNativeSpanPropagation(t *testing.T) {
 		})
 		assert.Equal(t, wantOpts, gotOpts)
 
-		nativeMock := &mockConn{}
-		require.NoError(t, Wrap(nativeMock, optionsFrom(&clickhouse.Options{Protocol: clickhouse.Native})...).Exec(t.Context(), "SELECT 1"))
+		// Native via Open, raw Wrap, and re-wrapped tracedConn each invoke tracer.Inject once.
+		_ = nativeOpen.Exec(canceledCtx, "SELECT 1")
 		assert.Equal(t, 1, prop.injects)
+
+		_ = Wrap(nativeOpen, WithService("rewrapped")).Exec(canceledCtx, "SELECT 1")
+		assert.Equal(t, 2, prop.injects)
+
+		rawNative, err := clickhouse.Open(&clickhouse.Options{Protocol: clickhouse.Native})
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rawNative.Close()) })
+		_ = Wrap(rawNative).Exec(canceledCtx, "SELECT 1")
+		assert.Equal(t, 3, prop.injects)
 	})
 }
 
@@ -607,6 +684,19 @@ type countingPropagator struct {
 func (p *countingPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
 	p.injects++
 	return p.Propagator.Inject(ctx, carrier)
+}
+
+type funcPropagator func(ctx *tracer.SpanContext, w tracer.TextMapWriter)
+
+func (f funcPropagator) Inject(ctx *tracer.SpanContext, carrier any) error {
+	if w, ok := carrier.(tracer.TextMapWriter); ok {
+		f(ctx, w)
+	}
+	return nil
+}
+
+func (funcPropagator) Extract(any) (*tracer.SpanContext, error) {
+	return nil, tracer.ErrSpanContextNotFound
 }
 
 type panickingConn struct {
