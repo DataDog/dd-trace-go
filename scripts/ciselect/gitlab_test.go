@@ -289,26 +289,19 @@ func checkSLOBreachesNeeds(t *testing.T, pipeline map[string]any) []string {
 	return gitlabNeeds(slo["needs"])
 }
 
-// Jobs on the shared same-CPU pool must hold a resource_group lock, so the
-// pool runs a bounded number of pods. The jobs that check-slo-breaches needs
-// must not share a lock with other jobs, so the gate never queues behind them.
-// Runs on main must be interruptible so bursts cancel superseded queues, and
-// release-v* branches must stay non-interruptible in their own lock scope.
+// Jobs on the shared same-CPU pool must hold a fixed resource_group lock, so
+// the pool runs a bounded number of pods across all pipelines. The jobs that
+// check-slo-breaches needs must not share a lock with other jobs, so the gate
+// never queues behind them. Runs on main must be interruptible so bursts cancel
+// superseded queues, while release-v* runs stay non-interruptible.
 func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 	pipeline := readMacroBenchPipeline(t)
 	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
 
 	const sameCPUTag = "runner:apm-k8s-same-cpu"
-	const scopeVar = "MACROBENCHMARKS_RESOURCE_GROUP_SCOPE"
 	// One group for the jobs that check-slo-breaches needs, and one group
 	// that the Envoy and HAProxy suites share.
 	const maxResourceGroups = 2
-
-	vars, _ := pipeline["variables"].(map[string]any)
-	defaultScope, _ := vars[scopeVar].(string)
-	if defaultScope == "" {
-		t.Fatalf("%s must define a non-empty default %s variable", macroBenchPath, scopeVar)
-	}
 
 	groups := map[string]int{}
 	sloGroups := map[string]bool{}
@@ -340,10 +333,11 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
 			continue
 		}
-		if !strings.Contains(rg, "$"+scopeVar) && !strings.Contains(rg, "${"+scopeVar+"}") {
-			t.Errorf("%s resource_group %q must reference $%s so release branches stay isolated from main", name, rg, scopeVar)
+		if strings.Contains(rg, "$") {
+			t.Errorf("%s has a variable in resource_group %q, want a fixed key", name, rg)
+			continue
 		}
-		checkMacrobenchmarkBranchRules(t, name, resolveGitlabJobField(pipeline, name, "rules"), scopeVar, defaultScope)
+		checkMacrobenchmarkBranchRules(t, name, resolveGitlabJobField(pipeline, name, "rules"))
 		groups[rg]++
 		if slices.Contains(sloNeeds, name) {
 			sloGroups[rg] = true
@@ -365,7 +359,7 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 	}
 }
 
-func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any, scopeVar, defaultScope string) {
+func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any) {
 	t.Helper()
 	rules, ok := rawRules.([]any)
 	if !ok {
@@ -389,11 +383,6 @@ func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any, 
 			sawRelease = true
 			if interruptible, ok := rule["interruptible"].(bool); !ok || interruptible {
 				t.Errorf("%s release-v* rule must set interruptible: false", jobName)
-			}
-			ruleVars, _ := rule["variables"].(map[string]any)
-			releaseScope, _ := ruleVars[scopeVar].(string)
-			if releaseScope == "" || releaseScope == defaultScope {
-				t.Errorf("%s release-v* rule must override %s to a value distinct from %q, got %q", jobName, scopeVar, defaultScope, releaseScope)
 			}
 		}
 	}

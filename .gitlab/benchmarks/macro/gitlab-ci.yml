@@ -1,8 +1,5 @@
 variables:
   MACROBENCHMARKS_CI_IMAGE: 486234852809.dkr.ecr.us-east-1.amazonaws.com/ci/benchmarking-platform:go-go-prof-app-and-serviceextensions-and-haproxy-0004
-  # Default resource_group lock scope for non-release pipelines. Release
-  # branches override this to "release" so main bursts cannot delay release gates.
-  MACROBENCHMARKS_RESOURCE_GROUP_SCOPE: "default"
 
 .on-graphite-never: &on-graphite-never
   if: $CI_COMMIT_BRANCH =~ /^graphite-base\/.*$/
@@ -21,8 +18,6 @@ variables:
   if: $CI_COMMIT_BRANCH =~ /^release-v[0-9]+.*$/
   when: always
   interruptible: false
-  variables:
-    MACROBENCHMARKS_RESOURCE_GROUP_SCOPE: "release"
 
 .macrobenchmarks-rules: &macrobenchmarks-rules
   - <<: *on-graphite-never
@@ -52,10 +47,8 @@ variables:
   # Cap concurrent jobs on the shared runner:apm-k8s-same-cpu pool across
   # pipelines so bursts on main wait in GitLab instead of timing out during
   # Kubernetes pod scheduling. Kept separate from the proxy suites so
-  # check-slo-breaches is not queued behind them, and scoped by
-  # MACROBENCHMARKS_RESOURCE_GROUP_SCOPE so release branches do not queue
-  # behind main.
-  resource_group: macrobenchmarks-go-prof-app-$MACROBENCHMARKS_RESOURCE_GROUP_SCOPE
+  # check-slo-breaches is not queued behind them.
+  resource_group: macrobenchmarks-go-prof-app
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
@@ -309,10 +302,8 @@ notify-slo-breaches:
   needs: []
   tags: ["runner:apm-k8s-same-cpu"]
   # Shared with .benchmarks-haproxy_spoa to cap concurrent pods on
-  # runner:apm-k8s-same-cpu across pipelines, and scoped by
-  # MACROBENCHMARKS_RESOURCE_GROUP_SCOPE so release branches do not queue
-  # behind main.
-  resource_group: macrobenchmarks-envoy-haproxy-$MACROBENCHMARKS_RESOURCE_GROUP_SCOPE
+  # runner:apm-k8s-same-cpu across pipelines.
+  resource_group: macrobenchmarks-envoy-haproxy
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
@@ -412,10 +403,8 @@ se-no-tracer-no-ext_proc:
   needs: []
   tags: ["runner:apm-k8s-same-cpu"]
   # Shared with .benchmarks-serviceextensions to cap concurrent pods on
-  # runner:apm-k8s-same-cpu across pipelines, and scoped by
-  # MACROBENCHMARKS_RESOURCE_GROUP_SCOPE so release branches do not queue
-  # behind main.
-  resource_group: macrobenchmarks-envoy-haproxy-$MACROBENCHMARKS_RESOURCE_GROUP_SCOPE
+  # runner:apm-k8s-same-cpu across pipelines.
+  resource_group: macrobenchmarks-envoy-haproxy
   timeout: 1h
   rules: *macrobenchmarks-rules
   # If you have a problem with Gitlab cache, see Troubleshooting section in Benchmarking Platform docs
