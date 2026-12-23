@@ -40,21 +40,24 @@ const (
 	problemMissing tagProblemKind = iota
 	problemTreeMismatch
 	problemMissingDir
+	problemModulePathMismatch
 	problemUntagged
 	problemInvalidTag
 	problemVersionMismatch
 )
 
 type tagProblem struct {
-	dir         string
-	modPath     string
-	tag         string
-	kind        tagProblemKind
-	tagSHA      string
-	headSHA     string
-	baseVersion string
-	headVersion string
-	requiredBy  []string
+	dir           string
+	modPath       string
+	taggedModPath string
+	version       string
+	tag           string
+	kind          tagProblemKind
+	tagSHA        string
+	headSHA       string
+	baseVersion   string
+	headVersion   string
+	requiredBy    []string
 }
 
 type checkResult struct {
@@ -158,32 +161,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		return checkResult{}, err
 	}
 
-	type tagCheckItem struct {
-		dir        string
-		version    string
-		tag        string
-		modPath    string
-		requiredBy []string
-	}
-
-	var allItems []tagCheckItem
-	for _, ver := range versions {
-		tracked, requiredBy := findTrackedModules(entries, rootEntry.mod.Module.Path, ver, opts.excludedModules, opts.untaggedModules)
-		dirs := make([]string, 0, len(tracked))
-		for dir := range tracked {
-			dirs = append(dirs, dir)
-		}
-		slices.Sort(dirs)
-		for _, dir := range dirs {
-			allItems = append(allItems, tagCheckItem{
-				dir:        dir,
-				version:    ver,
-				tag:        moduleTagName(dir, ver),
-				modPath:    tracked[dir].mod.Module.Path,
-				requiredBy: requiredBy[dir],
-			})
-		}
-	}
+	allItems := findTrackedModulesForVersions(entries, rootEntry.mod.Module.Path, versions, opts.excludedModules, opts.untaggedModules)
 	if len(allItems) == 0 {
 		return checkResult{version: version, headSHA: headSHA}, nil
 	}
@@ -194,13 +172,14 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	}
 
 	var problems []tagProblem
-	var checkItems []tagCheckItem
+	var checkItems []trackedModuleVersion
 	var wantTags []string
 	for _, item := range allItems {
 		if slices.Contains(opts.untaggedModules, item.modPath) {
 			problems = append(problems, tagProblem{
 				dir:        item.dir,
 				modPath:    item.modPath,
+				version:    item.version,
 				kind:       problemUntagged,
 				headSHA:    headSHA,
 				requiredBy: item.requiredBy,
@@ -211,6 +190,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 			problems = append(problems, tagProblem{
 				dir:        item.dir,
 				modPath:    item.modPath,
+				version:    item.version,
 				tag:        item.tag,
 				kind:       problemInvalidTag,
 				headSHA:    headSHA,
@@ -231,7 +211,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	}
 
 	type presentTagItem struct {
-		item   tagCheckItem
+		item   trackedModuleVersion
 		tagSHA string
 	}
 	var present []presentTagItem
@@ -243,6 +223,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 				problems = append(problems, tagProblem{
 					dir:        item.dir,
 					modPath:    item.modPath,
+					version:    item.version,
 					tag:        item.tag,
 					kind:       problemInvalidTag,
 					headSHA:    headSHA,
@@ -252,6 +233,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 			}
 			problems = append(problems, tagProblem{
 				dir:        item.dir,
+				version:    item.version,
 				tag:        item.tag,
 				kind:       problemMissing,
 				headSHA:    headSHA,
@@ -275,20 +257,38 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	for _, p := range present {
 		goModSpecs = append(goModSpecs, moduleGoModSpec(p.tagSHA, p.item.dir))
 	}
-	goModExists, err := gitObjectsExistBatch(opts.root, goModSpecs)
+	goModBlobs, err := readGitBlobsBatchOptional(opts.root, goModSpecs)
 	if err != nil {
 		return checkResult{}, err
 	}
 
 	for _, p := range present {
-		if !goModExists[moduleGoModSpec(p.tagSHA, p.item.dir)] {
+		spec := moduleGoModSpec(p.tagSHA, p.item.dir)
+		blob, exists := goModBlobs[spec]
+		if !exists {
 			problems = append(problems, tagProblem{
 				dir:        p.item.dir,
+				version:    p.item.version,
 				tag:        p.item.tag,
 				kind:       problemMissingDir,
 				tagSHA:     p.tagSHA,
 				headSHA:    headSHA,
 				requiredBy: p.item.requiredBy,
+			})
+			continue
+		}
+		taggedMod, parseErr := parseGoMod(bytes.NewReader(blob))
+		if parseErr != nil || taggedMod.Module.Path != p.item.modPath {
+			problems = append(problems, tagProblem{
+				dir:           p.item.dir,
+				modPath:       p.item.modPath,
+				taggedModPath: taggedMod.Module.Path,
+				version:       p.item.version,
+				tag:           p.item.tag,
+				kind:          problemModulePathMismatch,
+				tagSHA:        p.tagSHA,
+				headSHA:       headSHA,
+				requiredBy:    p.item.requiredBy,
 			})
 			continue
 		}
@@ -305,6 +305,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 			if cmp == treeMismatch {
 				problems = append(problems, tagProblem{
 					dir:        p.item.dir,
+					version:    p.item.version,
 					tag:        p.item.tag,
 					kind:       problemTreeMismatch,
 					tagSHA:     p.tagSHA,
@@ -357,6 +358,98 @@ func isPublicModule(relDir, modPath, rootModulePath string, excludedModules, unt
 	return true
 }
 
+type trackedModuleVersion struct {
+	dir        string
+	version    string
+	tag        string
+	modPath    string
+	requiredBy []string
+}
+
+// findTrackedModulesForVersions walks requirement edges across all target
+// versions together starting from all public modules, retaining the required
+// version on each reached edge.
+func findTrackedModulesForVersions(
+	entries map[string]moduleEntry,
+	rootModulePath string,
+	versions []string,
+	excludedModules, untaggedModules []string,
+) []trackedModuleVersion {
+	versionSet := make(map[string]struct{}, len(versions))
+	for _, v := range versions {
+		versionSet[v] = struct{}{}
+	}
+
+	queue := make([]moduleEntry, 0, len(entries))
+	visited := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if isPublicModule(e.dir, e.mod.Module.Path, rootModulePath, excludedModules, untaggedModules) {
+			queue = append(queue, e)
+			visited[e.dir] = true
+		}
+	}
+
+	type trackedKey struct {
+		dir     string
+		version string
+	}
+	reached := make(map[trackedKey]moduleEntry)
+	reqSets := make(map[trackedKey]map[string]struct{})
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+
+		for _, req := range curr.mod.Require {
+			if _, ok := versionSet[req.Version]; !ok {
+				continue
+			}
+			target, ok := entries[req.Path]
+			if !ok {
+				continue
+			}
+			key := trackedKey{dir: target.dir, version: req.Version}
+			reached[key] = target
+			if reqSets[key] == nil {
+				reqSets[key] = make(map[string]struct{})
+			}
+			reqSets[key][curr.dir] = struct{}{}
+			if !visited[target.dir] {
+				visited[target.dir] = true
+				queue = append(queue, target)
+			}
+		}
+	}
+
+	keys := make([]trackedKey, 0, len(reached))
+	for k := range reached {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b trackedKey) int {
+		if c := strings.Compare(a.version, b.version); c != 0 {
+			return c
+		}
+		return strings.Compare(a.dir, b.dir)
+	})
+
+	items := make([]trackedModuleVersion, 0, len(keys))
+	for _, k := range keys {
+		list := make([]string, 0, len(reqSets[k]))
+		for r := range reqSets[k] {
+			list = append(list, r)
+		}
+		slices.Sort(list)
+		items = append(items, trackedModuleVersion{
+			dir:        k.dir,
+			version:    k.version,
+			tag:        moduleTagName(k.dir, k.version),
+			modPath:    reached[k].mod.Module.Path,
+			requiredBy: list,
+		})
+	}
+	return items
+}
+
 // findTrackedModules walks requirement edges at version starting from all
 // public modules. It returns the set of reached in-repo module directories and
 // the sorted list of modules that require each one.
@@ -365,51 +458,12 @@ func findTrackedModules(
 	rootModulePath, version string,
 	excludedModules, untaggedModules []string,
 ) (map[string]moduleEntry, map[string][]string) {
-	queue := make([]moduleEntry, 0, len(entries))
-	visited := make(map[string]bool, len(entries))
-
-	for _, e := range entries {
-		if isPublicModule(e.dir, e.mod.Module.Path, rootModulePath, excludedModules, untaggedModules) {
-			queue = append(queue, e)
-			visited[e.dir] = true
-		}
-	}
-
-	tracked := make(map[string]moduleEntry)
-	reqSets := make(map[string]map[string]struct{})
-
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-
-		for _, req := range curr.mod.Require {
-			if req.Version != version {
-				continue
-			}
-			target, ok := entries[req.Path]
-			if !ok {
-				continue
-			}
-			tracked[target.dir] = target
-			if reqSets[target.dir] == nil {
-				reqSets[target.dir] = make(map[string]struct{})
-			}
-			reqSets[target.dir][curr.dir] = struct{}{}
-			if !visited[target.dir] {
-				visited[target.dir] = true
-				queue = append(queue, target)
-			}
-		}
-	}
-
-	requiredBy := make(map[string][]string, len(reqSets))
-	for dir, set := range reqSets {
-		list := make([]string, 0, len(set))
-		for r := range set {
-			list = append(list, r)
-		}
-		slices.Sort(list)
-		requiredBy[dir] = list
+	items := findTrackedModulesForVersions(entries, rootModulePath, []string{version}, excludedModules, untaggedModules)
+	tracked := make(map[string]moduleEntry, len(items))
+	requiredBy := make(map[string][]string, len(items))
+	for _, it := range items {
+		tracked[it.dir] = entries[it.modPath]
+		requiredBy[it.dir] = it.requiredBy
 	}
 	return tracked, requiredBy
 }
@@ -879,6 +933,60 @@ func isShallowRepo(root string) bool {
 	return err == nil && strings.TrimSpace(out) == "true"
 }
 
+func readGitBlobsBatchOptional(root string, specs []string) (map[string][]byte, error) {
+	if len(specs) == 0 {
+		return map[string][]byte{}, nil
+	}
+	var stdin bytes.Buffer
+	for _, s := range specs {
+		stdin.WriteString(s)
+		stdin.WriteByte('\n')
+	}
+	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Dir = root
+	cmd.Stdin = &stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("read git blobs: %w: %s", err, msg)
+		}
+		return nil, fmt.Errorf("read git blobs: %w", err)
+	}
+
+	r := bufio.NewReader(&stdout)
+	blobs := make(map[string][]byte, len(specs))
+	for _, s := range specs {
+		header, err := r.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("read cat-file header for %s: %w", s, err)
+		}
+		header = strings.TrimSuffix(header, "\n")
+		if strings.HasSuffix(header, " missing") {
+			continue
+		}
+		fields := strings.Fields(header)
+		if len(fields) < 3 {
+			return nil, fmt.Errorf("unexpected cat-file header for %s: %q", s, header)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil {
+			return nil, fmt.Errorf("parse blob size for %s: %w", s, err)
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil, fmt.Errorf("read blob body for %s: %w", s, err)
+		}
+		if _, err := r.ReadByte(); err != nil {
+			return nil, fmt.Errorf("read blob delimiter for %s: %w", s, err)
+		}
+		blobs[s] = data
+	}
+	return blobs, nil
+}
+
 func moduleGoModSpec(commit, dir string) string {
 	if dir == "." {
 		return commit + ":go.mod"
@@ -1061,7 +1169,7 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 		return
 	}
 
-	var missing, mismatched, missingDir []tagProblem
+	var missingHead, missingOlder, mismatched, missingDir []tagProblem
 	for _, p := range res.problems {
 		reqList := strings.Join(p.requiredBy, ", ")
 		switch p.kind {
@@ -1075,7 +1183,11 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 			fmt.Fprintf(w, "::error::invalid module tag name %q for %s (required by %s); rename the module directory\n",
 				p.tag, p.dir, reqList)
 		case problemMissing:
-			missing = append(missing, p)
+			if p.version == res.version {
+				missingHead = append(missingHead, p)
+			} else {
+				missingOlder = append(missingOlder, p)
+			}
 			fmt.Fprintf(w, "::error::missing tag %s on %s (required by %s)\n", p.tag, opts.remote, reqList)
 		case problemTreeMismatch:
 			mismatched = append(mismatched, p)
@@ -1085,10 +1197,14 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 			missingDir = append(missingDir, p)
 			fmt.Fprintf(w, "::error::tag %s on %s points at %s, which does not contain %s (required by %s)\n",
 				p.tag, opts.remote, shortSHA(p.tagSHA), p.dir, reqList)
+		case problemModulePathMismatch:
+			missingDir = append(missingDir, p)
+			fmt.Fprintf(w, "::error::tag %s on %s points at %s, whose %s/go.mod declares module %q instead of %q (required by %s)\n",
+				p.tag, opts.remote, shortSHA(p.tagSHA), p.dir, p.taggedModPath, p.modPath, reqList)
 		}
 	}
 
-	if len(missing) > 0 {
+	if len(missingHead) > 0 {
 		fmt.Fprintln(w)
 		if opts.fork {
 			fmt.Fprintln(w, "This pull request comes from a fork. Do not copy tag commands from pull request CI logs.")
@@ -1098,11 +1214,17 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 				shellQuote(opts.base), shellQuote(res.headSHA), shellQuote(opts.remote))
 		} else {
 			fmt.Fprintln(w, "After code review is approved, run these commands, then re-run this check and all-jobs-are-green:")
-			for _, p := range missing {
+			for _, p := range missingHead {
 				fmt.Fprintf(w, "  git tag -am %s %s %s &&\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
 				fmt.Fprintf(w, "  git push --no-atomic %s %s\n", shellQuote(opts.remote), shellQuote("refs/tags/"+p.tag))
 			}
 		}
+	}
+
+	if len(missingOlder) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintf(w, "One or more missing tags are for an older version than the pull request head (%s).\n", res.version)
+		fmt.Fprintf(w, "Update those require directives to %s, or tag the intended commit on the base branch instead of %s.\n", res.version, shortSHA(res.headSHA))
 	}
 
 	if len(mismatched) > 0 {

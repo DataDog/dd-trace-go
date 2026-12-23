@@ -499,31 +499,43 @@ func TestCheckRequiredTags_IntentionalVersionBump(t *testing.T) {
 
 	r.git("checkout", "-b", "bump-v2.14.0-dev")
 	r.writeFile("internal/version/version.go", "package version\n\nvar Tag = \"v2.14.0-dev\"\n")
-	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/legacy/v2 v2.13.0-dev\n)\n")
-	r.commit("bump to v2.14.0-dev while still requiring legacy at v2.13.0-dev")
+	// Cross-version transitive chain: public otelc/all -> internal/adapter (v2.14.0-dev) -> contrib/legacy (v2.13.0-dev).
+	r.writeFile("internal/adapter/go.mod", "module example.com/repo/internal/adapter/v2\n\ngo 1.26.0\n\nrequire example.com/repo/contrib/legacy/v2 v2.13.0-dev\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/internal/adapter/v2 v2.14.0-dev\n)\n")
+	r.commit("bump to v2.14.0-dev with transitive v2.13.0-dev dep")
 
-	// Before tags exist, check reports both the missing v2.14.0-dev tag and the missing v2.13.0-dev tag.
+	// Before tags exist, check reports both v2.14.0-dev and transitive v2.13.0-dev missing tags,
+	// and never prints PR-head git tag commands for the older v2.13.0-dev tag.
 	code, out := r.runCheck("origin/main", false)
 	if code != 1 {
 		t.Fatalf("untagged bump: exit = %d, want 1:\n%s", code, out)
 	}
-	for _, want := range []string{"missing tag v2.14.0-dev", "missing tag contrib/legacy/v2.13.0-dev"} {
+	for _, want := range []string{
+		"missing tag v2.14.0-dev",
+		"missing tag internal/adapter/v2.14.0-dev",
+		"missing tag contrib/legacy/v2.13.0-dev",
+		"older version than the pull request head (v2.14.0-dev)",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected %q, got:\n%s", want, out)
 		}
+	}
+	if strings.Contains(out, "git tag -am 'contrib/legacy/v2.13.0-dev'") {
+		t.Errorf("must not print PR-head git tag command for older version tag:\n%s", out)
 	}
 	if strings.Contains(out, "rebase onto") {
 		t.Errorf("intentional version bump must not ask to rebase:\n%s", out)
 	}
 
-	// Tagging only v2.14.0-dev still fails because contrib/legacy/v2.13.0-dev is missing.
+	// Tagging only v2.14.0-dev tags still fails because contrib/legacy/v2.13.0-dev is missing.
 	r.tagAndPush("v2.14.0-dev")
+	r.tagAndPush("internal/adapter/v2.14.0-dev")
 	code, out = r.runCheck("origin/main", false)
 	if code != 1 || !strings.Contains(out, "missing tag contrib/legacy/v2.13.0-dev") {
 		t.Fatalf("partial tags: exit = %d, out:\n%s", code, out)
 	}
 
-	// Once both tags exist on origin, the bump PR passes.
+	// Once all tags exist on origin, the bump PR passes.
 	r.tagAndPush("contrib/legacy/v2.13.0-dev")
 	code, out = r.runCheck("origin/main", false)
 	if code != 0 {
@@ -537,22 +549,34 @@ func TestCheckRequiredTags_ExistingModuleTagLacksGoMod(t *testing.T) {
 
 	// Add contrib/existing on base, but push a bad tag pointing at preModuleSHA (before contrib/existing existed).
 	r.writeFile("contrib/existing/go.mod", "module example.com/repo/contrib/existing/v2\n\ngo 1.26.0\n")
-	r.commit("add contrib/existing on main")
-	r.git("push", "origin", "main")
+	// Add contrib/renamed with an old module path, tag it, then rename its module path on main.
+	r.writeFile("contrib/renamed/go.mod", "module example.com/repo/contrib/oldname/v2\n\ngo 1.26.0\n")
+	oldPathSHA := r.commit("add contrib/existing and old contrib/renamed on main")
 	r.git("tag", "-am", "contrib/existing/v2.14.0-dev", "contrib/existing/v2.14.0-dev", preModuleSHA)
 	r.git("push", "origin", "refs/tags/contrib/existing/v2.14.0-dev")
+	r.git("tag", "-am", "contrib/renamed/v2.14.0-dev", "contrib/renamed/v2.14.0-dev", oldPathSHA)
+	r.git("push", "origin", "refs/tags/contrib/renamed/v2.14.0-dev")
 
-	// PR requires contrib/existing from otelc/all.
+	r.writeFile("contrib/renamed/go.mod", "module example.com/repo/contrib/renamed/v2\n\ngo 1.26.0\n")
+	r.commit("rename contrib/renamed module path")
+	r.git("push", "origin", "main")
+
+	// PR requires both contrib/existing and contrib/renamed from otelc/all.
 	r.git("checkout", "-b", "pr-branch")
-	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/existing/v2 v2.14.0-dev\n)\n")
-	r.commit("require existing contrib")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/existing/v2 v2.14.0-dev\n\texample.com/repo/contrib/renamed/v2 v2.14.0-dev\n)\n")
+	r.commit("require existing and renamed contrib")
 
 	code, out := r.runCheck("origin/main", false)
 	if code != 1 {
-		t.Fatalf("bad existing-module tag: exit = %d, want 1:\n%s", code, out)
+		t.Fatalf("bad existing-module tags: exit = %d, want 1:\n%s", code, out)
 	}
-	if !strings.Contains(out, "does not contain contrib/existing") {
-		t.Errorf("expected missing-dir message:\n%s", out)
+	for _, want := range []string{
+		"does not contain contrib/existing",
+		`declares module "example.com/repo/contrib/oldname/v2" instead of "example.com/repo/contrib/renamed/v2"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q:\n%s", want, out)
+		}
 	}
 }
 
