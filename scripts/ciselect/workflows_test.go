@@ -825,28 +825,30 @@ func TestAppSecWindowsDevDriveWiring(t *testing.T) {
 	}
 }
 
-// TestSeedGatesAndTraceCheckPairing pins the literals that decide whether
-// the nightly run seeds: the three seed gates must stay identical and
-// unconditional (any go-version spelling seeds; the setup-go action keys on
-// the resolved Go minor and floors unsupported toolchains itself), and the
-// push-gated version matrix must keep the single highest version on pushes.
-// It also pins the trace-check artifact
-// name/pattern pairing: a one-sided edit passes every check and silently
-// drops a lane's results.
 func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	root, _ := workflowPaths(t)
 
-	// The three seed gates are identical and unconditional: the
-	// resolved-minor keying moved version policy into the action.
 	ui := readText(t, filepath.Join(root, workflowDir), "unit-integration-tests.yml")
 	gates := regexp.MustCompile(`(?m)^\s+seed: .+$`).FindAllString(ui, -1)
-	const wantGate = `seed: "true"`
 	if len(gates) != 3 {
 		t.Fatalf("unit-integration-tests.yml has %d seed literals, want 3", len(gates))
 	}
-	for i, gate := range gates {
-		if got := strings.TrimSpace(gate); got != wantGate {
-			t.Errorf("seed gate %d = %q, want %q", i+1, got, wantGate)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	for _, jobID := range []string{"test-contrib-matrix", "test-core", "test-telemetry-errors-e2e"} {
+		job, _ := jobs[jobID].(map[string]any)
+		steps, _ := job["steps"].([]any)
+		var got any
+		for _, raw := range steps {
+			step, _ := raw.(map[string]any)
+			if step["uses"] == "./.github/actions/setup-go" {
+				with, _ := step["with"].(map[string]any)
+				got = with["seed"]
+			}
+		}
+		want := "true"
+		if got != want {
+			t.Errorf("%s seed gate = %q, want %q", jobID, got, want)
 		}
 	}
 
@@ -859,8 +861,6 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	}
 
 	// The trace-check download pattern pairs with the upload name.
-	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
-	jobs, _ := doc["jobs"].(map[string]any)
 	var name, pattern string
 	for _, jobAny := range []any{jobs["test-contrib-matrix"], jobs["test-contrib"]} {
 		job, _ := jobAny.(map[string]any)
@@ -882,6 +882,57 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	}
 	if !strings.HasPrefix(pattern, strings.TrimSuffix(name, "-${{ strategy.job-index }}")) {
 		t.Errorf("pattern %q does not pair with upload name %q", pattern, name)
+	}
+}
+
+func TestUnitIntegrationTestCoreSharding(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "unit-integration-tests.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	job, _ := jobs["test-core"].(map[string]any)
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	const wantShardExpr = `${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["all"]' || '["gotesting", "other"]') }}`
+	if matrix["shard"] != wantShardExpr {
+		t.Errorf("test-core shard matrix = %q, want %q", matrix["shard"], wantShardExpr)
+	}
+	steps, _ := job["steps"].([]any)
+	checked := make(map[string]bool)
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		name, _ := step["name"].(string)
+		with, _ := step["with"].(map[string]any)
+		switch name {
+		case "Test Core":
+			env, _ := step["env"].(map[string]any)
+			if env["CORE_SHARD"] != "${{ matrix.shard }}" {
+				t.Errorf("Test Core CORE_SHARD = %q", env["CORE_SHARD"])
+			}
+		case "Upload Coverage to Datadog":
+			const wantFiles = "${{ matrix.shard == 'gotesting' && 'coverage.txt' || 'coverage.txt coverage-noshuffle.txt ./internal/exectracetest/coverage.txt' }}"
+			if with["files"] != wantFiles {
+				t.Errorf("core coverage files = %q, want %q", with["files"], wantFiles)
+			}
+		case "Start CI service containers", "Wait for CI service containers", "Install orchestrion binary":
+			if step["if"] != "matrix.shard != 'gotesting'" {
+				t.Errorf("%s condition = %q", name, step["if"])
+			}
+		case "Stop CI service containers":
+			if step["if"] != "always() && matrix.shard != 'gotesting'" {
+				t.Errorf("%s condition = %q", name, step["if"])
+			}
+		default:
+			continue
+		}
+		checked[name] = true
+	}
+	for _, name := range []string{
+		"Test Core", "Upload Coverage to Datadog", "Start CI service containers",
+		"Wait for CI service containers", "Install orchestrion binary", "Stop CI service containers",
+	} {
+		if !checked[name] {
+			t.Errorf("missing test-core step %q", name)
+		}
 	}
 }
 
