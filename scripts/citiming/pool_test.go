@@ -123,6 +123,11 @@ func TestClassifyPoolKeyEveryKind(t *testing.T) {
 			workload: poolNA, osX: "macos",
 		},
 		{
+			key:      "Linux-X64-go-1.27.0-rc.1-tools-orchestrion-fixture-d4bfd7eb5342b83995581b2c2ce57bb146e8d0a05d9d08001b3f70c26a26cd72",
+			kind:     "orchestrion_fixture",
+			workload: poolNA, osX: "linux",
+		},
+		{
 			key:      "setup-go-Linux-x64-ubuntu24-go-1.27.2-4458b2cfb4279ca8a567742f397e66a22a0dfdee2362894f1a7b51cf0809c0b4",
 			kind:     "setup_go_builtin",
 			workload: poolNA, osX: "linux",

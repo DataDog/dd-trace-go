@@ -4,6 +4,21 @@
 # binary.
 name: 'Install orchestrion'
 description: 'Install the orchestrion CLI pinned by the CI Visibility fixture module and export its path in ORCHESTRION_FIXTURE_BIN'
+inputs:
+  go-version-key:
+    description: 'Go cache-key version from setup-go'
+    required: true
+  cache-metrics:
+    required: false
+    default: ''
+    description: >-
+      Optional prior cache-observation record (such as tools-cache's
+      cache-metrics output); the orchestrion restore is merged into it so
+      the job keeps one record.
+outputs:
+  cache-metrics:
+    description: 'Raw cache observations as JSON.'
+    value: ${{ steps.cache-metrics.outputs.cache-metrics }}
 runs:
   using: composite
   steps:
@@ -12,19 +27,9 @@ runs:
       shell: bash
       run: |-
         set -euo pipefail
-        goversion="$(go env GOVERSION)"
-        # Stable toolchains key on the Go minor because Go's export-data format
-        # is stable across patch releases; prereleases keep their full suffix so
-        # an rc/beta build cannot serve the final release.
-        version_pattern='^go1\.([0-9]+)(\.[0-9]+)?((rc|beta)[0-9]+)?$'
-        if [[ "$goversion" =~ $version_pattern ]]; then
-          go_minor="1.${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
-          echo "go-minor=${go_minor}" >> "$GITHUB_OUTPUT"
-        else
-          echo "::error::unsupported GOVERSION '${goversion}'"
-          exit 1
-        fi
-        bin_path="$(go env GOPATH)/bin/orchestrion$(go env GOEXE)"
+        gopath="$(go env GOPATH)"
+        goexe="$(go env GOEXE)"
+        bin_path="${gopath}/bin/orchestrion${goexe}"
         if command -v cygpath >/dev/null; then
           bin_path="$(cygpath -m "$bin_path")"
         fi
@@ -32,15 +37,16 @@ runs:
 
     - name: Restore orchestrion binary
       id: cache-orchestrion-restore
-      # yamllint disable-line rule:line-length
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.meta.outputs.bin-path }}
         # Key omits local tracer source: woven code resolves from source at
         # fixture build time, while tracer code inside orchestrion serves only
         # the CLI itself.
-        # yamllint disable-line rule:line-length
-        key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.meta.outputs.go-minor }}-tools-orchestrion-fixture-${{ hashFiles('internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.mod', 'internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.sum') }}
+        key: >-
+          ${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.go-version-key }}-tools-orchestrion-fixture-${{
+          hashFiles('internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.mod',
+          'internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.sum') }}
 
     # Warm the fixture module graph outside test timeouts even on a binary hit;
     # on a warm module cache this is a no-op.
@@ -69,7 +75,6 @@ runs:
       if: >-
         success() && steps.cache-orchestrion-restore.outputs.cache-hit != 'true'
         && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
-      # yamllint disable-line rule:line-length
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.meta.outputs.bin-path }}
@@ -81,5 +86,52 @@ runs:
         BIN_PATH: ${{ steps.meta.outputs.bin-path }}
       run: |-
         set -euo pipefail
-        test -f "$BIN_PATH"
+        if [[ ! -f "$BIN_PATH" ]]; then
+          echo "::error::orchestrion binary not found at '${BIN_PATH}'"
+          exit 1
+        fi
         echo "ORCHESTRION_FIXTURE_BIN=$BIN_PATH" >> "$GITHUB_ENV"
+
+    # Merge the orchestrion restore into the prior record (or emit a
+    # standalone one) so the job log keeps a single structured
+    # cache-observation record; the collector keeps the last record in
+    # the log.
+    - name: Record cache observations
+      id: cache-metrics
+      if: always()
+      shell: bash
+      env:
+        BASE_METRICS: ${{ inputs.cache-metrics }}
+        WORKLOAD: ${{ github.job }}
+        GO_VERSION: ${{ inputs.go-version-key }}
+        ORCH_OUTCOME: ${{ steps.cache-orchestrion-restore.outcome }}
+        ORCH_HIT: ${{ steps.cache-orchestrion-restore.outputs.cache-hit }}
+        ORCH_KEY: ${{ steps.cache-orchestrion-restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+
+        if [[ -n "$BASE_METRICS" ]]; then
+          base="$BASE_METRICS"
+        else
+          # Standalone use without a prior setup record.
+          base="$(jq -cn \
+            --arg workload "$WORKLOAD" \
+            --arg version "$GO_VERSION" \
+            '{provider: "github-cache", workload: $workload,
+              runtime: {name: "go", requested: "", version: $version},
+              restores: []}')"
+        fi
+
+        orch_entry="$(jq -cn \
+          --arg outcome "$ORCH_OUTCOME" \
+          --arg hit "$ORCH_HIT" \
+          --arg matched "$ORCH_KEY" \
+          '{name: "orchestrion_fixture", enabled: "true", outcome: $outcome,
+            cache_hit: $hit, cache_matched_key: $matched}')"
+
+        metrics="$(jq -c \
+          --argjson entry "$orch_entry" '
+          .restores += [$entry]
+        ' <<<"$base")"
+        printf 'cache-metrics=%s\n' "$metrics" >> "$GITHUB_OUTPUT"
+        printf 'cache-observation:%s\n' "$metrics"
