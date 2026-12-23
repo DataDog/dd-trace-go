@@ -8,9 +8,12 @@
 package clickhouse
 
 import (
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/stretchr/testify/assert"
@@ -75,6 +78,37 @@ func TestIntegration(t *testing.T) {
 				assert.Equal(t, container.User, span.Tag(ext.DBUser))
 			}
 			assert.NotNil(t, spans[5].Tag(ext.ErrorMsg))
+			if protocol == clickhouse.Native {
+				sampledParent, sampledCtx := tracer.StartSpanFromContext(t.Context(), "sampled", tracer.Tag(ext.ManualKeep, true))
+				defer sampledParent.Finish()
+
+				wantQueryID := fmt.Sprintf("dd-trace-query-id-%d", time.Now().UnixNano())
+				qCtx := clickhouse.Context(sampledCtx, clickhouse.WithQueryID(wantQueryID))
+				var gotQueryID string
+				require.NoError(t, conn.QueryRow(qCtx, "SELECT queryID()").Scan(&gotQueryID))
+				assert.Equal(t, wantQueryID, gotQueryID)
+
+				allSpans := mt.FinishedSpans()
+				require.Len(t, allSpans, 7)
+				querySpan := allSpans[6]
+				traceIDBytes := querySpan.Context().TraceIDBytes()
+				wantTraceID := hex.EncodeToString(traceIDBytes[:])
+
+				require.NoError(t, conn.Exec(t.Context(), "SYSTEM FLUSH LOGS"))
+				var serverTraceID string
+				var serverParentSpanID uint64
+				err := conn.QueryRow(
+					t.Context(),
+					"SELECT lower(replaceAll(toString(h.trace_id), '-', '')), h.parent_span_id "+
+						"FROM system.opentelemetry_span_log AS q "+
+						"JOIN system.opentelemetry_span_log AS h ON q.trace_id = h.trace_id AND q.parent_span_id = h.span_id "+
+						"WHERE q.attribute['clickhouse.query_id'] = ? LIMIT 1",
+					wantQueryID,
+				).Scan(&serverTraceID, &serverParentSpanID)
+				require.NoError(t, err)
+				assert.Equal(t, wantTraceID, serverTraceID)
+				assert.Equal(t, querySpan.SpanID(), serverParentSpanID)
+			}
 			if protocol == clickhouse.HTTP {
 				reader, err := conn.QueryFormat(ctx, "CSV", "SELECT toUInt8(11)")
 				require.NoError(t, err)

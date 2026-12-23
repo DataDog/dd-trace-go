@@ -7,6 +7,7 @@ package clickhouse
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
@@ -281,10 +283,12 @@ func TestConnOperations(t *testing.T) {
 				mt := mocktracer.Start()
 				defer mt.Stop()
 				mock := &mockConn{err: driverErr, batch: &mockBatch{}}
-				ctx := t.Context()
+				type ctxKey struct{}
+				ctx := context.WithValue(t.Context(), ctxKey{}, "preserved")
 				assertDriverError(t, driverErr, op.call(ctx, Wrap(mock)))
 				assert.Equal(t, op.name, mock.called)
-				require.True(t, ctx == mock.ctx)
+				require.NotNil(t, mock.ctx)
+				assert.Equal(t, "preserved", mock.ctx.Value(ctxKey{}))
 				resource := query
 				if op.name == "Ping" {
 					resource = "Ping"
@@ -295,6 +299,9 @@ func TestConnOperations(t *testing.T) {
 				// Query and QueryFormat finish without reading or closing results.
 				spans := mt.FinishedSpans()
 				require.Equal(t, 1, len(spans))
+				gotSpan, ok := tracer.SpanFromContext(mock.ctx)
+				require.True(t, ok)
+				assert.Equal(t, spans[0].SpanID(), gotSpan.Context().SpanID())
 				assert.Equal(t, "clickhouse.query", spans[0].OperationName())
 				assert.Equal(t, op.queryType, spans[0].Tag("sql.query_type"))
 				assert.Equal(t, resource, spans[0].Tag(ext.ResourceName))
@@ -409,7 +416,8 @@ func TestConcurrentSpanMetadata(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 32 {
 		wg.Go(func() {
-			trace(t.Context(), conn.cfg, "Exec", fmt.Sprintf("SELECT %d", i), time.Now(), nil)
+			span, _ := startQuerySpan(t.Context(), conn.cfg, "Exec", fmt.Sprintf("SELECT %d", i))
+			finishSpan(span, conn.cfg, nil)
 		})
 	}
 	wg.Wait()
@@ -424,4 +432,127 @@ func TestConcurrentSpanMetadata(t *testing.T) {
 	assert.Len(t, resources, 32)
 	assert.NotContains(t, conn.cfg.spanConfig.Tags, ext.ResourceName)
 	assert.NotContains(t, conn.cfg.spanConfig.Tags, "sql.query_type")
+}
+
+func TestErrorCheckExcludedFromDuration(t *testing.T) {
+	const callbackDelay = 30 * time.Millisecond
+	driverErr := errors.New("driver failure")
+
+	for _, report := range []bool{false, true} {
+		t.Run(fmt.Sprintf("exec/report=%t", report), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			conn := Wrap(&mockConn{err: driverErr}, WithErrorCheck(func(error) bool {
+				time.Sleep(callbackDelay)
+				return report
+			}))
+			assertDriverError(t, driverErr, conn.Exec(t.Context(), "SELECT 1"))
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Less(t, spans[0].FinishTime().Sub(spans[0].StartTime()), callbackDelay)
+		})
+	}
+
+	t.Run("batch_abort", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		conn := Wrap(&mockConn{batch: &mockBatch{err: driverErr}}, WithErrorCheck(func(error) bool {
+			time.Sleep(callbackDelay)
+			return true
+		}))
+		batch, err := conn.PrepareBatch(t.Context(), "INSERT INTO logs")
+		require.NoError(t, err)
+		assertDriverError(t, driverErr, batch.Abort())
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Less(t, spans[1].FinishTime().Sub(spans[1].StartTime()), callbackDelay)
+	})
+}
+
+func TestOTelSpanContext(t *testing.T) {
+	t.Run("nil", func(t *testing.T) {
+		assert.False(t, otelSpanContext(nil).IsValid())
+		ctx := t.Context()
+		assert.Equal(t, ctx, withClickHouseSpan(ctx, nil))
+	})
+
+	t.Run("noop tracer", func(t *testing.T) {
+		span, ctx := tracer.StartSpanFromContext(t.Context(), "noop")
+		defer span.Finish()
+		assert.False(t, otelSpanContext(span.Context()).IsValid())
+		assert.Equal(t, ctx, withClickHouseSpan(ctx, span.Context()))
+	})
+
+	tests := []struct {
+		name      string
+		makeSpan  func(t *testing.T) *tracer.Span
+		wantFlags oteltrace.TraceFlags
+	}{
+		{
+			name:      "unset",
+			makeSpan:  func(*testing.T) *tracer.Span { return tracer.StartSpan("clickhouse.query") },
+			wantFlags: 0,
+		},
+		{
+			name: "user reject",
+			makeSpan: func(*testing.T) *tracer.Span {
+				return tracer.StartSpan("clickhouse.query", tracer.Tag(ext.ManualDrop, true))
+			},
+			wantFlags: 0,
+		},
+		{
+			name: "auto reject",
+			makeSpan: func(t *testing.T) *tracer.Span {
+				sctx, err := tracer.Extract(tracer.TextMapCarrier{
+					"x-datadog-trace-id":          "1",
+					"x-datadog-parent-id":         "2",
+					"x-datadog-sampling-priority": "0",
+				})
+				require.NoError(t, err)
+				return tracer.StartSpan("clickhouse.query", tracer.ChildOf(sctx))
+			},
+			wantFlags: 0,
+		},
+		{
+			name: "auto keep",
+			makeSpan: func(t *testing.T) *tracer.Span {
+				sctx, err := tracer.Extract(tracer.TextMapCarrier{
+					"x-datadog-trace-id":          "1",
+					"x-datadog-parent-id":         "2",
+					"x-datadog-sampling-priority": "1",
+				})
+				require.NoError(t, err)
+				return tracer.StartSpan("clickhouse.query", tracer.ChildOf(sctx))
+			},
+			wantFlags: oteltrace.FlagsSampled,
+		},
+		{
+			name: "user keep",
+			makeSpan: func(*testing.T) *tracer.Span {
+				return tracer.StartSpan("clickhouse.query", tracer.Tag(ext.ManualKeep, true))
+			},
+			wantFlags: oteltrace.FlagsSampled,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			span := tt.makeSpan(t)
+			defer span.Finish()
+
+			got := otelSpanContext(span.Context())
+			require.True(t, got.IsValid())
+			assert.Equal(t, oteltrace.TraceID(span.Context().TraceIDBytes()), got.TraceID())
+			var wantSpanID oteltrace.SpanID
+			binary.BigEndian.PutUint64(wantSpanID[:], span.Context().SpanID())
+			assert.Equal(t, wantSpanID, got.SpanID())
+			assert.Equal(t, tt.wantFlags, got.TraceFlags())
+		})
+	}
 }
