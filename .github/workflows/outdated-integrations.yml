@@ -37,7 +37,8 @@ jobs:
         run: |
           source .github/workflows/apps/go-retry.sh
           # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
-          fetch() { retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go "$@"; }
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
+          fetch() { retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go "$@"; }
           fetch get github.com/go-git/go-billy/v5/memfs
           fetch get github.com/go-git/go-git/v5
           fetch get github.com/go-git/go-git/v5/plumbing
