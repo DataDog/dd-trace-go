@@ -18,7 +18,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const bpRunnerPath = ".gitlab/benchmarks/micro/bp-runner.yml"
+const (
+	bpRunnerPath   = ".gitlab/benchmarks/micro/bp-runner.yml"
+	macroBenchPath = ".gitlab/benchmarks/macro/gitlab-ci.yml"
+)
 
 var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
@@ -197,5 +200,91 @@ func TestBPRunnerBaselineCheck(t *testing.T) {
 				t.Fatalf("expected %q in output:\n%s", tc.wantText, out)
 			}
 		})
+	}
+}
+
+func resolveGitlabJobField(pipeline map[string]any, name, field string) any {
+	var walk func(string, map[string]bool) any
+	walk = func(curr string, seen map[string]bool) any {
+		if seen[curr] {
+			return nil
+		}
+		seen[curr] = true
+		job, ok := pipeline[curr].(map[string]any)
+		if !ok {
+			return nil
+		}
+		if val, ok := job[field]; ok {
+			return val
+		}
+		switch ext := job["extends"].(type) {
+		case string:
+			return walk(ext, seen)
+		case []any:
+			for _, entry := range slices.Backward(ext) {
+				if parent, ok := entry.(string); ok {
+					if val := walk(parent, seen); val != nil {
+						return val
+					}
+				}
+			}
+		}
+		return nil
+	}
+	return walk(name, map[string]bool{})
+}
+
+func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
+	_, _, root := testTable(t)
+	var pipeline map[string]any
+	if err := yaml.Unmarshal([]byte(readText(t, root, macroBenchPath)), &pipeline); err != nil {
+		t.Fatal(err)
+	}
+
+	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	const maxResourceGroups = 2
+
+	groups := map[string]int{}
+	sameCPUJobs := 0
+	for name, raw := range pipeline {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		switch name {
+		case "variables", "include", "stages", "workflow", "default":
+			continue
+		}
+		if _, ok := raw.(map[string]any); !ok {
+			continue
+		}
+		tags := needsList(resolveGitlabJobField(pipeline, name, "tags"))
+		if !slices.Contains(tags, sameCPUTag) {
+			continue
+		}
+		sameCPUJobs++
+		rg, _ := resolveGitlabJobField(pipeline, name, "resource_group").(string)
+		if rg == "" {
+			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
+			continue
+		}
+		groups[rg]++
+	}
+
+	if sameCPUJobs == 0 {
+		t.Fatalf("no jobs targeting %s found in %s", sameCPUTag, macroBenchPath)
+	}
+	if len(groups) > maxResourceGroups {
+		t.Errorf("jobs targeting %s use %d distinct resource_groups (%v), want at most %d", sameCPUTag, len(groups), groups, maxResourceGroups)
+	}
+
+	slo, ok := pipeline["check-slo-breaches"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing check-slo-breaches job in %s", macroBenchPath)
+	}
+	sloNeeds := gitlabNeeds(slo["needs"])
+	for name := range pipeline {
+		if strings.HasPrefix(name, "go-") && !slices.Contains(sloNeeds, name) {
+			t.Errorf("check-slo-breaches must need %s", name)
+		}
 	}
 }
