@@ -186,16 +186,51 @@ func TestUploadReportRetriesHungFirstAttempt(t *testing.T) {
 	})
 }
 
+// uploadDeadlineContext reports the controlled cancellation cause as its error.
+type uploadDeadlineContext struct {
+	context.Context
+}
+
+func (ctx uploadDeadlineContext) Err() error {
+	return context.Cause(ctx.Context)
+}
+
+type deadlineAfterResponseTransport struct {
+	http.RoundTripper
+	expire context.CancelCauseFunc
+}
+
+func (tr deadlineAfterResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	if err == nil {
+		tr.expire(context.DeadlineExceeded)
+	}
+	return resp, err
+}
+
 func TestUploadReportDeadlineErrorIncludesLastError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-		defer cancel()
-		client := &http.Client{Transport: testUploadTransport(func(*http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: http.StatusServiceUnavailable}, nil
-		})}
-		err := uploadReport(ctx, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport())
-		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "intake returned 503") {
-			t.Fatalf("uploadReport = %v, want deadline exceeded after a 503", err)
+		var requests int
+		// Expire only after the transport returns the 503, so uploadReport observes
+		// the deadline in its retry backoff rather than during the request.
+		ctx, expire := context.WithCancelCause(t.Context())
+		defer expire(nil)
+		client := &http.Client{Transport: deadlineAfterResponseTransport{
+			RoundTripper: testUploadTransport(func(*http.Request) (*http.Response, error) {
+				requests++
+				return &http.Response{StatusCode: http.StatusServiceUnavailable}, nil
+			}),
+			expire: expire,
+		}}
+		err := uploadReport(uploadDeadlineContext{ctx}, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("uploadReport = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "intake returned 503") {
+			t.Fatalf("uploadReport = %q, want the last attempt's error", err)
+		}
+		if requests != 1 {
+			t.Fatalf("upload attempts = %d, want 1", requests)
 		}
 	})
 }
