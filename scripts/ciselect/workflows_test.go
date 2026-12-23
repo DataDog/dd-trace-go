@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -46,10 +47,48 @@ func parseWorkflow(t *testing.T, path string) (map[string]any, map[string]any) {
 	return doc, on
 }
 
-func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
-	root, err := repoRoot(".")
-	if err != nil {
-		t.Fatal(err)
+func assertUniqueStrings(t *testing.T, label string, items []string) {
+	t.Helper()
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if seen[item] {
+			t.Errorf("%s contains duplicate %q", label, item)
+		}
+		seen[item] = true
+	}
+}
+
+func assertCrossCompileRunStep(t *testing.T, job map[string]any) {
+	t.Helper()
+	steps, _ := job["steps"].([]any)
+	for _, raw := range steps {
+		step, _ := raw.(map[string]any)
+		run, _ := step["run"].(string)
+		if !strings.Contains(run, "./scripts/cross_build.sh") {
+			continue
+		}
+		env, _ := step["env"].(map[string]any)
+		if env["PORTS"] != "${{ matrix.ports }}" {
+			t.Errorf("cross-compile run step env.PORTS = %v, want ${{ matrix.ports }}", env["PORTS"])
+		}
+		if !strings.Contains(run, `./scripts/cross_build.sh "${ports[@]}"`) {
+			t.Errorf("cross-compile run step must pass \"${ports[@]}\" to scripts/cross_build.sh, got:\n%s", run)
+		}
+		return
+	}
+	t.Fatal("cross-compile job has no step invoking ./scripts/cross_build.sh")
+}
+
+func defaultCrossBuildPorts(t *testing.T, root string) []string {
+	t.Helper()
+	if bashPath, err := exec.LookPath("bash"); err == nil {
+		out, err := exec.CommandContext(t.Context(), bashPath, filepath.Join(root, "scripts", "cross_build.sh"), "--list-ports").CombinedOutput()
+		if err != nil {
+			t.Fatalf("cross_build.sh --list-ports failed: %v\n%s", err, out)
+		}
+		if ports := strings.Fields(string(out)); len(ports) > 0 {
+			return ports
+		}
 	}
 	script := readText(t, root, "scripts/cross_build.sh")
 	match := regexp.MustCompile(`(?m)^platforms=\(\s*([^)]*)\)`).FindStringSubmatch(script)
@@ -60,11 +99,21 @@ func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
 	if len(want) == 0 {
 		t.Fatal("cross_build.sh has no default platforms")
 	}
-	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
-	jobs, ok := doc["jobs"].(map[string]any)
-	if !ok {
-		t.Fatal("static-checks.yml has no jobs")
+	return want
+}
+
+// TestCrossCompileMatrixMatchesCrossBuildPlatforms keeps the static-checks.yml
+// cross-compile matrix in sync with the default ports in scripts/cross_build.sh.
+func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
+	root, err := repoRoot(".")
+	if err != nil {
+		t.Fatal(err)
 	}
+	want := defaultCrossBuildPorts(t, root)
+	assertUniqueStrings(t, "cross_build.sh default platforms", want)
+
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
 	job, ok := jobs["cross-compile"].(map[string]any)
 	if !ok {
 		t.Fatal("static-checks.yml has no cross-compile job")
@@ -73,22 +122,32 @@ func TestCrossCompileMatrixMatchesCrossBuildPlatforms(t *testing.T) {
 	matrix, _ := strategy["matrix"].(map[string]any)
 	include, _ := matrix["include"].([]any)
 	got := make([]string, 0, len(want))
+	groups := make([]string, 0, len(include))
 	for _, entry := range include {
 		group, ok := entry.(map[string]any)
 		if !ok {
 			t.Fatalf("cross-compile matrix entry %T is not a map", entry)
 		}
-		ports, ok := group["ports"].(string)
-		if !ok || len(strings.Fields(ports)) == 0 {
-			t.Fatalf("cross-compile matrix group %v has no ports", group["group"])
+		groupName, _ := group["group"].(string)
+		if strings.TrimSpace(groupName) == "" {
+			t.Fatalf("cross-compile matrix entry has blank or non-string group %v", group["group"])
 		}
-		got = append(got, strings.Fields(ports)...)
+		groups = append(groups, groupName)
+		ports, _ := group["ports"].(string)
+		fields := strings.Fields(ports)
+		if len(fields) == 0 {
+			t.Fatalf("cross-compile matrix group %q has no ports", groupName)
+		}
+		got = append(got, fields...)
 	}
+	assertUniqueStrings(t, "cross-compile matrix groups", groups)
+	assertUniqueStrings(t, "cross-compile matrix ports", got)
 	slices.Sort(got)
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("cross-compile matrix ports = %v, cross_build.sh defaults = %v", got, want)
 	}
+	assertCrossCompileRunStep(t, job)
 }
 
 func workflowPaths(t *testing.T) (root string, files []string) {
