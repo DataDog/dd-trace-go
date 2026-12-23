@@ -93,26 +93,30 @@ func TestConcentrator(t *testing.T) {
 		assert.EqualValues(atomic.LoadUint32(&c.stopped), 1)
 	})
 	t.Run("batch", func(t *testing.T) {
-		transport := newDummyTransport()
-		c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), bucketSize, &statsd.NoOpClientDirect{})
-		// Use two spans sharing a bucket: this subtest verifies batch delivery
-		// (a single send carrying multiple spans), not bucket alignment.
-		start := time.Now().UnixNano() + 3*bucketSize
-		b1 := Span{name: "http.request", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
-		b2 := Span{name: "sql.query", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
-		ss1, ok := c.newTracerStatSpan(&b1, nil)
-		require.True(t, ok)
-		ss2, ok := c.newTracerStatSpan(&b2, nil)
-		require.True(t, ok)
+		// The fake clock keeps both spans in one bucket: the agent moves spans that
+		// start in the future to the bucket of the current time.
+		synctest.Test(t, func(t *testing.T) {
+			transport := newDummyTransport()
+			c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), bucketSize, &statsd.NoOpClientDirect{})
+			// Use two spans sharing a bucket: this subtest verifies batch delivery
+			// (a single send carrying multiple spans), not bucket alignment.
+			start := time.Now().UnixNano() + 3*bucketSize
+			b1 := Span{name: "http.request", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
+			b2 := Span{name: "sql.query", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
+			ss1, ok := c.newTracerStatSpan(&b1, nil)
+			require.True(t, ok)
+			ss2, ok := c.newTracerStatSpan(&b2, nil)
+			require.True(t, ok)
 
-		c.Start()
-		c.trySendSpans([]*tracerStatSpan{ss1, ss2})
-		c.Stop()
+			c.Start()
+			c.trySendSpans([]*tracerStatSpan{ss1, ss2})
+			c.Stop()
 
-		payloads := transport.Stats()
-		require.Len(t, payloads, 1)
-		require.Len(t, payloads[0].Stats, 1)
-		assert.Len(t, payloads[0].Stats[0].Stats, 2)
+			payloads := transport.Stats()
+			require.Len(t, payloads, 1)
+			require.Len(t, payloads[0].Stats, 1)
+			assert.Len(t, payloads[0].Stats[0].Stats, 2)
+		})
 	})
 	t.Run("flusher", func(t *testing.T) {
 		t.Run("old", func(t *testing.T) {

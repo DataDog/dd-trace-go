@@ -35,7 +35,7 @@ concurrency:
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261216103027-ba10033bdf68' }}
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261223141546-40d59f27664b' }}
   # Suites that also run with the buildtag tag, as the orchestrion lane does in
   # DRIVER mode.
   OTELC_BUILDTAG_TEST_PACKAGES: >-
@@ -193,10 +193,12 @@ jobs:
         shell: bash
         run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
 
-      # Deliberately not tools-cache: `make tools-install` also installs
-      # checkmake, which the tools cache does not cover.
-      - name: Install development tools
-        run: make tools-install
+      - name: Restore and install development tools
+        id: tools
+        uses: ./.github/actions/tools-cache
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       # `go install` is enough: unlike the upstream Makefile's `make install`, it
       # produces a binary that resolves rules purely from this repository's tool
@@ -363,6 +365,14 @@ jobs:
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
+      - name: Report cache metrics to Datadog
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/cache-metrics
+        with:
+          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
+          measure-sizes: ${{ github.event_name != 'pull_request' }}
 
   # Catches breakage the suites above cannot see, since they are all applications
   # inside this module. See scripts/build_otelc_external_app.sh.

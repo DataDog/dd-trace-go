@@ -6,9 +6,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -132,6 +135,393 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	_, on := parseWorkflow(t, filepath.Join(root, workflowDir, "main-branch-tests.yml"))
 	if _, ok := on["workflow_dispatch"]; !ok {
 		t.Error("main-branch-tests.yml lacks the workflow_dispatch trigger")
+	}
+}
+
+func TestBuildMetricsCachePolicy(t *testing.T) {
+	root, _ := workflowPaths(t)
+	path := filepath.Join(root, workflowDir, "build-metrics.yml")
+	doc, on := parseWorkflow(t, path)
+
+	conc, _ := doc["concurrency"].(map[string]any)
+	if group, _ := conc["group"].(string); !strings.Contains(group, "github.event_name") {
+		t.Errorf("build-metrics concurrency.group = %q, must include github.event_name", group)
+	}
+	dispatch, _ := on["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	cacheInput, _ := inputs["cache"].(map[string]any)
+	if got := fmt.Sprint(cacheInput["default"]); got != "cold" {
+		t.Errorf("build-metrics workflow_dispatch.inputs.cache.default = %q, want cold", got)
+	}
+	if _, ok := on["pull_request"]; !ok {
+		t.Error("build-metrics lacks the pull_request trigger")
+	}
+	push, _ := on["push"].(map[string]any)
+	if got := fmt.Sprint(push["branches"]); got != "[main]" {
+		t.Errorf("build-metrics push branches = %s, want [main]", got)
+	}
+}
+
+var (
+	ghExprQuoted   = regexp.MustCompile(`"\$\{\{[^}]*\}\}"`)
+	ghExprUnquoted = regexp.MustCompile(`\$\{\{[^}]*\}\}`)
+	jqVariantObj   = regexp.MustCompile(`(?s)jq\s+-cn\s+--arg\s+v\s+\S+\s+'(\{[^}]*\})'`)
+)
+
+func parseWorkflowVariant(t *testing.T, raw string) map[string]string {
+	t.Helper()
+	sanitized := ghExprQuoted.ReplaceAllString(raw, `"<expr>"`)
+	sanitized = ghExprUnquoted.ReplaceAllString(sanitized, `"<expr>"`)
+	var out map[string]string
+	if err := json.Unmarshal([]byte(sanitized), &out); err != nil {
+		t.Fatalf("parse workflow variant JSON %q (sanitized %q): %v", raw, sanitized, err)
+	}
+	return out
+}
+
+func parseJQVariantObjects(t *testing.T, script string) map[string]map[string]string {
+	t.Helper()
+	matches := jqVariantObj.FindAllStringSubmatch(script, -1)
+	if len(matches) == 0 {
+		t.Fatalf("no jq variant objects found in cache-variant step")
+	}
+	byInstrumentation := make(map[string]map[string]string, len(matches))
+	for _, m := range matches {
+		body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(m[1], "{"), "}"))
+		obj := make(map[string]string)
+		for entry := range strings.SplitSeq(body, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(entry, ":")
+			if !ok {
+				t.Fatalf("invalid jq variant entry %q", entry)
+			}
+			k = strings.Trim(strings.TrimSpace(k), `"`)
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			obj[k] = v
+		}
+		inst := obj["instrumentation"]
+		if inst == "" {
+			t.Fatalf("jq variant object missing instrumentation key: %v", obj)
+		}
+		byInstrumentation[inst] = obj
+	}
+	return byInstrumentation
+}
+
+func inspectBuildMetricsSteps(t *testing.T, jobs map[string]any) (cfgRun, variantRun, workloadExpr string) {
+	t.Helper()
+	localSetupGoSteps := 0
+	for jobID, value := range jobs {
+		job, _ := value.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			uses, _ := step["uses"].(string)
+			with, _ := step["with"].(map[string]any)
+			if strings.HasPrefix(uses, "./") && strings.HasSuffix(uses, "actions/setup-go") {
+				localSetupGoSteps++
+				if _, hasSeed := with["seed"]; hasSeed {
+					t.Errorf("build-metrics job %s setup-go sets seed=%v, must omit seed to rely on setup-go default", jobID, with["seed"])
+				}
+				if jobID == "build-metrics" {
+					workloadExpr, _ = with["workload"].(string)
+				}
+			} else if _, hasSeed := with["seed"]; hasSeed {
+				t.Errorf("build-metrics job %s sets seed=%v, must omit seed", jobID, with["seed"])
+			}
+			switch step["id"] {
+			case "cfg":
+				cfgRun, _ = step["run"].(string)
+			case "cache-variant":
+				variantRun, _ = step["run"].(string)
+			}
+		}
+	}
+	if localSetupGoSteps == 0 {
+		t.Fatal("build-metrics has no local setup-go step")
+	}
+	return cfgRun, variantRun, workloadExpr
+}
+
+var pythonHeredoc = regexp.MustCompile(`(?s)python3\s+-\s+<<'PYTHON'\n(.*?)\nPYTHON`)
+
+func verifyBuildMetricsCfgScript(t *testing.T, cfgRun string) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	m := pythonHeredoc.FindStringSubmatch(cfgRun)
+	if len(m) != 2 {
+		t.Fatalf("build-metrics cfg step has no python3 <<'PYTHON' heredoc")
+	}
+	script := m[1]
+
+	dir := t.TempDir()
+	samplesFile := filepath.Join(dir, "samples.txt")
+	if err := os.WriteFile(samplesFile, []byte("net_http\ngin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCfg := func(t *testing.T, env map[string]string) (map[string]string, error) {
+		t.Helper()
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		cmd := exec.CommandContext(t.Context(), "python3", "-")
+		cmd.Stdin = strings.NewReader(script)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SAMPLES_FILE=" + samplesFile,
+			"GITHUB_OUTPUT=" + outFile,
+			"EVENT_NAME=" + env["EVENT_NAME"],
+			"INPUT_CACHE=" + env["INPUT_CACHE"],
+			"INPUT_SAMPLES=" + env["INPUT_SAMPLES"],
+			"INPUT_MODES=" + env["INPUT_MODES"],
+			"INPUT_REPEATS=" + env["INPUT_REPEATS"],
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("%w: %s", err, out)
+		}
+		raw, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]string)
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
+			if ok {
+				got[k] = v
+			}
+		}
+		return got, nil
+	}
+
+	cases := []struct {
+		name        string
+		env         map[string]string
+		wantCache   string
+		wantRepeats string
+		wantSamples string
+		wantModes   string
+		wantErr     bool
+	}{
+		{
+			name:        "pull_request defaults to cold with 1 repeat",
+			env:         map[string]string{"EVENT_NAME": "pull_request", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "1",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "push defaults to cold with 3 repeats",
+			env:         map[string]string{"EVENT_NAME": "push", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors warm input and subset selection",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "warm", "INPUT_SAMPLES": "net_http", "INPUT_MODES": "standard,otelc", "INPUT_REPEATS": "2"},
+			wantCache:   "warm",
+			wantRepeats: "2",
+			wantSamples: `["net_http"]`,
+			wantModes:   `["standard", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors cold input",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:    "rejects invalid cache policy",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects invalid mode",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_MODES": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects zero repeats",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_REPEATS": "0"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runCfg(t, tc.env)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got outputs %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("cfg python failed: %v", err)
+			}
+			if got["cache_mode"] != tc.wantCache {
+				t.Errorf("cache_mode = %q, want %q", got["cache_mode"], tc.wantCache)
+			}
+			if got["repeats"] != tc.wantRepeats {
+				t.Errorf("repeats = %q, want %q", got["repeats"], tc.wantRepeats)
+			}
+			if got["samples"] != tc.wantSamples {
+				t.Errorf("samples = %q, want %q", got["samples"], tc.wantSamples)
+			}
+			if got["modes"] != tc.wantModes {
+				t.Errorf("modes = %q, want %q", got["modes"], tc.wantModes)
+			}
+		})
+	}
+}
+
+func TestBuildMetricsNeverSeedsAndMatchesSeededVariants(t *testing.T) {
+	root, _ := workflowPaths(t)
+	join := func(name string) string {
+		return filepath.Join(root, workflowDir, name)
+	}
+	doc, _ := parseWorkflow(t, join("build-metrics.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	if jobs == nil {
+		t.Fatalf("build-metrics has no jobs map")
+	}
+
+	cfgRun, variantRun, workloadExpr := inspectBuildMetricsSteps(t, jobs)
+	if !strings.Contains(cfgRun, `go run ./scripts/ciselect -list-otelc-suites`) {
+		t.Error("build-metrics must discover samples via ciselect -list-otelc-suites instead of hardcoding them")
+	}
+	t.Run("cfg script", func(t *testing.T) {
+		verifyBuildMetricsCfgScript(t, cfgRun)
+	})
+	if !strings.Contains(workloadExpr, "format('{0}-integration', matrix.mode)") {
+		t.Errorf("build-metrics setup-go workload = %q, must format '<mode>-integration'", workloadExpr)
+	}
+
+	suites, err := loadOtelcSuitesOnly(root)
+	if err != nil {
+		t.Fatalf("loadOtelcSuitesOnly() = %v", err)
+	}
+	if got := len(suites) * 3; got > 256 {
+		t.Errorf("build-metrics matrix has %d jobs, exceeds GitHub 256-job cap", got)
+	}
+
+	jqVariants := parseJQVariantObjects(t, variantRun)
+	lanes := []struct {
+		mode       string
+		workflow   string
+		exprValues map[string]string
+	}{
+		{
+			mode:     "orchestrion",
+			workflow: "orchestrion.yml",
+			exprValues: map[string]string{
+				"runner":   "ubuntu",
+				"mode":     "DRIVER",
+				"coverage": "none",
+				"version":  "$v",
+			},
+		},
+		{
+			mode:     "otelc",
+			workflow: "otelc.yml",
+			exprValues: map[string]string{
+				"runner":  "ubuntu",
+				"version": "$v",
+			},
+		},
+	}
+
+	for _, lane := range lanes {
+		seededWith := setupGoStep(t, join(lane.workflow), "integration-test")
+		wantWorkload := lane.mode + "-integration"
+		if got := fmt.Sprint(seededWith["workload"]); got != wantWorkload {
+			t.Errorf("%s integration-test workload = %q, want %q", lane.workflow, got, wantWorkload)
+		}
+		seededVariant := parseWorkflowVariant(t, fmt.Sprint(seededWith["variant"]))
+
+		gotObj, ok := jqVariants[lane.mode]
+		if !ok {
+			t.Errorf("build-metrics cache-variant missing jq object for %q", lane.mode)
+			continue
+		}
+		gotKeys := slices.Sorted(maps.Keys(gotObj))
+		wantKeys := slices.Sorted(maps.Keys(seededVariant))
+		if !slices.Equal(gotKeys, wantKeys) {
+			t.Errorf("build-metrics %s cache-variant keys = %v, want %v from %s", lane.mode, gotKeys, wantKeys, lane.workflow)
+		}
+		for k, seededVal := range seededVariant {
+			if seededVal != "<expr>" && gotObj[k] != seededVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q from %s", lane.mode, k, gotObj[k], seededVal, lane.workflow)
+			}
+		}
+		for k, wantVal := range lane.exprValues {
+			if gotObj[k] != wantVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q", lane.mode, k, gotObj[k], wantVal)
+			}
+		}
+	}
+}
+
+func TestParametricTestsSharding(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "parametric-tests.yml"))
+	jobs, ok := doc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no jobs")
+	}
+	job, ok := jobs["parametric-tests"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no parametric-tests job")
+	}
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	shards, ok := matrix["shard"].([]any)
+	if !ok || len(shards) < 2 {
+		t.Fatalf("matrix.shard = %v, want at least 2 shards", matrix["shard"])
+	}
+	var wantShards []int
+	for i := 1; i <= len(shards); i++ {
+		wantShards = append(wantShards, i)
+	}
+	if got := fmt.Sprint(shards); got != fmt.Sprint(wantShards) {
+		t.Errorf("matrix.shard = %s, want %v", got, wantShards)
+	}
+	steps, ok := job["steps"].([]any)
+	if !ok {
+		t.Fatal("parametric-tests job has no steps")
+	}
+	var foundSetupGo, foundRun bool
+	for _, raw := range steps {
+		step, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if uses, _ := step["uses"].(string); strings.HasPrefix(uses, "actions/setup-go@") {
+			foundSetupGo = true
+			with, _ := step["with"].(map[string]any)
+			if got := with["cache"]; got != false {
+				t.Errorf("setup-go cache = %v, want false", got)
+			}
+		}
+		if step["name"] == "Run" {
+			foundRun = true
+			runCmd, _ := step["run"].(string)
+			for _, flag := range []string{"--splits=${{ strategy.job-total }}", "--group=${{ matrix.shard }}"} {
+				if !strings.Contains(runCmd, flag) {
+					t.Errorf("Run step %q is missing %q", runCmd, flag)
+				}
+			}
+		}
+	}
+	if !foundSetupGo || !foundRun {
+		t.Fatal("parametric-tests must keep the setup-go and Run steps")
 	}
 }
 
@@ -1043,6 +1433,27 @@ func TestCoverageUploadsRespectRetries(t *testing.T) {
 	}
 }
 
+func TestOTelcVersionPinsMatch(t *testing.T) {
+	_, _, root := testTable(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
+	env, _ := doc["env"].(map[string]any)
+	expr, _ := env["OTELC_VERSION"].(string)
+	fallback := regexp.MustCompile(`\|\|\s*'([^']*)'\s*\}\}$`).FindStringSubmatch(expr)
+	if len(fallback) != 2 || fallback[1] == "" {
+		t.Fatalf("otelc.yml env.OTELC_VERSION = %q, want a non-empty single-quoted fallback version", expr)
+	}
+
+	doc, _ = parseWorkflow(t, filepath.Join(root, workflowDir, "build-metrics.yml"))
+	env, _ = doc["env"].(map[string]any)
+	ref, _ := env["OTELC_REF"].(string)
+	if ref == "" {
+		t.Fatal("build-metrics.yml env.OTELC_REF is empty")
+	}
+	if fallback[1] != ref {
+		t.Errorf("otelc.yml env.OTELC_VERSION fallback = %q, build-metrics.yml env.OTELC_REF = %q, want matching versions", fallback[1], ref)
+	}
+}
+
 // TestOTelcGatedJobsKeepTheClassifierCondition pins the if: on the expensive
 // jobs. Nothing else asserts it: deleting the condition re-runs the full
 // three-OS matrix on every pull request, and the suite stays green.
@@ -1922,7 +2333,7 @@ func TestToolsCacheVersionKeyComesFromRepoAction(t *testing.T) {
 						filepath.Base(file), jobName, m[1])
 					continue
 				}
-				if !strings.HasPrefix(source, "./.github/actions/setup-go") {
+				if source != "./.github/actions/setup-go" && source != "./dd-trace-go/.github/actions/setup-go" {
 					t.Errorf("%s job %s: tools-cache reads go-version-key from %q, want the repository's setup-go action",
 						filepath.Base(file), jobName, source)
 				}
@@ -2031,5 +2442,40 @@ func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
 				t.Errorf("%s matrix step INCLUDE_RC must enable RCs on %q: %q", lane.name, trigger, gotExpr)
 			}
 		}
+	}
+}
+
+func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
+	root, _ := workflowPaths(t)
+	makefileRaw, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRe := regexp.MustCompile(`(?m)^([A-Za-z0-9_./-]+):`)
+	targets := make(map[string]bool)
+	for _, m := range targetRe.FindAllStringSubmatch(string(makefileRaw), -1) {
+		targets[m[1]] = true
+	}
+
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	makeOldRe := regexp.MustCompile(`make\s+-o\s+([A-Za-z0-9_./-]+)`)
+	var found int
+	for jobID, rawJob := range jobs {
+		job, _ := rawJob.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			run, _ := step["run"].(string)
+			for _, m := range makeOldRe.FindAllStringSubmatch(run, -1) {
+				found++
+				if !targets[m[1]] {
+					t.Errorf("static-checks.yml job %s references make -o %s, which does not exist in Makefile", jobID, m[1])
+				}
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("static-checks.yml has no make -o targets to verify")
 	}
 }

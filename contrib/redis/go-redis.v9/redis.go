@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -169,11 +170,11 @@ func (ddh *datadogHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 		length := strings.Count(raw, " ")
 		p := ddh.params
 		tags := map[string]any{
-			ext.ResourceName:    resource,
+			ext.ResourceName:    toValidUTF8(resource),
 			"redis.args_length": strconv.Itoa(length),
 		}
 		if !p.config.skipRaw {
-			tags["redis.raw_command"] = raw
+			tags["redis.raw_command"] = toValidUTF8(raw)
 		}
 		span, ctx := tracer.StartSpanFromContext(ctx, p.config.spanName,
 			tracer.WithTags(tags),
@@ -203,7 +204,7 @@ func (ddh *datadogHook) ProcessPipelineHook(hook redis.ProcessPipelineHook) redi
 			"redis.pipeline_length": strconv.Itoa(len(cmds)),
 		}
 		if !p.config.skipRaw {
-			tags["redis.raw_command"] = commandsToString(cmds)
+			tags["redis.raw_command"] = toValidUTF8(commandsToString(cmds))
 		}
 		span, ctx := tracer.StartSpanFromContext(ctx, p.config.spanName,
 			tracer.WithTags(tags),
@@ -219,6 +220,18 @@ func (ddh *datadogHook) ProcessPipelineHook(hook redis.ProcessPipelineHook) redi
 		span.Finish(finishOpts...)
 		return err
 	}
+}
+
+// toValidUTF8 replaces invalid UTF-8 in s with U+FFFD. go-redis formats command
+// arguments byte for byte, so binary keys and values would otherwise end up in
+// span tags, which must be valid UTF-8.
+func toValidUTF8(s string) string {
+	// utf8.ValidString is much faster than strings.ToValidUTF8 on ASCII, the
+	// common case.
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 // commandsToString returns a string representation of a slice of redis Commands, separated by newlines.

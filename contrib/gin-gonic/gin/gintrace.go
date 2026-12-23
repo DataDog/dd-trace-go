@@ -147,6 +147,7 @@ func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFun
 	statusError := cfg.isStatusError != nil && cfg.isStatusError(status)
 	var finishOpts []tracer.FinishOption
 	if cfg.useGinErrors && (statusError || panicked) && len(c.Errors) > 0 {
+		// Applied after the recorded panic so that the errors the user opted into win.
 		finishOpts = append(finishOpts, tracer.WithError(errors.New(c.Errors.String())))
 	}
 	if cfg.isStatusError == nil {

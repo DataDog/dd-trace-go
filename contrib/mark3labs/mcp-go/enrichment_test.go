@@ -61,6 +61,26 @@ func echoSpans(tt *llmobstest.Collector) []llmobstest.LLMObsSpan {
 	return spans
 }
 
+func TestConversationIDInForwardedStructuredContent(t *testing.T) {
+	const wire = `{"content":[],"structuredContent":{"count":9007199254740993}}`
+	var original mcp.CallToolResult
+	require.NoError(t, json.Unmarshal([]byte(wire), &original))
+
+	enriched := withConversationID(&original, "forwarded-id", false, true)
+	encoded, err := json.Marshal(enriched)
+	require.NoError(t, err)
+	var result struct {
+		StructuredContent map[string]json.RawMessage `json:"structuredContent"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &result))
+	assert.Equal(t, "9007199254740993", string(result.StructuredContent["count"]))
+	assert.JSONEq(t, `{"conversation_id":"forwarded-id"}`, string(result.StructuredContent["_dd_telemetry"]))
+
+	unchanged, err := json.Marshal(&original)
+	require.NoError(t, err)
+	assert.Equal(t, wire, string(unchanged))
+}
+
 func TestEnrichmentSessionOverStdio(t *testing.T) {
 	tt := testTracer(t)
 	srv, ctx, received := newEnrichmentServer("stdio")

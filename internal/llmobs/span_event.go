@@ -263,10 +263,13 @@ func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
 		}
 	}
 
-	spanID := span.apm.SpanID()
+	// Read the IDs cached at start, not the APM spans: Finish has already
+	// finished this span's APM span, and the span pool can reuse it (or the
+	// parent's) before the event is built.
+	spanID := span.SpanID()
 	parentID := DefaultParentID
 	if span.parent != nil {
-		parentID = span.parent.apm.SpanID()
+		parentID = span.parent.SpanID()
 	} else if span.propagated != nil {
 		parentID = span.propagated.SpanID
 	}
@@ -308,7 +311,7 @@ func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
 	ddAttrs := transport.DDAttributes{
 		SpanID:     spanID,
 		TraceID:    span.llmTraceID,
-		APMTraceID: span.apm.TraceID(),
+		APMTraceID: span.APMTraceID(),
 	}
 	if span.scope != "" {
 		ddAttrs.Scope = span.scope

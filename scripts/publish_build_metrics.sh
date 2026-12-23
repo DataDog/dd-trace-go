@@ -11,10 +11,11 @@ set -euo pipefail
 # custom measures and tags on the current CI job span using datadog-ci.
 #
 # Environment variables:
-#   METRICS_FILE         Path to metrics JSON file (required)
-#   DATADOG_API_KEY      Datadog API key (required)
-#   DATADOG_SITE         Datadog site (default: datadoghq.com)
-# Cache utilization flags (optional; prefixes GO_MOD_, GSA_, DATADOG_CI_):
+#   METRICS_FILE           Path to metrics JSON file (required)
+#   DATADOG_API_KEY        Datadog API key (required)
+#   DATADOG_SITE           Datadog site (default: datadoghq.com)
+#   GO_BUILD_CACHE_SOURCE  Optional setup-go restore-source (sets build.cache.restore_source)
+# Cache utilization flags (optional; prefixes GO_MOD_, GSA_, OTELC_, DATADOG_CI_):
 #   <prefix>CACHE_OUTCOME  outcome of this job's actions/cache step ('skipped'
 #                          or empty means the step did not run)
 #   <prefix>CACHE_HIT      its cache-hit output: 'true' exact match, 'false'
@@ -52,29 +53,46 @@ if [[ ! -f "$METRICS_FILE" ]]; then
   die "Metrics file not found: $METRICS_FILE"
 fi
 
+jq_raw_lf() {
+  jq -r "$@" | tr -d '\r'
+}
+
 # Parse JSON
 message "Reading metrics from $METRICS_FILE"
-SAMPLE=$(jq -r '.sample' "$METRICS_FILE")
-MODE=$(jq -r '.mode' "$METRICS_FILE")
-SIZE=$(jq -r '.metrics.binary_size_bytes' "$METRICS_FILE")
-GO_VERSION=$(jq -r '.go_version' "$METRICS_FILE")
-ORCHESTRION_VERSION=$(jq -r '.orchestrion_version // empty' "$METRICS_FILE")
-OTELC_VERSION=$(jq -r '.otelc_version // empty' "$METRICS_FILE")
+SAMPLE=$(jq_raw_lf '.sample' "$METRICS_FILE")
+CACHE_MODE=$(jq_raw_lf '.cache_mode // "cold"' "$METRICS_FILE")
+MODE=$(jq_raw_lf '.mode' "$METRICS_FILE")
+SIZE=$(jq_raw_lf '.metrics.binary_size_bytes' "$METRICS_FILE")
+GO_VERSION=$(jq_raw_lf '.go_version' "$METRICS_FILE")
+ORCHESTRION_VERSION=$(jq_raw_lf '.orchestrion_version // empty' "$METRICS_FILE")
+OTELC_VERSION=$(jq_raw_lf '.otelc_version // empty' "$METRICS_FILE")
 
 # Read all duration samples into a bash array
-mapfile -t DURATIONS < <(jq -r '.metrics.build_duration_samples[]' "$METRICS_FILE")
+DURATIONS=()
+while IFS= read -r line; do
+  DURATIONS+=("$line")
+done < <(jq_raw_lf '.metrics.build_duration_samples[]' "$METRICS_FILE")
 
 # Read dependency size attribution (standard mode only; empty otherwise).
 # Sorted descending by size (see measure_build.sh), so index 0 is the single
 # largest dependency, index 1 the second largest, etc.
-mapfile -t DEP_NAMES < <(jq -r '.metrics.dependency_sizes[]?.name' "$METRICS_FILE")
-mapfile -t DEP_KEYS < <(jq -r '.metrics.dependency_sizes[]?.metric_key' "$METRICS_FILE")
-mapfile -t DEP_SIZES < <(jq -r '.metrics.dependency_sizes[]?.size_bytes' "$METRICS_FILE")
+DEP_NAMES=()
+while IFS= read -r line; do
+  DEP_NAMES+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.name' "$METRICS_FILE")
+DEP_KEYS=()
+while IFS= read -r line; do
+  DEP_KEYS+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.metric_key' "$METRICS_FILE")
+DEP_SIZES=()
+while IFS= read -r line; do
+  DEP_SIZES+=("$line")
+done < <(jq_raw_lf '.metrics.dependency_sizes[]?.size_bytes' "$METRICS_FILE")
 
 message "Parsed metrics:"
 message "  Sample: $SAMPLE"
 message "  Mode: $MODE"
-message "  Durations: ${DURATIONS[*]}s"
+message "  Durations: ${DURATIONS[*]:-}s"
 message "  Size: $SIZE bytes"
 message "  Dependencies attributed: ${#DEP_KEYS[@]}"
 message "  Go version: $GO_VERSION"
@@ -104,7 +122,7 @@ fi
 # Indexed per-sample durations, plus a flat mean over the numeric samples only
 # (repeated samples of the same build, so a mean is meaningful).
 NUMERIC_DURATIONS=()
-for i in "${!DURATIONS[@]}"; do
+for ((i = 0; i < ${#DURATIONS[@]}; i++)); do
   if [[ "${DURATIONS[$i]}" != "null" ]]; then
     MEASURE_ARGS+=(--measures "go.build.duration_seconds.${i}:${DURATIONS[$i]}")
     NUMERIC_DURATIONS+=("${DURATIONS[$i]}")
@@ -118,7 +136,7 @@ if [[ "${#NUMERIC_DURATIONS[@]}" -gt 0 ]]; then
   MEASURE_ARGS+=(--measures "go.build.duration_seconds:${MEAN_DURATION}")
 fi
 
-for i in "${!DEP_KEYS[@]}"; do
+for ((i = 0; i < ${#DEP_KEYS[@]}; i++)); do
   [[ "$SIZE" != "null" ]] || break
   MEASURE_ARGS+=(--measures "go.build.dependency_size_bytes.${DEP_KEYS[$i]}:${DEP_SIZES[$i]}")
   # Publish dependency size bytes by rank (0 = single largest dependency in this build)
@@ -142,6 +160,7 @@ publish_cache_measure() {
 
 CACHE_REPORTS=()
 publish_cache_measure go_modules "${GO_MOD_CACHE_OUTCOME:-}" "${GO_MOD_CACHE_HIT:-}"
+publish_cache_measure otelc "${OTELC_CACHE_OUTCOME:-}" "${OTELC_CACHE_HIT:-}"
 publish_cache_measure gsa "${GSA_CACHE_OUTCOME:-}" "${GSA_CACHE_HIT:-}"
 publish_cache_measure datadog_ci "${DATADOG_CI_CACHE_OUTCOME:-}" "${DATADOG_CI_CACHE_HIT:-}"
 message "  Cache utilization: ${CACHE_REPORTS[*]:-none reported}"
@@ -159,7 +178,7 @@ message "Publishing tags to Datadog CI Visibility..."
 TAGS=(
   "build.toolchain:${MODE}"
   "build.sample:${SAMPLE}"
-  "build.cache:cold"
+  "build.cache:${CACHE_MODE}"
   "go.version:${GO_VERSION}"
   "build.failed:${BUILD_FAILED}"
 )
@@ -172,7 +191,11 @@ if [[ -n "$OTELC_VERSION" ]]; then
   TAGS+=("otelc.version:${OTELC_VERSION}")
 fi
 
-for i in "${!DEP_NAMES[@]}"; do
+if [[ -n "${GO_BUILD_CACHE_SOURCE:-}" ]]; then
+  TAGS+=("build.cache.restore_source:${GO_BUILD_CACHE_SOURCE}")
+fi
+
+for ((i = 0; i < ${#DEP_NAMES[@]}; i++)); do
   TAGS+=("build.top_dependency_name.${i}:${DEP_NAMES[$i]}")
 done
 

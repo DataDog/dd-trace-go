@@ -131,23 +131,24 @@ Scripts for measuring build cost and publishing to Datadog CI Visibility:
 
 ### measure_build.sh
 
-Measures build time and binary size for Orchestrion integration samples. Builds are performed with a cold build cache to measure full compilation cost, after warming the module download cache (untimed) so the measurement reflects compilation rather than network downloads.
+Measures build time and binary size for Orchestrion integration samples with `GOWORK=off` across all modes (`standard`, `orchestrion`, `otelc`). By default (`--cache cold`), builds clear `GOCACHE` before each repeat to measure full compilation cost after warming the module download cache (untimed). With `--cache warm`, builds reuse the active `GOCACHE`.
 
 ```bash
-# Build with standard Go toolchain
+# Build with standard Go toolchain (cold)
 ./scripts/measure_build.sh --sample net_http --mode standard --output /tmp/metrics.json
 
-# Build with Orchestrion
+# Build with Orchestrion (cold)
 ./scripts/measure_build.sh --sample net_http --mode orchestrion --output /tmp/metrics.json
 
-# Multiple repeats for median (reduces noise)
-./scripts/measure_build.sh --sample net_http --mode standard --repeats 3
+# Build with otelc reusing an existing Go build cache (warm)
+OTELC_VERSION=<OTELC_REF from .github/workflows/build-metrics.yml> ./scripts/measure_build.sh --sample net_http --mode otelc --cache warm --repeats 1
 ```
 
 **Options:**
 
 - `--sample NAME` - Sample to build (default: net_http)
-- `--mode MODE` - Build mode: `standard` or `orchestrion` (required)
+- `--mode MODE` - Build mode: `standard`, `orchestrion`, or `otelc` (required)
+- `--cache MODE` - Build cache mode: `cold` (default) or `warm`
 - `--output PATH` - Output JSON file path (default: stdout)
 - `--repeats N` - Number of build repeats (default: 3)
 
@@ -157,6 +158,7 @@ Measures build time and binary size for Orchestrion integration samples. Builds 
 {
   "sample": "net_http",
   "mode": "orchestrion",
+  "cache_mode": "cold",
   "metrics": {
     "build_duration_samples": [312.4, 308.1, 315.7],
     "binary_size_bytes": 48217344
@@ -166,11 +168,11 @@ Measures build time and binary size for Orchestrion integration samples. Builds 
 }
 ```
 
-`build_duration_samples` contains one entry per `--repeats` run. `binary_size_bytes` is taken from the last build.
+`build_duration_samples` contains one entry per `--repeats` run. `binary_size_bytes` is taken from the last successful build.
 
 ### publish_build_metrics.sh
 
-Publishes build metrics to Datadog CI Visibility using `datadog-ci`. Attaches measures (`go.build.duration_seconds`, `go.build.duration_seconds.0`, `go.build.duration_seconds.1`, ..., `go.build.binary_size_bytes`, and, in standard mode with dependency attribution, `go.build.dependency_size_bytes.<dep>`, `go.build.top_dependency_size_bytes.0`, `go.build.top_dependency_size_bytes.1`, ...) and tags (`build.toolchain`, `build.sample`, `build.cache`, `go.version`, `orchestrion.version`, and, in standard mode, `build.top_dependency_name.0`, `build.top_dependency_name.1`, ...) to the current CI job span.
+Publishes build metrics to Datadog CI Visibility using `datadog-ci`. Attaches measures (`go.build.duration_seconds`, `go.build.duration_seconds.0`, `go.build.duration_seconds.1`, ..., `go.build.binary_size_bytes`, `ci.cache.go_modules.hit`, `ci.cache.otelc.hit`, `ci.cache.gsa.hit`, `ci.cache.datadog_ci.hit`, and, in standard mode with dependency attribution, `go.build.dependency_size_bytes.<dep>`, `go.build.top_dependency_size_bytes.0`, `go.build.top_dependency_size_bytes.1`, ...) and tags (`build.toolchain`, `build.sample`, `build.cache`, `build.cache.restore_source` when provided, `go.version`, `orchestrion.version`, `otelc.version`, and, in standard mode, `build.top_dependency_name.0`, `build.top_dependency_name.1`, ...) to the current CI job span.
 
 Each attributed dependency is published as a measure named after it (`go.build.dependency_size_bytes.<dep>`) for querying one dependency's size trend over time. It's also published by rank — `go.build.top_dependency_size_bytes.<i>` paired with a `build.top_dependency_name.<i>` tag holding that rank's dependency name, where index `0` is the single largest dependency in that build.
 
