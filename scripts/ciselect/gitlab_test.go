@@ -292,14 +292,23 @@ func checkSLOBreachesNeeds(t *testing.T, pipeline map[string]any) []string {
 // Jobs on the shared same-CPU pool must hold a resource_group lock, so the
 // pool runs a bounded number of pods. The jobs that check-slo-breaches needs
 // must not share a lock with other jobs, so the gate never queues behind them.
+// Runs on main must be interruptible so bursts cancel superseded queues, and
+// release-v* branches must stay non-interruptible in their own lock scope.
 func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 	pipeline := readMacroBenchPipeline(t)
 	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
 
 	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	const scopeVar = "MACROBENCHMARKS_RESOURCE_GROUP_SCOPE"
 	// One group for the jobs that check-slo-breaches needs, and one group
 	// that the Envoy and HAProxy suites share.
 	const maxResourceGroups = 2
+
+	vars, _ := pipeline["variables"].(map[string]any)
+	defaultScope, _ := vars[scopeVar].(string)
+	if defaultScope == "" {
+		t.Fatalf("%s must define a non-empty default %s variable", macroBenchPath, scopeVar)
+	}
 
 	groups := map[string]int{}
 	sloGroups := map[string]bool{}
@@ -331,6 +340,10 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
 			continue
 		}
+		if !strings.Contains(rg, "$"+scopeVar) && !strings.Contains(rg, "${"+scopeVar+"}") {
+			t.Errorf("%s resource_group %q must reference $%s so release branches stay isolated from main", name, rg, scopeVar)
+		}
+		checkMacrobenchmarkBranchRules(t, name, resolveGitlabJobField(pipeline, name, "rules"), scopeVar, defaultScope)
 		groups[rg]++
 		if slices.Contains(sloNeeds, name) {
 			sloGroups[rg] = true
@@ -349,6 +362,46 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 		if otherGroups[rg] {
 			t.Errorf("check-slo-breaches needs jobs in resource_group %q, which other jobs share, so the gate queues behind them", rg)
 		}
+	}
+}
+
+func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any, scopeVar, defaultScope string) {
+	t.Helper()
+	rules, ok := rawRules.([]any)
+	if !ok {
+		t.Errorf("%s has no rules list", jobName)
+		return
+	}
+	var sawMain, sawRelease bool
+	for _, entry := range rules {
+		rule, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		cond, _ := rule["if"].(string)
+		if strings.Contains(cond, `"main"`) {
+			sawMain = true
+			if interruptible, _ := rule["interruptible"].(bool); !interruptible {
+				t.Errorf("%s main rule must set interruptible: true so newer commits cancel queued runs", jobName)
+			}
+		}
+		if strings.Contains(cond, "release-v") {
+			sawRelease = true
+			if interruptible, ok := rule["interruptible"].(bool); !ok || interruptible {
+				t.Errorf("%s release-v* rule must set interruptible: false", jobName)
+			}
+			ruleVars, _ := rule["variables"].(map[string]any)
+			releaseScope, _ := ruleVars[scopeVar].(string)
+			if releaseScope == "" || releaseScope == defaultScope {
+				t.Errorf("%s release-v* rule must override %s to a value distinct from %q, got %q", jobName, scopeVar, defaultScope, releaseScope)
+			}
+		}
+	}
+	if !sawMain {
+		t.Errorf("%s rules must include a main branch rule", jobName)
+	}
+	if !sawRelease {
+		t.Errorf("%s rules must include a release-v* branch rule", jobName)
 	}
 }
 

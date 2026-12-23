@@ -20,8 +20,10 @@ configuration.
   scenarios (`io-bound`, `cpu-bound`, `cgo-cpu-bound`, etc.). Runs
   automatically on `main` and release branches, and on-demand (manual) on
   feature branches. Jobs targeting `runner:apm-k8s-same-cpu` use GitLab
-  `resource_group` locks to cap concurrent runs across pipelines without
-  dropping `main` coverage. Used to detect regressions in tracer, profiler,
+  `resource_group` locks to cap concurrent runs across pipelines. Release
+  branches (`release-v*`) use a separate lock scope and stay non-interruptible,
+  while `main` runs are interruptible so newer commits cancel superseded queues.
+  Used to detect regressions in tracer, profiler,
   AppSec, and service-extensions overhead.
 - **`test-apps/`** — Long-running test applications (e.g. `unit-of-work`)
   used to capture profiles and validate behavior over extended runs
