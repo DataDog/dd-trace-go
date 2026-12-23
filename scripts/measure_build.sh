@@ -147,8 +147,9 @@ cd "$INTEGRATION_DIR" || die "Failed to cd to $INTEGRATION_DIR"
 source "$REPO_ROOT/.github/workflows/apps/go-retry.sh"
 
 # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+# http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
 fetch_go() {
-  retry_on_corruption env "GODEBUG=http2client=0${GODEBUG:+,$GODEBUG}" go "$@"
+  retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go "$@"
 }
 
 # Warm module cache (untimed)
