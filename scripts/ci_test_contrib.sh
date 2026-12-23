@@ -67,9 +67,27 @@ smoke_upgrade() {
   retry_on_corruption go get -u -t ./... || report_error=1
 }
 
+# record_smoke_versions writes the Go version and the module versions a contrib was just
+# tested with to $TEST_RESULTS/smoke-versions/<id>.txt, for scripts/gensupportedversions.
+# The first line names the contrib directory, the second the Go version, and each other
+# line is "<module path> <version>".
+record_smoke_versions() {
+  local dir="${1#./}"
+  local out="${TEST_RESULTS}/smoke-versions/$2.txt"
+  mkdir -p "${TEST_RESULTS}/smoke-versions"
+  {
+    echo "contrib ${dir%/}"
+    echo "go $(go env GOVERSION)"
+    go list -m -f '{{if .Replace}}{{.Path}} {{.Replace.Version}}{{else}}{{.Path}} {{.Version}}{{end}}' all
+  } > "${out}.tmp" && mv "${out}.tmp" "${out}"
+}
+
 for contrib in $CONTRIBS; do
   echo "Testing contrib module: $contrib"
   contrib_id=$(echo "$contrib" | sed 's/^\.\///g;s/[\/\.]/_/g')
+  # Track this contrib's errors apart from the others, to record only passing contribs.
+  previous_error=$report_error
+  report_error=0
   cd "$contrib" || exit 1
   if [[ "$1" = "smoke" ]]; then
     smoke_upgrade
@@ -89,6 +107,10 @@ for contrib in $CONTRIBS; do
   retry_on_corruption gotestsum ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$contrib_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$contrib_id.txt" -covermode=atomic
   test_exit=$?
   [[ $test_exit -ne 0 ]] && report_error=1
+  if [[ "$1" = "smoke" && $report_error -eq 0 ]]; then
+    record_smoke_versions "$contrib" "$contrib_id" || echo "Failed to record the smoke-test versions of $contrib"
+  fi
+  report_error=$((previous_error | report_error))
   cd - > /dev/null || exit 1
 done
 

@@ -17,9 +17,13 @@
 // The tested Go runtimes are the current stable and oldstable Go releases, which are the
 // versions the GitHub Actions test matrix resolves.
 //
+// With -smoke, the file also lists the versions the go get -u smoke tests passed with, as
+// a second version group. The flag names the smoke-versions artifact of the smoke-tests.yml
+// workflow. A missing or unreadable artifact leaves out the smoke-test versions.
+//
 // Usage:
 //
-//	gensupportedversions [-root dir] [-out file]
+//	gensupportedversions [-root dir] [-out file] [-smoke file]
 package main
 
 import (
@@ -44,6 +48,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/semver"
 )
 
 const (
@@ -78,7 +83,18 @@ type manifest struct {
 func main() {
 	root := flag.String("root", ".", "repository root")
 	out := flag.String("out", "supported_versions.json", "output file")
+	smokeFile := flag.String("smoke", "", "smoke-versions artifact (zip) of the smoke-tests.yml workflow")
 	flag.Parse()
+
+	var smoke map[string]smokeRun
+	if *smokeFile != "" {
+		var err error
+		if smoke, err = readSmokeZip(*smokeFile); err != nil {
+			log.Printf("leaving out the smoke-test versions: reading %s: %s", *smokeFile, err.Error())
+		} else {
+			log.Printf("read the smoke-test versions of %d contribs", len(smoke))
+		}
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -87,7 +103,7 @@ func main() {
 		log.Fatalf("resolving the tested Go versions: %s", err.Error())
 	}
 
-	entries, err := generate(*root, goVersions, isStdlib)
+	entries, err := generate(*root, goVersions, smoke, isStdlib)
 	if err != nil {
 		log.Fatalf("generating supported versions: %s", err.Error())
 	}
@@ -103,9 +119,10 @@ func main() {
 }
 
 // generate builds the supported_versions.json entries for the contrib integrations under
-// root. goVersions are the tested Go runtimes, and isStdlib reports whether an import path
-// belongs to the standard library.
-func generate(root string, goVersions []string, isStdlib func(string) bool) ([]entry, error) {
+// root. goVersions are the tested Go runtimes, smoke holds the smoke-test runs by contrib
+// directory (may be nil), and isStdlib reports whether an import path belongs to the
+// standard library.
+func generate(root string, goVersions []string, smoke map[string]smokeRun, isStdlib func(string) bool) ([]entry, error) {
 	contribDir := filepath.Join(root, "contrib")
 	var manifestDirs []string
 	err := filepath.WalkDir(contribDir, func(path string, d fs.DirEntry, err error) error {
@@ -130,7 +147,11 @@ func generate(root string, goVersions []string, isStdlib func(string) bool) ([]e
 
 	var entries []entry
 	for _, dir := range manifestDirs {
-		es, err := manifestEntries(dir, goVersions, isStdlib)
+		rel, err := filepath.Rel(root, dir)
+		if err != nil {
+			return nil, err
+		}
+		es, err := manifestEntries(dir, goVersions, smoke[filepath.ToSlash(rel)], isStdlib)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", dir, err)
 		}
@@ -180,7 +201,7 @@ func isHelperDir(dir string) bool {
 	return false
 }
 
-func manifestEntries(dir string, goVersions []string, isStdlib func(string) bool) ([]entry, error) {
+func manifestEntries(dir string, goVersions []string, smoke smokeRun, isStdlib func(string) bool) ([]entry, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "manifest.yaml"))
 	if err != nil {
 		return nil, err
@@ -233,21 +254,32 @@ func manifestEntries(dir string, goVersions []string, isStdlib func(string) bool
 		// +incompatible is build metadata: it doesn't change the version order, and npm
 		// semver ranges reject it.
 		supportedRange := ">=" + strings.TrimSuffix(version, "+incompatible")
-		if pinned, ok := pinnedVersion(mod, p.Name); ok {
+		pinned, isPinned := pinnedVersion(mod, p.Name)
+		if isPinned {
 			// The contrib only works with this version, e.g. Shopify/sarama before the
 			// IBM/sarama fork changed the module path.
 			version = pinned
 			supportedRange = strings.TrimSuffix(pinned, "+incompatible")
 		}
+		groups := []versionGroup{{
+			TestedRuntimes: runtimes,
+			SupportedRange: supportedRange,
+			Tested:         []string{version},
+		}}
+		// The smoke tests passed with a newer version than go.mod requires.
+		if smokeVersion, ok := smoke.modules[p.Name]; ok && !isPinned &&
+			semver.Compare(smokeVersion, version) > 0 {
+			groups = append(groups, versionGroup{
+				TestedRuntimes: map[string][]string{goRuntimeName: {smoke.goVersion}},
+				SupportedRange: supportedRange,
+				Tested:         []string{smokeVersion},
+			})
+		}
 		entries = append(entries, entry{
 			LibraryName:      p.Name,
 			IntegrationName:  m.Name,
 			AutoInstrumented: auto,
-			Versions: []versionGroup{{
-				TestedRuntimes: runtimes,
-				SupportedRange: supportedRange,
-				Tested:         []string{version},
-			}},
+			Versions:         groups,
 		})
 	}
 	return entries, nil

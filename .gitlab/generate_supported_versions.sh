@@ -9,4 +9,9 @@ cd "$(dirname "$0")/.."
 
 # The generator only needs the root module, so skip loading every go.work module.
 export GOWORK=off
-retry_on_corruption go run ./scripts/gensupportedversions
+# fetch-smoke-versions downloads this file on main and release tag pipelines.
+args=()
+if [ -f smoke-versions.zip ]; then
+  args=(-smoke smoke-versions.zip)
+fi
+retry_on_corruption go run ./scripts/gensupportedversions ${args[@]+"${args[@]}"}

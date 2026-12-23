@@ -236,6 +236,16 @@ jobs:
           if [ -f "${SAFE}/coverage.tar" ]; then
             tar -C "${GITHUB_WORKSPACE}" -xf "${SAFE}/coverage.tar"
           fi
+      - name: Upload smoke-test versions
+        # The versions each passing contrib was tested with, for supported_versions.json.
+        # The smoke-versions job merges the chunks into one artifact.
+        if: always() && steps.restore.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-versions-${{ strategy.job-index }}
+          path: ${{ env.TEST_RESULTS }}/smoke-versions/
+          if-no-files-found: ignore
+          retention-days: 1
       - name: Get Datadog credentials
         id: dd-wif
         if: always() && steps.restore.outcome == 'success'
@@ -284,6 +294,26 @@ jobs:
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
+
+  smoke-versions:
+    # Merges the smoke-test versions of every chunk into the smoke-versions artifact. The
+    # GitLab fetch-smoke-versions job downloads it for supported_versions.json.
+    name: 'Merge smoke-test versions'
+    needs: go-get-u
+    if: always() && github.repository_owner == 'DataDog'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Merge chunk artifacts
+        # Fails when no chunk had a passing contrib. supported_versions.json then keeps
+        # only the go.mod versions, so this must not fail the workflow.
+        continue-on-error: true
+        uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-versions
+          pattern: smoke-versions-*
+          retention-days: 30
+          delete-merged: true
 
   smoke-test-tracer:
     name: Test dd-trace-go
