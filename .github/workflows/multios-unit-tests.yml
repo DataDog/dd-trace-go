@@ -184,7 +184,9 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/cache-metrics
         with:
-          cache-metrics: ${{ steps.orchestrion.outputs.cache-metrics }}
+          cache-metrics: >-
+            ${{ steps.orchestrion.outputs.cache-metrics
+            || steps.tools.outputs.cache-metrics }}
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           # Walking GOMODCACHE/GOCACHE costs tens of seconds on Windows, so only do it
           # where no pull request is waiting on the result.
