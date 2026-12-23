@@ -6,6 +6,7 @@
 package mcpgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -436,11 +437,17 @@ func withConversationID(result *mcp.CallToolResult, id string, isNew, structured
 	}
 	withID := *result
 	changed := false
-	if structured && result.StructuredContent != nil {
-		if content, ok := instrmcp.JSONObject(result.StructuredContent); ok && content != nil {
+	if structured {
+		value := result.StructuredContent
+		// Forwarded results keep the original JSON. Use it to preserve large numbers.
+		if raw := bytes.TrimSpace(result.RawStructuredContent); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+			value = json.RawMessage(raw)
+		}
+		if content, ok := instrmcp.JSONObject(value); ok && content != nil {
 			if _, own := content[instrmcp.TelemetryKey]; !own {
 				content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
 				withID.StructuredContent = content
+				withID.RawStructuredContent = nil
 				changed = true
 			}
 		}
