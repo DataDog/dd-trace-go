@@ -493,28 +493,66 @@ func TestCompareSemver(t *testing.T) {
 
 func TestCheckRequiredTags_IntentionalVersionBump(t *testing.T) {
 	r := newCheckTestRepo(t, "main", "v2.13.0-dev")
+	r.writeFile("contrib/legacy/go.mod", "module example.com/repo/contrib/legacy/v2\n\ngo 1.26.0\n")
+	r.commit("add untagged contrib/legacy on main")
+	r.git("push", "origin", "main")
+
 	r.git("checkout", "-b", "bump-v2.14.0-dev")
 	r.writeFile("internal/version/version.go", "package version\n\nvar Tag = \"v2.14.0-dev\"\n")
-	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire example.com/repo/v2 v2.14.0-dev\n")
-	r.commit("bump to v2.14.0-dev")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/legacy/v2 v2.13.0-dev\n)\n")
+	r.commit("bump to v2.14.0-dev while still requiring legacy at v2.13.0-dev")
 
-	// Before v2.14.0-dev is tagged, check reports the missing v2.14.0-dev tag (not a rebase error).
+	// Before tags exist, check reports both the missing v2.14.0-dev tag and the missing v2.13.0-dev tag.
 	code, out := r.runCheck("origin/main", false)
 	if code != 1 {
 		t.Fatalf("untagged bump: exit = %d, want 1:\n%s", code, out)
 	}
-	if !strings.Contains(out, "missing tag v2.14.0-dev") {
-		t.Errorf("expected missing v2.14.0-dev tag, got:\n%s", out)
+	for _, want := range []string{"missing tag v2.14.0-dev", "missing tag contrib/legacy/v2.13.0-dev"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("expected %q, got:\n%s", want, out)
+		}
 	}
 	if strings.Contains(out, "rebase onto") {
 		t.Errorf("intentional version bump must not ask to rebase:\n%s", out)
 	}
 
-	// Once v2.14.0-dev is tagged on origin, the bump PR passes.
+	// Tagging only v2.14.0-dev still fails because contrib/legacy/v2.13.0-dev is missing.
 	r.tagAndPush("v2.14.0-dev")
+	code, out = r.runCheck("origin/main", false)
+	if code != 1 || !strings.Contains(out, "missing tag contrib/legacy/v2.13.0-dev") {
+		t.Fatalf("partial tags: exit = %d, out:\n%s", code, out)
+	}
+
+	// Once both tags exist on origin, the bump PR passes.
+	r.tagAndPush("contrib/legacy/v2.13.0-dev")
 	code, out = r.runCheck("origin/main", false)
 	if code != 0 {
 		t.Fatalf("tagged bump: exit = %d, want 0:\n%s", code, out)
+	}
+}
+
+func TestCheckRequiredTags_ExistingModuleTagLacksGoMod(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.14.0-dev")
+	preModuleSHA := r.git("rev-parse", "HEAD")
+
+	// Add contrib/existing on base, but push a bad tag pointing at preModuleSHA (before contrib/existing existed).
+	r.writeFile("contrib/existing/go.mod", "module example.com/repo/contrib/existing/v2\n\ngo 1.26.0\n")
+	r.commit("add contrib/existing on main")
+	r.git("push", "origin", "main")
+	r.git("tag", "-am", "contrib/existing/v2.14.0-dev", "contrib/existing/v2.14.0-dev", preModuleSHA)
+	r.git("push", "origin", "refs/tags/contrib/existing/v2.14.0-dev")
+
+	// PR requires contrib/existing from otelc/all.
+	r.git("checkout", "-b", "pr-branch")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/existing/v2 v2.14.0-dev\n)\n")
+	r.commit("require existing contrib")
+
+	code, out := r.runCheck("origin/main", false)
+	if code != 1 {
+		t.Fatalf("bad existing-module tag: exit = %d, want 1:\n%s", code, out)
+	}
+	if !strings.Contains(out, "does not contain contrib/existing") {
+		t.Errorf("expected missing-dir message:\n%s", out)
 	}
 }
 

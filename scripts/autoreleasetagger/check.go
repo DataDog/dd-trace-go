@@ -117,35 +117,40 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	headSHA = strings.TrimSpace(headSHA)
 
 	version := opts.version
+	var versions []string
 	if version == "" {
-		v, err := readVersionTagAtRef(opts.root, opts.base)
+		baseVersion, err := readVersionTagAtRef(opts.root, opts.base)
 		if err != nil {
 			return checkResult{}, err
 		}
-		version = v
-
 		headVersion, err := readVersionTagAtRef(opts.root, headSHA)
 		if err != nil {
 			return checkResult{}, err
 		}
-		if headVersion != version {
-			if cmp, ok := compareSemver(headVersion, version); ok && cmp > 0 {
+		if headVersion != baseVersion {
+			if cmp, ok := compareSemver(headVersion, baseVersion); ok && cmp > 0 {
 				// Intentional version bump PR (e.g. v2.13.0-dev -> v2.14.0-dev):
-				// verify required tags at the new version introduced by head.
+				// check both the new version and any remaining base-version requirements.
 				version = headVersion
+				versions = []string{headVersion, baseVersion}
 			} else {
 				return checkResult{
-					version: version,
+					version: baseVersion,
 					headSHA: headSHA,
 					problems: []tagProblem{{
 						kind:        problemVersionMismatch,
 						headSHA:     headSHA,
-						baseVersion: version,
+						baseVersion: baseVersion,
 						headVersion: headVersion,
 					}},
 				}, nil
 			}
+		} else {
+			version = baseVersion
+			versions = []string{baseVersion}
 		}
+	} else {
+		versions = []string{version}
 	}
 
 	entries, rootEntry, err := discoverModulesAtRef(opts.root, headSHA, opts.excludedDirs, opts.excludedModules)
@@ -153,8 +158,33 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		return checkResult{}, err
 	}
 
-	tracked, requiredBy := findTrackedModules(entries, rootEntry.mod.Module.Path, version, opts.excludedModules, opts.untaggedModules)
-	if len(tracked) == 0 {
+	type tagCheckItem struct {
+		dir        string
+		version    string
+		tag        string
+		modPath    string
+		requiredBy []string
+	}
+
+	var allItems []tagCheckItem
+	for _, ver := range versions {
+		tracked, requiredBy := findTrackedModules(entries, rootEntry.mod.Module.Path, ver, opts.excludedModules, opts.untaggedModules)
+		dirs := make([]string, 0, len(tracked))
+		for dir := range tracked {
+			dirs = append(dirs, dir)
+		}
+		slices.Sort(dirs)
+		for _, dir := range dirs {
+			allItems = append(allItems, tagCheckItem{
+				dir:        dir,
+				version:    ver,
+				tag:        moduleTagName(dir, ver),
+				modPath:    tracked[dir].mod.Module.Path,
+				requiredBy: requiredBy[dir],
+			})
+		}
+	}
+	if len(allItems) == 0 {
 		return checkResult{version: version, headSHA: headSHA}, nil
 	}
 
@@ -163,41 +193,33 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		return checkResult{}, err
 	}
 
-	dirs := make([]string, 0, len(tracked))
-	for dir := range tracked {
-		dirs = append(dirs, dir)
-	}
-	slices.Sort(dirs)
-
 	var problems []tagProblem
-	var checkDirs []string
+	var checkItems []tagCheckItem
 	var wantTags []string
-	for _, dir := range dirs {
-		entry := tracked[dir]
-		if slices.Contains(opts.untaggedModules, entry.mod.Module.Path) {
+	for _, item := range allItems {
+		if slices.Contains(opts.untaggedModules, item.modPath) {
 			problems = append(problems, tagProblem{
-				dir:        dir,
-				modPath:    entry.mod.Module.Path,
+				dir:        item.dir,
+				modPath:    item.modPath,
 				kind:       problemUntagged,
 				headSHA:    headSHA,
-				requiredBy: requiredBy[dir],
+				requiredBy: item.requiredBy,
 			})
 			continue
 		}
-		tag := moduleTagName(dir, version)
-		if !safeTagRe.MatchString(tag) {
+		if !safeTagRe.MatchString(item.tag) {
 			problems = append(problems, tagProblem{
-				dir:        dir,
-				modPath:    entry.mod.Module.Path,
-				tag:        tag,
+				dir:        item.dir,
+				modPath:    item.modPath,
+				tag:        item.tag,
 				kind:       problemInvalidTag,
 				headSHA:    headSHA,
-				requiredBy: requiredBy[dir],
+				requiredBy: item.requiredBy,
 			})
 			continue
 		}
-		checkDirs = append(checkDirs, dir)
-		wantTags = append(wantTags, tag)
+		checkItems = append(checkItems, item)
+		wantTags = append(wantTags, item.tag)
 	}
 
 	var remoteTags map[string]string
@@ -208,27 +230,65 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		}
 	}
 
-	for _, dir := range checkDirs {
-		tag := moduleTagName(dir, version)
-		tagSHA, ok := remoteTags[tag]
+	type presentTagItem struct {
+		item   tagCheckItem
+		tagSHA string
+	}
+	var present []presentTagItem
+	neededCommits := make(map[string]string) // tagSHA -> one tag ref name
+	for _, item := range checkItems {
+		tagSHA, ok := remoteTags[item.tag]
 		if !ok {
-			if !isValidGitTagRef(opts.root, tag) {
+			if !isValidGitTagRef(opts.root, item.tag) {
 				problems = append(problems, tagProblem{
-					dir:        dir,
-					modPath:    tracked[dir].mod.Module.Path,
-					tag:        tag,
+					dir:        item.dir,
+					modPath:    item.modPath,
+					tag:        item.tag,
 					kind:       problemInvalidTag,
 					headSHA:    headSHA,
-					requiredBy: requiredBy[dir],
+					requiredBy: item.requiredBy,
 				})
 				continue
 			}
 			problems = append(problems, tagProblem{
-				dir:        dir,
-				tag:        tag,
+				dir:        item.dir,
+				tag:        item.tag,
 				kind:       problemMissing,
 				headSHA:    headSHA,
-				requiredBy: requiredBy[dir],
+				requiredBy: item.requiredBy,
+			})
+			continue
+		}
+		present = append(present, presentTagItem{item: item, tagSHA: tagSHA})
+		if tagSHA != headSHA {
+			if _, seen := neededCommits[tagSHA]; !seen {
+				neededCommits[tagSHA] = item.tag
+			}
+		}
+	}
+
+	if err := ensureTagCommitsFetched(opts.root, opts.remote, neededCommits); err != nil {
+		return checkResult{}, err
+	}
+
+	goModSpecs := make([]string, 0, len(present))
+	for _, p := range present {
+		goModSpecs = append(goModSpecs, moduleGoModSpec(p.tagSHA, p.item.dir))
+	}
+	goModExists, err := gitObjectsExistBatch(opts.root, goModSpecs)
+	if err != nil {
+		return checkResult{}, err
+	}
+
+	for _, p := range present {
+		if !goModExists[moduleGoModSpec(p.tagSHA, p.item.dir)] {
+			problems = append(problems, tagProblem{
+				dir:        p.item.dir,
+				tag:        p.item.tag,
+				kind:       problemMissingDir,
+				tagSHA:     p.tagSHA,
+				headSHA:    headSHA,
+				requiredBy: p.item.requiredBy,
 			})
 			continue
 		}
@@ -236,30 +296,20 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		// For modules that the PR adds, verify that the tagged module files
 		// match the PR head (excluding nested submodules). A rebase that does
 		// not touch the module keeps the same files and still passes.
-		_, existedOnBase := baseDirs[dir]
-		if !existedOnBase && tagSHA != headSHA {
-			cmp, err := compareModuleTree(opts.root, opts.remote, tag, tagSHA, headSHA, dir)
+		_, existedOnBase := baseDirs[p.item.dir]
+		if !existedOnBase && p.tagSHA != headSHA {
+			cmp, err := compareModuleTree(opts.root, p.tagSHA, headSHA, p.item.dir)
 			if err != nil {
-				return checkResult{}, fmt.Errorf("compare tree for %s: %w", tag, err)
+				return checkResult{}, fmt.Errorf("compare tree for %s: %w", p.item.tag, err)
 			}
-			switch cmp {
-			case treeMismatch:
+			if cmp == treeMismatch {
 				problems = append(problems, tagProblem{
-					dir:        dir,
-					tag:        tag,
+					dir:        p.item.dir,
+					tag:        p.item.tag,
 					kind:       problemTreeMismatch,
-					tagSHA:     tagSHA,
+					tagSHA:     p.tagSHA,
 					headSHA:    headSHA,
-					requiredBy: requiredBy[dir],
-				})
-			case treeMissingDir:
-				problems = append(problems, tagProblem{
-					dir:        dir,
-					tag:        tag,
-					kind:       problemMissingDir,
-					tagSHA:     tagSHA,
-					headSHA:    headSHA,
-					requiredBy: requiredBy[dir],
+					requiredBy: p.item.requiredBy,
 				})
 			}
 		}
@@ -268,7 +318,7 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	return checkResult{
 		version:      version,
 		headSHA:      headSHA,
-		trackedCount: len(tracked),
+		trackedCount: len(allItems),
 		problems:     problems,
 	}, nil
 }
@@ -822,7 +872,6 @@ type treeCompareResult int
 const (
 	treeMatch treeCompareResult = iota
 	treeMismatch
-	treeMissingDir
 )
 
 func isShallowRepo(root string) bool {
@@ -830,25 +879,100 @@ func isShallowRepo(root string) bool {
 	return err == nil && strings.TrimSpace(out) == "true"
 }
 
-func compareModuleTree(root, remote, tag, tagSHA, headSHA, dir string) (treeCompareResult, error) {
-	if _, err := gitOutput(root, "cat-file", "-e", tagSHA+"^{commit}"); err != nil {
-		fetchArgs := []string{"fetch", "--no-tags"}
-		if isShallowRepo(root) {
-			fetchArgs = append(fetchArgs, "--depth=1")
+func moduleGoModSpec(commit, dir string) string {
+	if dir == "." {
+		return commit + ":go.mod"
+	}
+	return commit + ":" + dir + "/go.mod"
+}
+
+func gitObjectsExistBatch(root string, specs []string) (map[string]bool, error) {
+	if len(specs) == 0 {
+		return map[string]bool{}, nil
+	}
+	var stdin bytes.Buffer
+	for _, s := range specs {
+		stdin.WriteString(s)
+		stdin.WriteByte('\n')
+	}
+	cmd := exec.Command("git", "cat-file", "--batch-check")
+	cmd.Dir = root
+	cmd.Stdin = &stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("check git objects: %w: %s", err, msg)
 		}
-		fetchArgs = append(fetchArgs, remote, "refs/tags/"+tag)
-		if _, fetchErr := gitOutput(root, fetchArgs...); fetchErr != nil {
-			return treeMismatch, fmt.Errorf("fetch tagged ref refs/tags/%s: %w", tag, fetchErr)
+		return nil, fmt.Errorf("check git objects: %w", err)
+	}
+	exists := make(map[string]bool, len(specs))
+	lines := strings.Split(strings.TrimSuffix(stdout.String(), "\n"), "\n")
+	for i, s := range specs {
+		if i >= len(lines) {
+			break
 		}
-		if _, verifyErr := gitOutput(root, "cat-file", "-e", tagSHA+"^{commit}"); verifyErr != nil {
-			return treeMismatch, fmt.Errorf("tagged commit %s not found after fetching refs/tags/%s: %w", tagSHA, tag, verifyErr)
+		exists[s] = !strings.HasSuffix(lines[i], " missing")
+	}
+	return exists, nil
+}
+
+func ensureTagCommitsFetched(root, remote string, needed map[string]string) error {
+	if len(needed) == 0 {
+		return nil
+	}
+	specs := make([]string, 0, len(needed))
+	shas := make([]string, 0, len(needed))
+	for sha := range needed {
+		shas = append(shas, sha)
+	}
+	slices.Sort(shas)
+	for _, sha := range shas {
+		specs = append(specs, sha+"^{commit}")
+	}
+	present, err := gitObjectsExistBatch(root, specs)
+	if err != nil {
+		return err
+	}
+	var missingSHAs []string
+	var refs []string
+	for _, sha := range shas {
+		if !present[sha+"^{commit}"] {
+			missingSHAs = append(missingSHAs, sha)
+			refs = append(refs, "refs/tags/"+needed[sha])
 		}
 	}
-
-	if _, err := gitOutput(root, "cat-file", "-e", treeSpec(tagSHA, dir)); err != nil {
-		return treeMissingDir, nil
+	if len(refs) == 0 {
+		return nil
 	}
+	fetchArgs := []string{"fetch", "--no-tags"}
+	if isShallowRepo(root) {
+		fetchArgs = append(fetchArgs, "--depth=1")
+	}
+	fetchArgs = append(fetchArgs, remote)
+	fetchArgs = append(fetchArgs, refs...)
+	if _, err := gitOutput(root, fetchArgs...); err != nil {
+		return fmt.Errorf("fetch tagged refs %v: %w", refs, err)
+	}
+	verifySpecs := make([]string, 0, len(missingSHAs))
+	for _, sha := range missingSHAs {
+		verifySpecs = append(verifySpecs, sha+"^{commit}")
+	}
+	verified, err := gitObjectsExistBatch(root, verifySpecs)
+	if err != nil {
+		return err
+	}
+	for _, sha := range missingSHAs {
+		if !verified[sha+"^{commit}"] {
+			return fmt.Errorf("tagged commit %s not found after fetching refs/tags/%s", sha, needed[sha])
+		}
+	}
+	return nil
+}
 
+func compareModuleTree(root, tagSHA, headSHA, dir string) (treeCompareResult, error) {
 	tagManifest, err := moduleFileManifest(root, tagSHA, dir)
 	if err != nil {
 		return treeMismatch, err
