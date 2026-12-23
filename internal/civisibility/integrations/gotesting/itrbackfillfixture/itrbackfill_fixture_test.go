@@ -389,14 +389,18 @@ func TestIsolatedFixtureEnvPreservesHomeForBuild(t *testing.T) {
 	if !ok || runHome == hostHome || runHome == "" {
 		t.Fatalf("scenario HOME = (%q, %v), want isolated non-empty path != %q", runHome, ok, hostHome)
 	}
+}
+
+func TestIsolatedFixtureEnvOverridesSavedGoFlags(t *testing.T) {
+	t.Setenv("GOENV", filepath.Join(t.TempDir(), "go.env"))
+	t.Setenv("GOFLAGS", "")
 
 	writeEnv := exec.Command(fixtureGoCommand(), "env", "-w", "GOFLAGS=-race")
-	writeEnv.Env = append(os.Environ(), "HOME="+hostHome, "XDG_CONFIG_HOME="+filepath.Join(hostHome, ".config"), "GOENV=")
 	if out, err := writeEnv.CombinedOutput(); err != nil {
 		t.Fatalf("go env -w GOFLAGS=-race failed: %v\n%s", err, out)
 	}
 	readEnv := exec.Command(fixtureGoCommand(), "env", "GOFLAGS")
-	readEnv.Env = append(isolatedFixtureEnv(t, "build", "/tmp/gocache", "/tmp/gomodcache"), "XDG_CONFIG_HOME="+filepath.Join(hostHome, ".config"), "GOENV=")
+	readEnv.Env = isolatedFixtureEnv(t, "build", "/tmp/gocache", "/tmp/gomodcache")
 	out, err := readEnv.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go env GOFLAGS failed: %v\n%s", err, out)
