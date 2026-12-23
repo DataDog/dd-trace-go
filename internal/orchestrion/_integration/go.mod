@@ -13,6 +13,7 @@ require (
 	example.com/awsv1dep v0.0.0-00010101000000-000000000000
 	example.com/awsv2dep v0.0.0-00010101000000-000000000000
 	example.com/chidep v0.0.0-00010101000000-000000000000
+	example.com/clickhousedep v0.0.0-00010101000000-000000000000
 	example.com/cloudeventsdep v0.0.0-00010101000000-000000000000
 	example.com/confluentkafkadep v0.0.0-00010101000000-000000000000
 	example.com/connectdep v0.0.0-00010101000000-000000000000
@@ -47,6 +48,8 @@ require (
 	example.com/zapdep v0.0.0-00010101000000-000000000000
 	example.com/zerologdep v0.0.0-00010101000000-000000000000
 	github.com/99designs/gqlgen v0.17.97
+	github.com/ClickHouse/clickhouse-go/v2 v2.48.0
+	github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/IBM/sarama/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/v2 v2.14.0-dev
 	github.com/DataDog/dd-trace-go/contrib/aerospike/aerospike-client-go.v7/v2 v2.14.0-dev
@@ -155,7 +158,7 @@ require (
 	github.com/vektah/gqlparser/v2 v2.5.63
 	github.com/xlab/treeprint v1.2.0
 	go.mongodb.org/mongo-driver v1.17.7
-	go.mongodb.org/mongo-driver/v2 v2.4.2
+	go.mongodb.org/mongo-driver/v2 v2.5.0
 	go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.71.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/metric v1.47.0
@@ -174,6 +177,11 @@ require (
 )
 
 require (
+	github.com/ClickHouse/ch-go v0.74.0 // indirect
+	github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/otelc/v2 v2.0.0-00010101000000-000000000000 // indirect
+	github.com/andybalholm/brotli v1.2.2 // indirect
+	github.com/go-faster/city v1.0.1 // indirect
+	github.com/go-faster/errors v0.7.1 // indirect
 	github.com/go-openapi/swag/cmdutils v0.27.1 // indirect
 	github.com/go-openapi/swag/conv v0.27.1 // indirect
 	github.com/go-openapi/swag/fileutils v0.27.1 // indirect
@@ -185,6 +193,10 @@ require (
 	github.com/go-openapi/swag/stringutils v0.27.1 // indirect
 	github.com/go-openapi/swag/typeutils v0.27.1 // indirect
 	github.com/go-openapi/swag/yamlutils v0.27.1 // indirect
+	github.com/paulmach/orb v0.13.0 // indirect
+	github.com/segmentio/asm v1.2.1 // indirect
+	github.com/shopspring/decimal v1.4.0 // indirect
+	github.com/testcontainers/testcontainers-go/modules/clickhouse v0.42.0 // indirect
 )
 
 require (
@@ -458,7 +470,7 @@ require (
 	github.com/valyala/fasttemplate v1.2.2 // indirect
 	github.com/x448/float16 v0.8.4 // indirect
 	github.com/xdg-go/pbkdf2 v1.0.0 // indirect
-	github.com/xdg-go/scram v1.1.2 // indirect
+	github.com/xdg-go/scram v1.2.0 // indirect
 	github.com/xdg-go/stringprep v1.0.4 // indirect
 	github.com/xeipuuv/gojsonpointer v0.0.0-20190905194746-02993c407bfb // indirect
 	github.com/xeipuuv/gojsonreference v0.0.0-20180127040603-bd5ef7bd5415 // indirect
@@ -529,6 +541,7 @@ replace (
 	example.com/awsv1dep => ./internal/awsv1dep
 	example.com/awsv2dep => ./internal/awsv2dep
 	example.com/chidep => ./internal/chidep
+	example.com/clickhousedep => ./internal/clickhousedep
 	example.com/cloudeventsdep => ./internal/cloudeventsdep
 	example.com/confluentkafkadep => ./internal/confluentkafkadep
 	example.com/connectdep => ./internal/connectdep
@@ -566,6 +579,8 @@ replace (
 	example.com/zerologdep => ./internal/zerologdep
 	github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/otelc/v2 => ../../../contrib/99designs/gqlgen/otelc
 	github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/v2 => ../../../contrib/99designs/gqlgen
+	github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/otelc/v2 => ../../../contrib/ClickHouse/clickhouse-go.v2/otelc
+	github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/v2 => ../../../contrib/ClickHouse/clickhouse-go.v2
 	github.com/DataDog/dd-trace-go/contrib/IBM/sarama/otelc/v2 => ../../../contrib/IBM/sarama/otelc
 	github.com/DataDog/dd-trace-go/contrib/IBM/sarama/v2 => ../../../contrib/IBM/sarama
 	github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/otelc/v2 => ../../../contrib/Shopify/sarama/otelc

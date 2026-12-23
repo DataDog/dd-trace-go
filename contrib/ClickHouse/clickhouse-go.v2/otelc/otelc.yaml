@@ -1,0 +1,26 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026 Datadog, Inc.
+---
+# Call-site rule that calls the contrib's constructor instead of a hook: the
+# rewritten package imports the contrib, so it is initialized before a
+# connection opened in a package-level var or init. clickhouse-go and the
+# contrib are excluded so each connection is traced once.
+clickhouse_open:
+  target:
+    - "**"
+    - not: "github.com/ClickHouse/clickhouse-go/v2"
+    - not: "github.com/ClickHouse/clickhouse-go/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/**"
+  where:
+    function_call: github.com/ClickHouse/clickhouse-go/v2.Open
+  do:
+    - wrap_call:
+        replace: |-
+          (func(__dd_opt *__dd_clickhouse.Options) (__dd_clickhouse.Conn, error) {
+            return __dd_clickhousetrace.Open(__dd_opt)
+          })({{ .CallArguments }})
+  imports:
+    __dd_clickhouse: github.com/ClickHouse/clickhouse-go/v2
+    __dd_clickhousetrace: github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/v2

@@ -129,8 +129,10 @@ func TestSpanMetadata(t *testing.T) {
 		},
 		{
 			name: "options",
-			opts: []Option{WithService("custom-service"), WithPeerService("analytics-prod"),
-				WithHost("ch.example.com"), WithPort("9440"), WithDatabase("analytics"), WithUser("reader")},
+			opts: []Option{
+				WithService("custom-service"), WithPeerService("analytics-prod"),
+				WithHost("ch.example.com"), WithPort("9440"), WithDatabase("analytics"), WithUser("reader"),
+			},
 			service:       "custom-service",
 			serviceSource: instrumentation.ServiceSourceWithServiceOption,
 			tags: map[string]any{
@@ -144,8 +146,10 @@ func TestSpanMetadata(t *testing.T) {
 		},
 		{
 			name: "custom tags",
-			opts: []Option{WithDatabase("analytics"), WithCustomTag("custom.tag", "custom-value"),
-				WithCustomTag(ext.DBName, "override")},
+			opts: []Option{
+				WithDatabase("analytics"), WithCustomTag("custom.tag", "custom-value"),
+				WithCustomTag(ext.DBName, "override"),
+			},
 			service: "global-service",
 			tags:    map[string]any{"custom.tag": "custom-value", ext.DBName: "override"},
 		},
@@ -196,10 +200,14 @@ func TestOpen(t *testing.T) {
 		},
 		{
 			name: "single address",
-			opt: &clickhouse.Options{Addr: []string{"ch.example.com:9440"},
-				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"}},
-			tags: map[string]any{ext.TargetHost: "ch.example.com", ext.TargetPort: "9440",
-				ext.DBName: "analytics", ext.DBUser: "reader"},
+			opt: &clickhouse.Options{
+				Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"},
+			},
+			tags: map[string]any{
+				ext.TargetHost: "ch.example.com", ext.TargetPort: "9440",
+				ext.DBName: "analytics", ext.DBUser: "reader",
+			},
 		},
 		{
 			name: "address without port",
@@ -213,11 +221,15 @@ func TestOpen(t *testing.T) {
 		},
 		{
 			name: "options take precedence",
-			opt: &clickhouse.Options{Addr: []string{"ch.example.com:9440"},
-				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"}},
+			opt: &clickhouse.Options{
+				Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"},
+			},
 			opts: []Option{WithHost("proxy"), WithPort("9000"), WithDatabase("other"), WithUser("writer")},
-			tags: map[string]any{ext.TargetHost: "proxy", ext.TargetPort: "9000",
-				ext.DBName: "other", ext.DBUser: "writer"},
+			tags: map[string]any{
+				ext.TargetHost: "proxy", ext.TargetPort: "9000",
+				ext.DBName: "other", ext.DBUser: "writer",
+			},
 		},
 	}
 	for _, tt := range tests {
@@ -359,6 +371,16 @@ func TestUntracedOperations(t *testing.T) {
 	assertDriverError(t, mock.err, Wrap(mock).Close())
 	assert.Equal(t, "Close", mock.called)
 	assert.Equal(t, 0, len(mt.FinishedSpans()))
+}
+
+func TestWrapIdempotent(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	conn := Wrap(Wrap(&mockConn{}, WithService("inner")), WithService("outer"))
+	require.NoError(t, conn.Exec(t.Context(), "SELECT 1"))
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "outer", spans[0].Tag(ext.ServiceName))
 }
 
 func assertDriverError(t *testing.T, want, got error) {
