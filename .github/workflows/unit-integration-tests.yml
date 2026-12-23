@@ -407,7 +407,11 @@ jobs:
       # The gotesting fixture tests invoke this binary directly; without it
       # they pay `go run` module resolution inside their per-test timeouts.
       - name: Install orchestrion binary
+        id: orchestrion
         uses: ./.github/actions/install-orchestrion
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
 
       # Containers were started (non-blocking) before Go setup above, so most of
       # the wait time already overlapped with it; this just waits out whatever's left.
@@ -494,7 +498,9 @@ jobs:
         continue-on-error: true
         uses: ./.github/actions/cache-metrics
         with:
-          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
+          cache-metrics: >-
+            ${{ steps.orchestrion.outputs.cache-metrics
+            || steps.tools.outputs.cache-metrics }}
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           # Walking GOMODCACHE/GOCACHE adds wall clock; skip it when a
           # pull request is waiting on the result.
