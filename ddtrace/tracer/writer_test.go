@@ -304,39 +304,96 @@ func TestLogWriterProcessTags(t *testing.T) {
 }
 
 func TestLogWriterLineLimit(t *testing.T) {
-	var out bytes.Buffer
-	h := &logTraceWriter{w: &out}
-	h.resetBuffer()
-	first := newSpan("first", "service", "resource", 1, 2, 3)
-	last := newSpan("last", "service", "", 4, 2, 1)
-	trace := []*Span{first, last}
-	h.add(trace)
-	h.flush()
-	padding := logBufferLimit - out.Len()
-
-	for _, extra := range []int{0, 1} {
-		out.Reset()
-		trace[1] = newSpan("last", "service", strings.Repeat("x", padding+extra), 4, 2, 1)
-		h.add(trace)
-		h.flush()
-
-		lines := bytes.Split(bytes.TrimSuffix(out.Bytes(), []byte("\n")), []byte("\n"))
-		require.Len(t, lines, 1+extra)
-		if extra == 0 {
-			require.Equal(t, logBufferLimit, out.Len())
-		}
-		var names []string
-		for _, line := range lines {
-			require.LessOrEqual(t, len(line)+1, logBufferLimit)
-			var payload struct{ Traces [][]struct{ Name string } }
-			require.NoError(t, json.Unmarshal(line, &payload))
-			for _, spans := range payload.Traces {
-				for _, span := range spans {
-					names = append(names, span.Name)
+	// Each line contains one or more traces, each with its own span names.
+	type line [][]string
+	for _, tc := range []struct {
+		name     string
+		traces   func(resource string) [][]*Span
+		exact    line
+		overflow []line
+	}{
+		{
+			name: "single-span",
+			traces: func(resource string) [][]*Span {
+				return [][]*Span{{newSpan("only", "service", resource, 1, 2, 0)}}
+			},
+			exact: line{{"only"}},
+		},
+		{
+			name: "split-trace",
+			traces: func(resource string) [][]*Span {
+				return [][]*Span{{
+					newSpan("first", "service", "resource", 1, 2, 3),
+					newSpan("last", "service", resource, 4, 2, 1),
+				}}
+			},
+			exact:    line{{"first", "last"}},
+			overflow: []line{{{"first"}}, {{"last"}}},
+		},
+		{
+			name: "retry-second-trace",
+			traces: func(resource string) [][]*Span {
+				return [][]*Span{
+					{newSpan("first", "service", "resource", 1, 2, 0)},
+					{newSpan("last", "service", resource, 4, 5, 0)},
 				}
+			},
+			exact:    line{{"first"}, {"last"}},
+			overflow: []line{{{"first"}}, {{"last"}}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			write := func(padding int) ([]byte, *statsdtest.TestStatsdClient) {
+				var out bytes.Buffer
+				statsd := &statsdtest.TestStatsdClient{}
+				h := &logTraceWriter{w: &out, statsd: statsd}
+				h.resetBuffer()
+				for _, trace := range tc.traces(strings.Repeat("x", padding)) {
+					h.add(trace)
+				}
+				h.flush()
+				return out.Bytes(), statsd
 			}
-		}
-		require.Equal(t, []string{"first", "last"}, names)
+			base, _ := write(0)
+			padding := logBufferLimit - len(base)
+			for _, size := range []struct {
+				name  string
+				extra int
+				want  []line
+			}{
+				{"exact-fit", 0, []line{tc.exact}},
+				{"one-byte-over", 1, tc.overflow},
+			} {
+				t.Run(size.name, func(t *testing.T) {
+					out, statsd := write(padding + size.extra)
+					if size.want == nil {
+						require.Empty(t, out)
+						require.Contains(t, statsd.CallNames(), "datadog.tracer.traces_dropped")
+						return
+					}
+					require.NotContains(t, statsd.CallNames(), "datadog.tracer.traces_dropped")
+					if size.extra == 0 {
+						require.Len(t, out, logBufferLimit)
+					}
+					lines := bytes.Split(bytes.TrimSuffix(out, []byte("\n")), []byte("\n"))
+					require.Len(t, lines, len(size.want))
+					for i, raw := range lines {
+						require.LessOrEqual(t, len(raw)+1, logBufferLimit)
+						var payload struct{ Traces [][]struct{ Name string } }
+						require.NoError(t, json.Unmarshal(raw, &payload))
+						var got line
+						for _, spans := range payload.Traces {
+							var names []string
+							for _, span := range spans {
+								names = append(names, span.Name)
+							}
+							got = append(got, names)
+						}
+						require.Equal(t, size.want[i], got, "line %d", i)
+					}
+				})
+			}
+		})
 	}
 }
 
