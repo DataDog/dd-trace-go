@@ -140,30 +140,7 @@ func TestMain(m *testing.M) {
 		layoutAvailable := layoutReason == ""
 		flag.Parse()
 		workers := max(1, min(runtime.GOMAXPROCS(0), 4))
-		sequential := []testControllerScenario{
-			{"AdditionalFeatureAllocationUnitTests", "^TestAdditionalFeatureSelectorDoesNotAllocate$", "Bypass=true", []string{"-test.parallel=1"}},
-		}
-		if layoutAvailable {
-			// This scenario fetches git objects into the shared repository.
-			sequential = append(sequential, testControllerScenario{"TestImpactedTests", legacyScenarioRunFilter, "TestImpactedTests=true", nil})
-		}
-		var parallel []testControllerScenario
-		for i, filter := range buildProcessRetryUnitRunFilters(*tests, layoutAvailable, workers) {
-			parallel = append(parallel, testControllerScenario{fmt.Sprintf("ProcessRetryUnitTests/%d", i+1), filter, "Bypass=true", nil})
-		}
-		parallel = append(parallel,
-			testControllerScenario{"FuzzExampleUnitTests", "^Test(CompleteFuzz|RecordFuzzPanic|TestingFuzzWorkerRequested|FuzzEvents|ExampleOutput|CaptureExampleOutput|RunManagedExample|RestoreTestingMWorkloads|FuzzAndExampleDescriptors|InstrumentedAllWorkloads)", "Bypass=true", nil},
-			testControllerScenario{"RetryParityUnitTests", buildRetryParityUnitRunFilter(*tests, layoutAvailable), "Bypass=true", []string{"-test.parallel=1"}},
-		)
-		if layoutAvailable {
-			parallel = append(parallel, testControllerScenario{"RetryNativeParallelUnitTest", "^TestRetryAttemptNativeMaxParallelMatchesTestingFlag$", "Bypass=true", []string{"-test.parallel=3"}})
-			for _, v := range scenarios {
-				if v != "TestImpactedTests" {
-					parallel = append(parallel, testControllerScenario{v, legacyScenarioRunFilter, v + "=true", nil})
-				}
-			}
-			parallel = append(parallel, testControllerScenario{"TestDynamicFlakyTestRetries", "^TestRetryWithFail$", "TestDynamicFlakyTestRetries=true", nil})
-		}
+		sequential, parallel := buildTestControllerScenarios(*tests, scenarios, layoutAvailable, workers, legacyScenarioRunFilter)
 		os.Exit(runTestControllerScenarios(sequential, parallel, workers))
 	}
 
@@ -175,117 +152,191 @@ type testControllerScenario struct {
 	extraArgs                    []string
 }
 
-func runTestControllerScenarios(sequential, parallel []testControllerScenario, workers int) int {
-	outputDir := flag.Lookup("test.outputdir").Value.String()
-	resolveOutput := func(flagName string) string {
-		target := flag.Lookup(flagName).Value.String()
-		if target != "" && !filepath.IsAbs(target) {
-			return filepath.Join(outputDir, target)
-		}
-		return target
+type testControllerScenarioRun struct {
+	scenario testControllerScenario
+	args     []string
+}
+
+type testControllerArtifacts struct {
+	profileTarget string
+	testLogTarget string
+	tempDir       string
+	profiles      []string
+	testLogs      []string
+}
+
+func buildTestControllerScenarios(tests []testing.InternalTest, legacyScenarios []string, layoutAvailable bool, workers int, legacyScenarioRunFilter string) ([]testControllerScenario, []testControllerScenario) {
+	sequential := []testControllerScenario{
+		{"AdditionalFeatureAllocationUnitTests", "^TestAdditionalFeatureSelectorDoesNotAllocate$", "Bypass=true", []string{"-test.parallel=1"}},
 	}
-	profileTarget := resolveOutput("test.coverprofile")
-	testLogTarget := resolveOutput("test.testlogfile")
-	var tempDir string
-	var profiles []string
-	var testLogs []string
-	if profileTarget != "" || testLogTarget != "" {
+	if layoutAvailable {
+		// This scenario fetches git objects into the shared repository.
+		sequential = append(sequential, testControllerScenario{"TestImpactedTests", legacyScenarioRunFilter, "TestImpactedTests=true", nil})
+	}
+	var parallel []testControllerScenario
+	for i, filter := range buildProcessRetryUnitRunFilters(tests, layoutAvailable, workers) {
+		parallel = append(parallel, testControllerScenario{fmt.Sprintf("ProcessRetryUnitTests/%d", i+1), filter, "Bypass=true", nil})
+	}
+	parallel = append(parallel,
+		testControllerScenario{"FuzzExampleUnitTests", "^Test(CompleteFuzz|RecordFuzzPanic|TestingFuzzWorkerRequested|FuzzEvents|ExampleOutput|CaptureExampleOutput|RunManagedExample|RestoreTestingMWorkloads|FuzzAndExampleDescriptors|InstrumentedAllWorkloads)", "Bypass=true", nil},
+		testControllerScenario{"RetryParityUnitTests", buildRetryParityUnitRunFilter(tests, layoutAvailable), "Bypass=true", []string{"-test.parallel=1"}},
+	)
+	if layoutAvailable {
+		parallel = append(parallel, testControllerScenario{"RetryNativeParallelUnitTest", "^TestRetryAttemptNativeMaxParallelMatchesTestingFlag$", "Bypass=true", []string{"-test.parallel=3"}})
+		for _, v := range legacyScenarios {
+			if v != "TestImpactedTests" {
+				parallel = append(parallel, testControllerScenario{v, legacyScenarioRunFilter, v + "=true", nil})
+			}
+		}
+		parallel = append(parallel, testControllerScenario{"TestDynamicFlakyTestRetries", "^TestRetryWithFail$", "TestDynamicFlakyTestRetries=true", nil})
+	}
+	return sequential, parallel
+}
+
+func warnSkippedTestControllerProfileFlags() {
+	var skipped []string
+	for _, name := range []string{"test.cpuprofile", "test.memprofile", "test.blockprofile", "test.mutexprofile", "test.trace"} {
+		if f := flag.Lookup(name); f != nil && f.Value.String() != "" {
+			skipped = append(skipped, "-"+name)
+		}
+	}
+	if len(skipped) > 0 {
+		fmt.Fprintf(os.Stderr, "gotesting test controller: ignoring %s in subprocess controller mode\n", strings.Join(skipped, ", "))
+	}
+}
+
+func testControllerChildEnv(scenarioEnv string, disableGitWrites bool) []string {
+	env := append(os.Environ(), scenarioEnv)
+	if disableGitWrites {
+		env = append(env,
+			constants.CIVisibilityGitUploadEnabledEnvironmentVariable+"=false",
+			"GITHUB_EVENT_PATH=",
+			"CI_MERGE_REQUEST_SOURCE_BRANCH_SHA=",
+			"APPVEYOR_PULL_REQUEST_HEAD_COMMIT=",
+			"TRAVIS_PULL_REQUEST_SHA=",
+		)
+	}
+	return env
+}
+
+func prepareTestControllerScenarioRuns(scenarios []testControllerScenario, artifacts *testControllerArtifacts) ([]testControllerScenarioRun, error) {
+	runs := make([]testControllerScenarioRun, len(scenarios))
+	for i, scenario := range scenarios {
+		extraArgs := slices.Clone(scenario.extraArgs)
+		if artifacts.profileTarget != "" {
+			profile := filepath.Join(artifacts.tempDir, fmt.Sprintf("%d.out", len(artifacts.profiles)))
+			artifacts.profiles = append(artifacts.profiles, profile)
+			if err := os.Mkdir(profile+".covdata", 0o700); err != nil {
+				return nil, fmt.Errorf("create scenario runtime coverage directory: %w", err)
+			}
+			extraArgs = append(extraArgs, "-test.coverprofile="+profile, "-test.gocoverdir="+profile+".covdata")
+		}
+		if artifacts.testLogTarget != "" {
+			testLog := filepath.Join(artifacts.tempDir, fmt.Sprintf("%d.testlog", len(artifacts.testLogs)))
+			artifacts.testLogs = append(artifacts.testLogs, testLog)
+			extraArgs = append(extraArgs, "-test.testlogfile="+testLog)
+		}
+		runs[i] = testControllerScenarioRun{
+			scenario: scenario,
+			args:     buildTestControllerSubprocessArgs(os.Args[1:], scenario.runFilter, extraArgs...),
+		}
+	}
+	return runs, nil
+}
+
+func reportTestControllerScenarioResult(name string, output []byte, err error, elapsed time.Duration) int {
+	if err != nil {
+		exitCode := 1
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			exitCode = exitErr.ExitCode()
+		}
+		fmt.Printf("\n**** [SCENARIO %s FAILED WITH EXIT CODE: %d]\n%v\n%s\n", name, exitCode, err, output)
+		return exitCode
+	}
+	fmt.Printf("\n**** [SCENARIO %s IS DONE IN %s]\n", name, elapsed)
+	if log.DebugEnabled() {
+		fmt.Printf("%s\n", output)
+	}
+	return 0
+}
+
+func runTestControllerPool(runs []testControllerScenarioRun, limit int, disableGitWrites bool) int {
+	jobs := make(chan testControllerScenarioRun)
+	var mu sync.Mutex
+	code := 0
+	var wg sync.WaitGroup
+	for range limit {
+		wg.Go(func() {
+			for run := range jobs {
+				cmd := exec.Command(os.Args[0], run.args...)
+				cmd.Env = testControllerChildEnv(run.scenario.environment, disableGitWrites)
+				start := time.Now()
+				output, err := cmd.CombinedOutput()
+				elapsed := time.Since(start)
+				mu.Lock()
+				if exitCode := reportTestControllerScenarioResult(run.scenario.name, output, err, elapsed); exitCode != 0 && code == 0 {
+					code = exitCode
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	for _, run := range runs {
+		jobs <- run
+	}
+	close(jobs)
+	wg.Wait()
+	return code
+}
+
+func mergeTestControllerArtifacts(artifacts *testControllerArtifacts) int {
+	code := 0
+	if artifacts.profileTarget != "" {
+		if err := mergeTestControllerCoverprofiles(artifacts.profileTarget, testing.CoverMode(), artifacts.profiles); err != nil {
+			fmt.Printf("merge scenario coverage: %v\n", err)
+			code = 1
+		}
+	}
+	if artifacts.testLogTarget != "" {
+		if err := mergeTestControllerTestLogs(artifacts.testLogTarget, artifacts.testLogs); err != nil {
+			fmt.Printf("merge scenario test logs: %v\n", err)
+			code = 1
+		}
+	}
+	return code
+}
+
+func runTestControllerScenarios(sequential, parallel []testControllerScenario, workers int) int {
+	warnSkippedTestControllerProfileFlags()
+	artifacts := testControllerArtifacts{
+		profileTarget: flag.Lookup("test.coverprofile").Value.String(),
+		testLogTarget: flag.Lookup("test.testlogfile").Value.String(),
+	}
+	if artifacts.profileTarget != "" || artifacts.testLogTarget != "" {
 		var err error
-		tempDir, err = os.MkdirTemp("", "gotesting-pool-*")
+		artifacts.tempDir, err = os.MkdirTemp("", "gotesting-pool-*")
 		if err != nil {
 			fmt.Printf("create scenario artifacts directory: %v\n", err)
 			return 1
 		}
-		defer func() { _ = os.RemoveAll(tempDir) }()
+		defer func() { _ = os.RemoveAll(artifacts.tempDir) }()
 	}
-	run := func(scenarios []testControllerScenario, limit int, disableGitUpload bool) int {
-		type result struct {
-			output  []byte
-			err     error
-			elapsed time.Duration
-		}
-		results := make([]result, len(scenarios))
-		args := make([][]string, len(scenarios))
-		for i, scenario := range scenarios {
-			extraArgs := slices.Clone(scenario.extraArgs)
-			if profileTarget != "" {
-				profile := filepath.Join(tempDir, fmt.Sprintf("%d.out", len(profiles)))
-				profiles = append(profiles, profile)
-				if err := os.Mkdir(profile+".covdata", 0o700); err != nil {
-					fmt.Printf("create scenario runtime coverage directory: %v\n", err)
-					return 1
-				}
-				extraArgs = append(extraArgs, "-test.coverprofile="+profile, "-test.gocoverdir="+profile+".covdata")
-			}
-			if testLogTarget != "" {
-				testLog := filepath.Join(tempDir, fmt.Sprintf("%d.testlog", len(testLogs)))
-				testLogs = append(testLogs, testLog)
-				extraArgs = append(extraArgs, "-test.testlogfile="+testLog)
-			}
-			args[i] = buildTestControllerSubprocessArgs(os.Args[1:], scenario.runFilter, extraArgs...)
-		}
-		jobs := make(chan int)
-		var wg sync.WaitGroup
-		for range limit {
-			wg.Go(func() {
-				for i := range jobs {
-					cmd := exec.Command(os.Args[0], args[i]...)
-					cmd.Env = append(os.Environ(), scenarios[i].environment)
-					if disableGitUpload {
-						// The mock discards uploads. Avoid shared git writes in shallow checkouts.
-						cmd.Env = append(cmd.Env, constants.CIVisibilityGitUploadEnabledEnvironmentVariable+"=false")
-					}
-					start := time.Now()
-					results[i].output, results[i].err = cmd.CombinedOutput()
-					results[i].elapsed = time.Since(start)
-				}
-			})
-		}
-		for i := range scenarios {
-			jobs <- i
-		}
-		close(jobs)
-		wg.Wait()
-		code := 0
-		for i, result := range results {
-			name := scenarios[i].name
-			if result.err != nil {
-				exitCode := 1
-				if exitErr, ok := errors.AsType[*exec.ExitError](result.err); ok {
-					exitCode = exitErr.ExitCode()
-				}
-				fmt.Printf("\n**** [SCENARIO %s FAILED WITH EXIT CODE: %d]\n%v\n%s\n", name, exitCode, result.err, result.output)
-				if code == 0 {
-					code = exitCode
-				}
-			} else {
-				fmt.Printf("\n**** [SCENARIO %s IS DONE IN %s]\n", name, result.elapsed)
-				if log.DebugEnabled() {
-					fmt.Printf("%s\n", result.output)
-				}
-			}
-		}
-		return code
+	seqRuns, err := prepareTestControllerScenarioRuns(sequential, &artifacts)
+	if err != nil {
+		fmt.Printf("%v\n", err)
+		return 1
 	}
-	code := run(sequential, 1, false)
+	code := runTestControllerPool(seqRuns, 1, false)
 	if code == 0 {
-		code = run(parallel, workers, true)
-	}
-	if profileTarget != "" {
-		if err := mergeTestControllerCoverprofiles(profileTarget, testing.CoverMode(), profiles); err != nil {
-			fmt.Printf("merge scenario coverage: %v\n", err)
-			if code == 0 {
-				code = 1
-			}
+		parRuns, err := prepareTestControllerScenarioRuns(parallel, &artifacts)
+		if err != nil {
+			fmt.Printf("%v\n", err)
+			return 1
 		}
+		code = runTestControllerPool(parRuns, workers, true)
 	}
-	if testLogTarget != "" {
-		if err := mergeTestControllerTestLogs(testLogTarget, testLogs); err != nil {
-			fmt.Printf("merge scenario test logs: %v\n", err)
-			if code == 0 {
-				code = 1
-			}
-		}
+	if mergeCode := mergeTestControllerArtifacts(&artifacts); mergeCode != 0 && code == 0 {
+		code = mergeCode
 	}
 	return code
 }
@@ -728,8 +779,7 @@ func buildTestControllerSubprocessArgs(originalArgs []string, runFilter string, 
 		name, _, hasValue := processRetrySplitFlag(arg)
 		switch name {
 		case "-test.run", "-run",
-			"-test.testlogfile", "-test.cpuprofile", "-test.memprofile", "-test.trace", "-test.blockprofile", "-test.mutexprofile",
-			"-cpuprofile", "-memprofile", "-trace", "-blockprofile", "-mutexprofile":
+			"-test.testlogfile", "-test.cpuprofile", "-test.memprofile", "-test.trace", "-test.blockprofile", "-test.mutexprofile":
 			if !hasValue && i+1 < len(originalArgs) {
 				i++
 			}
@@ -2069,22 +2119,37 @@ func TestProcessRetryUnitRunFilterChunks(t *testing.T) {
 		for _, chunks := range []int{1, 2, 4, len(*tests) + 1} {
 			filters := buildProcessRetryUnitRunFilters(*tests, layoutAvailable, chunks)
 			patterns := make([]*regexp.Regexp, len(filters))
+			hits := make([]int, len(filters))
 			for i, filter := range filters {
 				patterns[i] = regexp.MustCompile(filter)
 			}
+			matched := 0
 			for _, test := range *tests {
 				matches := 0
-				for _, pattern := range patterns {
+				for i, pattern := range patterns {
 					if pattern.MatchString(test.Name) {
 						matches++
+						hits[i]++
 					}
 				}
 				want := 0
 				if whole.MatchString(test.Name) {
 					want = 1
+					matched++
 				}
 				if matches != want {
 					t.Fatalf("layout=%v chunks=%d test=%s: matches=%d want=%d", layoutAvailable, chunks, test.Name, matches, want)
+				}
+			}
+			wantChunks := max(1, min(chunks, matched))
+			if len(filters) != wantChunks {
+				t.Fatalf("layout=%v chunks=%d: len(filters)=%d want=%d", layoutAvailable, chunks, len(filters), wantChunks)
+			}
+			if matched > 0 {
+				for i, count := range hits {
+					if count == 0 {
+						t.Fatalf("layout=%v chunks=%d: chunk %d matched 0 tests", layoutAvailable, chunks, i)
+					}
 				}
 			}
 		}
@@ -2094,7 +2159,6 @@ func TestProcessRetryUnitRunFilterChunks(t *testing.T) {
 func TestProcessRetryControllerSubprocessArgs(t *testing.T) {
 	for _, name := range []string{
 		"-test.testlogfile", "-test.cpuprofile", "-test.memprofile", "-test.trace", "-test.blockprofile", "-test.mutexprofile",
-		"-cpuprofile", "-memprofile", "-trace", "-blockprofile", "-mutexprofile",
 	} {
 		for _, inline := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/inline=%t", name, inline), func(t *testing.T) {
@@ -2177,6 +2241,13 @@ func TestProcessRetryControllerMergeCoverprofiles(t *testing.T) {
 			}
 			if profiles, err := cover.ParseProfiles(target); err != nil || len(profiles) != 0 {
 				t.Fatalf("empty profiles: %v, %v", profiles, err)
+			}
+			bad := filepath.Join(dir, "bad.out")
+			if err := os.WriteFile(bad, []byte("mode: bogus\nfile.go:1.1,2.2 1 1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := mergeTestControllerCoverprofiles(target, mode, []string{bad}); err == nil {
+				t.Fatal("expected error for mismatched coverage mode")
 			}
 		})
 	}
