@@ -38,7 +38,7 @@ func (m *traceMark) hasAny(cmds []redis.Cmder) bool {
 }
 
 // markOrSkip, in an otelc build, reports whether h must not trace cmd. If h
-// traces it, it returns ctx marked with h. Plain builds skip all of it.
+// traces it and h.marks is true, it returns ctx marked with h. Plain builds skip all of it.
 //
 // The otelc rules wrap a Ring or Cluster and also the clients that its
 // NewClient option builds with redis.NewClient, so both hooks see the same
@@ -47,7 +47,16 @@ func markOrSkip(ctx context.Context, h *datadogHook, cmd redis.Cmder) (context.C
 	if !otelcEnabled() {
 		return ctx, false
 	}
-	return mark(ctx, &traceMark{hook: h, cmd: cmd}, []redis.Cmder{cmd})
+	if h.replaced.Load() {
+		return ctx, true
+	}
+	if prev, ok := ctx.Value(traceMarkKey{}).(*traceMark); ok && prev.hook != h && prev.has(cmd) {
+		return ctx, true
+	}
+	if !h.marks {
+		return ctx, false
+	}
+	return context.WithValue(ctx, traceMarkKey{}, &traceMark{hook: h, cmd: cmd}), false
 }
 
 // markOrSkipPipeline is markOrSkip for a pipeline. A Ring or Cluster sends
@@ -57,17 +66,16 @@ func markOrSkipPipeline(ctx context.Context, h *datadogHook, cmds []redis.Cmder)
 	if !otelcEnabled() || len(cmds) == 0 {
 		return ctx, false
 	}
-	return mark(ctx, &traceMark{hook: h, cmds: cmds}, cmds)
-}
-
-func mark(ctx context.Context, m *traceMark, cmds []redis.Cmder) (context.Context, bool) {
-	if m.hook.replaced.Load() {
+	if h.replaced.Load() {
 		return ctx, true
 	}
-	if prev, ok := ctx.Value(traceMarkKey{}).(*traceMark); ok && prev.hook != m.hook && prev.hasAny(cmds) {
+	if prev, ok := ctx.Value(traceMarkKey{}).(*traceMark); ok && prev.hook != h && prev.hasAny(cmds) {
 		return ctx, true
 	}
-	return context.WithValue(ctx, traceMarkKey{}, m), false
+	if !h.marks {
+		return ctx, false
+	}
+	return context.WithValue(ctx, traceMarkKey{}, &traceMark{hook: h, cmds: cmds}), false
 }
 
 // hooks maps a weak pointer to each client wrapped in an otelc build to its
