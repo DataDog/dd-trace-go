@@ -86,7 +86,8 @@ step fails.
 - Config and functional options go in `option.go`.
 - Name the main file after the library package, for example `redis.go`.
 - `example_test.go` holds the godoc examples, see [Testing](#10-testing).
-- `orchestrion.yml` defines auto-instrumentation, see [section 9](#9-auto-instrumentation).
+- `orchestrion.yml` and the `otelc/` module define auto-instrumentation, see
+  [section 9](#9-auto-instrumentation).
 - Keep the number of files small. Split further only along clear boundaries, for example a client and
   a server file (`net/http`), or producer and consumer files (messaging libraries).
 - Put tests next to the code they cover. Tests for `foo.go` go in `foo_test.go`.
@@ -269,6 +270,12 @@ call `instr.OperationName` and do not add `buildOpName` builders to the integrat
 span, ctx := tracer.StartSpanFromContext(ctx, "mylib.request", startOpts...)
 ```
 
+### Truncating tag values
+
+Tag values must be valid UTF-8. To cap a tag such as a query or a request body at a byte limit, use
+`instrumentation.TruncateUTF8(s, limit)` rather than `s[:limit]`, which can split a multi-byte
+character.
+
 ### Tag performance
 
 #### Favor a cached `StartSpanConfig` and `WithTags` over per-operation `Tag` closures
@@ -279,7 +286,7 @@ Every `tracer.Tag(k, v)` call (and the wrappers built on it: `ServiceName`, `Res
 - **Tags that differ on every call** (a resource name, a message offset, a Kafka partition, ...) cannot be hoisted into that cached config — build them where the call happens. If it's a single dynamic tag, plain `Tag(k, v)` is simplest. If a call site sets **two or more** dynamic tags, gather them into a `map[string]any` and set them in one call with `tracer.WithTags(tags)` instead of one `Tag()` call per entry. `WithTags` copies the map's entries into the span's tag map — it never retains or mutates the map you pass in, so the same map can be safely reused or discarded by the caller.
 - Do **not** reach for `NewStartSpanConfig` as a substitute for `WithTags` on the per-call path. `NewStartSpanConfig` is a build-once-reuse-many tool (see its doc comment); constructing one fresh on every call adds a `StartSpanConfig` allocation on top of the same per-tag closures `WithTags` avoids, for no benefit (measured below).
 
-**Ordering is a correctness requirement, not a style preference.** At least one `Tag`/`WithTags` call must precede `WithStartSpanConfig(cachedBase)` in the option list — never call `WithStartSpanConfig(cachedBase)` as the *first* tag-setting option:
+**Ordering is a correctness requirement, not a style preference.** At least one `Tag`/`WithTags` call must precede `WithStartSpanConfig(cachedBase)` in the option list — never call `WithStartSpanConfig(cachedBase)` as the *first* tag-setting option (one exception follows below):
 
 ```go
 // Correct: a dynamic tag call runs before the cached base.
@@ -302,6 +309,8 @@ tracer.StartSpanFromContext(ctx, "op.name",
     tracer.WithTags(customTags),         // wins over cachedBase on collision
 )
 ```
+
+**The one exception: a cached config that holds every start tag.** When a span's start tags are all known ahead of time, including the dynamic ones (for example cached per RPC method, as `startTags` in `contrib/connectrpc.com/connecttrace/spans.go` does), its cached `WithStartSpanConfig` may come first, provided that no option after it sets tags. The span's config then holds the cached map itself, which the tracer only reads, so the span allocates no tag map: in connecttrace, that is 25 allocs per span instead of 30 with a per-call map placed first. Spans that a user option, such as a `WithSpanOptions` or `WithCustomTag`, could add tags to must not use it, and a test must check that the cached maps are unchanged after spans have started and been tagged.
 
 **Measured cost** (`BenchmarkTagsVsWithTags` in `ddtrace/tracer/option_test.go`; allocs/op — the stable, hardware-independent signal, unlike ns/op which was noisy on the measuring machine). `n` is the number of dynamic tags set per call, taken from real contrib call sites: n=1 is rueidis/valkey's default case, n=2 is the same with their opt-in raw-command tag, n=4 is franz-go/kafka-go/sarama's consumer spans, n=6 is mongo-driver's `Started` handler with query capture:
 
@@ -376,9 +385,10 @@ Carriers for common transports:
 ## 9. Auto-instrumentation
 
 New integrations must support compile-time auto-instrumentation, so users get tracing without editing
-their code. Today this is done with Orchestrion. Design your integration with it in mind: favor
-patterns 3.1 through 3.4 over 3.5. Writing the `orchestrion.yml` file and the mandatory integration
-tests is covered in [ORCHESTRION.md](./ORCHESTRION.md).
+their code. dd-trace-go supports two tools, Orchestrion and otelc, and new integrations must support
+both. Design your integration with them in mind: favor patterns 3.1 through 3.4 over 3.5. Writing
+the `orchestrion.yml` file is covered in [ORCHESTRION.md](./ORCHESTRION.md), and the otelc rules and
+hooks in [OTELC.md](./OTELC.md). The mandatory integration tests run under both tools.
 
 ## 10. Testing
 
@@ -410,17 +420,23 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    `fix-modules`. If it changes a `go.mod`, run `make fix-modules` again.
 3. `make lint` and `make format`.
 4. Run your integration's unit tests, for example `go test ./contrib/net/http/...`.
-5. Run the auto-instrumentation integration tests for your integration. For example, for net/http:
+5. Run the auto-instrumentation integration tests for your integration, under both tools. For
+   example, for net/http:
 
    ```
    cd internal/orchestrion/_integration
    go run github.com/DataDog/orchestrion go test ./net_http/...
+   otelc go test ./net_http
    ```
 
-6. Register the integration with the otelc lane, when your integration ships
-   one. Name the module in `OTELC_MODULES` and `OTELC_TEST_PACKAGES` in
-   `.github/workflows/otelc.yml`, add the parent subtree to the
-   `otelc-integrations` component in `.github/ci-components.yml`, and add the
-   module's entry to the same file's `integration-suites.modules` mapping.
-   The CI selector derives the suite coverage from those entries, and
-   `make lint/misc` fails until the mapping covers every module.
+   Use the otelc CLI at `OTELC_VERSION` from `.github/workflows/otelc.yml`.
+
+6. Check the suite list for `contrib/<name>` in `.github/ci-components.yml` under
+   `integration-suites.modules`. If the parent module has no suites, add a non-empty list there,
+   or add an explicit entry for the hook module if the parent keeps a deliberate empty list.
+   For a standard `contrib/<name>/otelc` with a non-empty parent list, do not edit the file.
+   CI derives the `otelc-integrations` path from `contrib/<name>/otelc/go.mod`, and the hook module
+   inherits the parent's suite list. Add an explicit entry for a hook module without a parent
+   `go.mod`, such as `contrib/os/otelc`, or to override the inherited list. Add suites outside
+   `contrib/` without a `*/otelc` entry to `integration-suites.otelc-extra-suites`. Do not edit
+   `.github/workflows/otelc.yml`. See [Wiring the module in](./OTELC.md#wiring-the-module-in).

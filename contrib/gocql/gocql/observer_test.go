@@ -8,6 +8,7 @@ package gocql
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/gocql/gocql"
 	"github.com/stretchr/testify/assert"
@@ -444,4 +445,95 @@ func assertCommonTags(t *testing.T, span *mocktracer.Span) {
 	// These tags can't be obtained with the Observer API.
 	assert.Nil(t, span.Tag(ext.CassandraPaginated))
 	assert.Nil(t, span.Tag(ext.CassandraConsistencyLevel))
+}
+
+type otelcObserver struct{ *Observer }
+
+func (*otelcObserver) DDOtelcAutomatic() {}
+
+func TestAutomatic(t *testing.T) {
+	cluster := gocql.NewCluster("10.0.0.1")
+	for _, tc := range []struct {
+		name string
+		obs  any
+		want bool
+	}{
+		{name: "otelc", obs: &otelcObserver{NewObserver(cluster)}, want: true},
+		{name: "contrib", obs: NewObserver(cluster)},
+		{name: "nil", obs: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, automatic(tc.obs))
+		})
+	}
+}
+
+func TestSetObservers(t *testing.T) {
+	newCluster := func() *gocql.ClusterConfig {
+		cluster := gocql.NewCluster("10.0.0.1")
+		auto := NewAutomaticObserver(cluster)
+		cluster.QueryObserver = auto
+		cluster.BatchObserver = auto
+		cluster.ConnectObserver = auto
+		return cluster
+	}
+
+	t.Run("enabled", func(t *testing.T) {
+		cluster := newCluster()
+		obs := NewObserver(cluster)
+		setObservers(cluster, obs)
+		assert.Same(t, obs, cluster.QueryObserver)
+		assert.Same(t, obs, cluster.BatchObserver)
+		assert.Same(t, obs, cluster.ConnectObserver)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		cluster := newCluster()
+		auto := cluster.QueryObserver
+		off := NewObserver(cluster, WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false))
+		setObservers(cluster, off)
+		// The caller's config keeps the observers the rules set.
+		assert.Same(t, auto, cluster.QueryObserver)
+		assert.Same(t, auto, cluster.BatchObserver)
+		assert.Same(t, auto, cluster.ConnectObserver)
+
+		traced := *cluster
+		removeAutomatic(&traced, off)
+		assert.Nil(t, traced.QueryObserver)
+		assert.Nil(t, traced.BatchObserver)
+		assert.Nil(t, traced.ConnectObserver)
+		assert.Same(t, auto, cluster.QueryObserver)
+	})
+
+	t.Run("application observers are kept", func(t *testing.T) {
+		cluster := gocql.NewCluster("10.0.0.1")
+		mine := NewObserver(cluster)
+		cluster.QueryObserver = mine
+		cluster.BatchObserver = mine
+		cluster.ConnectObserver = mine
+		off := NewObserver(cluster, WithTraceQuery(false), WithTraceBatch(false), WithTraceConnect(false))
+		setObservers(cluster, off)
+		removeAutomatic(cluster, off)
+		assert.Same(t, mine, cluster.QueryObserver)
+		assert.Same(t, mine, cluster.BatchObserver)
+		assert.Same(t, mine, cluster.ConnectObserver)
+	})
+}
+
+func TestCreateTracedSessionKeepsCallerObservers(t *testing.T) {
+	cluster := gocql.NewCluster("127.0.0.1:1")
+	cluster.ConnectTimeout = 50 * time.Millisecond
+	cluster.Timeout = 50 * time.Millisecond
+	auto := NewAutomaticObserver(cluster)
+	cluster.QueryObserver = auto
+
+	// There is no server, so the session is not created. Only the config matters.
+	_, err := CreateTracedSession(cluster, WithTraceQuery(false))
+	require.Error(t, err)
+	assert.Same(t, auto, cluster.QueryObserver)
+}
+
+func TestAutomaticObserver(t *testing.T) {
+	cluster := gocql.NewCluster("10.0.0.1")
+	assert.True(t, automatic(NewAutomaticObserver(cluster)))
 }

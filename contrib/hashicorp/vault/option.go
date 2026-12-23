@@ -25,7 +25,8 @@ type Option interface {
 	apply(*config)
 }
 
-// OptionFn represents options applicable to [NewHTTPClient] and [WrapHTTPClient].
+// OptionFn represents options applicable to [NewHTTPClient], [WrapHTTPClient]
+// and [NewClient].
 type OptionFn func(*config)
 
 func (fn OptionFn) apply(cfg *config) {

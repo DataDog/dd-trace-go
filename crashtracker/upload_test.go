@@ -7,6 +7,8 @@ package crashtracker
 
 import (
 	"compress/gzip"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,7 +16,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // decompressBody gunzips a captured request body for JSON assertions.
@@ -32,7 +37,7 @@ func decompressBody(t *testing.T, body []byte) []byte {
 	return decompressed
 }
 
-// newTestReport builds a Report exercising uploadReport/buildRequestAndClient
+// newTestReport builds a Report exercising uploadReport and its request builder
 // in isolation from a real crash dump. DDTags and OSInfo are derived from the
 // real buildDDTags/osInfo rather than hand-typed, so this fixture's shape
 // tracks the actual wire contract instead of silently drifting from it.
@@ -48,6 +53,7 @@ func newTestReport() *Report {
 	r := &Report{
 		Timestamp: 1700000000000,
 		DDSource:  "crashtracker",
+		Status:    "emergency",
 		Error: Error{
 			Type:       "SIGSEGV",
 			Message:    "segmentation fault",
@@ -61,6 +67,172 @@ func newTestReport() *Report {
 	}
 	r.DDTags = buildDDTags(&config{}, r)
 	return r
+}
+
+type testUploadTransport func(*http.Request) (*http.Response, error)
+
+func (f testUploadTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	defer r.Body.Close()
+	return f(r)
+}
+
+func TestUploadReportContextStopsRetryBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		arrived, reply := make(chan struct{}), make(chan struct{})
+		requests := 0
+		client := &http.Client{Transport: testUploadTransport(func(*http.Request) (*http.Response, error) {
+			requests++
+			if requests == 1 {
+				close(arrived)
+				<-reply
+			}
+			return &http.Response{StatusCode: http.StatusServiceUnavailable}, nil
+		})}
+		done := make(chan error, 1)
+		go func() {
+			done <- uploadReport(ctx, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport())
+		}()
+		<-arrived
+		close(reply)
+		synctest.Wait()
+		started := time.Now()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "intake returned 503") {
+			t.Fatalf("uploadReport = %v, want cancellation after a 503", err)
+		}
+		if requests != 1 || time.Since(started) != 0 {
+			t.Fatalf("canceled upload made %d requests and took %s", requests, time.Since(started))
+		}
+	})
+}
+
+func TestUploadReportContextDeadlineInterruptsRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		var requestErr error
+		client := &http.Client{Transport: testUploadTransport(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			requestErr = r.Context().Err()
+			return nil, requestErr
+		})}
+		err := uploadReport(ctx, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport())
+		if !errors.Is(err, context.DeadlineExceeded) || requestErr != context.DeadlineExceeded {
+			t.Fatalf("upload error = %v, transport error = %v, want deadline exceeded", err, requestErr)
+		}
+	})
+}
+
+func TestUploadTargetNewClientTimeout(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		target uploadTarget
+		want   time.Duration
+	}{
+		{name: "Agent HTTP", target: uploadTarget{}, want: 3 * time.Second},
+		{name: "agentless HTTPS", target: uploadTarget{useKey: true}, want: 5 * time.Second},
+		{name: "Agent UDS", target: uploadTarget{socketPath: "/tmp/s"}, want: 3 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.target.newClient(&config{}).Timeout; got != tt.want {
+				t.Errorf("client timeout = %s, want %s", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("custom", func(t *testing.T) {
+		const wantTimeout = 7 * time.Second
+		custom := &http.Client{Timeout: wantTimeout}
+		cfg := &config{}
+		WithHTTPClient(custom)(cfg)
+		got := (uploadTarget{useKey: true}).newClient(cfg)
+		if got != custom {
+			t.Fatalf("client = %p, want custom client %p", got, custom)
+		}
+		if got.Timeout != wantTimeout {
+			t.Errorf("client timeout = %s, want %s", got.Timeout, wantTimeout)
+		}
+	})
+}
+
+func TestUploadReportRetriesHungFirstAttempt(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var attempts int
+		var delivered []byte
+		client := (uploadTarget{}).newClient(&config{})
+		client.Transport = testUploadTransport(func(r *http.Request) (*http.Response, error) {
+			attempts++
+			if attempts == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			var err error
+			delivered, err = io.ReadAll(r.Body)
+			return &http.Response{StatusCode: http.StatusAccepted}, err
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), uploadDeadline)
+		defer cancel()
+		if err := uploadReport(ctx, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport()); err != nil {
+			t.Fatal(err)
+		}
+		if attempts != 2 {
+			t.Fatalf("upload attempts = %d, want 2", attempts)
+		}
+		assertRFC0013Body(t, decompressBody(t, delivered))
+	})
+}
+
+// uploadDeadlineContext reports the controlled cancellation cause as its error.
+type uploadDeadlineContext struct {
+	context.Context
+}
+
+func (ctx uploadDeadlineContext) Err() error {
+	return context.Cause(ctx.Context)
+}
+
+type deadlineAfterResponseTransport struct {
+	http.RoundTripper
+	expire context.CancelCauseFunc
+}
+
+func (tr deadlineAfterResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := tr.RoundTripper.RoundTrip(req)
+	if err == nil {
+		tr.expire(context.DeadlineExceeded)
+	}
+	return resp, err
+}
+
+func TestUploadReportDeadlineErrorIncludesLastError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests int
+		// Expire only after the transport returns the 503, so uploadReport observes
+		// the deadline in its retry backoff rather than during the request.
+		ctx, expire := context.WithCancelCause(t.Context())
+		defer expire(nil)
+		client := &http.Client{Transport: deadlineAfterResponseTransport{
+			RoundTripper: testUploadTransport(func(*http.Request) (*http.Response, error) {
+				requests++
+				return &http.Response{StatusCode: http.StatusServiceUnavailable}, nil
+			}),
+			expire: expire,
+		}}
+		err := uploadReport(uploadDeadlineContext{ctx}, &config{agentURL: "http://intake.test", httpClient: client}, newTestReport())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("uploadReport = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "intake returned 503") {
+			t.Fatalf("uploadReport = %q, want the last attempt's error", err)
+		}
+		if requests != 1 {
+			t.Fatalf("upload attempts = %d, want 1", requests)
+		}
+	})
 }
 
 func TestUploadReportAgentPath(t *testing.T) {
@@ -83,7 +255,7 @@ func TestUploadReportAgentPath(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	if err := uploadReport(cfg, newTestReport()); err != nil {
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
 		t.Fatalf("uploadReport returned unexpected error: %v", err)
 	}
 
@@ -131,7 +303,7 @@ func TestUploadReportAgentlessPath(t *testing.T) {
 		httpClient:   srv.Client(),
 	}
 
-	if err := uploadReport(cfg, newTestReport()); err != nil {
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
 		t.Fatalf("uploadReport returned unexpected error: %v", err)
 	}
 
@@ -165,9 +337,9 @@ func TestUploadReportAgentURLIgnoredInAgentlessMode(t *testing.T) {
 		agentURL: "http://agent-host:8126", // must be ignored: this is an agent base, not an agentless target
 	}
 
-	req, _, err := buildRequestAndClient(cfg, []byte("{}"))
+	req, err := resolveUploadTarget(cfg).newRequest(cfg, []byte("{}"))
 	if err != nil {
-		t.Fatalf("buildRequestAndClient returned unexpected error: %v", err)
+		t.Fatalf("newRequest returned unexpected error: %v", err)
 	}
 
 	if req.URL.String() == cfg.agentURL {
@@ -190,7 +362,7 @@ func TestUploadReportServerError(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	err := uploadReport(cfg, newTestReport())
+	err := uploadReport(t.Context(), cfg, newTestReport())
 	if err == nil {
 		t.Fatal("expected error for 500 response, got nil")
 	}
@@ -216,7 +388,7 @@ func TestUploadReportRejects3xx(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	err := uploadReport(cfg, newTestReport())
+	err := uploadReport(t.Context(), cfg, newTestReport())
 	if err == nil {
 		t.Fatal("expected error for 304 response, got nil")
 	}
@@ -246,11 +418,58 @@ func TestUploadReportRetriesTransientFailure(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	if err := uploadReport(cfg, newTestReport()); err != nil {
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
 		t.Fatalf("uploadReport returned unexpected error: %v", err)
 	}
 	if requestCount != 2 {
 		t.Errorf("requestCount = %d, want 2 (one failure, one success)", requestCount)
+	}
+}
+
+// TestUploadReportReusesConnectionAcrossRetries proves uploadReport builds one
+// client per call and drains each response body, so the three attempts share one
+// TCP connection. A client per attempt, or an undrained body, opens a new one.
+func TestUploadReportReusesConnectionAcrossRetries(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		connections int
+		requests    int
+	)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n < uploadAttempts {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("unavailable"))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			mu.Lock()
+			connections++
+			mu.Unlock()
+		}
+	}
+	srv.Start()
+	defer srv.Close()
+
+	// No httpClient: this exercises the default client that uploadReport builds.
+	cfg := &config{agentURL: srv.URL}
+
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
+		t.Fatalf("uploadReport returned unexpected error: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if requests != uploadAttempts {
+		t.Fatalf("requests = %d, want %d", requests, uploadAttempts)
+	}
+	if connections != 1 {
+		t.Errorf("connections = %d, want 1 (one client, drained bodies)", connections)
 	}
 }
 
@@ -276,7 +495,7 @@ func TestUploadReportRetries408(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	if err := uploadReport(cfg, newTestReport()); err != nil {
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
 		t.Fatalf("uploadReport returned unexpected error: %v", err)
 	}
 	if requestCount != 2 {
@@ -285,7 +504,7 @@ func TestUploadReportRetries408(t *testing.T) {
 }
 
 // TestUploadReportDoesNotRetryBadRequest proves a non-retryable 4xx (which
-// will fail identically on every attempt) does not waste the monitor's
+// will fail identically on every attempt) does not waste the supervisor's
 // remaining time before exit retrying a request that can never succeed.
 func TestUploadReportDoesNotRetryBadRequest(t *testing.T) {
 	var requestCount int
@@ -300,7 +519,7 @@ func TestUploadReportDoesNotRetryBadRequest(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	err := uploadReport(cfg, newTestReport())
+	err := uploadReport(t.Context(), cfg, newTestReport())
 	if err == nil {
 		t.Fatal("expected error for 400 response, got nil")
 	}
@@ -325,7 +544,7 @@ func TestUploadReportGivesUpAfterAllAttemptsFail(t *testing.T) {
 		httpClient: srv.Client(),
 	}
 
-	err := uploadReport(cfg, newTestReport())
+	err := uploadReport(t.Context(), cfg, newTestReport())
 	if err == nil {
 		t.Fatal("expected error after every attempt fails, got nil")
 	}
@@ -343,8 +562,8 @@ func TestUploadReportGivesUpAfterAllAttemptsFail(t *testing.T) {
 // redirect target answered 200, uploadReport would have reported success for
 // a request that never actually carried the report. cfg deliberately omits
 // httpClient (unlike every other test in this file) so this exercises
-// buildRequestAndClient's own internal.DefaultHTTPClient branch, the one the
-// fix lives on and the one real (monitor) uploads always use.
+// uploadTarget.newClient's own internal.DefaultHTTPClient branch, the one the
+// fix lives on and the one supervisor uploads use when no custom client is configured.
 func TestUploadReportRejectsRedirect(t *testing.T) {
 	var redirectRequests int
 	mux := http.NewServeMux()
@@ -360,7 +579,7 @@ func TestUploadReportRejectsRedirect(t *testing.T) {
 
 	cfg := &config{agentURL: srv.URL}
 
-	err := uploadReport(cfg, newTestReport())
+	err := uploadReport(t.Context(), cfg, newTestReport())
 	if err == nil {
 		t.Fatal("expected error for a redirected response, got nil")
 	}
@@ -373,7 +592,7 @@ func TestUploadReportRejectsRedirect(t *testing.T) {
 }
 
 // TestUploadReportUnixSocket proves the Unix socket agent path (URL scheme
-// "unix://") actually reaches the socket: buildRequestAndClient's UDSClient
+// "unix://") actually reaches the socket: uploadTarget.newClient's UDSClient
 // branch and the request's http://localhost URL rewrite need each other to
 // work, and every other upload test uses a TCP httptest.Server so none of
 // them previously exercised this branch at all.
@@ -408,7 +627,7 @@ func TestUploadReportUnixSocket(t *testing.T) {
 
 	cfg := &config{agentURL: "unix://" + socketPath}
 
-	if err := uploadReport(cfg, newTestReport()); err != nil {
+	if err := uploadReport(t.Context(), cfg, newTestReport()); err != nil {
 		t.Fatalf("uploadReport over unix socket returned unexpected error: %v", err)
 	}
 	if gotMethod != http.MethodPost {
@@ -442,9 +661,9 @@ func TestBuildRequestToleratesDDSiteAsURL(t *testing.T) {
 		site:   "https://datadoghq.com/",
 	}
 
-	req, _, err := buildRequestAndClient(cfg, []byte("{}"))
+	req, err := resolveUploadTarget(cfg).newRequest(cfg, []byte("{}"))
 	if err != nil {
-		t.Fatalf("buildRequestAndClient returned unexpected error: %v", err)
+		t.Fatalf("newRequest returned unexpected error: %v", err)
 	}
 
 	wantHost := "error-tracking-intake.datadoghq.com"

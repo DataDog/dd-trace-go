@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -30,7 +31,21 @@ import (
 var (
 	mu           sync.Mutex
 	activeLLMObs *LLMObs
+	// isRunning reports whether an LLMObs instance is running. The tracer reads it at
+	// span start and injection, where reading activeLLMObs would race and taking a
+	// lock would cost too much.
+	isRunning atomic.Bool
 )
+
+// Enabled reports whether LLMObs is running.
+func Enabled() bool { return isRunning.Load() }
+
+// SetEnabledForTesting overrides Enabled and returns a function that restores it.
+// It is only for tests of packages that cannot start LLMObs.
+func SetEnabledForTesting(enabled bool) (restore func()) {
+	prev := isRunning.Swap(enabled)
+	return func() { isRunning.Store(prev) }
+}
 
 var (
 	errLLMObsNotEnabled        = errors.New("LLMObs is not enabled. Ensure the tracer has been started with the option tracer.WithLLMObsEnabled(true) or set DD_LLMOBS_ENABLED=true")
@@ -144,14 +159,15 @@ type LLMObs struct {
 	bufEvalMetricsSize int // cumulative JSON size of buffered eval metrics
 
 	// lifecycle
-	mu            sync.Mutex
-	running       bool
-	wg            sync.WaitGroup // tracks in-flight async batchSend goroutines only (not the main loop)
-	stopCh        chan struct{}  // signal stop
-	stoppedCh     chan struct{}  // closed when the main run loop exits
-	flushNowCh    chan struct{}
-	flushSyncCh   chan chan struct{} // synchronous flush: send a done channel, blocks until flush completes
-	flushInterval time.Duration
+	ownsHTTPClient bool // Stop releases idle connections on clients created by LLMObs
+	mu             sync.Mutex
+	running        bool
+	wg             sync.WaitGroup // tracks in-flight async batchSend goroutines only (not the main loop)
+	stopCh         chan struct{}  // signal stop
+	stoppedCh      chan struct{}  // closed when the main run loop exits
+	flushNowCh     chan struct{}
+	flushSyncCh    chan chan struct{} // synchronous flush: send a done channel, blocks until flush completes
+	flushInterval  time.Duration
 }
 
 func newLLMObs(cfg *config.Config, tracer Tracer) (*LLMObs, error) {
@@ -161,20 +177,22 @@ func newLLMObs(cfg *config.Config, tracer Tracer) (*LLMObs, error) {
 	if cfg.MLApp == "" {
 		return nil, errMLAppRequired
 	}
-	if cfg.TracerConfig.HTTPClient == nil {
+	ownsHTTPClient := cfg.TracerConfig.HTTPClient == nil
+	if ownsHTTPClient {
 		cfg.TracerConfig.HTTPClient = cfg.DefaultHTTPClient()
 	}
 	return &LLMObs{
-		Config:        cfg,
-		Transport:     transport.New(cfg),
-		Tracer:        tracer,
-		spanEventsCh:  make(chan *transport.LLMObsSpanEvent),
-		evalMetricsCh: make(chan *transport.LLMObsMetric),
-		stopCh:        make(chan struct{}),
-		stoppedCh:     make(chan struct{}),
-		flushNowCh:    make(chan struct{}, 1),
-		flushSyncCh:   make(chan chan struct{}),
-		flushInterval: defaultFlushInterval,
+		ownsHTTPClient: ownsHTTPClient,
+		Config:         cfg,
+		Transport:      transport.New(cfg),
+		Tracer:         tracer,
+		spanEventsCh:   make(chan *transport.LLMObsSpanEvent),
+		evalMetricsCh:  make(chan *transport.LLMObsMetric),
+		stopCh:         make(chan struct{}),
+		stoppedCh:      make(chan struct{}),
+		flushNowCh:     make(chan struct{}, 1),
+		flushSyncCh:    make(chan chan struct{}),
+		flushInterval:  defaultFlushInterval,
 	}, nil
 }
 
@@ -213,6 +231,7 @@ func Start(cfg config.Config, tracer Tracer, startErr error) (err error) {
 	mu.Lock()
 	defer mu.Unlock()
 	if activeLLMObs != nil {
+		isRunning.Store(false)
 		activeLLMObs.Stop()
 	}
 	if startErr != nil {
@@ -227,6 +246,7 @@ func Start(cfg config.Config, tracer Tracer, startErr error) (err error) {
 	}
 	activeLLMObs = l
 	activeLLMObs.Run()
+	isRunning.Store(true)
 	return nil
 }
 
@@ -236,6 +256,7 @@ func Stop() {
 	defer mu.Unlock()
 
 	if activeLLMObs != nil {
+		isRunning.Store(false)
 		activeLLMObs.Stop()
 		activeLLMObs = nil
 	}
@@ -400,6 +421,9 @@ func (l *LLMObs) Stop() {
 	<-l.stoppedCh
 	// Wait for any async batchSend goroutines that were in flight when the loop stopped.
 	l.wg.Wait()
+	if l.ownsHTTPClient {
+		l.Config.TracerConfig.HTTPClient.CloseIdleConnections()
+	}
 }
 
 // drainChannels pulls everything currently buffered in the channels into our in-memory buffers.
@@ -535,9 +559,11 @@ func (l *LLMObs) StartSpan(ctx context.Context, kind SpanKind, name string, cfg 
 	}
 	apmSpan, ctx := l.Tracer.StartSpan(ctx, spanName, startCfg)
 	span := &Span{
-		name:      spanName,
-		apm:       apmSpan,
-		startTime: cfg.StartTime,
+		name:       spanName,
+		apm:        apmSpan,
+		spanID:     apmSpan.SpanID(),
+		apmTraceID: apmSpan.TraceID(),
+		startTime:  cfg.StartTime,
 	}
 	if !l.Config.Enabled {
 		log.Warn("llmobs: LLMObs span was started without enabling LLMObs") //errtrack:ignore caller used the LLMObs API before enabling it
@@ -558,6 +584,14 @@ func (l *LLMObs) StartSpan(ctx context.Context, kind SpanKind, name string, cfg 
 		span.llmTraceID = newLLMObsTraceID()
 	}
 
+	switch {
+	case span.parent != nil:
+		span.wireTraceID = span.parent.wireTraceID
+		span.sampleRate, span.samplingDecision = span.parent.sampleRate, span.parent.samplingDecision
+	case span.propagated != nil:
+		span.wireTraceID = span.propagated.WireTraceID
+		span.sampleRate, span.samplingDecision = span.propagated.SampleRate, span.propagated.SamplingDecision
+	}
 	span.parentAgentName, span.parentAgentSpanID = resolveParentAgent(span.parent, span.propagated)
 
 	span.mlApp = cfg.MLApp
@@ -579,6 +613,8 @@ func (l *LLMObs) StartSpan(ctx context.Context, kind SpanKind, name string, cfg 
 	if span.sessionID == "" {
 		span.sessionID = span.propagatedSessionID()
 	}
+	sessionID := span.sessionID // a copy: Annotate later rewrites the field
+	span.wireSessionID.Store(&sessionID)
 	if span.mlApp == "" {
 		span.mlApp = span.propagatedMLApp()
 		if span.mlApp == "" {

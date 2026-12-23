@@ -138,7 +138,7 @@ func TestTrace200(t *testing.T) {
 	var called, traced bool
 
 	router := echo.New()
-	router.Use(Middleware(WithService("foobar")))
+	router.Use(Middleware(WithService("foobar"), WithCustomTag(ext.ServiceName, "custom-service")))
 	router.GET("/user/:id", func(c *echo.Context) error {
 		called = true
 		var span *tracer.Span
@@ -147,7 +147,7 @@ func TestTrace200(t *testing.T) {
 
 		// we patch the span on the request context.
 		span.SetTag("test.echo", "echony")
-		assert.Equal(ms.Tag(ext.ServiceName), "foobar")
+		assert.Equal("custom-service", ms.Tag(ext.ServiceName))
 		return c.NoContent(200)
 	})
 
@@ -168,7 +168,7 @@ func TestTrace200(t *testing.T) {
 	span := spans[0]
 	assert.Equal("http.request", span.OperationName())
 	assert.Equal(ext.SpanTypeWeb, span.Tag(ext.SpanType))
-	assert.Equal("foobar", span.Tag(ext.ServiceName))
+	assert.Equal("custom-service", span.Tag(ext.ServiceName))
 	assert.Equal("echony", span.Tag("test.echo"))
 	assert.Contains(span.Tag(ext.ResourceName), "/user/:id")
 	assert.Equal("200", span.Tag(ext.HTTPCode))
@@ -930,5 +930,37 @@ func BenchmarkEchoWithTracing(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		mux.ServeHTTP(w, r)
+	}
+}
+
+// TestIgnoredErrorKeepsStatus checks that excluding an error with WithErrorCheck
+// hides the error from the span but not the status code the error produces.
+func TestIgnoredErrorKeepsStatus(t *testing.T) {
+	ignoreAll := WithErrorCheck(func(error) bool { return false })
+	for name, tt := range map[string]struct {
+		err    error
+		code   int
+		status string
+	}{
+		"http error":  {err: echo.NewHTTPError(http.StatusNotFound, "not found"), code: 404, status: "404"},
+		"plain error": {err: errors.New("boom"), code: 500, status: "500"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			router := echo.New()
+			router.Use(Middleware(ignoreAll))
+			router.GET("/err", func(c *echo.Context) error { return tt.err })
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/err", nil))
+			assert.Equal(t, tt.code, w.Code)
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, tt.status, spans[0].Tag(ext.HTTPCode))
+			assert.NotContains(t, spans[0].Tags(), ext.ErrorMsg)
+			assert.NotContains(t, spans[0].Tags(), ext.ErrorNoStackTrace)
+		})
 	}
 }

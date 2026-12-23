@@ -17,6 +17,7 @@ jobs:
 
     steps:
       - name: Get GitHub Token via dd-octo-sts
+        if: github.event.pull_request.head.repo.full_name == github.repository
         id: generate-token
         uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         with:
@@ -26,12 +27,12 @@ jobs:
       - name: Check code freeze status
         id: check
         env:
-          GITHUB_TOKEN: "${{ steps.generate-token.outputs.token }}"
+          GITHUB_TOKEN: "${{ steps.generate-token.outputs.token || secrets.GITHUB_TOKEN }}"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -e
 
           REPO="${{ github.repository }}"
-          PR_NUMBER="${{ github.event.pull_request.number }}"
 
           echo "Checking code freeze status for PR #$PR_NUMBER..."
 
@@ -74,8 +75,9 @@ jobs:
         if: github.event.pull_request.head.repo.full_name == github.repository
         env:
           GITHUB_TOKEN: "${{ steps.generate-token.outputs.token }}"
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          SHA="${{ github.event.pull_request.head.sha }}"
+          SHA="$PR_HEAD_SHA"
           REPO="${{ github.repository }}"
           CONTEXT="code-freeze"
 

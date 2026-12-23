@@ -18,6 +18,17 @@
 //	ciselect -changed-files <file> -explain         # human-readable, for job summaries
 //	ciselect -changed-files <file> -contrib-modules # module dirs, or ALL
 //	ciselect -changed-files <file> -otelc-suites    # otelc lane suites, or ALL/NONE
+//	ciselect -list-otelc-modules                    # full otelc module list, then exit
+//	ciselect -list-otelc-suites                     # full otelc suite list, then exit
+//	ciselect -benchmarks -base-ref origin/main      # benchmark selection, report only
+//	ciselect -benchmarks -changed-files <file>      # benchmark selection, head graph only
+//	ciselect -bench-check-results <dir> -bench-manifests <dir>  # gate check of benchmark results
+//
+// -benchmarks reports the registered benchmarks in
+// .gitlab/benchmarks/micro/gitlab-ci.yml that the change set requires.
+//
+// -list-otelc-modules and -list-otelc-suites print the full otelc module or
+// suite list and exit before reading -changed-files.
 //
 // With no -changed-files, the list is read from stdin. An empty list means
 // "unknown", which enables every gate.
@@ -29,7 +40,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -50,6 +63,15 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	asContrib := fs.Bool("contrib-modules", false, "emit contrib module directories to test, or ALL")
 	asOtelcSuites := fs.Bool("otelc-suites", false, "emit the otelc lane's integration suites, or ALL/NONE")
 	asOrchestrionSuites := fs.Bool("orchestrion-suites", false, "emit the orchestrion lane's integration suites, or ALL/NONE")
+	asListOtelcModules := fs.Bool("list-otelc-modules", false, "emit the full otelc module list, one per line, and exit")
+	asListOtelcSuites := fs.Bool("list-otelc-suites", false, "emit the full otelc suite list, one per line, and exit")
+	asBenchmarks := fs.Bool("benchmarks", false, "report the registered benchmarks that the change set requires, and exit")
+	baseRef := fs.String("base-ref", "", "with -benchmarks, compare HEAD with its merge base against this ref")
+	benchFull := fs.String("bench-full", "", "with -benchmarks, select every registered benchmark for this reason")
+	benchOut := fs.String("bench-out", "", "with -benchmarks, write the selection files to this directory")
+	benchCheck := fs.String("bench-check-results", "", "check the benchmark results in this directory, and exit")
+	benchManifests := fs.String("bench-manifests", "", "with -bench-check-results, the directory of the group manifests")
+	benchPipeline := fs.String("bench-pipeline", "", "with -bench-check-results, the pipeline that the results must come from")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -58,6 +80,52 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
+
+	// -list-otelc-modules and -list-otelc-suites are discovery flags: they do
+	// not read a change set and return before the classifier runs.
+	if *asListOtelcModules {
+		mods, err := discoverOtelcModules(root)
+		if err != nil {
+			return err
+		}
+		for _, m := range mods {
+			fmt.Fprintln(stdout, m)
+		}
+		return nil
+	}
+	if *asListOtelcSuites {
+		suites, err := loadOtelcSuitesOnly(root)
+		if err != nil {
+			return err
+		}
+		for _, s := range slices.Sorted(maps.Keys(suites)) {
+			fmt.Fprintln(stdout, s)
+		}
+		return nil
+	}
+
+	if *benchCheck != "" {
+		return checkBenchResults(root, *benchCheck, *benchManifests, *benchPipeline, stdout)
+	}
+	if *asBenchmarks {
+		src := stdin
+		if *changedFiles != "" && *baseRef == "" {
+			f, err := os.Open(*changedFiles)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			src = f
+		}
+		return runBenchmarks(root, benchOptions{
+			Target:     *baseRef,
+			Changes:    src,
+			FullReason: *benchFull,
+			OutDir:     *benchOut,
+			JSON:       *asJSON,
+		}, stdout)
+	}
+
 	t, err := loadTable(root)
 	if err != nil {
 		return err

@@ -587,6 +587,17 @@ func TestSetDataStreamsIntakeBufferSize(t *testing.T) {
 	assert.Contains(t, strings.Join(tp.Logs(), "\n"), "datastreams: ignoring non-positive intake buffer size")
 }
 
+func TestSetFeatureFlagsIgnoresBlankFlags(t *testing.T) {
+	rec := new(telemetrytest.RecordClient)
+	defer telemetry.MockClient(rec)()
+
+	cfg := &Config{}
+	cfg.SetFeatureFlags([]string{"", " ", "\t\n", "\u2003"}, telemetry.OriginCode)
+	assert.Empty(t, cfg.FeatureFlags())
+	assert.False(t, cfg.HasFeature(""))
+	telemetrytest.CheckConfig(t, rec.Configuration, "DD_TRACE_FEATURES", "")
+}
+
 func TestSetFeatureFlagsReportsFullList(t *testing.T) {
 	resetGlobalState()
 	defer resetGlobalState()
@@ -597,8 +608,9 @@ func TestSetFeatureFlagsReportsFullList(t *testing.T) {
 	cfg := Get()
 	require.NotNil(t, cfg)
 
-	cfg.SetFeatureFlags([]string{"b", "a"}, telemetry.OriginCode)
-	cfg.SetFeatureFlags([]string{"c"}, telemetry.OriginCode)
+	cfg.SetFeatureFlags([]string{" b ", "a", "", " \t\n"}, telemetry.OriginCode)
+	cfg.SetFeatureFlags([]string{"c", "a", ""}, telemetry.OriginCode)
+	assert.Equal(t, map[string]struct{}{"a": {}, "b": {}, "c": {}}, cfg.FeatureFlags())
 
 	var (
 		found bool
@@ -1074,6 +1086,73 @@ func TestOTLPGenericHeadersNotSharedBetweenSignals(t *testing.T) {
 	assert.Equal(t, map[string]string{"api-key": "generic", "Content-Type": OTLPContentTypeHeader}, cfg.OTLPTraceHeaders())
 	assert.Equal(t, map[string]string{"api-key": "generic"}, cfg.OTLPMetricsHeaders())
 	assert.Equal(t, map[string]string{"api-key": "generic"}, cfg.OTLPLogsHeaders())
+}
+
+func TestOTLPTLSFiles(t *testing.T) {
+	t.Run("unset", func(t *testing.T) {
+		cfg := loadConfig()
+
+		for _, files := range tlsFilesOf(cfg) {
+			assert.Equal(t, OTLPTLSFiles{}, files)
+		}
+	})
+
+	t.Run("signal and generic levels are kept apart", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "/generic-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/generic-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/generic-key.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/logs-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE", "/logs-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY", "/logs-key.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "/metrics-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE", "/metrics-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY", "/metrics-key.pem")
+
+		cfg := loadConfig()
+
+		generic := OTLPTLSFiles{Certificate: "/generic-ca.pem", ClientCertificate: "/generic-cert.pem", ClientKey: "/generic-key.pem"}
+		logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{Certificate: "/logs-ca.pem", ClientCertificate: "/logs-cert.pem", ClientKey: "/logs-key.pem"}, logs)
+		assert.Equal(t, generic, logsGeneric)
+		metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{Certificate: "/metrics-ca.pem", ClientCertificate: "/metrics-cert.pem", ClientKey: "/metrics-key.pem"}, metrics)
+		assert.Equal(t, generic, metricsGeneric)
+	})
+
+	t.Run("empty signal value leaves only the generic level", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "/generic-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "")
+
+		cfg := loadConfig()
+
+		logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{}, logs)
+		assert.Equal(t, "/generic-ca.pem", logsGeneric.Certificate)
+		metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{}, metrics)
+		assert.Equal(t, "/generic-ca.pem", metricsGeneric.Certificate)
+	})
+
+	t.Run("keys are listed in the supported configurations", func(t *testing.T) {
+		for _, signal := range []string{"", "LOGS_", "METRICS_"} {
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CERTIFICATE", "/ca.pem")
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CLIENT_CERTIFICATE", "/cert.pem")
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CLIENT_KEY", "/key.pem")
+		}
+		tp := new(log.RecordLogger)
+		defer log.UseLogger(tp)()
+
+		loadConfig()
+
+		assert.NotContains(t, strings.Join(tp.Logs(), "\n"), "unlisted environment variable")
+	})
+}
+
+func tlsFilesOf(cfg *Config) []OTLPTLSFiles {
+	logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+	metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+	return []OTLPTLSFiles{logs, logsGeneric, metrics, metricsGeneric}
 }
 
 func TestOTLPExportMode(t *testing.T) {
@@ -1710,12 +1789,21 @@ func TestOTLPLogsProtocol(t *testing.T) {
 		assert.Equal(t, "grpc", protocol)
 	})
 
+	t.Run("accepts http/json from the signal key and from the generic key", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "HTTP/JSON")
+		assert.Equal(t, "http/json", loadConfig().OTLPLogsProtocol())
+
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+		assert.Equal(t, "http/json", loadConfig().OTLPLogsProtocol())
+	})
+
 	t.Run("unsupported OTEL_EXPORTER_OTLP_LOGS_PROTOCOL falls back to generic", func(t *testing.T) {
 		logger := new(log.RecordLogger)
 		defer log.UseLogger(logger)()
 		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
 		t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc")
-		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "http/json")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "websocket")
 		assert.Equal(t, "grpc", loadConfig().OTLPLogsProtocol())
 		assert.Contains(t, strings.Join(logger.Logs(), "\n"), "Unsupported OTEL_EXPORTER_OTLP_LOGS_PROTOCOL value")
 	})
@@ -1986,15 +2074,16 @@ func TestOTLPLogsConfigTelemetry(t *testing.T) {
 
 		loadConfig()
 
-		for _, key := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL"} {
+		// The endpoint is still read twice: once for the OTLP signals, once by the
+		// environment-only runtime metrics reader. The protocol is read only by the OTLP signals.
+		for key, want := range map[string]int{"OTEL_EXPORTER_OTLP_ENDPOINT": 2, "OTEL_EXPORTER_OTLP_PROTOCOL": 1} {
 			var reports int
 			for _, cfg := range recorder.Configuration {
 				if cfg.Name == key && cfg.Origin == telemetry.OriginEnvVar {
 					reports++
 				}
 			}
-			// Once for the OTLP signals, once for the environment-only runtime metrics reader.
-			assert.Equal(t, 2, reports, key)
+			assert.Equal(t, want, reports, key)
 		}
 	})
 }
@@ -3005,6 +3094,9 @@ func TestRuntimeMetricsProtocol(t *testing.T) {
 		{"signal over generic", "http/protobuf", "grpc", "grpc"},
 		{"generic fallback", "grpc", "", "grpc"},
 		{"normalized", "  GRPC  ", "", "grpc"},
+		{"http/json from signal", "", "HTTP/JSON", "http/json"},
+		{"http/json from generic", "http/json", "", "http/json"},
+		{"empty defaults to http/protobuf", "", "", "http/protobuf"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("OTEL_EXPORTER_OTLP_PROTOCOL", tc.generic)
@@ -3012,6 +3104,57 @@ func TestRuntimeMetricsProtocol(t *testing.T) {
 			assert.Equal(t, tc.expected, loadConfig().RuntimeMetricsProtocol())
 		})
 	}
+
+	t.Run("unsupported value warns and falls back to http/protobuf", func(t *testing.T) {
+		logger := new(log.RecordLogger)
+		defer log.UseLogger(logger)()
+		t.Setenv("DD_METRICS_OTEL_ENABLED", "true")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "websocket")
+		assert.Equal(t, "http/protobuf", loadConfig().RuntimeMetricsProtocol())
+		assert.Contains(t, strings.Join(logger.Logs(), "\n"), "Unsupported OTEL_EXPORTER_OTLP_METRICS_PROTOCOL value")
+	})
+
+	t.Run("unsupported value does not warn when OTel metrics are off", func(t *testing.T) {
+		logger := new(log.RecordLogger)
+		defer log.UseLogger(logger)()
+		t.Setenv("DD_METRICS_OTEL_ENABLED", "false")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "websocket")
+		assert.Equal(t, "http/protobuf", loadConfig().RuntimeMetricsProtocol())
+		assert.NotContains(t, strings.Join(logger.Logs(), "\n"), "Unsupported OTEL_EXPORTER_OTLP_METRICS_PROTOCOL value")
+	})
+}
+
+func TestOTLPCompression(t *testing.T) {
+	t.Run("defaults to none", func(t *testing.T) {
+		cfg := loadConfig()
+		assert.Equal(t, "none", cfg.OTLPLogsCompression())
+		assert.Equal(t, "none", cfg.RuntimeMetricsCompression())
+	})
+
+	t.Run("generic key applies to both signals", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_COMPRESSION", " GZIP ")
+		cfg := loadConfig()
+		assert.Equal(t, "gzip", cfg.OTLPLogsCompression())
+		assert.Equal(t, "gzip", cfg.RuntimeMetricsCompression())
+	})
+
+	t.Run("signal key wins over generic", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "none")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "none")
+		cfg := loadConfig()
+		assert.Equal(t, "none", cfg.OTLPLogsCompression())
+		assert.Equal(t, "none", cfg.RuntimeMetricsCompression())
+	})
+
+	t.Run("unsupported value warns and falls back to none", func(t *testing.T) {
+		logger := new(log.RecordLogger)
+		defer log.UseLogger(logger)()
+		t.Setenv("DD_LOGS_OTEL_ENABLED", "true")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "zstd")
+		assert.Equal(t, "none", loadConfig().OTLPLogsCompression())
+		assert.Contains(t, strings.Join(logger.Logs(), "\n"), "Unsupported OTEL_EXPORTER_OTLP_LOGS_COMPRESSION value")
+	})
 }
 
 func TestRuntimeMetricsEndpoint(t *testing.T) {
@@ -3201,4 +3344,64 @@ func TestInjectDatadogAttributeEnabled(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOtelResourceAttributesWithSpaces(t *testing.T) {
+	t.Run("single tag with a space and a trailing comma", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,")
+
+		assert.Equal(t, map[string]any{"service": "my app"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("several tags with spaces", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=my app,custom=a b")
+
+		assert.Equal(t, map[string]any{"service": "my app", "custom": "a b"}, loadConfig().GlobalTags())
+	})
+}
+
+func TestOtelResourceAttributesGlobalTags(t *testing.T) {
+	t.Run("a ':' in a key is kept in the tag name", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a:b=v,k=x")
+
+		assert.Equal(t, map[string]any{"a:b": "v", "k": "x"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("percent-encoded separators are decoded", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+
+		assert.Equal(t, "comma,equals=value", loadConfig().GlobalTags()["resource.test"])
+	})
+
+	t.Run("percent-encoded spaces and colons are decoded", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "k=hello%20world,a%3Ab=v")
+
+		assert.Equal(t, map[string]any{"k": "hello world", "a:b": "v"}, loadConfig().GlobalTags())
+	})
+
+	t.Run("an unencoded '%' discards the whole value", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel,discount=50%")
+
+		assert.Nil(t, loadConfig().GlobalTags())
+	})
+
+	t.Run("DD_TAGS wins over OTEL_RESOURCE_ATTRIBUTES", func(t *testing.T) {
+		t.Setenv("DD_TAGS", "k:v")
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "other=x")
+
+		assert.Equal(t, map[string]any{"k": "v"}, loadConfig().GlobalTags())
+	})
+}
+
+func TestDiscardedOtelResourceAttributesFallBackToDDValues(t *testing.T) {
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel-service,service.version=9.9.9,deployment.environment=otel-env,invalid")
+	t.Setenv("DD_SERVICE", "dd-service")
+	t.Setenv("DD_VERSION", "1.2.3")
+	t.Setenv("DD_ENV", "dd-env")
+
+	cfg := loadConfig()
+
+	assert.Equal(t, "dd-service", cfg.ServiceName())
+	assert.Equal(t, "1.2.3", cfg.Version())
+	assert.Equal(t, "dd-env", cfg.Env())
 }

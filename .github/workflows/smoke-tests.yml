@@ -34,15 +34,17 @@ permissions:
   id-token: write
   contents: read
 
-# Overlapping runs would double the seed writes: two run_id-keyed
-# entries per key. The group carries a literal prefix: group names are
-# repository-scoped (a bare ref group cancelled the main-branch-tests
-# nightly, 2026-10-30), and in a workflow_call run github.workflow
+# On main each run gets its own group, so a newer commit never cancels
+# the run for an older one. The cost: a nightly and a dispatch that
+# overlap there both write their run_id-keyed seed entries. The group
+# carries a literal prefix: group names are
+# repository-scoped (a bare ref group can cancel another workflow's
+# nightly), and in a workflow_call run github.workflow
 # resolves to the caller's name, so the workflow-name form would join
 # a caller's own group and its cancel-in-progress could cancel that
 # caller.
 concurrency:
-  group: smoke-tests-${{ github.ref }}
+  group: smoke-tests-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -65,7 +67,7 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go
         with:
-          go-version: "1.27"
+          go-version: stable
           check-latest: "true"
           workload: smoke-setup
           # Default-branch seed set: only the nightly schedule and a
@@ -78,7 +80,7 @@ jobs:
         id: tools
         uses: ./.github/actions/tools-cache
         with:
-          go-version: ${{ steps.setup-go.outputs.go-version }}
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       - name: Compile dd-trace-go with updated dependencies (sandboxed)
@@ -151,7 +153,7 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go
         with:
-          go-version: "1.27"
+          go-version: stable
           check-latest: "true"
           workload: smoke-deps-update
           seed: "true"
@@ -160,7 +162,7 @@ jobs:
         id: tools
         uses: ./.github/actions/tools-cache
         with:
-          go-version: ${{ steps.setup-go.outputs.go-version }}
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       - name: Capture trusted commit SHA
@@ -235,20 +237,22 @@ jobs:
             tar -C "${GITHUB_WORKSPACE}" -xf "${SAFE}/coverage.tar"
           fi
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ env.TEST_RESULTS }}
-          tags: go:stable,arch:${{ runner.arch }},os:${{ runner.os }}
+          tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
 
       - name: Merge contrib coverage files
         if: always() && steps.restore.outcome == 'success'
@@ -263,7 +267,7 @@ jobs:
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d9548b1c3c4ab639d5d3ab29a1508af188975f77
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: coverage-contrib-merged.txt
           format: go-coverprofile
 
@@ -272,14 +276,14 @@ jobs:
       # post-sandbox step, and this local action must be no different:
       # loading action code from a tampered workspace with id-token
       # write available would let attacker-controlled steps request an
-      # OIDC token even though the guarded dd-sts step never ran.
+      # OIDC token even though the guarded dd-wif step never ran.
       - name: Report cache metrics to Datadog
         if: always() && steps.restore.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/cache-metrics
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
 
   smoke-test-tracer:
     name: Test dd-trace-go
@@ -296,7 +300,7 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go
         with:
-          go-version: "1.26"
+          go-version: oldstable
           check-latest: "true"
           workload: smoke-tracer
           seed: "true"
@@ -305,7 +309,7 @@ jobs:
         id: tools
         uses: ./.github/actions/tools-cache
         with:
-          go-version: ${{ steps.setup-go.outputs.go-version }}
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       # The gotesting fixture tests resolve orchestrion through their `go run`
@@ -326,20 +330,22 @@ jobs:
         if: always()
         uses: ./.github/actions/supported_configurations_validation
       - name: Get Datadog credentials
-        id: dd-sts
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: dd-trace-go
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
       - name: Upload the results to Datadog CI App
         if: always()
         continue-on-error: true
         uses: ./.github/actions/dd-ci-upload
         with:
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ env.TEST_RESULTS }}
-          tags: go:1.26,arch:${{ runner.arch }},os:${{ runner.os }}
+          tags: go:${{ steps.setup-go.outputs.go-version-key }},arch:${{ runner.arch }},os:${{ runner.os }}
 
       - name: Report cache metrics to Datadog
         if: always()
@@ -347,7 +353,7 @@ jobs:
         uses: ./.github/actions/cache-metrics
         with:
           cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
-          dd-api-key: ${{ steps.dd-sts.outputs.api_key }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
 
   check-gen-files:
     name: Check generated files and go mod files are up-to-date.
@@ -369,7 +375,7 @@ jobs:
         id: setup-go
         uses: ./.github/actions/setup-go
         with:
-          go-version: "1.26"
+          go-version: oldstable
           check-latest: "true"
           workload: smoke-gen
           seed: "true"
@@ -378,7 +384,7 @@ jobs:
         id: tools
         uses: ./.github/actions/tools-cache
         with:
-          go-version: ${{ steps.setup-go.outputs.go-version }}
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       - name: Run generate scripts and check diff
@@ -512,6 +518,16 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.26" # lowest supported version, so this checks the floor
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Name the repository: in a workflow_call run, the default is the caller's repository,
+          # which may not contain go-retry.sh.
+          repository: DataDog/dd-trace-go
+          ref: ${{ inputs.ref || github.ref }}
+          sparse-checkout: |-
+            .github/workflows/apps/go-retry.sh
+          sparse-checkout-cone-mode: false
       - name: Resolve orchestrion/all as an external consumer would
         id: resolve
         run: |-
@@ -521,6 +537,7 @@ jobs:
 
           # Build the throwaway consumer outside the workspace, so no go.work or replace
           # directive above it can influence resolution.
+          source "${GITHUB_WORKSPACE}/.github/workflows/apps/go-retry.sh"
           work=$(mktemp -d)
           cd "$work"
           go mod init ci.local/orchestrion-all-resolve-check
@@ -555,11 +572,12 @@ jobs:
           want=$(go list -m -f '{{.Version}}' "$module@$REF")
 
           echo "::group::go get $module@$REF"
-          go get "$module@$REF"
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go get "$module@$REF"
           echo "::endgroup::"
 
           echo "::group::go mod tidy"
-          go mod tidy
+          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go mod tidy
           echo "::endgroup::"
 
           # Without the pin, `go mod tidy` silently settles on an older published

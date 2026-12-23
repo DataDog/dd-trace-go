@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-lambda-go/lambda"
@@ -135,9 +136,15 @@ const (
 	awsLambdaServerPortEnvVar = "_LAMBDA_SERVER_PORT"
 )
 
+// manuallyWrapped records that the application wrapped its handler with
+// WrapFunction or WrapLambdaHandlerInterface. Both run before aws-lambda-go's
+// start, so wrapOrchestrion can check it to avoid wrapping the handler twice.
+var manuallyWrapped atomic.Bool
+
 // WrapLambdaHandlerInterface is used to instrument your lambda functions.
 // It returns a modified handler that can be passed directly to the lambda.StartHandler function from aws-lambda-go.
 func WrapLambdaHandlerInterface(handler lambda.Handler, cfg *Config) lambda.Handler {
+	manuallyWrapped.Store(true)
 	setupAppSec()
 	listeners := initializeListeners(cfg)
 	return wrapper.WrapHandlerInterfaceWithListeners(handler, listeners...)
@@ -146,6 +153,7 @@ func WrapLambdaHandlerInterface(handler lambda.Handler, cfg *Config) lambda.Hand
 // WrapFunction is used to instrument your lambda functions.
 // It returns a modified handler that can be passed directly to the lambda.Start function from aws-lambda-go.
 func WrapFunction(handler interface{}, cfg *Config) interface{} {
+	manuallyWrapped.Store(true)
 	setupAppSec()
 	listeners := initializeListeners(cfg)
 	return wrapper.WrapHandlerWithListeners(handler, listeners...)
@@ -428,5 +436,19 @@ func setupAppSec() {
 		} else {
 			logger.Debug(fmt.Sprintf("successfully set %s=%d", UniversalInstrumentation, 1))
 		}
+	}
+}
+
+// The extension forwards feature flag config requests with the API key it
+// resolved (e.g. from DD_API_KEY_SECRET_ARN). Only use it when DD_API_KEY is
+// unset: an extension without that route returns 404, and the tracer does not
+// fall back to the default endpoint. This runs in init so that it happens
+// before main creates a feature flag provider.
+func init() { setFeatureFlagsBaseURL(ddExtensionFilePath) }
+
+func setFeatureFlagsBaseURL(extensionPath string) {
+	const baseURL = "DD_FEATURE_FLAGS_CONFIGURATION_SOURCE_AGENTLESS_BASE_URL"
+	if _, err := os.Stat(extensionPath); err == nil && env.Get("DD_API_KEY") == "" && env.Get(baseURL) == "" {
+		_ = os.Setenv(baseURL, "http://127.0.0.1:8126")
 	}
 }

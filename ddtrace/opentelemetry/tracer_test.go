@@ -253,7 +253,7 @@ func TestSpanContext(t *testing.T) {
 	assert.Equal("000000000000000000000000075bcd15", sctx.TraceID().String())
 	assert.Equal("0000000000000010", sctx.SpanID().String())
 	assert.Equal("dd=s:2;o:rum;p:0000000000000010;t.usr.id:baz64~~", sctx.TraceState().String())
-	assert.Equal(true, sctx.IsRemote())
+	assert.False(sctx.IsRemote())
 }
 
 func TestForceFlush(t *testing.T) {
@@ -649,4 +649,38 @@ func Test_otelCtxToDDCtx_SamplingDecision_Priority(t *testing.T) {
 	ctx = &otelCtxToDDCtx{parentSpanCtx}
 	assert.Equal(t, uint32(1), ctx.SamplingDecision())
 	assert.EqualValues(t, ext.PriorityAutoReject, *ctx.Priority())
+}
+
+func TestSpanFromRemoteOtelContextRestoresDatadogTracestate(t *testing.T) {
+	tr := NewTracerProvider(tracer.WithLogStartup(false)).Tracer("")
+	defer tracer.Stop()
+
+	state, err := oteltrace.ParseTraceState("dd=s:2;o:synthetics;t.dm:-3;t.foo:bar;p:0123456789abcdef,other=value")
+	require.NoError(t, err)
+	parent := oteltrace.NewSpanContext(oteltrace.SpanContextConfig{
+		TraceID:    oteltrace.TraceID{0xAA},
+		SpanID:     oteltrace.SpanID{0x01},
+		TraceFlags: oteltrace.FlagsSampled,
+		TraceState: state,
+		Remote:     true,
+	})
+
+	ctx, span := tr.Start(oteltrace.ContextWithRemoteSpanContext(context.Background(), parent), "child")
+	defer span.End()
+
+	ddSpan, ok := tracer.SpanFromContext(ctx)
+	require.True(t, ok)
+	priority, ok := ddSpan.Context().SamplingPriority()
+	require.True(t, ok)
+	assert.Equal(t, ext.PriorityUserKeep, priority)
+	assert.Equal(t, "0123456789abcdef", ddSpan.AsMap()["_dd.parent_id"])
+
+	carrier := tracer.TextMapCarrier{}
+	require.NoError(t, tracer.Inject(ddSpan.Context(), carrier))
+	assert.Equal(t, "synthetics", carrier["x-datadog-origin"])
+	assert.Contains(t, carrier["x-datadog-tags"], "_dd.p.dm=-3")
+	assert.Contains(t, carrier["x-datadog-tags"], "_dd.p.foo=bar")
+	assert.Contains(t, carrier["tracestate"], "s:2")
+	assert.Contains(t, carrier["tracestate"], "t.dm:-3")
+	assert.Contains(t, carrier["tracestate"], "other=value")
 }

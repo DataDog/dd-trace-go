@@ -21,8 +21,9 @@ const (
 	bridgePinnedOK = 3
 )
 
-// spanContextWithOwner records s as the owner of sc and returns sc. The woven spanStart calls it
-// before the span is shared. Tests call it to make a span borrowable in builds without Orchestrion.
+// spanContextWithOwner records s as the owner of sc and returns sc. The woven tracer calls it
+// before the span is shared. Tests call it to make a span borrowable in builds without Orchestrion
+// or otelc.
 func spanContextWithOwner(sc *SpanContext, s *Span) *SpanContext {
 	sc.bridgeOwner = s
 	return sc

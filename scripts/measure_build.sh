@@ -11,8 +11,9 @@ set -euo pipefail
 #
 # Options:
 #   --sample NAME         Sample to build (default: net_http)
-#   --mode MODE           Build mode: standard or orchestrion (required)
+#   --mode MODE           Build mode: standard, orchestrion, or otelc (required)
 #   --output PATH         Output JSON file path (default: stdout)
+#   --cache MODE          Build cache: cold or warm (default: cold)
 #   --repeats N           Number of build repeats (default: 3)
 #   -h, --help            Show this help message
 #
@@ -31,12 +32,13 @@ usage() {
 Usage: $(basename "${BASH_SOURCE[0]}") [OPTIONS]
 
 Measure build time and binary size for Orchestrion integration samples.
-Builds are performed with a cold build cache to measure full compilation cost.
+Cold builds measure full compilation cost. Warm builds reuse the Go build cache.
 
 Options:
   --sample NAME         Sample to build (default: net_http)
-  --mode MODE           Build mode: standard or orchestrion (required)
+  --mode MODE           Build mode: standard, orchestrion, or otelc (required)
   --output PATH         Output JSON file path (default: stdout)
+  --cache MODE          Build cache: cold or warm (default: cold)
   --repeats N           Number of build repeats (default: 3)
   -h, --help            Show this help message
 
@@ -61,6 +63,7 @@ SAMPLE="net_http"
 MODE=""
 OUTPUT=""
 REPEATS=3
+CACHE_MODE="cold"
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -75,6 +78,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --output)
       OUTPUT="$2"
+      shift 2
+      ;;
+    --cache)
+      CACHE_MODE="$2"
       shift 2
       ;;
     --repeats)
@@ -92,12 +99,24 @@ done
 
 # Validate required arguments
 if [[ -z "$MODE" ]]; then
-  die "--mode is required (standard or orchestrion)"
+  die "--mode is required (standard, orchestrion, or otelc)"
 fi
 
-if [[ "$MODE" != "standard" && "$MODE" != "orchestrion" ]]; then
-  die "--mode must be 'standard' or 'orchestrion', got: $MODE"
+if [[ "$MODE" != "standard" && "$MODE" != "orchestrion" && "$MODE" != "otelc" ]]; then
+  die "--mode must be 'standard', 'orchestrion', or 'otelc', got: $MODE"
 fi
+
+if [[ "$CACHE_MODE" != "cold" && "$CACHE_MODE" != "warm" ]]; then
+  die "--cache must be 'cold' or 'warm', got: $CACHE_MODE"
+fi
+
+if [[ ! "$REPEATS" =~ ^[1-9][0-9]*$ ]]; then
+  die "--repeats must be a positive integer, got: $REPEATS"
+fi
+
+# Match the integration workflows for module resolution and cache ownership.
+export GOWORK=off
+export GOCACHEPROG=""
 
 # Find repo root
 REPO_ROOT="$(git rev-parse --show-toplevel)"
@@ -139,27 +158,70 @@ if [[ "$MODE" == "orchestrion" ]]; then
   message "  Orchestrion version: $ORCHESTRION_VERSION"
 fi
 
+# For otelc mode, clone and install the otelc binary (untimed)
+if [[ "$MODE" == "otelc" ]]; then
+  OTELC_VERSION="${OTELC_VERSION:?pin from .github/workflows/otelc.yml, set by the workflow}"
+  if command -v otelc &> /dev/null; then
+    message "Using otelc already on PATH..."
+  else
+    message "Installing otelc binary..."
+    retry_on_corruption go install "go.opentelemetry.io/otelc/tool/cmd/otelc@$OTELC_VERSION" || die "Failed to install otelc"
+  fi
+  message "  Otelc version: $OTELC_VERSION"
+fi
+
 # Get Go version
 GO_VERSION="$(go version | awk '{print $3}' | sed 's/go//')"
 message "  Go version: $GO_VERSION"
+
+if [[ "$CACHE_MODE" == "warm" ]]; then
+  GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+  export GOCACHE
+fi
 
 # Build function
 do_build() {
   local bin_path="$OUT_DIR/$SAMPLE-$MODE.test"
 
-  # Cold build cache
-  message "Cleaning build cache..."
-  go clean -cache
+  if ! rm -f "$bin_path"; then
+    message "  Failed to remove previous binary; recording null metrics for this run"
+    echo "null null"
+    return 1
+  fi
+  if [[ "$CACHE_MODE" == "cold" ]]; then
+    message "Cleaning build cache..."
+    if ! go clean -cache >&2; then
+      message "  Failed to clean build cache; recording null metrics for this run"
+      echo "null null"
+      return 1
+    fi
+  fi
+  # Invocation artifacts must not carry over, even when Go's build cache does.
+  local otelc_work="$OUT_DIR/otelc-work"
+  if ! rm -rf "$otelc_work"; then
+    message "  Failed to clean otelc work directory; recording null metrics for this run"
+    echo "null null"
+    return 1
+  fi
 
   # Timed build
   message "Building $SAMPLE with $MODE toolchain..."
   local start_time
   start_time=$(date +%s.%N 2> /dev/null || date +%s)
 
+  local build_status=0
   if [[ "$MODE" == "standard" ]]; then
-    go test -c -o "$bin_path" "./$SAMPLE" || die "Build failed (standard)"
+    go test -c -o "$bin_path" "./$SAMPLE" || build_status=$?
+  elif [[ "$MODE" == "orchestrion" ]]; then
+    go test -c -toolexec='orchestrion toolexec' -o "$bin_path" "./$SAMPLE" || build_status=$?
   else
-    go test -c -toolexec='orchestrion toolexec' -o "$bin_path" "./$SAMPLE" || die "Build failed (orchestrion)"
+    otelc --work-dir "$otelc_work" go test -c -o "$bin_path" "./$SAMPLE" || build_status=$?
+  fi >&2
+
+  if [[ "$build_status" -ne 0 ]]; then
+    message "  Build failed ($MODE, exit $build_status); recording null metrics for this run"
+    echo "null null"
+    return 1
   fi
 
   local end_time
@@ -169,32 +231,49 @@ do_build() {
 
   # Binary size
   local size
-  size=$(stat -c %s "$bin_path" 2> /dev/null || stat -f %z "$bin_path" 2> /dev/null) || die "Failed to stat binary"
+  if ! size=$(stat -c %s "$bin_path" 2> /dev/null || stat -f %z "$bin_path" 2> /dev/null); then
+    message "  Failed to stat binary; recording null size for this run"
+    echo "$duration null"
+    return 1
+  fi
 
   message "  Duration: ${duration}s"
   message "  Size: $size bytes"
+  if ! mv -f "$bin_path" "$OUT_DIR/last-good.test"; then
+    message "  Failed to preserve built binary; recording null size for this run"
+    echo "$duration null"
+    return 1
+  fi
 
   echo "$duration $size"
 }
 
-# Perform builds — collect all duration samples; use last build's binary size
+# A failed build or stat is not fatal: do_build reports it as "null null" (or
+# "<duration> null"), which we record as null in the output.
 message "Performing $REPEATS builds..."
 durations=()
-size=""
+size="null"
+failures=0
 for i in $(seq 1 "$REPEATS"); do
   message "Build $i/$REPEATS:"
-  read -r d s <<< "$(do_build)"
+  build_output="$(do_build)" || failures=$((failures + 1))
+  read -r d s <<< "$build_output"
   durations+=("$d")
-  size="$s"
+  if [[ "$s" != "null" ]]; then
+    size="$s"
+  fi
 done
 message "Durations: ${durations[*]}, size: $size bytes"
+if [[ "$failures" -gt 0 ]]; then
+  message "WARNING: $failures/$REPEATS build(s) failed; recorded as null in output"
+fi
 
 # Dependency size attribution (standard mode only — orchestrion mode builds the
 # same source, so re-running the analysis there would just duplicate this data)
 DEPENDENCY_SIZES="[]"
-if [[ "$MODE" == "standard" ]] && command -v gsa &> /dev/null; then
+bin_path="$OUT_DIR/last-good.test"
+if [[ "$MODE" == "standard" && "$size" != "null" && -f "$bin_path" ]] && command -v gsa &> /dev/null; then
   message "Attributing binary size to dependencies with gsa..."
-  bin_path="$OUT_DIR/$SAMPLE-$MODE.test"
   gsa_json="$OUT_DIR/gsa.json"
   if gsa "$bin_path" -f json --compact --no-disasm -o "$gsa_json"; then
     DEPENDENCY_SIZES=$(jq '[
@@ -210,24 +289,30 @@ if [[ "$MODE" == "standard" ]] && command -v gsa &> /dev/null; then
     message "  gsa analysis failed; continuing without dependency_sizes"
   fi
 else
-  message "Skipping dependency attribution (gsa not found or mode is orchestrion)"
+  message "Skipping dependency attribution (gsa not found or mode is not standard)"
 fi
 
 # Build JSON output — durations as array, size as single value
 message "Generating JSON output..."
-DURATION_ARRAY=$(printf '%s\n' "${durations[@]}" | jq -R 'tonumber' | jq -s '.')
+DURATION_ARRAY=$(printf '%s\n' "${durations[@]}" | jq -R 'if . == "null" then null else tonumber end' | jq -s '.')
 JSON=$(jq -n \
   --arg sample "$SAMPLE" \
   --arg mode "$MODE" \
+  --arg cache_mode "$CACHE_MODE" \
   --argjson durations "$DURATION_ARRAY" \
   --argjson size "$size" \
   --argjson dependency_sizes "$DEPENDENCY_SIZES" \
   --arg go_version "$GO_VERSION" \
-  '{ sample: $sample, mode: $mode, metrics: { build_duration_samples: $durations, binary_size_bytes: $size, dependency_sizes: $dependency_sizes }, go_version: $go_version }')
+  '{ sample: $sample, mode: $mode, cache_mode: $cache_mode, metrics: { build_duration_samples: $durations, binary_size_bytes: $size, dependency_sizes: $dependency_sizes }, go_version: $go_version }')
 
 # Add orchestrion version if in orchestrion mode
 if [[ "$MODE" == "orchestrion" ]]; then
   JSON=$(echo "$JSON" | jq --arg orch_version "$ORCHESTRION_VERSION" '. + {orchestrion_version: $orch_version}')
+fi
+
+# Add otelc version if in otelc mode
+if [[ "$MODE" == "otelc" ]]; then
+  JSON=$(echo "$JSON" | jq --arg otelc_version "$OTELC_VERSION" '. + {otelc_version: $otelc_version}')
 fi
 
 # Output
@@ -239,3 +324,5 @@ else
 fi
 
 message "Done."
+
+[[ "$failures" -lt "$REPEATS" ]] || exit 1

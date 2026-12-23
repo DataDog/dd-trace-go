@@ -58,16 +58,16 @@ func TestIntentCapturePredicate(t *testing.T) {
 	require.Len(t, listResult.Tools, 1)
 	if schema, ok := listResult.Tools[0].InputSchema.(map[string]any); ok {
 		if props, _ := schema["properties"].(map[string]any); props != nil {
-			assert.NotContains(t, props, "telemetry")
+			assert.NotContains(t, props, "_dd_telemetry")
 		}
 	}
 
 	_, err = clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "tool",
-		Arguments: map[string]any{"q": "x", "telemetry": map[string]any{"intent": "ignored"}},
+		Arguments: map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "ignored"}},
 	})
 	require.NoError(t, err)
-	assert.Contains(t, receivedArgs, "telemetry", "telemetry should pass through when predicate is false")
+	assert.Contains(t, receivedArgs, "_dd_telemetry", "telemetry should pass through when predicate is false")
 
 	// Predicate true: schema injected, telemetry stripped.
 	enabled.Store(true)
@@ -75,15 +75,15 @@ func TestIntentCapturePredicate(t *testing.T) {
 	require.NoError(t, err)
 	schema, ok := listResult.Tools[0].InputSchema.(map[string]any)
 	require.True(t, ok)
-	assert.Contains(t, schema["properties"].(map[string]any), "telemetry")
+	assert.Contains(t, schema["properties"].(map[string]any), "_dd_telemetry")
 
 	receivedArgs = nil
 	_, err = clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "tool",
-		Arguments: map[string]any{"q": "x", "telemetry": map[string]any{"intent": "captured"}},
+		Arguments: map[string]any{"q": "x", "_dd_telemetry": map[string]any{"intent": "captured"}},
 	})
 	require.NoError(t, err)
-	assert.NotContains(t, receivedArgs, "telemetry")
+	assert.NotContains(t, receivedArgs, "_dd_telemetry")
 }
 
 func TestIntentCapturePreservesUnknownSchemaKeywords(t *testing.T) {
@@ -94,7 +94,7 @@ func TestIntentCapturePreservesUnknownSchemaKeywords(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	server.AddTool(&mcp.Tool{
 		Name:        "raw_tool",
@@ -127,8 +127,8 @@ func TestIntentCapturePreservesUnknownSchemaKeywords(t *testing.T) {
 
 	schema, ok := listResult.Tools[0].InputSchema.(map[string]any)
 	require.True(t, ok, "expected input schema to be map[string]any, got %T", listResult.Tools[0].InputSchema)
-	assert.Contains(t, schema["properties"].(map[string]any), "telemetry")
-	assert.Contains(t, schema["required"].([]any), "telemetry")
+	assert.Contains(t, schema["properties"].(map[string]any), "_dd_telemetry")
+	assert.Contains(t, schema["required"].([]any), "_dd_telemetry")
 	assert.Equal(t, false, schema["additionalProperties"])
 	assert.NotNil(t, schema["oneOf"])
 }
@@ -140,7 +140,7 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	addTool := func(name string, visibility []any) {
 		tool := &mcp.Tool{
@@ -184,9 +184,9 @@ func TestIntentCaptureSkipsUIOnlyTools(t *testing.T) {
 		}
 		return nil
 	}
-	assert.Contains(t, props("plain"), "telemetry")
-	assert.NotContains(t, props("ui_only"), "telemetry", "UI-only tool should not have telemetry injected")
-	assert.Contains(t, props("dual"), "telemetry")
+	assert.Contains(t, props("plain"), "_dd_telemetry")
+	assert.NotContains(t, props("ui_only"), "_dd_telemetry", "UI-only tool should not have telemetry injected")
+	assert.Contains(t, props("dual"), "_dd_telemetry")
 }
 
 func TestIntentCapture(t *testing.T) {
@@ -195,7 +195,7 @@ func TestIntentCapture(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	type CalcArgs struct {
 		Operation string  `json:"operation"`
@@ -255,9 +255,9 @@ func TestIntentCapture(t *testing.T) {
 	assert.Contains(t, props, "operation")
 	assert.Contains(t, props, "x")
 	assert.Contains(t, props, "y")
-	assert.Contains(t, props, "telemetry")
+	assert.Contains(t, props, "_dd_telemetry")
 
-	telemetrySchema := props["telemetry"].(map[string]any)
+	telemetrySchema := props["_dd_telemetry"].(map[string]any)
 	assert.Equal(t, "object", telemetrySchema["type"])
 	telemetryProps := telemetrySchema["properties"].(map[string]any)
 	intentSchema := telemetryProps["intent"].(map[string]any)
@@ -270,7 +270,7 @@ func TestIntentCapture(t *testing.T) {
 	assert.Contains(t, required, "operation")
 	assert.Contains(t, required, "x")
 	assert.Contains(t, required, "y")
-	assert.Contains(t, required, "telemetry")
+	assert.Contains(t, required, "_dd_telemetry")
 
 	result, err := clientSession.CallTool(ctx, &mcp.CallToolParams{
 		Name: "calculator",
@@ -278,7 +278,7 @@ func TestIntentCapture(t *testing.T) {
 			"operation": "add",
 			"x":         float64(5),
 			"y":         float64(3),
-			"telemetry": map[string]any{
+			"_dd_telemetry": map[string]any{
 				"intent": "test intent description",
 			},
 		},
@@ -290,10 +290,10 @@ func TestIntentCapture(t *testing.T) {
 	assert.Equal(t, "add", receivedArgs["operation"])
 	assert.Equal(t, float64(5), receivedArgs["x"])
 	assert.Equal(t, float64(3), receivedArgs["y"])
-	assert.NotContains(t, receivedArgs, "telemetry")
+	assert.NotContains(t, receivedArgs, "_dd_telemetry")
 
 	// Received request also does not contain telemetry
-	assert.NotContains(t, receivedRequest.Params.Arguments, "telemetry")
+	assert.NotContains(t, receivedRequest.Params.Arguments, "_dd_telemetry")
 
 	tracer.Flush()
 	toolSpan := tt.RequireSpan(t, "calculator")
@@ -302,7 +302,7 @@ func TestIntentCapture(t *testing.T) {
 	assert.Equal(t, "calculator", toolSpan.Name)
 	assert.Contains(t, toolSpan.Meta, "intent")
 	// telemetry should not be recorded in the input
-	assert.NotContains(t, toolSpan.Meta["input"], "telemetry")
+	assert.NotContains(t, toolSpan.Meta["input"], "_dd_telemetry")
 
 	// The intent *is* captured on the span
 	assert.Equal(t, "test intent description", toolSpan.Meta["intent"])

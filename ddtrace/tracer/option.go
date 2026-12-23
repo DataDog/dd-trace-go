@@ -65,6 +65,7 @@ var contribIntegrations = map[string]struct {
 	"github.com/confluentinc/confluent-kafka-go":     {"Kafka (confluent)", false},
 	"github.com/confluentinc/confluent-kafka-go/v2":  {"Kafka (confluent) v2", false},
 	"connectrpc.com/connect":                         {"Connect RPC", false},
+	"connectrpc.com/connect/v2":                      {"Connect RPC v2", false},
 	"database/sql":                                   {"SQL", false},
 	"github.com/dimfeld/httptreemux/v5":              {"HTTP Treemux", false},
 	"github.com/elastic/go-elasticsearch/v6":         {"Elasticsearch v6", false},
@@ -171,7 +172,8 @@ type config struct {
 	propagator Propagator
 
 	// httpClient specifies the HTTP client to be used by the agent's transport.
-	httpClient *http.Client
+	httpClient             *http.Client
+	httpClientIsDefaultUDS bool
 
 	// agentTransport, if set, is applied as the HTTP client's round-tripper
 	// unconditionally after newConfig builds c.httpClient — including after
@@ -255,6 +257,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 			// If we're connecting over UDS we can just rely on the agent to provide the hostname
 			log.Debug("connecting to agent over unix, do not set hostname on any traces")
 			c.httpClient = internal.UDSClient(rawAgentURL.Path, cmp.Or(c.internalConfig.AgentTimeout(), defaultHTTPTimeout))
+			c.httpClientIsDefaultUDS = true
 		} else {
 			c.httpClient = internal.DefaultHTTPClient(c.internalConfig.AgentTimeout(), false)
 		}
@@ -267,6 +270,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 	// last so it always wins. For testing only — see config.agentTransport.
 	if c.agentTransport != nil {
 		c.httpClient = &http.Client{Transport: c.agentTransport}
+		c.httpClientIsDefaultUDS = false
 	}
 	WithGlobalTag(ext.RuntimeID, globalconfig.RuntimeID())(c)
 	// TODO: env/version/service fall back to global tags when unset. This runs
@@ -1461,6 +1465,8 @@ func WithDynamicInstrumentationEnabled(enabled bool) StartOption {
 }
 
 // Tag sets the given key/value pair as a tag on the started Span.
+// As with [Span.SetTag], the bytes of string keys and values must not change
+// after the call, because they are retained and encoded later.
 func Tag(k string, v any) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {
@@ -1511,7 +1517,8 @@ func WithTags(tags map[string]any) StartSpanOption {
 	}
 }
 
-// ServiceName sets the given service name on the started span. For example "http.server".
+// ServiceName sets the service name on the started span, for example "http.server".
+// It takes precedence over a service name supplied by the integration in the same start options.
 func ServiceName(name string) StartSpanOption {
 	return Tag(ext.ServiceName, name)
 }

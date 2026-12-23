@@ -6,9 +6,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -94,13 +97,17 @@ func TestEveryWorkflowIsRegistered(t *testing.T) {
 // deleted `cache: "false"` literal resumes a light job's pool writes or
 // restores potentially incompatible instrumented archives, and
 // a deleted workflow_dispatch trigger removes manual re-seeding after a
-// Go patch release.
+// cache-key scheme change.
 func TestCacheSeedAndDisableLiterals(t *testing.T) {
 	root, _ := workflowPaths(t)
 	seedLiterals := map[string]int{
+		"appsec.yml":                 1, // The macOS matrix job; the other jobs keep the module-only cache.
 		"multios-unit-tests.yml":     1,
 		"smoke-tests.yml":            4,
 		"unit-integration-tests.yml": 3,
+		"orchestrion.yml":            1, // The integration-test job; gated on a non-Windows runner.
+		"otelc.yml":                  1, // The integration-test job; gated on a non-Windows runner.
+		"dynamic-checks.yml":         1, // test-locking-package matrix; the nightly seeds it
 	}
 	for name, want := range seedLiterals {
 		body := readText(t, filepath.Join(root, workflowDir), name)
@@ -109,9 +116,10 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 		}
 	}
 	cacheFalse := map[string]int{
-		"static-checks.yml": 5,
-		"orchestrion.yml":   1,
-		"otelc.yml":         1, // Matrix computation; both instrumented workloads keep caches on.
+		"static-checks.yml":     5,
+		"orchestrion.yml":       1,
+		"otelc.yml":             1, // Matrix computation; both instrumented workloads keep caches on.
+		"main-branch-tests.yml": 1, // ci-components-depgraph bootstrap; no caches for a go list walk.
 	}
 	for name, want := range cacheFalse {
 		body := readText(t, filepath.Join(root, workflowDir), name)
@@ -120,27 +128,719 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 		}
 	}
 	// Manual re-seeding path: main-branch-tests.yml must keep its
-	// workflow_dispatch trigger so seeds can be re-made by hand after a
-	// Go patch release changes every key.
+	// workflow_dispatch trigger so seeds can be re-made by hand, for
+	// example after a cache-key scheme change (cx1 → cx2) or a scheme
+	// migration where waiting for the nightly would leave pull requests
+	// cold for hours.
 	_, on := parseWorkflow(t, filepath.Join(root, workflowDir, "main-branch-tests.yml"))
 	if _, ok := on["workflow_dispatch"]; !ok {
 		t.Error("main-branch-tests.yml lacks the workflow_dispatch trigger")
 	}
 }
 
+func TestBuildMetricsCachePolicy(t *testing.T) {
+	root, _ := workflowPaths(t)
+	path := filepath.Join(root, workflowDir, "build-metrics.yml")
+	doc, on := parseWorkflow(t, path)
+
+	conc, _ := doc["concurrency"].(map[string]any)
+	if group, _ := conc["group"].(string); !strings.Contains(group, "github.event_name") {
+		t.Errorf("build-metrics concurrency.group = %q, must include github.event_name", group)
+	}
+	dispatch, _ := on["workflow_dispatch"].(map[string]any)
+	inputs, _ := dispatch["inputs"].(map[string]any)
+	cacheInput, _ := inputs["cache"].(map[string]any)
+	if got := fmt.Sprint(cacheInput["default"]); got != "cold" {
+		t.Errorf("build-metrics workflow_dispatch.inputs.cache.default = %q, want cold", got)
+	}
+	if _, ok := on["pull_request"]; !ok {
+		t.Error("build-metrics lacks the pull_request trigger")
+	}
+	push, _ := on["push"].(map[string]any)
+	if got := fmt.Sprint(push["branches"]); got != "[main]" {
+		t.Errorf("build-metrics push branches = %s, want [main]", got)
+	}
+}
+
+var (
+	ghExprQuoted   = regexp.MustCompile(`"\$\{\{[^}]*\}\}"`)
+	ghExprUnquoted = regexp.MustCompile(`\$\{\{[^}]*\}\}`)
+	jqVariantObj   = regexp.MustCompile(`(?s)jq\s+-cn\s+--arg\s+v\s+\S+\s+'(\{[^}]*\})'`)
+)
+
+func parseWorkflowVariant(t *testing.T, raw string) map[string]string {
+	t.Helper()
+	sanitized := ghExprQuoted.ReplaceAllString(raw, `"<expr>"`)
+	sanitized = ghExprUnquoted.ReplaceAllString(sanitized, `"<expr>"`)
+	var out map[string]string
+	if err := json.Unmarshal([]byte(sanitized), &out); err != nil {
+		t.Fatalf("parse workflow variant JSON %q (sanitized %q): %v", raw, sanitized, err)
+	}
+	return out
+}
+
+func parseJQVariantObjects(t *testing.T, script string) map[string]map[string]string {
+	t.Helper()
+	matches := jqVariantObj.FindAllStringSubmatch(script, -1)
+	if len(matches) == 0 {
+		t.Fatalf("no jq variant objects found in cache-variant step")
+	}
+	byInstrumentation := make(map[string]map[string]string, len(matches))
+	for _, m := range matches {
+		body := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(m[1], "{"), "}"))
+		obj := make(map[string]string)
+		for entry := range strings.SplitSeq(body, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(entry, ":")
+			if !ok {
+				t.Fatalf("invalid jq variant entry %q", entry)
+			}
+			k = strings.Trim(strings.TrimSpace(k), `"`)
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			obj[k] = v
+		}
+		inst := obj["instrumentation"]
+		if inst == "" {
+			t.Fatalf("jq variant object missing instrumentation key: %v", obj)
+		}
+		byInstrumentation[inst] = obj
+	}
+	return byInstrumentation
+}
+
+func inspectBuildMetricsSteps(t *testing.T, jobs map[string]any) (cfgRun, variantRun, workloadExpr string) {
+	t.Helper()
+	localSetupGoSteps := 0
+	for jobID, value := range jobs {
+		job, _ := value.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			uses, _ := step["uses"].(string)
+			with, _ := step["with"].(map[string]any)
+			if strings.HasPrefix(uses, "./") && strings.HasSuffix(uses, "actions/setup-go") {
+				localSetupGoSteps++
+				if _, hasSeed := with["seed"]; hasSeed {
+					t.Errorf("build-metrics job %s setup-go sets seed=%v, must omit seed to rely on setup-go default", jobID, with["seed"])
+				}
+				if jobID == "build-metrics" {
+					workloadExpr, _ = with["workload"].(string)
+				}
+			} else if _, hasSeed := with["seed"]; hasSeed {
+				t.Errorf("build-metrics job %s sets seed=%v, must omit seed", jobID, with["seed"])
+			}
+			switch step["id"] {
+			case "cfg":
+				cfgRun, _ = step["run"].(string)
+			case "cache-variant":
+				variantRun, _ = step["run"].(string)
+			}
+		}
+	}
+	if localSetupGoSteps == 0 {
+		t.Fatal("build-metrics has no local setup-go step")
+	}
+	return cfgRun, variantRun, workloadExpr
+}
+
+var pythonHeredoc = regexp.MustCompile(`(?s)python3\s+-\s+<<'PYTHON'\n(.*?)\nPYTHON`)
+
+func verifyBuildMetricsCfgScript(t *testing.T, cfgRun string) {
+	t.Helper()
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skipf("python3 not available: %v", err)
+	}
+	m := pythonHeredoc.FindStringSubmatch(cfgRun)
+	if len(m) != 2 {
+		t.Fatalf("build-metrics cfg step has no python3 <<'PYTHON' heredoc")
+	}
+	script := m[1]
+
+	dir := t.TempDir()
+	samplesFile := filepath.Join(dir, "samples.txt")
+	if err := os.WriteFile(samplesFile, []byte("net_http\ngin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCfg := func(t *testing.T, env map[string]string) (map[string]string, error) {
+		t.Helper()
+		outFile := filepath.Join(t.TempDir(), "github_output")
+		cmd := exec.CommandContext(t.Context(), "python3", "-")
+		cmd.Stdin = strings.NewReader(script)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"SAMPLES_FILE=" + samplesFile,
+			"GITHUB_OUTPUT=" + outFile,
+			"EVENT_NAME=" + env["EVENT_NAME"],
+			"INPUT_CACHE=" + env["INPUT_CACHE"],
+			"INPUT_SAMPLES=" + env["INPUT_SAMPLES"],
+			"INPUT_MODES=" + env["INPUT_MODES"],
+			"INPUT_REPEATS=" + env["INPUT_REPEATS"],
+		}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return nil, fmt.Errorf("%w: %s", err, out)
+		}
+		raw, err := os.ReadFile(outFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[string]string)
+		for line := range strings.SplitSeq(strings.TrimSpace(string(raw)), "\n") {
+			k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
+			if ok {
+				got[k] = v
+			}
+		}
+		return got, nil
+	}
+
+	cases := []struct {
+		name        string
+		env         map[string]string
+		wantCache   string
+		wantRepeats string
+		wantSamples string
+		wantModes   string
+		wantErr     bool
+	}{
+		{
+			name:        "pull_request defaults to cold with 1 repeat",
+			env:         map[string]string{"EVENT_NAME": "pull_request", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "1",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "push defaults to cold with 3 repeats",
+			env:         map[string]string{"EVENT_NAME": "push", "INPUT_CACHE": "warm"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors warm input and subset selection",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "warm", "INPUT_SAMPLES": "net_http", "INPUT_MODES": "standard,otelc", "INPUT_REPEATS": "2"},
+			wantCache:   "warm",
+			wantRepeats: "2",
+			wantSamples: `["net_http"]`,
+			wantModes:   `["standard", "otelc"]`,
+		},
+		{
+			name:        "workflow_dispatch honors cold input",
+			env:         map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold"},
+			wantCache:   "cold",
+			wantRepeats: "3",
+			wantSamples: `["net_http", "gin"]`,
+			wantModes:   `["standard", "orchestrion", "otelc"]`,
+		},
+		{
+			name:    "rejects invalid cache policy",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects invalid mode",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_MODES": "bogus"},
+			wantErr: true,
+		},
+		{
+			name:    "rejects zero repeats",
+			env:     map[string]string{"EVENT_NAME": "workflow_dispatch", "INPUT_CACHE": "cold", "INPUT_REPEATS": "0"},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := runCfg(t, tc.env)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got outputs %v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("cfg python failed: %v", err)
+			}
+			if got["cache_mode"] != tc.wantCache {
+				t.Errorf("cache_mode = %q, want %q", got["cache_mode"], tc.wantCache)
+			}
+			if got["repeats"] != tc.wantRepeats {
+				t.Errorf("repeats = %q, want %q", got["repeats"], tc.wantRepeats)
+			}
+			if got["samples"] != tc.wantSamples {
+				t.Errorf("samples = %q, want %q", got["samples"], tc.wantSamples)
+			}
+			if got["modes"] != tc.wantModes {
+				t.Errorf("modes = %q, want %q", got["modes"], tc.wantModes)
+			}
+		})
+	}
+}
+
+func TestBuildMetricsNeverSeedsAndMatchesSeededVariants(t *testing.T) {
+	root, _ := workflowPaths(t)
+	join := func(name string) string {
+		return filepath.Join(root, workflowDir, name)
+	}
+	doc, _ := parseWorkflow(t, join("build-metrics.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	if jobs == nil {
+		t.Fatalf("build-metrics has no jobs map")
+	}
+
+	cfgRun, variantRun, workloadExpr := inspectBuildMetricsSteps(t, jobs)
+	if !strings.Contains(cfgRun, `go run ./scripts/ciselect -list-otelc-suites`) {
+		t.Error("build-metrics must discover samples via ciselect -list-otelc-suites instead of hardcoding them")
+	}
+	t.Run("cfg script", func(t *testing.T) {
+		verifyBuildMetricsCfgScript(t, cfgRun)
+	})
+	if !strings.Contains(workloadExpr, "format('{0}-integration', matrix.mode)") {
+		t.Errorf("build-metrics setup-go workload = %q, must format '<mode>-integration'", workloadExpr)
+	}
+
+	suites, err := loadOtelcSuitesOnly(root)
+	if err != nil {
+		t.Fatalf("loadOtelcSuitesOnly() = %v", err)
+	}
+	if got := len(suites) * 3; got > 256 {
+		t.Errorf("build-metrics matrix has %d jobs, exceeds GitHub 256-job cap", got)
+	}
+
+	jqVariants := parseJQVariantObjects(t, variantRun)
+	lanes := []struct {
+		mode       string
+		workflow   string
+		exprValues map[string]string
+	}{
+		{
+			mode:     "orchestrion",
+			workflow: "orchestrion.yml",
+			exprValues: map[string]string{
+				"runner":   "ubuntu",
+				"mode":     "DRIVER",
+				"coverage": "none",
+				"version":  "$v",
+			},
+		},
+		{
+			mode:     "otelc",
+			workflow: "otelc.yml",
+			exprValues: map[string]string{
+				"runner":  "ubuntu",
+				"version": "$v",
+			},
+		},
+	}
+
+	for _, lane := range lanes {
+		seededWith := setupGoStep(t, join(lane.workflow), "integration-test")
+		wantWorkload := lane.mode + "-integration"
+		if got := fmt.Sprint(seededWith["workload"]); got != wantWorkload {
+			t.Errorf("%s integration-test workload = %q, want %q", lane.workflow, got, wantWorkload)
+		}
+		seededVariant := parseWorkflowVariant(t, fmt.Sprint(seededWith["variant"]))
+
+		gotObj, ok := jqVariants[lane.mode]
+		if !ok {
+			t.Errorf("build-metrics cache-variant missing jq object for %q", lane.mode)
+			continue
+		}
+		gotKeys := slices.Sorted(maps.Keys(gotObj))
+		wantKeys := slices.Sorted(maps.Keys(seededVariant))
+		if !slices.Equal(gotKeys, wantKeys) {
+			t.Errorf("build-metrics %s cache-variant keys = %v, want %v from %s", lane.mode, gotKeys, wantKeys, lane.workflow)
+		}
+		for k, seededVal := range seededVariant {
+			if seededVal != "<expr>" && gotObj[k] != seededVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q from %s", lane.mode, k, gotObj[k], seededVal, lane.workflow)
+			}
+		}
+		for k, wantVal := range lane.exprValues {
+			if gotObj[k] != wantVal {
+				t.Errorf("build-metrics %s cache-variant[%q] = %q, want %q", lane.mode, k, gotObj[k], wantVal)
+			}
+		}
+	}
+}
+
+func TestParametricTestsSharding(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "parametric-tests.yml"))
+	jobs, ok := doc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no jobs")
+	}
+	job, ok := jobs["parametric-tests"].(map[string]any)
+	if !ok {
+		t.Fatal("parametric-tests.yml has no parametric-tests job")
+	}
+	strategy, _ := job["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	shards, ok := matrix["shard"].([]any)
+	if !ok || len(shards) < 2 {
+		t.Fatalf("matrix.shard = %v, want at least 2 shards", matrix["shard"])
+	}
+	var wantShards []int
+	for i := 1; i <= len(shards); i++ {
+		wantShards = append(wantShards, i)
+	}
+	if got := fmt.Sprint(shards); got != fmt.Sprint(wantShards) {
+		t.Errorf("matrix.shard = %s, want %v", got, wantShards)
+	}
+	steps, ok := job["steps"].([]any)
+	if !ok {
+		t.Fatal("parametric-tests job has no steps")
+	}
+	var foundSetupGo, foundRun bool
+	for _, raw := range steps {
+		step, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if uses, _ := step["uses"].(string); strings.HasPrefix(uses, "actions/setup-go@") {
+			foundSetupGo = true
+			with, _ := step["with"].(map[string]any)
+			if got := with["cache"]; got != false {
+				t.Errorf("setup-go cache = %v, want false", got)
+			}
+		}
+		if step["name"] == "Run" {
+			foundRun = true
+			runCmd, _ := step["run"].(string)
+			for _, flag := range []string{"--splits=${{ strategy.job-total }}", "--group=${{ matrix.shard }}"} {
+				if !strings.Contains(runCmd, flag) {
+					t.Errorf("Run step %q is missing %q", runCmd, flag)
+				}
+			}
+		}
+	}
+	if !foundSetupGo || !foundRun {
+		t.Fatal("parametric-tests must keep the setup-go and Run steps")
+	}
+}
+
+// setupGoStep returns the `with` mapping of the job's Setup Go step, the
+// step that uses the repository's setup-go composite action.
+func setupGoStep(t *testing.T, path, jobID string) map[string]any {
+	t.Helper()
+	doc, _ := parseWorkflow(t, path)
+	jobs, _ := doc["jobs"].(map[string]any)
+	job, _ := jobs[jobID].(map[string]any)
+	if job == nil {
+		t.Fatalf("%s has no job %q", path, jobID)
+	}
+	steps, _ := job["steps"].([]any)
+	for _, s := range steps {
+		step, _ := s.(map[string]any)
+		uses, _ := step["uses"].(string)
+		if strings.HasSuffix(uses, "actions/setup-go") {
+			with, _ := step["with"].(map[string]any)
+			if with == nil {
+				t.Fatalf("%s job %q: the setup-go step has no with block", path, jobID)
+			}
+			return with
+		}
+	}
+	t.Fatalf("%s job %q has no step using the setup-go action", path, jobID)
+	return nil
+}
+
+// TestGoCachePolicyPerOS pins the per-OS cache policy of APMLP-2249:
+// every Windows stratum skips the isolated Go caches — the multios
+// measurements in APMLP-2248 put a 1.4 GiB restore at 2.6-3.3m of
+// tar.exe extraction for about 2m of saved build time — and the lanes
+// whose Windows strata skip cache therefore gate both `cache` and
+// `seed` on a non-Windows runner. The integration lanes additionally
+// seed only their stable-alias strata, because the shared pool sat at
+// its 100 GiB eviction boundary when this was decided, and a dispatch
+// that overrides the pinned otelc version must stay restore-only
+// because no ordinary pull request can restore that variant. A
+// silently dropped condition reverts a stratum to a pointless restore
+// or an unbounded seed, and actionlint cannot catch that.
+func TestGoCachePolicyPerOS(t *testing.T) {
+	root, _ := workflowPaths(t)
+	join := func(name string) string {
+		return filepath.Join(root, workflowDir, name)
+	}
+
+	// Lanes whose Windows matrix strata skip the Go caches. The runner
+	// exclusion keys on what the matrix defines: matrix.runs-on for the
+	// integration lanes, runner.os for the multios caller. The seed
+	// gates carry each lane's extra bounds (stable alias, DRIVER mode,
+	// pinned tool version).
+	lanes := []struct{ name, jobID, cacheWant, seedWant string }{
+		{
+			name: "orchestrion.yml", jobID: "integration-test",
+			cacheWant: "${{ matrix.runs-on != 'windows' }}",
+			seedWant:  "${{ matrix.runs-on != 'windows' && matrix.go-version == 'stable' && matrix.mode == 'DRIVER' }}",
+		},
+		{
+			name: "otelc.yml", jobID: "integration-test",
+			cacheWant: "${{ matrix.runs-on != 'windows' }}",
+			seedWant:  "${{ matrix.runs-on != 'windows' && matrix.go-version == 'stable' && inputs.otelc-version == '' }}",
+		},
+		{
+			name: "multios-unit-tests.yml", jobID: "test-multi-os",
+			cacheWant: "${{ runner.os != 'Windows' }}",
+			seedWant:  "${{ runner.os != 'Windows' }}",
+		},
+	}
+	for _, lane := range lanes {
+		with := setupGoStep(t, join(lane.name), lane.jobID)
+		for _, input := range []struct{ key, want string }{
+			{"cache", lane.cacheWant},
+			{"seed", lane.seedWant},
+		} {
+			got, _ := with[input.key].(string)
+			if got != input.want {
+				t.Errorf("%s job %q: setup-go %s = %q, want %q", lane.name, lane.jobID, input.key, got, input.want)
+			}
+		}
+	}
+
+	// cache: false without quotes decodes as a boolean, so a string-only
+	// check can be silently bypassed.
+	cacheDisabled := func(v any) bool {
+		switch c := v.(type) {
+		case bool:
+			return !c
+		case string:
+			return c == "false"
+		}
+		return false
+	}
+
+	// The AppSec macOS matrix job seeds the isolated caches: the setup-go
+	// step must keep the default (cloudx) provider and an unconditional
+	// seed literal, or the strata silently stop saving on the nightly
+	// run. It must also drop the restored test-result entries (go clean
+	// -testcache): Go caches -v output and coverage profiles in GOCACHE,
+	// so without the clean a package unchanged since the nightly seed
+	// can pass without executing on the pull request's runner.
+	with := setupGoStep(t, join("appsec.yml"), "macos")
+	if got, _ := with["seed"].(string); got != "true" {
+		t.Errorf("appsec.yml job macos: setup-go seed = %q, want the literal true", got)
+	}
+	if cacheDisabled(with["cache"]) {
+		t.Error("appsec.yml job macos: setup-go cache is disabled, but the job needs the isolated caches")
+	}
+	if got, _ := with["cache-provider"].(string); got != "" {
+		t.Errorf("appsec.yml job macos: setup-go cache-provider = %q, want the default cloudx provider", got)
+	}
+	if got, _ := with["workload"].(string); got == "" {
+		t.Error("appsec.yml job macos: setup-go workload is empty, so the cache key family falls back to the job name")
+	}
+	if !jobRunsTestCacheClean(t, join("appsec.yml"), "macos") {
+		t.Error("appsec.yml job macos: no go clean -testcache step, so a restored GOCACHE can replay cached test results")
+	}
+}
+
+// TestMultiosWindowsKeepsAModuleCache pins the proxy-resilience half of
+// the Windows policy: the multios lane skips the isolated caches on
+// Windows because the combined restore measured net-negative there
+// (APMLP-2248), but a fully cold runner also re-fetches the whole
+// workspace dependency set from proxy.golang.org on every run, and a
+// saturated proxy turns minutes into tens of minutes through the |direct
+// fallback. The lane therefore restores a module-only archive on
+// Windows (the AppSec go-pkg-mod pattern), seeded by the nightly run
+// alone: the restore step must never save on pull requests, and the save
+// step must stay gated on the seeding events. A dropped step pair
+// silently re-exposes the lane to the proxy, and actionlint cannot
+// catch that.
+func TestMultiosWindowsKeepsAModuleCache(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "multios-unit-tests.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	job, _ := jobs["test-multi-os"].(map[string]any)
+	if job == nil {
+		t.Fatal("multios-unit-tests.yml has no job test-multi-os")
+	}
+	const wantKey = "go-pkg-mod-multios-${{ hashFiles('**/go.sum') }}"
+	steps, _ := job["steps"].([]any)
+	var restore, save map[string]any
+	for _, s := range steps {
+		step, _ := s.(map[string]any)
+		uses, _ := step["uses"].(string)
+		switch {
+		case strings.Contains(uses, "cache/restore"):
+			restore = step
+		case strings.Contains(uses, "cache/save"):
+			save = step
+		}
+	}
+	if restore == nil {
+		t.Fatal("multios test-multi-os has no actions/cache/restore step")
+	}
+	if save == nil {
+		t.Fatal("multios test-multi-os has no actions/cache/save step")
+	}
+	for _, step := range []struct {
+		name string
+		m    map[string]any
+	}{{"restore", restore}, {"save", save}} {
+		with, _ := step.m["with"].(map[string]any)
+		if got, _ := with["key"].(string); got != wantKey {
+			t.Errorf("multios module-cache %s key = %q, want %q", step.name, got, wantKey)
+		}
+		// The archive must live outside the workspace: extracted module
+		// trees under the workspace are swept up by the test step's
+		// `go list ./...`, and their go.sum files re-key hashFiles between
+		// the restore and the save.
+		if got, _ := with["path"].(string); got != "${{ runner.temp }}/go_pkg_mod_cache" {
+			t.Errorf("multios module-cache %s path = %q, want the RUNNER_TEMP path outside the workspace", step.name, got)
+		}
+		ifCond, _ := step.m["if"].(string)
+		if !strings.Contains(ifCond, "runner.os == 'Windows'") {
+			t.Errorf("multios module-cache %s gate %q must target the Windows stratum", step.name, ifCond)
+		}
+	}
+	// The restore must exist on every event and never write: only the
+	// save step writes, and only on the seeding events (the nightly
+	// schedule through the main-branch-tests caller, or a dispatch on
+	// the default branch).
+	if got, _ := restore["if"].(string); strings.Contains(got, "github.event_name") {
+		t.Errorf("multios module-cache restore gate %q must not exclude events: every run restores", got)
+	}
+	saveIf, _ := save["if"].(string)
+	for _, want := range []string{
+		"github.event_name == 'schedule'",
+		"github.event_name == 'workflow_dispatch'",
+		"github.ref == 'refs/heads/main'",
+	} {
+		if !strings.Contains(saveIf, want) {
+			t.Errorf("multios module-cache save gate %q lacks %q: only seeding events may write", saveIf, want)
+		}
+	}
+	// The save must not carry always(): a failed or cancelled run must not
+	// publish a partial archive under an immutable key.
+	if strings.Contains(saveIf, "always()") {
+		t.Errorf("multios module-cache save gate %q must not force the save on failed runs", saveIf)
+	}
+	// The job must export GOMODCACHE at the restored directory through
+	// GITHUB_ENV (an env var beats a `go env -w` default), before any go
+	// command runs, or the restore is decoration.
+	hasModcacheExport := false
+	for _, s := range steps {
+		step, _ := s.(map[string]any)
+		run, _ := step["run"].(string)
+		if strings.Contains(run, "GOMODCACHE=${RUNNER_TEMP}/go_pkg_mod_cache") && strings.Contains(run, "$GITHUB_ENV") {
+			ifCond, _ := step["if"].(string)
+			if strings.Contains(ifCond, "runner.os == 'Windows'") {
+				hasModcacheExport = true
+			}
+		}
+	}
+	if !hasModcacheExport {
+		t.Error("multios test-multi-os does not export GOMODCACHE at the RUNNER_TEMP module cache through GITHUB_ENV on Windows; the restored archive is unused")
+	}
+}
+
+// jobRunsTestCacheClean reports whether the job runs go clean -testcache
+// on its restored build cache.
+func jobRunsTestCacheClean(t *testing.T, path, jobID string) bool {
+	t.Helper()
+	doc, _ := parseWorkflow(t, path)
+	jobs, _ := doc["jobs"].(map[string]any)
+	job, _ := jobs[jobID].(map[string]any)
+	if job == nil {
+		t.Fatalf("%s has no job %q", path, jobID)
+	}
+	steps, _ := job["steps"].([]any)
+	for _, s := range steps {
+		step, _ := s.(map[string]any)
+		run, _ := step["run"].(string)
+		if strings.Contains(run, "go clean -testcache") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestAppSecWindowsDevDriveWiring pins the Windows-speedup wiring of the
+// one Windows job that does not go through the setup-go action (which
+// provisions the Dev Drive itself): the `disabled` job restores the module
+// cache into the workspace, so its Dev Drive step must run before that
+// restore (the build cache then lives on the Dev Drive before the first
+// compile) and redirect only the build cache, because GOMODCACHE is
+// managed by the workflow.
+func TestAppSecWindowsDevDriveWiring(t *testing.T) {
+	root, _ := workflowPaths(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "appsec.yml"))
+	jobs, ok := doc["jobs"].(map[string]any)
+	if !ok {
+		t.Fatal("appsec.yml has no jobs")
+	}
+	disabled, ok := jobs["disabled"].(map[string]any)
+	if !ok {
+		t.Fatal("appsec.yml has no `disabled` job (renamed?)")
+	}
+	// The Dev Drive step is Windows-only: without a Windows runner in the
+	// matrix the step is unreachable and the wiring above is dead.
+	strategy, _ := disabled["strategy"].(map[string]any)
+	matrix, _ := strategy["matrix"].(map[string]any)
+	runsOn, _ := matrix["runs-on"].([]any)
+	hasWindows := slices.ContainsFunc(runsOn, func(runner any) bool {
+		label, ok := runner.(string)
+		return ok && strings.Contains(strings.ToLower(label), "windows")
+	})
+	if !hasWindows {
+		t.Error("appsec.yml `disabled` job needs a Windows runner to reach the Dev Drive step")
+	}
+	steps, ok := disabled["steps"].([]any)
+	if !ok {
+		t.Fatal("appsec.yml `disabled` job has no steps")
+	}
+	indexOf := func(match func(map[string]any) bool) int {
+		for i, raw := range steps {
+			if step, ok := raw.(map[string]any); ok && match(step) {
+				return i
+			}
+		}
+		return -1
+	}
+	devDrive := indexOf(func(step map[string]any) bool { return step["uses"] == "./.github/actions/windows-dev-drive" })
+	if devDrive < 0 {
+		t.Fatal("appsec.yml `disabled` job does not use ./.github/actions/windows-dev-drive; " +
+			"its Windows builds and cache restore stay on the slow default volume")
+	}
+	step, _ := steps[devDrive].(map[string]any)
+	if got := step["if"]; got != "runner.os == 'Windows'" {
+		t.Errorf("the AppSec Dev Drive step has condition %v, want runner.os == 'Windows'", got)
+	}
+	if with, _ := step["with"].(map[string]any); with["redirect"] != "gocache" {
+		t.Errorf("the Dev Drive step must redirect gocache only (GOMODCACHE is restored into the workspace by this job), got with %v", with)
+	}
+	restore := indexOf(func(step map[string]any) bool { return step["name"] == "Restore Go modules cache" })
+	if restore < 0 {
+		t.Error("appsec.yml `disabled` job has no `Restore Go modules cache` step (renamed?)")
+	}
+	if restore >= 0 && restore < devDrive {
+		t.Error("the Dev Drive step runs after the module-cache restore; it must come first so the build cache lands on the Dev Drive before the first compile")
+	}
+}
+
 // TestSeedGatesAndTraceCheckPairing pins the literals that decide whether
-// the nightly run seeds: the three seed gates must stay identical and name
-// both supported versions, and the push-gated version matrix must keep the
-// single highest version on pushes. It also pins the trace-check artifact
+// the nightly run seeds: the three seed gates must stay identical and
+// unconditional (any go-version spelling seeds; the setup-go action keys on
+// the resolved Go minor and floors unsupported toolchains itself), and the
+// push-gated version matrix must keep the single highest version on pushes.
+// It also pins the trace-check artifact
 // name/pattern pairing: a one-sided edit passes every check and silently
 // drops a lane's results.
 func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	root, _ := workflowPaths(t)
 
-	// The three seed gates are identical and name both aliases.
+	// The three seed gates are identical and unconditional: the
+	// resolved-minor keying moved version policy into the action.
 	ui := readText(t, filepath.Join(root, workflowDir), "unit-integration-tests.yml")
 	gates := regexp.MustCompile(`(?m)^\s+seed: .+$`).FindAllString(ui, -1)
-	const wantGate = `seed: ${{ inputs.go-version == '1.26' || inputs.go-version == '1.27' }}`
+	const wantGate = `seed: "true"`
 	if len(gates) != 3 {
 		t.Fatalf("unit-integration-tests.yml has %d seed literals, want 3", len(gates))
 	}
@@ -153,7 +853,7 @@ func TestSeedGatesAndTraceCheckPairing(t *testing.T) {
 	// The push matrix keeps the single highest version; every other
 	// event runs both supported versions.
 	mb := readText(t, filepath.Join(root, workflowDir), "main-branch-tests.yml")
-	const wantMatrix = `go-version: ${{ fromJSON(github.event_name == 'push' && '["1.27"]' || '["1.26", "1.27"]') }}`
+	const wantMatrix = `go-version: ${{ fromJSON(github.event_name == 'push' && '["stable"]' || '["oldstable", "stable"]') }}`
 	if !strings.Contains(mb, wantMatrix) {
 		t.Errorf("main-branch-tests.yml lacks the push-gated version matrix %q", wantMatrix)
 	}
@@ -567,10 +1267,9 @@ func TestJoinJobsRejectDependencyInducedSkips(t *testing.T) {
 			job:      "system-tests-done",
 			strict:   []string{"needs.changes.outputs.system-tests == 'true'"},
 			deps: []string{
-				"changes", "warm-repo-cache", "build-weblog-images",
+				"changes", "build-system-tests-binaries",
 				"build-service-extensions-callout", "build-haproxy",
-				"build-apim-callout", "system-tests", "build-system-tests-binaries",
-				"tracer-release",
+				"build-apim-callout", "system-tests",
 			},
 		},
 		{
@@ -591,7 +1290,7 @@ func TestJoinJobsRejectDependencyInducedSkips(t *testing.T) {
 				"needs.integration-test.result != 'success'",
 				"needs.external-app.result != 'success'",
 			},
-			deps: []string{"changes", "go-versions-matrix", "integration-test", "external-app"},
+			deps: []string{"changes", "go-versions-matrix", "service-containers", "integration-test", "external-app"},
 		},
 		{
 			workflow: "benchmark-apps.yml",
@@ -734,6 +1433,27 @@ func TestCoverageUploadsRespectRetries(t *testing.T) {
 	}
 }
 
+func TestOTelcVersionPinsMatch(t *testing.T) {
+	_, _, root := testTable(t)
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
+	env, _ := doc["env"].(map[string]any)
+	expr, _ := env["OTELC_VERSION"].(string)
+	fallback := regexp.MustCompile(`\|\|\s*'([^']*)'\s*\}\}$`).FindStringSubmatch(expr)
+	if len(fallback) != 2 || fallback[1] == "" {
+		t.Fatalf("otelc.yml env.OTELC_VERSION = %q, want a non-empty single-quoted fallback version", expr)
+	}
+
+	doc, _ = parseWorkflow(t, filepath.Join(root, workflowDir, "build-metrics.yml"))
+	env, _ = doc["env"].(map[string]any)
+	ref, _ := env["OTELC_REF"].(string)
+	if ref == "" {
+		t.Fatal("build-metrics.yml env.OTELC_REF is empty")
+	}
+	if fallback[1] != ref {
+		t.Errorf("otelc.yml env.OTELC_VERSION fallback = %q, build-metrics.yml env.OTELC_REF = %q, want matching versions", fallback[1], ref)
+	}
+}
+
 // TestOTelcGatedJobsKeepTheClassifierCondition pins the if: on the expensive
 // jobs. Nothing else asserts it: deleting the condition re-runs the full
 // three-OS matrix on every pull request, and the suite stays green.
@@ -747,6 +1467,37 @@ func TestOTelcGatedJobsKeepTheClassifierCondition(t *testing.T) {
 		cond, _ := j["if"].(string)
 		if !strings.Contains(cond, "needs.changes.outputs.otelc == 'true'") {
 			t.Errorf("%s lost the classifier condition", job)
+		}
+	}
+}
+
+// TestOTelcWorkflowUsesCiselectDiscoveryFlags verifies that otelc.yml invokes
+// ciselect with -list-otelc-modules in both integration-test and external-app,
+// and with -list-otelc-suites in integration-test, and that running ciselect
+// with both flags succeeds.
+func TestOTelcWorkflowUsesCiselectDiscoveryFlags(t *testing.T) {
+	_, _, root := testTable(t)
+	body := readText(t, root, workflowDir+"/otelc.yml")
+
+	// -list-otelc-modules must appear in both integration-test and external-app.
+	if count := strings.Count(body, "-list-otelc-modules"); count < 2 {
+		t.Errorf("otelc.yml contains -list-otelc-modules %d time(s), want at least 2 "+
+			"(one in integration-test, one in external-app)", count)
+	}
+	// -list-otelc-suites must appear in integration-test.
+	if !strings.Contains(body, "-list-otelc-suites") {
+		t.Error("otelc.yml does not contain -list-otelc-suites")
+	}
+
+	// Both flags must succeed when ciselect is invoked directly.
+	for _, flag := range []string{"-list-otelc-modules", "-list-otelc-suites"} {
+		var stdout strings.Builder
+		if err := run([]string{flag}, strings.NewReader(""), &stdout); err != nil {
+			t.Errorf("run(%s) failed: %v", flag, err)
+			continue
+		}
+		if stdout.Len() == 0 {
+			t.Errorf("run(%s) produced no output", flag)
 		}
 	}
 }
@@ -1532,5 +2283,199 @@ func TestBranchListRunsQueueBranch(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("branchListRunsQueueBranch(%q) = %q, want %q", tt.patterns, got, tt.want)
 		}
+	}
+}
+
+// TestToolsCacheVersionKeyComesFromRepoAction pins the wiring a past
+// regression showed: the tools cache keys on setup-go's go-version-key
+// output, which only the repository's setup-go action provides. A
+// tools-cache caller that reads it from the upstream actions/setup-go
+// keys every restore on an empty version.
+func TestToolsCacheVersionKeyComesFromRepoAction(t *testing.T) {
+	root, _ := workflowPaths(t)
+	files, err := filepath.Glob(filepath.Join(root, workflowDir, "*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	refRe := regexp.MustCompile(`steps\.([A-Za-z0-9_-]+)\.outputs\.go-version-key`)
+	for _, file := range files {
+		doc, _ := parseWorkflow(t, file)
+		jobs, _ := doc["jobs"].(map[string]any)
+		for jobName, jobAny := range jobs {
+			job, _ := jobAny.(map[string]any)
+			steps, _ := job["steps"].([]any)
+			usesByID := map[string]string{}
+			for _, s := range steps {
+				step, _ := s.(map[string]any)
+				id, _ := step["id"].(string)
+				uses, _ := step["uses"].(string)
+				if id != "" {
+					usesByID[id] = uses
+				}
+			}
+			for _, s := range steps {
+				step, _ := s.(map[string]any)
+				uses, _ := step["uses"].(string)
+				if !strings.Contains(uses, "actions/tools-cache") {
+					continue
+				}
+				with, _ := step["with"].(map[string]any)
+				version, _ := with["go-version-key"].(string)
+				m := refRe.FindStringSubmatch(version)
+				if m == nil {
+					t.Errorf("%s job %s: tools-cache go-version-key = %q, want steps.<id>.outputs.go-version-key",
+						filepath.Base(file), jobName, version)
+					continue
+				}
+				source, ok := usesByID[m[1]]
+				if !ok {
+					t.Errorf("%s job %s: tools-cache reads go-version-key from missing step %q",
+						filepath.Base(file), jobName, m[1])
+					continue
+				}
+				if source != "./.github/actions/setup-go" && source != "./dd-trace-go/.github/actions/setup-go" {
+					t.Errorf("%s job %s: tools-cache reads go-version-key from %q, want the repository's setup-go action",
+						filepath.Base(file), jobName, source)
+				}
+			}
+		}
+	}
+}
+
+// TestGoFloorPinsMatchGoModDirective checks the deliberate numeric
+// floor pins (appsec Docker matrices and the smoke floor probe) against
+// the root go.mod go directive. When a Go release moves oldstable, these
+// pins and the directive move together on release day; a silent drift
+// leaves the floor untested.
+func TestGoFloorPinsMatchGoModDirective(t *testing.T) {
+	root, _ := workflowPaths(t)
+	directiveBytes, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	directive := regexp.MustCompile(`(?m)^go (1\.[0-9]+)`).FindSubmatch(directiveBytes)
+	if directive == nil {
+		t.Fatal("root go.mod has no go directive")
+	}
+	floor := string(directive[1])
+	pins := map[string]string{
+		"appsec.yml":      `(?m)^\s*go-version: \[ "1\.27", "(1\.[0-9]+)" \]$`,
+		"smoke-tests.yml": `(?m)^\s*go-version: "(1\.[0-9]+)" # lowest supported version`,
+	}
+	for name, pinRe := range pins {
+		body := readText(t, filepath.Join(root, workflowDir), name)
+		re := regexp.MustCompile(pinRe)
+		m := re.FindAllStringSubmatch(body, -1)
+		if len(m) == 0 {
+			t.Errorf("%s has no numeric floor pin matching %s", name, pinRe)
+			continue
+		}
+		for _, match := range m {
+			if match[1] != floor {
+				t.Errorf("%s floor pin %q does not match the go.mod directive %q", name, match[1], floor)
+			}
+		}
+	}
+}
+
+// TestGoRCMatrixOnlyRunsOnNonGatingEvents pins that both instrumentation lanes
+// keep upcoming Go release candidates off pull_request, push (release-v*,
+// mq-working-branch-**), and schedule runs. A freshly tagged Go RC frequently
+// changes compiler and export internals ahead of upstream Orchestrion and OTelc
+// support. Keeping RCs off these events avoids blocking merges and avoids
+// polluting default-branch test health.
+func TestGoRCMatrixOnlyRunsOnNonGatingEvents(t *testing.T) {
+	root, _ := workflowPaths(t)
+
+	lanes := []struct {
+		name         string
+		wantExpr     string
+		wantTriggers []string
+	}{
+		{
+			name:         "orchestrion.yml",
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' || inputs.orchestrion-version != '' }}",
+			wantTriggers: []string{"workflow_dispatch", "inputs.orchestrion-version != ''"},
+		},
+		{
+			name:         "otelc.yml",
+			wantExpr:     "${{ github.event_name == 'workflow_dispatch' }}",
+			wantTriggers: []string{"workflow_dispatch"},
+		},
+	}
+
+	for _, lane := range lanes {
+		doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, lane.name))
+		jobs, _ := doc["jobs"].(map[string]any)
+		job, _ := jobs["go-versions-matrix"].(map[string]any)
+		if job == nil {
+			t.Fatalf("%s has no go-versions-matrix job", lane.name)
+		}
+		steps, _ := job["steps"].([]any)
+		var matrixStep map[string]any
+		for _, raw := range steps {
+			step, _ := raw.(map[string]any)
+			if step["id"] == "matrix" {
+				matrixStep = step
+				break
+			}
+		}
+		if matrixStep == nil {
+			t.Fatalf("%s go-versions-matrix has no step with id 'matrix'", lane.name)
+		}
+		env, _ := matrixStep["env"].(map[string]any)
+		gotExpr, _ := env["INCLUDE_RC"].(string)
+		if gotExpr != lane.wantExpr {
+			t.Errorf("%s matrix step INCLUDE_RC = %q, want %q", lane.name, gotExpr, lane.wantExpr)
+		}
+		run, _ := matrixStep["run"].(string)
+		if !strings.Contains(run, `"-include-rc=${INCLUDE_RC}"`) {
+			t.Errorf("%s matrix step run does not pass -include-rc=${INCLUDE_RC}: %q", lane.name, run)
+		}
+		for _, forbidden := range []string{"pull_request", "push", "schedule", "workflow_call"} {
+			if strings.Contains(gotExpr, forbidden) {
+				t.Errorf("%s matrix step INCLUDE_RC must not check %q: %q", lane.name, forbidden, gotExpr)
+			}
+		}
+		for _, trigger := range lane.wantTriggers {
+			if !strings.Contains(gotExpr, trigger) {
+				t.Errorf("%s matrix step INCLUDE_RC must enable RCs on %q: %q", lane.name, trigger, gotExpr)
+			}
+		}
+	}
+}
+
+func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
+	root, _ := workflowPaths(t)
+	makefileRaw, err := os.ReadFile(filepath.Join(root, "Makefile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRe := regexp.MustCompile(`(?m)^([A-Za-z0-9_./-]+):`)
+	targets := make(map[string]bool)
+	for _, m := range targetRe.FindAllStringSubmatch(string(makefileRaw), -1) {
+		targets[m[1]] = true
+	}
+
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "static-checks.yml"))
+	jobs, _ := doc["jobs"].(map[string]any)
+	makeOldRe := regexp.MustCompile(`make\s+-o\s+([A-Za-z0-9_./-]+)`)
+	var found int
+	for jobID, rawJob := range jobs {
+		job, _ := rawJob.(map[string]any)
+		steps, _ := job["steps"].([]any)
+		for _, rawStep := range steps {
+			step, _ := rawStep.(map[string]any)
+			run, _ := step["run"].(string)
+			for _, m := range makeOldRe.FindAllStringSubmatch(run, -1) {
+				found++
+				if !targets[m[1]] {
+					t.Errorf("static-checks.yml job %s references make -o %s, which does not exist in Makefile", jobID, m[1])
+				}
+			}
+		}
+	}
+	if found == 0 {
+		t.Fatal("static-checks.yml has no make -o targets to verify")
 	}
 }

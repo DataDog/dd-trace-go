@@ -16,13 +16,13 @@ new_mux:
   do:
     - wrap_call:
         replace: |-
-          (func(mux *chiv5.Mux) *chiv5.Mux {
-            mux.Use(chiv5trace.Middleware())
+          (func(mux *__dd_chiv5.Mux) *__dd_chiv5.Mux {
+            mux.Use(__dd_chiv5trace.Middleware())
             return mux
           })({{ . }})
   imports:
-    chiv5: github.com/go-chi/chi/v5
-    chiv5trace: github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2
+    __dd_chiv5: github.com/go-chi/chi/v5
+    __dd_chiv5trace: github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2
 
 new_router:
   target:
@@ -34,10 +34,48 @@ new_router:
   do:
     - wrap_call:
         replace: |-
-          (func(mux *chiv5.Mux) *chiv5.Mux {
-            mux.Use(chiv5trace.Middleware())
+          (func(mux *__dd_chiv5.Mux) *__dd_chiv5.Mux {
+            mux.Use(__dd_chiv5trace.Middleware())
             return mux
           })({{ . }})
   imports:
-    chiv5: github.com/go-chi/chi/v5
-    chiv5trace: github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2
+    __dd_chiv5: github.com/go-chi/chi/v5
+    __dd_chiv5trace: github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2
+
+endpoint_hook_declaration:
+  target: github.com/go-chi/chi/v5
+  do:
+    - add_file:
+        file: endpointhook.go
+        path: github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/otelc/v2
+
+# mSTUB marks mount dispatch; only method-specific catch-alls report "*".
+endpoint_hook:
+  target: github.com/go-chi/chi/v5
+  where:
+    func: handle
+    recv: "*Mux"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $method := .FuncArgument 0 -}}
+          {{- $pattern := .FuncArgument 1 -}}
+          {{- $handler := .FuncArgument 2 -}}
+          if {{ $method }}&mSTUB == 0 {
+            {{ $handler }} = __dd_chitrace_wrapEndpoint({{ $handler }}, {{ $method }} != mALL && len({{ $pattern }}) > 0 && {{ $pattern }}[len({{ $pattern }})-1] == '*')
+          }
+
+# Terminal mount aliases use mSTUB and need their own wrapper.
+mount_aliases:
+  target: github.com/go-chi/chi/v5
+  where:
+    func: Mount
+    recv: "*Mux"
+  do:
+    - inject_code:
+        raw: |-
+          {{- $pattern := .FuncArgument 0 -}}
+          {{- $handler := .FuncArgument 1 -}}
+          if _, ok := {{ $handler }}.(Routes); !ok {
+            {{ $handler }} = __dd_chitrace_wrapMountAliases({{ $handler }}, {{ $pattern }})
+          }

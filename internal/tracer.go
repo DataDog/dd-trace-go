@@ -26,3 +26,16 @@ type ServiceOverride struct {
 	Name   string
 	Source string
 }
+
+// StatusError is an error derived from a response status code.
+type StatusError struct {
+	Err       error
+	ErrorType string
+}
+
+// PanicError is the value of a recovered panic, to set under ext.Error while the panicking frames are on the stack.
+// NoStack skips the stack capture, for handlers that configured NoDebugStack.
+type PanicError struct {
+	Value   any
+	NoStack bool
+}

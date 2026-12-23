@@ -25,7 +25,6 @@ This directory contains scripts and small Go tool programs used for development,
 
 The Makefile provides convenient targets that automatically handle tool dependencies:
 
-
 ```txt
 Usage: make [target]
 
@@ -62,6 +61,7 @@ Targets:
   docs                 Generate and Update embedded documentation in README files
   upgrade/orchestrion  Upgrade Orchestrion and fix modules
   config-audit         Report which DD_* configs are migrated to internal/config
+  errtrack-audit       Report internal/log Error/Warn sites that may adopt Error Tracking reporting
 ```
 
 ### Direct Execution
@@ -82,7 +82,6 @@ PATH="$(pwd)/bin:$PATH" ./scripts/script-name.sh
 #### Test Script Options
 
 The test script provides many options for different testing scenarios:
-
 
 ```txt
 test.sh - Run the tests for dd-trace-go
@@ -132,23 +131,24 @@ Scripts for measuring build cost and publishing to Datadog CI Visibility:
 
 ### measure_build.sh
 
-Measures build time and binary size for Orchestrion integration samples. Builds are performed with a cold build cache to measure full compilation cost, after warming the module download cache (untimed) so the measurement reflects compilation rather than network downloads.
+Measures build time and binary size for Orchestrion integration samples with `GOWORK=off` across all modes (`standard`, `orchestrion`, `otelc`). By default (`--cache cold`), builds clear `GOCACHE` before each repeat to measure full compilation cost after warming the module download cache (untimed). With `--cache warm`, builds reuse the active `GOCACHE`.
 
 ```bash
-# Build with standard Go toolchain
+# Build with standard Go toolchain (cold)
 ./scripts/measure_build.sh --sample net_http --mode standard --output /tmp/metrics.json
 
-# Build with Orchestrion
+# Build with Orchestrion (cold)
 ./scripts/measure_build.sh --sample net_http --mode orchestrion --output /tmp/metrics.json
 
-# Multiple repeats for median (reduces noise)
-./scripts/measure_build.sh --sample net_http --mode standard --repeats 3
+# Build with otelc reusing an existing Go build cache (warm)
+OTELC_VERSION=<OTELC_REF from .github/workflows/build-metrics.yml> ./scripts/measure_build.sh --sample net_http --mode otelc --cache warm --repeats 1
 ```
 
 **Options:**
 
 - `--sample NAME` - Sample to build (default: net_http)
-- `--mode MODE` - Build mode: `standard` or `orchestrion` (required)
+- `--mode MODE` - Build mode: `standard`, `orchestrion`, or `otelc` (required)
+- `--cache MODE` - Build cache mode: `cold` (default) or `warm`
 - `--output PATH` - Output JSON file path (default: stdout)
 - `--repeats N` - Number of build repeats (default: 3)
 
@@ -158,6 +158,7 @@ Measures build time and binary size for Orchestrion integration samples. Builds 
 {
   "sample": "net_http",
   "mode": "orchestrion",
+  "cache_mode": "cold",
   "metrics": {
     "build_duration_samples": [312.4, 308.1, 315.7],
     "binary_size_bytes": 48217344
@@ -167,11 +168,11 @@ Measures build time and binary size for Orchestrion integration samples. Builds 
 }
 ```
 
-`build_duration_samples` contains one entry per `--repeats` run. `binary_size_bytes` is taken from the last build.
+`build_duration_samples` contains one entry per `--repeats` run. `binary_size_bytes` is taken from the last successful build.
 
 ### publish_build_metrics.sh
 
-Publishes build metrics to Datadog CI Visibility using `datadog-ci`. Attaches measures (`go.build.duration_seconds`, `go.build.duration_seconds.0`, `go.build.duration_seconds.1`, ..., `go.build.binary_size_bytes`, and, in standard mode with dependency attribution, `go.build.dependency_size_bytes.<dep>`, `go.build.top_dependency_size_bytes.0`, `go.build.top_dependency_size_bytes.1`, ...) and tags (`build.toolchain`, `build.sample`, `build.cache`, `go.version`, `orchestrion.version`, and, in standard mode, `build.top_dependency_name.0`, `build.top_dependency_name.1`, ...) to the current CI job span.
+Publishes build metrics to Datadog CI Visibility using `datadog-ci`. Attaches measures (`go.build.duration_seconds`, `go.build.duration_seconds.0`, `go.build.duration_seconds.1`, ..., `go.build.binary_size_bytes`, `ci.cache.go_modules.hit`, `ci.cache.otelc.hit`, `ci.cache.gsa.hit`, `ci.cache.datadog_ci.hit`, and, in standard mode with dependency attribution, `go.build.dependency_size_bytes.<dep>`, `go.build.top_dependency_size_bytes.0`, `go.build.top_dependency_size_bytes.1`, ...) and tags (`build.toolchain`, `build.sample`, `build.cache`, `build.cache.restore_source` when provided, `go.version`, `orchestrion.version`, `otelc.version`, and, in standard mode, `build.top_dependency_name.0`, `build.top_dependency_name.1`, ...) to the current CI job span.
 
 Each attributed dependency is published as a measure named after it (`go.build.dependency_size_bytes.<dep>`) for querying one dependency's size trend over time. It's also published by rank — `go.build.top_dependency_size_bytes.<i>` paired with a `build.top_dependency_name.<i>` tag holding that rank's dependency name, where index `0` is the single largest dependency in that build.
 
@@ -232,11 +233,19 @@ by position.
 
 Only seeding runs save Go build/module caches: a seed-set key (the
 setup-go action's `seed` input) on the nightly schedule or a
-default-branch `workflow_dispatch`. Four dispatch doors reach that
+default-branch `workflow_dispatch`. Seven dispatch doors reach that
 state on `main`: `main-branch-tests`, the `multios-unit-tests`
-free-form dispatch, the bare `smoke-tests` dispatch, and
-`dynamic-checks`. Every other event restores only. Revert a cloudx
-seed by setting that job's `seed` back to `"false"`. The pool gauges
+free-form dispatch, the bare `smoke-tests` dispatch, `dynamic-checks`,
+`orchestrion`, `otelc`, and `appsec`. Every other event restores only.
+Windows strata skip the isolated Go build/module caches — neither
+seeding nor restoring — based on the multios measurements in APMLP-2248
+(a 1.4 GiB restore costs 2.6-3.3m in tar.exe extraction and saves about
+2m); the integration lanes' 8-core shared runners are unmeasured, so
+their skip is the conservative default rather than a measured
+conclusion. Revert a cloudx seed by setting that job's `seed` back to
+`"false"`; a dispatch that overrides the pinned tool version (the
+`otelc-version` input) stays restore-only, because it would seed a
+variant no ordinary pull request can restore. The pool gauges
 (`citiming pool`, run hourly by the `cache-pool-metrics` workflow)
 watch whether the seed entries stay present in the pool. Jobs running
 with `cache: "false"` emit no online series; their observation records
@@ -347,9 +356,10 @@ go test -race -count=1 ./scripts/citiming/ ./scripts/actiontest/
 classifies one snapshot of the repository's shared Actions cache pool.
 It reuses the collector's cache snapshot (usage endpoint, entry
 inventory) and classifies every entry by cache kind
-(`go_build`, `tools`, `setup_go_builtin`, `gitdb`, `appsec_modules`,
+(`go_build`, `go_modules`, `tools`, `setup_go_builtin`, `gitdb`,
+`appsec_modules`,
 `datadog_ci`, `other`), cloudx workload family (`n/a` outside `go_build`
-keys in the `ddtg-cx1-` layout), `os.platform`, and ref type (`default`
+keys in the `ddtg-cx`-marked layout), `os.platform`, and ref type (`default`
 for the default branch, `pr`, `mq`, `release`, `other`).
 
 `--format datadog` prints a `/api/v2/series` payload of gauges; the
@@ -364,11 +374,15 @@ for the default branch, `pr`, `mq`, `release`, `other`).
   skipped.
 - `ci.cache.pool.oldest_access_age_seconds`, the eviction horizon.
 - `ci.cache.pool.default_entry_age_seconds`, the age of the newest
-  default-branch entry per kind, workload and platform: the seed
-  presence signal. A missing series means no seed of that cell exists.
-  Until a monitor exists for this, treat a missing series on a seeded
-  cell as an evicted seed and re-seed by dispatching `main-branch-tests`
-  on `main`.
+  default-branch entry per kind, workload, platform and variant digest:
+  the seed presence signal, one cell per seeded stratum so one
+  surviving variant cannot hide the eviction of a sibling. A missing
+  series means no seed of that cell exists. Until a monitor exists for
+  this, treat a missing series on a seeded cell as an evicted seed and
+  re-seed through the workflow that owns the family: `main-branch-tests`
+  on `main` for unit-integration, multi-OS and smoke, and the bare
+  `orchestrion`, `otelc` or `appsec` dispatch on `main` for those
+  lanes.
 
 Every series is tagged with the repository. The text format prints the
 same data as a snapshot summary, and the workflow keeps that summary in
