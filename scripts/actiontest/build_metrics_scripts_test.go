@@ -444,8 +444,8 @@ func TestMeasureBuildFetchDisablesHTTP2(t *testing.T) {
 		if err := os.Remove(filepath.Join(h.binDir, "otelc")); err != nil {
 			t.Fatal(err)
 		}
-		// Drop host PATH entries that hold an otelc binary. Otherwise the
-		// script finds it and skips the go install this test checks.
+		// Hide any host otelc binary. Otherwise the script finds it and skips
+		// the go install this test checks.
 		_, _, _ = h.run(t, []string{
 			"--sample", "net_http", "--mode", "otelc", "--cache", "cold", "--repeats", "1",
 		}, map[string]string{
@@ -467,16 +467,32 @@ func TestMeasureBuildFetchDisablesHTTP2(t *testing.T) {
 	})
 }
 
-// pathWithout returns the host PATH without the directories that contain an
-// executable named tool.
+// pathWithout returns the host PATH with tool hidden. A folder that holds an
+// executable named tool is replaced by a temp folder with links to all its
+// other entries. Tools that share the folder with tool stay on PATH.
 func pathWithout(t *testing.T, tool string) string {
 	t.Helper()
 	var dirs []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if info, err := os.Stat(filepath.Join(dir, tool)); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		info, err := os.Stat(filepath.Join(dir, tool))
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			dirs = append(dirs, dir)
 			continue
 		}
-		dirs = append(dirs, dir)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shadow := t.TempDir()
+		for _, e := range entries {
+			if e.Name() == tool {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(shadow, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dirs = append(dirs, shadow)
 	}
 	return strings.Join(dirs, string(os.PathListSeparator))
 }
