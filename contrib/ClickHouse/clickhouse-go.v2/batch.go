@@ -12,6 +12,8 @@ import (
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 )
 
 // tracedBatch wraps the batch returned by tracedConn.PrepareBatch. Callers use it
@@ -27,17 +29,17 @@ type tracedBatch struct {
 
 // Send traces the batch send using the context passed to PrepareBatch.
 func (b *tracedBatch) Send() error {
-	start := time.Now()
+	span, _ := startSpan(b.ctx, b.cfg, "BatchSend", b.query)
 	err := b.Batch.Send()
-	trace(b.ctx, b.cfg, "BatchSend", b.query, start, err)
+	finishSpan(span, b.cfg, err)
 	return err
 }
 
 // Flush traces a batch flush using the context passed to PrepareBatch.
 func (b *tracedBatch) Flush() error {
-	start := time.Now()
+	span, _ := startSpan(b.ctx, b.cfg, "BatchFlush", b.query)
 	err := b.Batch.Flush()
-	trace(b.ctx, b.cfg, "BatchFlush", b.query, start, err)
+	finishSpan(span, b.cfg, err)
 	return err
 }
 
@@ -50,6 +52,8 @@ func (b *tracedBatch) Abort() error {
 	if errors.Is(err, clickhouse.ErrBatchAlreadySent) {
 		return err
 	}
-	trace(b.ctx, b.cfg, "BatchAbort", b.query, start, err)
+	finishTime := time.Now()
+	span, _ := startSpan(b.ctx, b.cfg, "BatchAbort", b.query, tracer.StartTime(start))
+	finishSpanAt(span, b.cfg, err, finishTime)
 	return err
 }
