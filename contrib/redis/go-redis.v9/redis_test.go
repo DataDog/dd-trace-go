@@ -6,10 +6,12 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -194,6 +196,13 @@ func TestInvalidUTF8(t *testing.T) {
 		{"replacement character in value", []any{"set", "k", "\uFFFD"}, "set", "2", "set k \uFFFD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// Commands share tc.args and its byte slices, so compare them with a deep copy.
+			wantArgs := slices.Clone(tc.args)
+			for i, arg := range wantArgs {
+				if b, ok := arg.([]byte); ok {
+					wantArgs[i] = bytes.Clone(b)
+				}
+			}
 			for _, skipRaw := range []bool{false, true} {
 				t.Run(fmt.Sprintf("skipRaw=%t", skipRaw), func(t *testing.T) {
 					mt := mocktracer.Start()
@@ -206,13 +215,14 @@ func TestInvalidUTF8(t *testing.T) {
 
 					cmd := client.Do(ctx, tc.args...)
 					require.ErrorIs(t, cmd.Err(), stopped)
-					assert.Equal(t, tc.args, cmd.Args(), "the command sent to Redis must not change")
+					assert.Equal(t, wantArgs, cmd.Args(), "the command sent to Redis must not change")
 
 					pipeline := client.Pipeline()
-					pipeline.Do(ctx, tc.args...)
+					pipelined := pipeline.Do(ctx, tc.args...)
 					pipeline.Do(ctx, "get", "k")
 					_, err := pipeline.Exec(ctx)
 					require.ErrorIs(t, err, stopped)
+					assert.Equal(t, wantArgs, pipelined.Args(), "the pipelined command sent to Redis must not change")
 
 					spans := mt.FinishedSpans()
 					require.Len(t, spans, 2)
