@@ -174,7 +174,10 @@ jobs:
           GOMODCACHE: ${{ github.workspace }}/${{ steps.cfg.outputs.path }}
         run: |
           source ./.github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
           GOWORK=off retry_on_corruption \
+            env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" \
             go -C internal/orchestrion/_integration mod download -x
 
   build-metrics:
@@ -293,9 +296,11 @@ jobs:
         if: matrix.mode == 'otelc' && steps.otelc-cache.outputs.cache-hit != 'true'
         run: |
           source ./.github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
           GOWORK=off GOCACHEPROG="" GOBIN="${{ github.workspace }}/.otelc-bin" \
-            retry_on_corruption go install \
-              "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_REF}"
+            retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" \
+              go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_REF}"
 
       - name: Add otelc to PATH
         if: matrix.mode == 'otelc'

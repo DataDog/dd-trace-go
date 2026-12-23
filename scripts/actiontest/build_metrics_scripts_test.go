@@ -87,8 +87,8 @@ exit 1
 `)
 
 	writeStub("go", `#!/usr/bin/env bash
-printf 'go GOWORK=%s GOCACHEPROG=%s GOCACHE=%s ARGS=%s\n' \
-  "${GOWORK-<unset>}" "${GOCACHEPROG-<unset>}" "${GOCACHE-<unset>}" "$*" >> "$STUB_LOG"
+printf 'go GOWORK=%s GOCACHEPROG=%s GOCACHE=%s GODEBUG=%s ARGS=%s\n' \
+  "${GOWORK-<unset>}" "${GOCACHEPROG-<unset>}" "${GOCACHE-<unset>}" "${GODEBUG-<unset>}" "$*" >> "$STUB_LOG"
 
 case "$1" in
   version)
@@ -360,6 +360,150 @@ func TestMeasureBuildColdAndWarmModes(t *testing.T) {
 			t.Errorf("otelc mode did not invoke otelc --work-dir")
 		}
 	})
+}
+
+func TestMeasureBuildFetchDisablesHTTP2(t *testing.T) {
+	t.Run("sets GODEBUG=http2client=0 on go mod download only when GODEBUG is unset", func(t *testing.T) {
+		h := newMeasureHarness(t)
+		_, stderr, err := h.run(t, []string{
+			"--sample", "net_http", "--mode", "standard", "--cache", "cold", "--repeats", "1",
+		}, nil)
+		if err != nil {
+			t.Fatalf("measure_build.sh failed: %v\n%s", err, stderr)
+		}
+		sawDownload := false
+		sawBuild := false
+		for _, line := range h.readLog(t) {
+			if strings.Contains(line, "ARGS=mod download") {
+				sawDownload = true
+				if !strings.Contains(line, "GODEBUG=http2client=0 ") {
+					t.Errorf("go mod download did not set GODEBUG=http2client=0: %s", line)
+				}
+			}
+			if strings.Contains(line, "ARGS=test -c") {
+				sawBuild = true
+				if !strings.Contains(line, "GODEBUG=<unset> ") {
+					t.Errorf("go test -c should not inherit GODEBUG=http2client=0: %s", line)
+				}
+			}
+		}
+		if !sawDownload || !sawBuild {
+			t.Fatalf("sawDownload=%v sawBuild=%v, want both true", sawDownload, sawBuild)
+		}
+	})
+
+	// Go uses the last value of a repeated GODEBUG key, so http2client=0 must
+	// come after the inherited settings to win over an inherited http2client=1.
+	for _, tc := range []struct {
+		name      string
+		inherited string
+		want      string
+	}{
+		{name: "preserves existing GODEBUG", inherited: "gctrace=1", want: "gctrace=1,http2client=0"},
+		{name: "overrides inherited http2client=1", inherited: "http2client=1", want: "http2client=1,http2client=0"},
+	} {
+		t.Run(tc.name+" on orchestrion module fetches", func(t *testing.T) {
+			h := newMeasureHarness(t)
+			_, stderr, err := h.run(t, []string{
+				"--sample", "net_http", "--mode", "orchestrion", "--cache", "warm", "--repeats", "1",
+			}, map[string]string{"GODEBUG": tc.inherited})
+			if err != nil {
+				t.Fatalf("measure_build.sh failed: %v\n%s", err, stderr)
+			}
+			sawDownload := false
+			sawInstall := false
+			sawBuild := false
+			for _, line := range h.readLog(t) {
+				if strings.Contains(line, "ARGS=mod download") {
+					sawDownload = true
+					if !strings.Contains(line, "GODEBUG="+tc.want+" ") {
+						t.Errorf("go mod download: want GODEBUG=%s, got: %s", tc.want, line)
+					}
+				}
+				if strings.Contains(line, "ARGS=install github.com/DataDog/orchestrion") {
+					sawInstall = true
+					if !strings.Contains(line, "GODEBUG="+tc.want+" ") {
+						t.Errorf("go install orchestrion: want GODEBUG=%s, got: %s", tc.want, line)
+					}
+				}
+				if strings.Contains(line, "ARGS=test -c") {
+					sawBuild = true
+					if !strings.Contains(line, "GODEBUG="+tc.inherited+" ") {
+						t.Errorf("go test -c should keep original GODEBUG: %s", line)
+					}
+				}
+			}
+			if !sawDownload || !sawInstall || !sawBuild {
+				t.Fatalf("sawDownload=%v sawInstall=%v sawBuild=%v, want all true", sawDownload, sawInstall, sawBuild)
+			}
+		})
+	}
+
+	t.Run("sets GODEBUG=http2client=0 when installing missing otelc binary", func(t *testing.T) {
+		h := newMeasureHarness(t)
+		if err := os.Remove(filepath.Join(h.binDir, "otelc")); err != nil {
+			t.Fatal(err)
+		}
+		// Hide any host otelc binary. Otherwise the script finds it and skips
+		// the go install this test checks.
+		_, _, _ = h.run(t, []string{
+			"--sample", "net_http", "--mode", "otelc", "--cache", "cold", "--repeats", "1",
+		}, map[string]string{
+			"OTELC_VERSION": "v1.3.1-test",
+			"PATH":          h.binDir + string(os.PathListSeparator) + pathWithout(t, "otelc"),
+		})
+		sawInstall := false
+		for _, line := range h.readLog(t) {
+			if strings.Contains(line, "ARGS=install go.opentelemetry.io/otelc/tool/cmd/otelc@v1.3.1-test") {
+				sawInstall = true
+				if !strings.Contains(line, "GODEBUG=http2client=0 ") {
+					t.Errorf("go install otelc did not set GODEBUG=http2client=0: %s", line)
+				}
+			}
+		}
+		if !sawInstall {
+			t.Fatalf("expected go install otelc call in logs:\n%s", strings.Join(h.readLog(t), "\n"))
+		}
+	})
+}
+
+// pathWithout returns the host PATH with tool hidden. A folder that holds an
+// executable named tool is replaced by a temp folder with links to all its
+// other entries. Tools that share the folder with tool stay on PATH. If the
+// folder cannot be listed, it is dropped, and its other tools are lost.
+func pathWithout(t *testing.T, tool string) string {
+	t.Helper()
+	var dirs []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		info, err := os.Stat(filepath.Join(dir, tool))
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			dirs = append(dirs, dir)
+			continue
+		}
+		// Link targets must be absolute. A relative target resolves from the
+		// temp folder, not from the folder in PATH.
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, err := os.ReadDir(abs)
+		if err != nil {
+			// A folder can allow lookup by name but deny listing.
+			t.Logf("dropping %s from PATH: %v", dir, err)
+			continue
+		}
+		shadow := t.TempDir()
+		for _, e := range entries {
+			if e.Name() == tool {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(abs, e.Name()), filepath.Join(shadow, e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dirs = append(dirs, shadow)
+	}
+	return strings.Join(dirs, string(os.PathListSeparator))
 }
 
 func TestMeasureBuildFailures(t *testing.T) {
