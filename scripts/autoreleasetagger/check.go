@@ -969,13 +969,13 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 		if opts.fork {
 			fmt.Fprintln(w, "This pull request comes from a fork. Do not copy tag commands from pull request CI logs.")
 			fmt.Fprintln(w, "After reviewing and approving the pull request, run the checker from a trusted local checkout of the base branch to generate the tag commands, then re-run this check and all-jobs-are-green:")
-			fmt.Fprintf(w, "  git fetch %s %s\n", shellQuote(opts.remote), shellQuote(res.headSHA))
+			fmt.Fprintf(w, "  git fetch %s %s &&\n", shellQuote(opts.remote), shellQuote(res.headSHA))
 			fmt.Fprintf(w, "  go run ./scripts/autoreleasetagger -check-required-tags -base %s -head %s -remote %s\n",
 				shellQuote(opts.base), shellQuote(res.headSHA), shellQuote(opts.remote))
 		} else {
 			fmt.Fprintln(w, "After code review is approved, run these commands, then re-run this check and all-jobs-are-green:")
 			for _, p := range missing {
-				fmt.Fprintf(w, "  git tag -am %s %s %s\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
+				fmt.Fprintf(w, "  git tag -am %s %s %s &&\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
 				fmt.Fprintf(w, "  git push --no-atomic %s %s\n", shellQuote(opts.remote), shellQuote("refs/tags/"+p.tag))
 			}
 		}

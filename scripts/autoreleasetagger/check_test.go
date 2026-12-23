@@ -337,7 +337,7 @@ func TestCheckRequiredTags_NewModuleMissingTag(t *testing.T) {
 	}
 	for _, want := range []string{
 		"::error::missing tag contrib/foo/v2.14.0-dev on origin (required by otelc/all)",
-		"git tag -am 'contrib/foo/v2.14.0-dev' 'contrib/foo/v2.14.0-dev' '" + headSHA + "'",
+		"git tag -am 'contrib/foo/v2.14.0-dev' 'contrib/foo/v2.14.0-dev' '" + headSHA + "' &&",
 		"git push --no-atomic 'origin' 'refs/tags/contrib/foo/v2.14.0-dev'",
 		"After code review is approved",
 		"re-run this check and all-jobs-are-green",
@@ -354,7 +354,7 @@ func TestCheckRequiredTags_NewModuleMissingTag(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Do not copy tag commands from pull request CI logs.",
-		"git fetch 'origin' '" + headSHA + "'",
+		"git fetch 'origin' '" + headSHA + "' &&",
 		"go run ./scripts/autoreleasetagger -check-required-tags -base 'origin/main' -head '" + headSHA + "' -remote 'origin'",
 	} {
 		if !strings.Contains(forkOut, want) {

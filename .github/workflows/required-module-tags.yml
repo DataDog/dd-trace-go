@@ -13,6 +13,7 @@ name: Required Module Tags
 # all-jobs-are-green after pushing the tag.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
     paths:
       - 'go.mod'
       - '**/go.mod'
