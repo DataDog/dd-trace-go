@@ -443,6 +443,7 @@ require (
 	github.com/sosodev/duration v1.4.0 // indirect
 	github.com/spaolacci/murmur3 v1.1.0 // indirect
 	github.com/spf13/pflag v1.0.10 // indirect
+	github.com/stretchr/objx v0.5.3 // indirect
 	github.com/testcontainers/testcontainers-go/modules/mongodb v0.44.0 // indirect
 	github.com/testcontainers/testcontainers-go/modules/opensearch v0.44.0 // indirect
 	github.com/testcontainers/testcontainers-go/modules/valkey v0.44.0 // indirect
