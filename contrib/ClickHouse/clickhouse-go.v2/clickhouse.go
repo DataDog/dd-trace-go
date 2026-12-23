@@ -267,6 +267,9 @@ func (c traceHeaderCarrier) hasCompleteTrace(sctx *tracer.SpanContext) bool {
 	ddSpan := strconv.FormatUint(sctx.SpanID(), 10)
 	var traceOnly, spanOnly, both int
 	for k, v := range c {
+		if strings.HasPrefix(k, tracer.DefaultBaggageHeaderPrefix) {
+			continue
+		}
 		switch k {
 		case "traceparent", "tracestate", "baggage",
 			"x-b3-traceid", "x-b3-spanid", "b3",
