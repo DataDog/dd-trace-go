@@ -32,7 +32,7 @@ func requireBash4(t *testing.T) string {
 	return bashPath
 }
 
-func runCrossBuildStub(t *testing.T, bashPath, script string, extraEnv []string, args ...string) ([]string, string, error) {
+func runCrossBuildStub(t *testing.T, bashPath string, bashArgs, extraEnv []string) ([]string, string, error) {
 	t.Helper()
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "calls")
@@ -66,7 +66,7 @@ esac
 	if err := os.WriteFile(filepath.Join(dir, "go"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(t.Context(), bashPath, append([]string{script}, args...)...)
+	cmd := exec.CommandContext(t.Context(), bashPath, bashArgs...)
 	cmd.Dir = dir
 	cmd.Env = append([]string{
 		"PATH=" + dir + string(os.PathListSeparator) + os.Getenv("PATH"),
@@ -92,7 +92,7 @@ func TestCrossBuildScript(t *testing.T) {
 	}
 	run := func(t *testing.T, extraEnv []string, args ...string) ([]string, string, error) {
 		t.Helper()
-		return runCrossBuildStub(t, bashPath, script, extraEnv, args...)
+		return runCrossBuildStub(t, bashPath, append([]string{script}, args...), extraEnv)
 	}
 
 	t.Run("list-ports", func(t *testing.T) {
@@ -147,8 +147,8 @@ func TestCrossBuildScript(t *testing.T) {
 		}
 	})
 
-	for _, bad := range []string{"linux", "linux/", "/amd64", "linux/amd64/extra", "linux /amd64", "linux/amd64 ", "linux/amd64\nwindows/amd64"} {
-		t.Run("invalid-port/"+strings.ReplaceAll(bad, "\n", "\\n"), func(t *testing.T) {
+	for _, bad := range []string{"linux", "linux/", "/amd64", "linux/amd64/extra", "linux /amd64", "linux/amd64 "} {
+		t.Run("invalid-port/"+bad, func(t *testing.T) {
 			got, out, err := run(t, nil, bad)
 			if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 				t.Fatalf("error = %v, want exit 1\n%s", err, out)
@@ -158,6 +158,16 @@ func TestCrossBuildScript(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("invalid-port/newline", func(t *testing.T) {
+		got, out, err := runCrossBuildStub(t, bashPath, []string{"-c", `source "$1" $'linux/amd64\nwindows/amd64'`, "_", script}, nil)
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
+			t.Fatalf("error = %v, want exit 1\n%s", err, out)
+		}
+		if len(got) != 0 || !strings.Contains(out, "invalid port:") {
+			t.Fatalf("invalid port ran builds or missed diagnostic: builds=%q\n%s", got, out)
+		}
+	})
 
 	t.Run("partial-failure-continues-and-exits-1", func(t *testing.T) {
 		got, out, err := run(t, []string{"FAIL_PORT=darwin/amd64"}, "darwin/amd64", "darwin/arm64")
