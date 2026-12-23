@@ -48,8 +48,9 @@ jobs:
 
       # scripts/autoreleasetagger imports only the standard library, so go run
       # downloads no module and needs no retry_on_corruption wrapper.
-      # For fork pull requests, build and run the checker from origin/${BASE_REF}
-      # so an untrusted fork cannot alter the printed tag commands.
+      # For fork pull requests, prefer the checker on origin/${BASE_REF} when it
+      # exists; -fork=true also withholds copy-paste tag commands and directs
+      # maintainers to run the checker locally from a trusted checkout.
       - name: Check required module tags
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -60,7 +61,11 @@ jobs:
             checker_dir="${RUNNER_TEMP}/base-checker"
             git worktree add --detach "${checker_dir}" "origin/${BASE_REF}"
             trap 'git worktree remove --force "${checker_dir}" || true' EXIT
-            (cd "${checker_dir}" && go run ./scripts/autoreleasetagger -check-required-tags -root "${GITHUB_WORKSPACE}" -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true)
+            if git -C "${checker_dir}" grep -q -- '-check-required-tags' scripts/autoreleasetagger; then
+              (cd "${checker_dir}" && go run ./scripts/autoreleasetagger -check-required-tags -root "${GITHUB_WORKSPACE}" -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true)
+            else
+              go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true
+            fi
           else
             go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=false
           fi

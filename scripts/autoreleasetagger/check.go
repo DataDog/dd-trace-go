@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -128,20 +129,26 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 			return checkResult{}, err
 		}
 		if headVersion != version {
-			return checkResult{
-				version: version,
-				headSHA: headSHA,
-				problems: []tagProblem{{
-					kind:        problemVersionMismatch,
-					headSHA:     headSHA,
-					baseVersion: version,
-					headVersion: headVersion,
-				}},
-			}, nil
+			if cmp, ok := compareSemver(headVersion, version); ok && cmp > 0 {
+				// Intentional version bump PR (e.g. v2.13.0-dev -> v2.14.0-dev):
+				// verify required tags at the new version introduced by head.
+				version = headVersion
+			} else {
+				return checkResult{
+					version: version,
+					headSHA: headSHA,
+					problems: []tagProblem{{
+						kind:        problemVersionMismatch,
+						headSHA:     headSHA,
+						baseVersion: version,
+						headVersion: headVersion,
+					}},
+				}, nil
+			}
 		}
 	}
 
-	entries, rootEntry, err := discoverModulesFast(opts.root, opts.excludedDirs, opts.excludedModules)
+	entries, rootEntry, err := discoverModulesAtRef(opts.root, headSHA, opts.excludedDirs, opts.excludedModules)
 	if err != nil {
 		return checkResult{}, err
 	}
@@ -364,58 +371,226 @@ func moduleTagName(relDir, version string) string {
 	return relDir + "/" + version
 }
 
-// discoverModulesFast walks root using the same exclusion rules as findModules,
-// parsing each go.mod directly in Go instead of spawning a go subprocess per
-// file.
-func discoverModulesFast(root string, excludedDirs, excludedModules []string) (map[string]moduleEntry, moduleEntry, error) {
-	entries := make(map[string]moduleEntry)
+// discoverModulesAtRef reads all non-excluded go.mod files from the git tree at
+// ref using a single ls-tree and a single cat-file --batch call, so module
+// discovery always matches the resolved head commit regardless of working-tree
+// state.
+func discoverModulesAtRef(root, ref string, excludedDirs, excludedModules []string) (map[string]moduleEntry, moduleEntry, error) {
+	out, err := gitOutput(root, "ls-tree", "-r", "--name-only", "-z", ref)
+	if err != nil {
+		return nil, moduleEntry{}, fmt.Errorf("list files at %s: %w", ref, err)
+	}
+
+	var modFiles []string
+	for relPath := range strings.SplitSeq(out, "\x00") {
+		if relPath == "" || path.Base(relPath) != "go.mod" {
+			continue
+		}
+		relDir := path.Dir(relPath)
+		if isDirExcluded(root, relDir, excludedDirs) {
+			continue
+		}
+		modFiles = append(modFiles, relPath)
+	}
+
+	blobs, err := readGitBlobsBatch(root, ref, modFiles)
+	if err != nil {
+		return nil, moduleEntry{}, err
+	}
+
+	entries := make(map[string]moduleEntry, len(modFiles))
 	var rootEntry moduleEntry
 	var foundRoot bool
-
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() && (containsPath(excludedDirs, p) || d.Name() == ".git") {
-			return filepath.SkipDir
-		}
-		if d.IsDir() && p != root {
-			if _, statErr := os.Stat(filepath.Join(p, ".git")); statErr == nil {
-				return filepath.SkipDir
-			}
-		}
-		if d.Name() != "go.mod" {
-			return nil
-		}
-
-		mod, err := parseGoModFile(p)
+	for _, relPath := range modFiles {
+		mod, err := parseGoMod(bytes.NewReader(blobs[relPath]))
 		if err != nil {
-			return fmt.Errorf("parse %s: %w", p, err)
+			return nil, moduleEntry{}, fmt.Errorf("parse %s:%s: %w", ref, relPath, err)
 		}
 		if slices.Contains(excludedModules, mod.Module.Path) {
-			return nil
+			continue
 		}
-
-		rel, err := filepath.Rel(root, filepath.Dir(p))
-		if err != nil {
-			return err
-		}
-		rel = filepath.ToSlash(rel)
-		entry := moduleEntry{dir: rel, mod: mod}
+		relDir := path.Dir(relPath)
+		mod.dir = filepath.Join(root, filepath.FromSlash(relDir))
+		entry := moduleEntry{dir: relDir, mod: mod}
 		entries[mod.Module.Path] = entry
-		if rel == "." {
+		if relDir == "." {
 			rootEntry = entry
 			foundRoot = true
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, moduleEntry{}, fmt.Errorf("walk modules: %w", err)
 	}
 	if !foundRoot {
-		return nil, moduleEntry{}, fmt.Errorf("root go.mod not found in %s", root)
+		return nil, moduleEntry{}, fmt.Errorf("root go.mod not found at %s", ref)
 	}
 	return entries, rootEntry, nil
+}
+
+func isDirExcluded(root, relDir string, excludedDirs []string) bool {
+	if len(excludedDirs) == 0 {
+		return false
+	}
+	cur := root
+	if relDir != "." {
+		cur = filepath.Join(root, filepath.FromSlash(relDir))
+	}
+	for {
+		if containsPath(excludedDirs, cur) {
+			return true
+		}
+		if cur == root {
+			return false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		cur = parent
+	}
+}
+
+func readGitBlobsBatch(root, ref string, relPaths []string) (map[string][]byte, error) {
+	if len(relPaths) == 0 {
+		return map[string][]byte{}, nil
+	}
+	var stdin bytes.Buffer
+	for _, p := range relPaths {
+		stdin.WriteString(ref)
+		stdin.WriteByte(':')
+		stdin.WriteString(p)
+		stdin.WriteByte('\n')
+	}
+	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Dir = root
+	cmd.Stdin = &stdin
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("read go.mod blobs at %s: %w: %s", ref, err, msg)
+		}
+		return nil, fmt.Errorf("read go.mod blobs at %s: %w", ref, err)
+	}
+
+	r := bufio.NewReader(&stdout)
+	blobs := make(map[string][]byte, len(relPaths))
+	for _, p := range relPaths {
+		header, err := r.ReadString('\n')
+		if err != nil {
+			return nil, fmt.Errorf("read cat-file header for %s:%s: %w", ref, p, err)
+		}
+		header = strings.TrimSuffix(header, "\n")
+		fields := strings.Fields(header)
+		if len(fields) < 3 || fields[1] == "missing" {
+			return nil, fmt.Errorf("unexpected cat-file header for %s:%s: %q", ref, p, header)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil {
+			return nil, fmt.Errorf("parse blob size for %s:%s: %w", ref, p, err)
+		}
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return nil, fmt.Errorf("read blob body for %s:%s: %w", ref, p, err)
+		}
+		if _, err := r.ReadByte(); err != nil {
+			return nil, fmt.Errorf("read blob delimiter for %s:%s: %w", ref, p, err)
+		}
+		blobs[p] = data
+	}
+	return blobs, nil
+}
+
+// compareSemver compares two semantic versions (e.g. v2.13.0-dev vs v2.14.0-dev).
+// It returns (-1, true), (0, true), or (1, true) when both versions are valid,
+// and (0, false) otherwise.
+func compareSemver(a, b string) (int, bool) {
+	pa, ok := parseSemver(a)
+	if !ok {
+		return 0, false
+	}
+	pb, ok := parseSemver(b)
+	if !ok {
+		return 0, false
+	}
+	if pa.major != pb.major {
+		return cmpInt(pa.major, pb.major), true
+	}
+	if pa.minor != pb.minor {
+		return cmpInt(pa.minor, pb.minor), true
+	}
+	if pa.patch != pb.patch {
+		return cmpInt(pa.patch, pb.patch), true
+	}
+	if pa.pre == pb.pre {
+		return 0, true
+	}
+	if pa.pre == "" {
+		return 1, true
+	}
+	if pb.pre == "" {
+		return -1, true
+	}
+	aParts := strings.Split(pa.pre, ".")
+	bParts := strings.Split(pb.pre, ".")
+	for i := 0; i < len(aParts) && i < len(bParts); i++ {
+		if aParts[i] == bParts[i] {
+			continue
+		}
+		ai, aNum := strconv.Atoi(aParts[i])
+		bi, bNum := strconv.Atoi(bParts[i])
+		switch {
+		case aNum == nil && bNum == nil:
+			return cmpInt(ai, bi), true
+		case aNum == nil:
+			return -1, true
+		case bNum == nil:
+			return 1, true
+		default:
+			return strings.Compare(aParts[i], bParts[i]), true
+		}
+	}
+	return cmpInt(len(aParts), len(bParts)), true
+}
+
+type semverParts struct {
+	major int
+	minor int
+	patch int
+	pre   string
+}
+
+func parseSemver(s string) (semverParts, bool) {
+	s = strings.TrimPrefix(s, "v")
+	if idx := strings.IndexByte(s, '+'); idx >= 0 {
+		s = s[:idx]
+	}
+	var pre string
+	if core, rest, ok := strings.Cut(s, "-"); ok {
+		s = core
+		pre = rest
+	}
+	nums := strings.Split(s, ".")
+	if len(nums) != 3 {
+		return semverParts{}, false
+	}
+	maj, err1 := strconv.Atoi(nums[0])
+	min, err2 := strconv.Atoi(nums[1])
+	pat, err3 := strconv.Atoi(nums[2])
+	if err1 != nil || err2 != nil || err3 != nil || maj < 0 || min < 0 || pat < 0 {
+		return semverParts{}, false
+	}
+	return semverParts{major: maj, minor: min, patch: pat, pre: pre}, true
+}
+
+func cmpInt(a, b int) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // parseGoModFile extracts the module path and require directives from a go.mod
@@ -792,14 +967,17 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 	if len(missing) > 0 {
 		fmt.Fprintln(w)
 		if opts.fork {
-			fmt.Fprintln(w, "This pull request comes from a fork. After reviewing and approving the pull request, ask a maintainer to run these commands, then re-run this check and all-jobs-are-green:")
+			fmt.Fprintln(w, "This pull request comes from a fork. Do not copy tag commands from pull request CI logs.")
+			fmt.Fprintln(w, "After reviewing and approving the pull request, run the checker from a trusted local checkout of the base branch to generate the tag commands, then re-run this check and all-jobs-are-green:")
 			fmt.Fprintf(w, "  git fetch %s %s\n", shellQuote(opts.remote), shellQuote(res.headSHA))
+			fmt.Fprintf(w, "  go run ./scripts/autoreleasetagger -check-required-tags -base %s -head %s -remote %s\n",
+				shellQuote(opts.base), shellQuote(res.headSHA), shellQuote(opts.remote))
 		} else {
 			fmt.Fprintln(w, "After code review is approved, run these commands, then re-run this check and all-jobs-are-green:")
-		}
-		for _, p := range missing {
-			fmt.Fprintf(w, "  git tag -am %s %s %s\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
-			fmt.Fprintf(w, "  git push --no-atomic %s %s\n", shellQuote(opts.remote), shellQuote("refs/tags/"+p.tag))
+			for _, p := range missing {
+				fmt.Fprintf(w, "  git tag -am %s %s %s\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
+				fmt.Fprintf(w, "  git push --no-atomic %s %s\n", shellQuote(opts.remote), shellQuote("refs/tags/"+p.tag))
+			}
 		}
 	}
 

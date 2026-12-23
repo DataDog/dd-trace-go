@@ -446,5 +446,5 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    check verifies that the tag exists on `origin` and that its module tree matches the pull request
    head. Wait to push the tag until code review is approved and the module files are final, because
    moving a cached Go module tag breaks checksum checks. Then re-run the check and
-   `all-jobs-are-green`. A fork cannot push tags, so a maintainer pushes the tag for you after
-   reviewing the pull request. The check prints the exact commands.
+   `all-jobs-are-green`. A fork cannot push tags, so a maintainer runs the checker locally from a
+   trusted checkout of the base branch after reviewing the pull request and pushes the tag for you.

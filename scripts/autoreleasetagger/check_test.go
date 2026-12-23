@@ -347,13 +347,35 @@ func TestCheckRequiredTags_NewModuleMissingTag(t *testing.T) {
 		}
 	}
 
-	// Fork mode prints git fetch instructions for a maintainer.
+	// Fork mode withholds tag commands and directs maintainers to run locally from a trusted checkout.
 	code, forkOut := r.runCheck("origin/main", true)
 	if code != 1 {
 		t.Fatalf("fork exit = %d, want 1:\n%s", code, forkOut)
 	}
-	if !strings.Contains(forkOut, "git fetch 'origin' '"+headSHA+"'") {
-		t.Errorf("fork output missing git fetch:\n%s", forkOut)
+	for _, want := range []string{
+		"Do not copy tag commands from pull request CI logs.",
+		"git fetch 'origin' '" + headSHA + "'",
+		"go run ./scripts/autoreleasetagger -check-required-tags -base 'origin/main' -head '" + headSHA + "' -remote 'origin'",
+	} {
+		if !strings.Contains(forkOut, want) {
+			t.Errorf("fork output missing %q:\n%s", want, forkOut)
+		}
+	}
+	if strings.Contains(forkOut, "git tag -am") {
+		t.Errorf("fork output must not print copy-paste git tag commands:\n%s", forkOut)
+	}
+
+	// Running from main with -head pointing at the PR commit still discovers the PR's new module.
+	r.git("checkout", "main")
+	var outBuf, errBuf bytes.Buffer
+	code = runCheckRequiredTags(checkOptions{
+		root:   r.work,
+		base:   "origin/main",
+		head:   headSHA,
+		remote: "origin",
+	}, &outBuf, &errBuf)
+	if code != 1 || !strings.Contains(outBuf.String(), "missing tag contrib/foo/v2.14.0-dev") {
+		t.Fatalf("non-HEAD -head check: exit = %d, out:\n%s\nerr:\n%s", code, outBuf.String(), errBuf.String())
 	}
 }
 
@@ -444,6 +466,55 @@ func TestCheckRequiredTags_VersionComesFromReleaseBase(t *testing.T) {
 	code, out = r.runCheck("origin/release-v2.8.x", false)
 	if code != 0 {
 		t.Fatalf("after tagging: exit = %d, want 0:\n%s", code, out)
+	}
+}
+
+func TestCompareSemver(t *testing.T) {
+	cases := []struct {
+		a, b string
+		want int
+		ok   bool
+	}{
+		{"v2.14.0-dev", "v2.13.0-dev", 1, true},
+		{"v2.13.0-dev", "v2.14.0-dev", -1, true},
+		{"v2.14.0", "v2.14.0-dev", 1, true},
+		{"v2.14.0-rc.1", "v2.14.0-dev", 1, true},
+		{"v2.14.0-rc.10", "v2.14.0-rc.2", 1, true},
+		{"v2.14.0-dev", "v2.14.0-dev", 0, true},
+		{"not-a-version", "v2.14.0-dev", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := compareSemver(tc.a, tc.b)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("compareSemver(%q, %q) = (%d, %v), want (%d, %v)", tc.a, tc.b, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestCheckRequiredTags_IntentionalVersionBump(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.13.0-dev")
+	r.git("checkout", "-b", "bump-v2.14.0-dev")
+	r.writeFile("internal/version/version.go", "package version\n\nvar Tag = \"v2.14.0-dev\"\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire example.com/repo/v2 v2.14.0-dev\n")
+	r.commit("bump to v2.14.0-dev")
+
+	// Before v2.14.0-dev is tagged, check reports the missing v2.14.0-dev tag (not a rebase error).
+	code, out := r.runCheck("origin/main", false)
+	if code != 1 {
+		t.Fatalf("untagged bump: exit = %d, want 1:\n%s", code, out)
+	}
+	if !strings.Contains(out, "missing tag v2.14.0-dev") {
+		t.Errorf("expected missing v2.14.0-dev tag, got:\n%s", out)
+	}
+	if strings.Contains(out, "rebase onto") {
+		t.Errorf("intentional version bump must not ask to rebase:\n%s", out)
+	}
+
+	// Once v2.14.0-dev is tagged on origin, the bump PR passes.
+	r.tagAndPush("v2.14.0-dev")
+	code, out = r.runCheck("origin/main", false)
+	if code != 0 {
+		t.Fatalf("tagged bump: exit = %d, want 0:\n%s", code, out)
 	}
 }
 
