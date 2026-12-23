@@ -6,10 +6,12 @@
 package redis
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -115,8 +117,8 @@ func (h stopProcessHook) DialHook(next redis.DialHook) redis.DialHook { return n
 func (h stopProcessHook) ProcessHook(redis.ProcessHook) redis.ProcessHook {
 	return func(context.Context, redis.Cmder) error { return h.err }
 }
-func (h stopProcessHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
-	return next
+func (h stopProcessHook) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(context.Context, []redis.Cmder) error { return h.err }
 }
 
 // These no-network regressions intentionally retain this package's INTEGRATION
@@ -172,6 +174,69 @@ func TestGenericCommands(t *testing.T) {
 						})
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestInvalidUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		args       []any
+		resource   string
+		argsLength string
+		raw        string
+	}{
+		{"binary string value", []any{"set", "k", "\x00\x1f\xff\x81v"}, "set", "2", "set k \x00\x1f\uFFFDv"},
+		{"binary byte slice value", []any{"set", "k", []byte("a\xffb\xfec")}, "set", "2", "set k a\uFFFDb\uFFFDc"},
+		{"binary key", []any{"get", "k\xc3"}, "get", "1", "get k\uFFFD"},
+		{"binary command name", []any{"\xffcmd", "k"}, "\uFFFDcmd", "1", "\uFFFDcmd k"},
+		{"space inside binary value", []any{"set", "k", "\xff \xfe"}, "set", "3", "set k \uFFFD \uFFFD"},
+		{"valid multi-byte value", []any{"set", "k", "é€😀"}, "set", "2", "set k é€😀"},
+		{"replacement character in value", []any{"set", "k", "\uFFFD"}, "set", "2", "set k \uFFFD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Commands share tc.args and its byte slices, so compare them with a deep copy.
+			wantArgs := slices.Clone(tc.args)
+			for i, arg := range wantArgs {
+				if b, ok := arg.([]byte); ok {
+					wantArgs[i] = bytes.Clone(b)
+				}
+			}
+			for _, skipRaw := range []bool{false, true} {
+				t.Run(fmt.Sprintf("skipRaw=%t", skipRaw), func(t *testing.T) {
+					mt := mocktracer.Start()
+					defer mt.Stop()
+					ctx := context.Background()
+					client := NewClient(&redis.Options{Addr: "127.0.0.1:0"}, WithSkipRawCommand(skipRaw))
+					t.Cleanup(func() { require.NoError(t, client.Close()) })
+					stopped := errors.New("stopped before network I/O")
+					client.AddHook(stopProcessHook{err: stopped})
+
+					cmd := client.Do(ctx, tc.args...)
+					require.ErrorIs(t, cmd.Err(), stopped)
+					assert.Equal(t, wantArgs, cmd.Args(), "the command sent to Redis must not change")
+
+					pipeline := client.Pipeline()
+					pipelined := pipeline.Do(ctx, tc.args...)
+					pipeline.Do(ctx, "get", "k")
+					_, err := pipeline.Exec(ctx)
+					require.ErrorIs(t, err, stopped)
+					assert.Equal(t, wantArgs, pipelined.Args(), "the pipelined command sent to Redis must not change")
+
+					spans := mt.FinishedSpans()
+					require.Len(t, spans, 2)
+					assert.Equal(t, tc.resource, spans[0].Tag(ext.ResourceName))
+					assert.Equal(t, tc.argsLength, spans[0].Tag("redis.args_length"))
+					assert.Equal(t, "redis.pipeline", spans[1].Tag(ext.ResourceName))
+					if skipRaw {
+						assert.NotContains(t, spans[0].Tags(), "redis.raw_command")
+						assert.NotContains(t, spans[1].Tags(), "redis.raw_command")
+						return
+					}
+					assert.Equal(t, tc.raw, spans[0].Tag("redis.raw_command"))
+					assert.Equal(t, tc.raw+"\nget k", spans[1].Tag("redis.raw_command"))
+				})
 			}
 		})
 	}
