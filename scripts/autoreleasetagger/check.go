@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -37,15 +38,22 @@ type tagProblemKind int
 const (
 	problemMissing tagProblemKind = iota
 	problemTreeMismatch
+	problemMissingDir
+	problemUntagged
+	problemInvalidTag
+	problemVersionMismatch
 )
 
 type tagProblem struct {
-	dir        string
-	tag        string
-	kind       tagProblemKind
-	tagSHA     string
-	headSHA    string
-	requiredBy []string
+	dir         string
+	modPath     string
+	tag         string
+	kind        tagProblemKind
+	tagSHA      string
+	headSHA     string
+	baseVersion string
+	headVersion string
+	requiredBy  []string
 }
 
 type checkResult struct {
@@ -66,6 +74,9 @@ var (
 
 	// versionTagValueRe extracts the quoted value of var Tag in version.go.
 	versionTagValueRe = regexp.MustCompile(`(?m)^\s*var\s+Tag\s*=\s*"([^"]+)"`)
+
+	// safeTagRe matches module tag names containing only safe characters.
+	safeTagRe = regexp.MustCompile(`^[A-Za-z0-9._/+-]+$`)
 )
 
 // runCheckRequiredTags checks that every in-repo module reachable from a public
@@ -73,14 +84,14 @@ var (
 // module added since base, the tag's directory tree must also match head.
 //
 // It returns exit code 0 when all checks pass, 1 when a required tag is missing
-// or has a mismatched tree, and 2 on an operational error.
-func runCheckRequiredTags(opts checkOptions, w io.Writer) int {
+// or invalid or has a mismatched tree, and 2 on an operational error.
+func runCheckRequiredTags(opts checkOptions, outW, errW io.Writer) int {
 	res, err := checkRequiredTags(opts)
 	if err != nil {
-		fmt.Fprintf(w, "error: %v\n", err)
+		fmt.Fprintf(errW, "error: %v\n", err)
 		return 2
 	}
-	writeCheckResult(w, opts, res)
+	writeCheckResult(outW, opts, res)
 	if len(res.problems) > 0 {
 		return 1
 	}
@@ -98,20 +109,37 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		opts.remote = "origin"
 	}
 
-	version := opts.version
-	if version == "" {
-		v, err := readBaseVersionTag(opts.root, opts.base)
-		if err != nil {
-			return checkResult{}, err
-		}
-		version = v
-	}
-
 	headSHA, err := gitOutput(opts.root, "rev-parse", "--verify", opts.head+"^{commit}")
 	if err != nil {
 		return checkResult{}, fmt.Errorf("resolve head %q: %w", opts.head, err)
 	}
 	headSHA = strings.TrimSpace(headSHA)
+
+	version := opts.version
+	if version == "" {
+		v, err := readVersionTagAtRef(opts.root, opts.base)
+		if err != nil {
+			return checkResult{}, err
+		}
+		version = v
+
+		headVersion, err := readVersionTagAtRef(opts.root, headSHA)
+		if err != nil {
+			return checkResult{}, err
+		}
+		if headVersion != version {
+			return checkResult{
+				version: version,
+				headSHA: headSHA,
+				problems: []tagProblem{{
+					kind:        problemVersionMismatch,
+					headSHA:     headSHA,
+					baseVersion: version,
+					headVersion: headVersion,
+				}},
+			}, nil
+		}
+	}
 
 	entries, rootEntry, err := discoverModulesFast(opts.root, opts.excludedDirs, opts.excludedModules)
 	if err != nil {
@@ -128,11 +156,6 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 		return checkResult{}, err
 	}
 
-	remoteTags, err := listRemoteTagCommits(opts.root, opts.remote)
-	if err != nil {
-		return checkResult{}, err
-	}
-
 	dirs := make([]string, 0, len(tracked))
 	for dir := range tracked {
 		dirs = append(dirs, dir)
@@ -140,10 +163,59 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 	slices.Sort(dirs)
 
 	var problems []tagProblem
+	var checkDirs []string
+	var wantTags []string
 	for _, dir := range dirs {
+		entry := tracked[dir]
+		if slices.Contains(opts.untaggedModules, entry.mod.Module.Path) {
+			problems = append(problems, tagProblem{
+				dir:        dir,
+				modPath:    entry.mod.Module.Path,
+				kind:       problemUntagged,
+				headSHA:    headSHA,
+				requiredBy: requiredBy[dir],
+			})
+			continue
+		}
+		tag := moduleTagName(dir, version)
+		if !safeTagRe.MatchString(tag) {
+			problems = append(problems, tagProblem{
+				dir:        dir,
+				modPath:    entry.mod.Module.Path,
+				tag:        tag,
+				kind:       problemInvalidTag,
+				headSHA:    headSHA,
+				requiredBy: requiredBy[dir],
+			})
+			continue
+		}
+		checkDirs = append(checkDirs, dir)
+		wantTags = append(wantTags, tag)
+	}
+
+	var remoteTags map[string]string
+	if len(wantTags) > 0 {
+		remoteTags, err = listRemoteTagCommits(opts.root, opts.remote, wantTags)
+		if err != nil {
+			return checkResult{}, err
+		}
+	}
+
+	for _, dir := range checkDirs {
 		tag := moduleTagName(dir, version)
 		tagSHA, ok := remoteTags[tag]
 		if !ok {
+			if !isValidGitTagRef(opts.root, tag) {
+				problems = append(problems, tagProblem{
+					dir:        dir,
+					modPath:    tracked[dir].mod.Module.Path,
+					tag:        tag,
+					kind:       problemInvalidTag,
+					headSHA:    headSHA,
+					requiredBy: requiredBy[dir],
+				})
+				continue
+			}
 			problems = append(problems, tagProblem{
 				dir:        dir,
 				tag:        tag,
@@ -154,20 +226,30 @@ func checkRequiredTags(opts checkOptions) (checkResult, error) {
 			continue
 		}
 
-		// For modules that the PR adds, verify that the tagged directory tree
-		// matches the PR head. A rebase that does not touch the module keeps
-		// the same tree hash and still passes without moving the tag.
+		// For modules that the PR adds, verify that the tagged module files
+		// match the PR head (excluding nested submodules). A rebase that does
+		// not touch the module keeps the same files and still passes.
 		_, existedOnBase := baseDirs[dir]
 		if !existedOnBase && tagSHA != headSHA {
-			match, err := moduleTreeMatches(opts.root, opts.remote, tagSHA, headSHA, dir)
+			cmp, err := compareModuleTree(opts.root, opts.remote, tag, tagSHA, headSHA, dir)
 			if err != nil {
 				return checkResult{}, fmt.Errorf("compare tree for %s: %w", tag, err)
 			}
-			if !match {
+			switch cmp {
+			case treeMismatch:
 				problems = append(problems, tagProblem{
 					dir:        dir,
 					tag:        tag,
 					kind:       problemTreeMismatch,
+					tagSHA:     tagSHA,
+					headSHA:    headSHA,
+					requiredBy: requiredBy[dir],
+				})
+			case treeMissingDir:
+				problems = append(problems, tagProblem{
+					dir:        dir,
+					tag:        tag,
+					kind:       problemMissingDir,
 					tagSHA:     tagSHA,
 					headSHA:    headSHA,
 					requiredBy: requiredBy[dir],
@@ -479,8 +561,8 @@ func unquoteGoModToken(tok string) (string, error) {
 	return tok, nil
 }
 
-func readBaseVersionTag(root, baseRef string) (string, error) {
-	spec := baseRef + ":" + filepath.ToSlash(versionFileRelPath)
+func readVersionTagAtRef(root, ref string) (string, error) {
+	spec := ref + ":" + filepath.ToSlash(versionFileRelPath)
 	out, err := gitOutput(root, "show", spec)
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", spec, err)
@@ -511,11 +593,28 @@ func goModDirsAtRef(root, ref string) (map[string]struct{}, error) {
 	return dirs, nil
 }
 
-func listRemoteTagCommits(root, remote string) (map[string]string, error) {
-	out, err := gitOutput(root, "ls-remote", "--tags", remote)
+func isValidGitTagRef(root, tag string) bool {
+	if !safeTagRe.MatchString(tag) {
+		return false
+	}
+	_, err := gitOutput(root, "check-ref-format", "refs/tags/"+tag)
+	return err == nil
+}
+
+func listRemoteTagCommits(root, remote string, wantTags []string) (map[string]string, error) {
+	args := make([]string, 0, 3+2*len(wantTags))
+	args = append(args, "ls-remote", "--tags", remote)
+	for _, tag := range wantTags {
+		args = append(args, "refs/tags/"+tag, "refs/tags/"+tag+"^{}")
+	}
+	out, err := gitOutput(root, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list remote tags on %s: %w", remote, err)
 	}
+	return parseRemoteTagCommits(out), nil
+}
+
+func parseRemoteTagCommits(out string) map[string]string {
 	tags := make(map[string]string)
 	peeled := make(map[string]bool)
 	for line := range strings.SplitSeq(out, "\n") {
@@ -540,25 +639,97 @@ func listRemoteTagCommits(root, remote string) (map[string]string, error) {
 			tags[name] = sha
 		}
 	}
-	return tags, nil
+	return tags
 }
 
-func moduleTreeMatches(root, remote, tagSHA, headSHA, dir string) (bool, error) {
+type treeCompareResult int
+
+const (
+	treeMatch treeCompareResult = iota
+	treeMismatch
+	treeMissingDir
+)
+
+func isShallowRepo(root string) bool {
+	out, err := gitOutput(root, "rev-parse", "--is-shallow-repository")
+	return err == nil && strings.TrimSpace(out) == "true"
+}
+
+func compareModuleTree(root, remote, tag, tagSHA, headSHA, dir string) (treeCompareResult, error) {
 	if _, err := gitOutput(root, "cat-file", "-e", tagSHA+"^{commit}"); err != nil {
-		if _, fetchErr := gitOutput(root, "fetch", "--depth=1", remote, tagSHA); fetchErr != nil {
-			return false, fmt.Errorf("fetch tagged commit %s: %w", tagSHA, fetchErr)
+		fetchArgs := []string{"fetch", "--no-tags"}
+		if isShallowRepo(root) {
+			fetchArgs = append(fetchArgs, "--depth=1")
+		}
+		fetchArgs = append(fetchArgs, remote, "refs/tags/"+tag)
+		if _, fetchErr := gitOutput(root, fetchArgs...); fetchErr != nil {
+			return treeMismatch, fmt.Errorf("fetch tagged ref refs/tags/%s: %w", tag, fetchErr)
+		}
+		if _, verifyErr := gitOutput(root, "cat-file", "-e", tagSHA+"^{commit}"); verifyErr != nil {
+			return treeMismatch, fmt.Errorf("tagged commit %s not found after fetching refs/tags/%s: %w", tagSHA, tag, verifyErr)
 		}
 	}
-	tagTree, err := gitOutput(root, "rev-parse", "--verify", treeSpec(tagSHA, dir))
-	if err != nil {
-		// The tagged commit may not even contain dir yet; treat that as a mismatch.
-		return false, nil
+
+	if _, err := gitOutput(root, "cat-file", "-e", treeSpec(tagSHA, dir)); err != nil {
+		return treeMissingDir, nil
 	}
-	headTree, err := gitOutput(root, "rev-parse", "--verify", treeSpec(headSHA, dir))
+
+	tagManifest, err := moduleFileManifest(root, tagSHA, dir)
 	if err != nil {
-		return false, err
+		return treeMismatch, err
 	}
-	return strings.TrimSpace(tagTree) == strings.TrimSpace(headTree), nil
+	headManifest, err := moduleFileManifest(root, headSHA, dir)
+	if err != nil {
+		return treeMismatch, err
+	}
+	if slices.Equal(tagManifest, headManifest) {
+		return treeMatch, nil
+	}
+	return treeMismatch, nil
+}
+
+// moduleFileManifest returns the sorted git ls-tree entries belonging to the Go
+// module at dir in commit, excluding files inside nested submodules (any
+// subdirectory containing its own go.mod).
+func moduleFileManifest(root, commit, dir string) ([]string, error) {
+	out, err := gitOutput(root, "ls-tree", "-r", "-z", treeSpec(commit, dir))
+	if err != nil {
+		return nil, err
+	}
+	type treeEntry struct {
+		raw  string
+		path string
+	}
+	var all []treeEntry
+	var nestedPrefixes []string
+	for rec := range strings.SplitSeq(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		_, filePath, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		all = append(all, treeEntry{raw: rec, path: filePath})
+		if filePath != "go.mod" && path.Base(filePath) == "go.mod" {
+			nestedPrefixes = append(nestedPrefixes, path.Dir(filePath)+"/")
+		}
+	}
+	manifest := make([]string, 0, len(all))
+	for _, e := range all {
+		excluded := false
+		for _, pfx := range nestedPrefixes {
+			if strings.HasPrefix(e.path, pfx) {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			manifest = append(manifest, e.raw)
+		}
+	}
+	slices.Sort(manifest)
+	return manifest, nil
 }
 
 func treeSpec(commit, dir string) string {
@@ -569,7 +740,20 @@ func treeSpec(commit, dir string) string {
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
-	return runCommandWithOutput(dir, "git", args...)
+	out, err := runCommandWithOutput(dir, "git", args...)
+	if err != nil {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				return "", fmt.Errorf("%w: %s", err, stderr)
+			}
+		}
+		return "", err
+	}
+	return out, nil
+}
+
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
@@ -578,10 +762,19 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 		return
 	}
 
-	var missing, mismatched []tagProblem
+	var missing, mismatched, missingDir []tagProblem
 	for _, p := range res.problems {
 		reqList := strings.Join(p.requiredBy, ", ")
 		switch p.kind {
+		case problemVersionMismatch:
+			fmt.Fprintf(w, "::error::head version.Tag (%s) does not match base %s version.Tag (%s); rebase onto %s\n",
+				p.headVersion, opts.base, p.baseVersion, opts.base)
+		case problemUntagged:
+			fmt.Fprintf(w, "::error::public module (%s) requires untagged module %s (%s); remove the dependency or stop excluding it from tagging\n",
+				reqList, p.modPath, p.dir)
+		case problemInvalidTag:
+			fmt.Fprintf(w, "::error::invalid module tag name %q for %s (required by %s); rename the module directory\n",
+				p.tag, p.dir, reqList)
 		case problemMissing:
 			missing = append(missing, p)
 			fmt.Fprintf(w, "::error::missing tag %s on %s (required by %s)\n", p.tag, opts.remote, reqList)
@@ -589,20 +782,24 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 			mismatched = append(mismatched, p)
 			fmt.Fprintf(w, "::error::tag %s on %s points at %s, whose %s tree differs from %s (required by %s)\n",
 				p.tag, opts.remote, shortSHA(p.tagSHA), p.dir, shortSHA(p.headSHA), reqList)
+		case problemMissingDir:
+			missingDir = append(missingDir, p)
+			fmt.Fprintf(w, "::error::tag %s on %s points at %s, which does not contain %s (required by %s)\n",
+				p.tag, opts.remote, shortSHA(p.tagSHA), p.dir, reqList)
 		}
 	}
 
 	if len(missing) > 0 {
 		fmt.Fprintln(w)
 		if opts.fork {
-			fmt.Fprintln(w, "This pull request comes from a fork. Ask a maintainer to run these commands, then re-run this check and all-jobs-are-green:")
-			fmt.Fprintf(w, "  git fetch %s %s\n", opts.remote, res.headSHA)
+			fmt.Fprintln(w, "This pull request comes from a fork. After reviewing and approving the pull request, ask a maintainer to run these commands, then re-run this check and all-jobs-are-green:")
+			fmt.Fprintf(w, "  git fetch %s %s\n", shellQuote(opts.remote), shellQuote(res.headSHA))
 		} else {
-			fmt.Fprintln(w, "Run these commands, then re-run this check and all-jobs-are-green:")
+			fmt.Fprintln(w, "After code review is approved, run these commands, then re-run this check and all-jobs-are-green:")
 		}
 		for _, p := range missing {
-			fmt.Fprintf(w, "  git tag -am %s %s %s\n", p.tag, p.tag, res.headSHA)
-			fmt.Fprintf(w, "  git push --no-atomic %s refs/tags/%s\n", opts.remote, p.tag)
+			fmt.Fprintf(w, "  git tag -am %s %s %s\n", shellQuote(p.tag), shellQuote(p.tag), shellQuote(res.headSHA))
+			fmt.Fprintf(w, "  git push --no-atomic %s %s\n", shellQuote(opts.remote), shellQuote("refs/tags/"+p.tag))
 		}
 	}
 
@@ -610,7 +807,13 @@ func writeCheckResult(w io.Writer, opts checkOptions, res checkResult) {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "One or more tags already exist on the remote with a different module tree.")
 		fmt.Fprintln(w, "Do not move a tag that Go's module proxy or checksum database may have cached.")
-		fmt.Fprintln(w, "Either revert the changes to the module directory so it matches the tag, or update the tag only if you are sure no consumer has fetched it.")
+		fmt.Fprintln(w, "Revert the changes to the module directory so it matches the tag, or cut a new version.")
+	}
+
+	if len(missingDir) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "One or more tags already exist on the remote at a commit that does not contain the module directory.")
+		fmt.Fprintln(w, "Do not move a tag that Go's module proxy or checksum database may have cached.")
 	}
 }
 

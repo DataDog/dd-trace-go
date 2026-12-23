@@ -115,6 +115,40 @@ func TestIsPublicModule(t *testing.T) {
 			t.Errorf("isPublicModule(%q, %q) = %v, want %v", tc.relDir, tc.modPath, got, tc.want)
 		}
 	}
+
+	// Verify excludedModules and untaggedModules filter public-looking paths independently of directory rules.
+	if isPublicModule("contrib/excluded", "github.com/DataDog/dd-trace-go/contrib/excluded/v2", rootMod,
+		[]string{"github.com/DataDog/dd-trace-go/contrib/excluded/v2"}, nil) {
+		t.Error("expected excludedModules entry to be non-public")
+	}
+	if isPublicModule("contrib/untagged", "github.com/DataDog/dd-trace-go/contrib/untagged/v2", rootMod,
+		nil, []string{"github.com/DataDog/dd-trace-go/contrib/untagged/v2"}) {
+		t.Error("expected untaggedModules entry to be non-public")
+	}
+}
+
+func TestParseRemoteTagCommits(t *testing.T) {
+	raw := strings.Join([]string{
+		"1111111111111111111111111111111111111111\trefs/tags/lightweight/v2.14.0-dev",
+		"2222222222222222222222222222222222222222\trefs/tags/annotated/v2.14.0-dev",
+		"3333333333333333333333333333333333333333\trefs/tags/annotated/v2.14.0-dev^{}",
+		"4444444444444444444444444444444444444444\trefs/tags/peeled-first/v2.14.0-dev^{}",
+		"5555555555555555555555555555555555555555\trefs/tags/peeled-first/v2.14.0-dev",
+	}, "\n")
+	got := parseRemoteTagCommits(raw)
+	want := map[string]string{
+		"lightweight/v2.14.0-dev":  "1111111111111111111111111111111111111111",
+		"annotated/v2.14.0-dev":    "3333333333333333333333333333333333333333",
+		"peeled-first/v2.14.0-dev": "4444444444444444444444444444444444444444",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d entries, want %d: %v", len(got), len(want), got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("got[%q] = %q, want %q", k, got[k], v)
+		}
+	}
 }
 
 func TestFindTrackedModules(t *testing.T) {
@@ -268,15 +302,15 @@ func (r *checkTestRepo) tagAndPush(tag string) {
 
 func (r *checkTestRepo) runCheck(base string, fork bool) (int, string) {
 	r.t.Helper()
-	var buf bytes.Buffer
+	var outBuf, errBuf bytes.Buffer
 	code := runCheckRequiredTags(checkOptions{
 		root:   r.work,
 		base:   base,
 		head:   "HEAD",
 		remote: "origin",
 		fork:   fork,
-	}, &buf)
-	return code, buf.String()
+	}, &outBuf, &errBuf)
+	return code, outBuf.String() + errBuf.String()
 }
 
 func TestCheckRequiredTags_AllPresent(t *testing.T) {
@@ -303,8 +337,9 @@ func TestCheckRequiredTags_NewModuleMissingTag(t *testing.T) {
 	}
 	for _, want := range []string{
 		"::error::missing tag contrib/foo/v2.14.0-dev on origin (required by otelc/all)",
-		"git tag -am contrib/foo/v2.14.0-dev contrib/foo/v2.14.0-dev " + headSHA,
-		"git push --no-atomic origin refs/tags/contrib/foo/v2.14.0-dev",
+		"git tag -am 'contrib/foo/v2.14.0-dev' 'contrib/foo/v2.14.0-dev' '" + headSHA + "'",
+		"git push --no-atomic 'origin' 'refs/tags/contrib/foo/v2.14.0-dev'",
+		"After code review is approved",
 		"re-run this check and all-jobs-are-green",
 	} {
 		if !strings.Contains(out, want) {
@@ -317,7 +352,7 @@ func TestCheckRequiredTags_NewModuleMissingTag(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("fork exit = %d, want 1:\n%s", code, forkOut)
 	}
-	if !strings.Contains(forkOut, "git fetch origin "+headSHA) {
+	if !strings.Contains(forkOut, "git fetch 'origin' '"+headSHA+"'") {
 		t.Errorf("fork output missing git fetch:\n%s", forkOut)
 	}
 }
@@ -409,5 +444,162 @@ func TestCheckRequiredTags_VersionComesFromReleaseBase(t *testing.T) {
 	code, out = r.runCheck("origin/release-v2.8.x", false)
 	if code != 0 {
 		t.Fatalf("after tagging: exit = %d, want 0:\n%s", code, out)
+	}
+}
+
+func TestCheckRequiredTags_OperationalErrors(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.14.0-dev")
+
+	var outBuf, errBuf bytes.Buffer
+	code := runCheckRequiredTags(checkOptions{root: r.work}, &outBuf, &errBuf)
+	if code != 2 {
+		t.Fatalf("empty base: exit = %d, want 2", code)
+	}
+	if outBuf.Len() != 0 {
+		t.Errorf("expected operational error on stderr, got stdout:\n%s", outBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "-base is required") {
+		t.Errorf("unexpected stderr:\n%s", errBuf.String())
+	}
+
+	outBuf.Reset()
+	errBuf.Reset()
+	code = runCheckRequiredTags(checkOptions{
+		root:   r.work,
+		base:   "origin/does-not-exist",
+		head:   "HEAD",
+		remote: "origin",
+	}, &outBuf, &errBuf)
+	if code != 2 {
+		t.Fatalf("bad base ref: exit = %d, want 2", code)
+	}
+	if !strings.Contains(errBuf.String(), "fatal:") {
+		t.Errorf("expected git stderr in error output:\n%s", errBuf.String())
+	}
+}
+
+func TestCheckRequiredTags_VersionMismatchAndOverride(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.13.0-dev")
+	r.git("checkout", "-b", "pr-branch")
+	r.writeFile("contrib/foo/go.mod", "module example.com/repo/contrib/foo/v2\n\ngo 1.26.0\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.13.0-dev\n\texample.com/repo/contrib/foo/v2 v2.13.0-dev\n)\n")
+	r.commit("add contrib/foo on v2.13.0-dev")
+
+	// Base bumps version.Tag to v2.14.0-dev while PR branch stays on v2.13.0-dev.
+	r.git("checkout", "main")
+	r.writeFile("internal/version/version.go", "package version\n\nvar Tag = \"v2.14.0-dev\"\n")
+	r.commit("bump main to v2.14.0-dev")
+	r.git("push", "origin", "main")
+	r.git("checkout", "pr-branch")
+
+	code, out := r.runCheck("origin/main", false)
+	if code != 1 {
+		t.Fatalf("version mismatch: exit = %d, want 1:\n%s", code, out)
+	}
+	if !strings.Contains(out, "head version.Tag (v2.13.0-dev) does not match base origin/main version.Tag (v2.14.0-dev)") {
+		t.Errorf("unexpected mismatch message:\n%s", out)
+	}
+
+	// Explicit -version override checks the requested version without failing on mismatch.
+	var outBuf, errBuf bytes.Buffer
+	code = runCheckRequiredTags(checkOptions{
+		root:    r.work,
+		base:    "origin/main",
+		head:    "HEAD",
+		remote:  "origin",
+		version: "v2.13.0-dev",
+	}, &outBuf, &errBuf)
+	if code != 1 || !strings.Contains(outBuf.String(), "missing tag contrib/foo/v2.13.0-dev") {
+		t.Fatalf("-version override: exit = %d, out:\n%s\nerr:\n%s", code, outBuf.String(), errBuf.String())
+	}
+}
+
+func TestCheckRequiredTags_UntaggedModuleAndInvalidTag(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.14.0-dev")
+	r.git("checkout", "-b", "pr-branch")
+	r.writeFile("contrib/untagged/go.mod", "module example.com/repo/contrib/untagged/v2\n\ngo 1.26.0\n")
+	r.writeFile("contrib/bad;cmd/go.mod", "module example.com/repo/contrib/badcmd/v2\n\ngo 1.26.0\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/untagged/v2 v2.14.0-dev\n\texample.com/repo/contrib/badcmd/v2 v2.14.0-dev\n)\n")
+	r.commit("require untagged and invalid-dir modules")
+
+	var outBuf, errBuf bytes.Buffer
+	code := runCheckRequiredTags(checkOptions{
+		root:            r.work,
+		base:            "origin/main",
+		head:            "HEAD",
+		remote:          "origin",
+		untaggedModules: []string{"example.com/repo/contrib/untagged/v2"},
+	}, &outBuf, &errBuf)
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1:\n%s\n%s", code, outBuf.String(), errBuf.String())
+	}
+	out := outBuf.String()
+	if !strings.Contains(out, "requires untagged module example.com/repo/contrib/untagged/v2") {
+		t.Errorf("expected untagged module error:\n%s", out)
+	}
+	if !strings.Contains(out, "invalid module tag name") {
+		t.Errorf("expected invalid tag error:\n%s", out)
+	}
+	if strings.Contains(out, "git tag -am") {
+		t.Errorf("must not print git tag commands for untagged or invalid-tag problems:\n%s", out)
+	}
+}
+
+func TestCheckRequiredTags_NestedSubmoduleAndShallowFetch(t *testing.T) {
+	r := newCheckTestRepo(t, "main", "v2.14.0-dev")
+	baseSHA := r.git("rev-parse", "HEAD")
+
+	r.git("checkout", "-b", "pr-branch")
+	r.writeFile("contrib/foo/go.mod", "module example.com/repo/contrib/foo/v2\n\ngo 1.26.0\n")
+	r.writeFile("contrib/foo/foo.go", "package foo\n")
+	r.writeFile("contrib/foo/otelc/go.mod", "module example.com/repo/contrib/foo/otelc/v2\n\ngo 1.26.0\n\nrequire example.com/repo/contrib/foo/v2 v2.14.0-dev\n")
+	r.writeFile("contrib/foo/otelc/otelc.go", "package otelc\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/foo/otelc/v2 v2.14.0-dev\n)\n")
+	r.commit("add contrib/foo and nested contrib/foo/otelc")
+	r.tagAndPush("contrib/foo/v2.14.0-dev")
+	r.tagAndPush("contrib/foo/otelc/v2.14.0-dev")
+
+	// Edit only the nested submodule; contrib/foo's module files are unchanged.
+	r.writeFile("contrib/foo/otelc/otelc.go", "package otelc\n\nconst V = 2\n")
+	r.commit("edit nested otelc module")
+	r.git("push", "origin", "pr-branch")
+
+	// Shallow-clone pr-branch so the tagged parent commit is absent locally, exercising git fetch refs/tags/<tag>.
+	shallowDir := filepath.Join(t.TempDir(), "shallow")
+	r.gitIn(filepath.Dir(shallowDir), "clone", "--depth=1", "--no-tags", "--branch", "pr-branch", "file://"+r.remote, shallowDir)
+	r.gitIn(shallowDir, "fetch", "--no-tags", "--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main")
+
+	var outBuf, errBuf bytes.Buffer
+	code := runCheckRequiredTags(checkOptions{
+		root:   shallowDir,
+		base:   "origin/main",
+		head:   "HEAD",
+		remote: "origin",
+	}, &outBuf, &errBuf)
+	if code != 1 {
+		t.Fatalf("shallow check: exit = %d, want 1:\n%s\n%s", code, outBuf.String(), errBuf.String())
+	}
+	out := outBuf.String()
+	// contrib/foo must NOT report a tree mismatch, while contrib/foo/otelc must.
+	if strings.Contains(out, "contrib/foo/v2.14.0-dev") {
+		t.Errorf("editing nested submodule must not fail parent module:\n%s", out)
+	}
+	if !strings.Contains(out, "tag contrib/foo/otelc/v2.14.0-dev on origin points at") {
+		t.Errorf("expected mismatch for edited nested module:\n%s", out)
+	}
+
+	// Tag a newly added module at baseSHA where its directory does not exist.
+	r.writeFile("contrib/absent/go.mod", "module example.com/repo/contrib/absent/v2\n\ngo 1.26.0\n")
+	r.writeFile("otelc/all/go.mod", "module example.com/repo/otelc/all/v2\n\ngo 1.26.0\n\nrequire (\n\texample.com/repo/v2 v2.14.0-dev\n\texample.com/repo/contrib/absent/v2 v2.14.0-dev\n)\n")
+	r.commit("add contrib/absent")
+	r.git("tag", "-am", "contrib/absent/v2.14.0-dev", "contrib/absent/v2.14.0-dev", baseSHA)
+	r.git("push", "origin", "refs/tags/contrib/absent/v2.14.0-dev")
+
+	code, out = r.runCheck("origin/main", false)
+	if code != 1 {
+		t.Fatalf("absent dir at tag: exit = %d, want 1:\n%s", code, out)
+	}
+	if !strings.Contains(out, "does not contain contrib/absent") {
+		t.Errorf("expected missing-dir message:\n%s", out)
 	}
 }

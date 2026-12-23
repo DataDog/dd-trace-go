@@ -1111,7 +1111,9 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 }
 
 // TestRequiredModuleTagsSkipsTheMergeQueue keeps the required module tags check
-// out of the merge queue. A queued commit is never the pull request head.
+// out of the merge queue. The workflow relies on pull_request event context and
+// prints tag commands for the pull request head rather than an ephemeral queue
+// commit.
 func TestRequiredModuleTagsSkipsTheMergeQueue(t *testing.T) {
 	assertSkipsTheMergeQueue(t, "required-module-tags.yml", "required module tags lane")
 }

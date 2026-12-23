@@ -214,7 +214,7 @@ func main() {
 	)
 
 	flag.StringVar(&root, "root", ".", "Path to the root directory (defaults to current directory)")
-	flag.StringVar(&version, "version", "", "Target release version (e.g. v2.9.0-rc.2)")
+	flag.StringVar(&version, "version", "", "Target release version (e.g. v2.9.0-rc.2); in -check-required-tags mode, overrides the base branch version.Tag")
 	flag.StringVar(&logLevel, "loglevel", "info", "Log level (debug, info, warn, error)")
 	flag.StringVar(&format, "format", "text", `Output format for errors: "text" (default) or "json"`)
 	flag.BoolVar(&dryRun, "dry-run", false, "Enable dry run mode (skip actual operations)")
@@ -237,6 +237,9 @@ func main() {
 	root, err := filepath.Abs(root)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: failed to convert root path to absolute: %v\n", err)
+		if checkTags {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 
@@ -280,7 +283,7 @@ func main() {
 			excludedModules: excludedModules,
 			untaggedModules: untaggedModules,
 			excludedDirs:    excludedDirs,
-		}, os.Stdout))
+		}, os.Stdout, os.Stderr))
 	}
 
 	_ = initLogger(logLevel, dryRun)
@@ -616,33 +619,7 @@ func checkTagsExist(root, remote string, tags []string) error {
 	// Query the remote for all matching tags in one ls-remote call. Skip if the
 	// remote is empty (e.g. in tests that pass "test-remote" with no actual remote).
 	if remote != "" {
-		remoteRefs, err := runCommandWithOutput(root, "git", "ls-remote", "--tags", remote)
-		if err == nil && strings.TrimSpace(remoteRefs) != "" {
-			// Build a map of refname -> commit from the ls-remote output.
-			// Each line is: "<commit>\trefs/tags/<tag>" or "<commit>\trefs/tags/<tag>^{}"
-			// The "^{}" suffix is the peeled (dereferenced) commit for annotated tags;
-			// we prefer the peeled entry when present.
-			peeledCommit := make(map[string]string) // tag -> commit (peeled preferred)
-			for _, line := range strings.Split(remoteRefs, "\n") {
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) != 2 {
-					continue
-				}
-				commit, ref := parts[0], parts[1]
-				const prefix = "refs/tags/"
-				if !strings.HasPrefix(ref, prefix) {
-					continue
-				}
-				tagName := strings.TrimPrefix(ref, prefix)
-				peeled := strings.HasSuffix(tagName, "^{}")
-				if peeled {
-					tagName = strings.TrimSuffix(tagName, "^{}")
-				}
-				// Prefer the peeled (dereferenced) commit; only set if not already set.
-				if peeled || peeledCommit[tagName] == "" {
-					peeledCommit[tagName] = commit
-				}
-			}
+		if peeledCommit, err := listRemoteTagCommits(root, remote, tags); err == nil {
 			for _, tag := range tags {
 				if seen[tag] {
 					continue // already reported from local

@@ -5,8 +5,9 @@ name: Required Module Tags
 # request, the tag's directory tree must also match the pull request head.
 # scripts/autoreleasetagger (-check-required-tags) owns the rule and messages.
 #
-# There is no push trigger, so the merge queue never runs this lane: a queued
-# commit is never the pull request head.
+# There is no push trigger, so the merge queue never runs this lane: the
+# workflow relies on pull_request event context and prints tag commands for the
+# pull request head rather than an ephemeral merge-queue commit.
 #
 # Pushing a tag does not trigger a pull_request event. Re-run this job and
 # all-jobs-are-green after pushing the tag.
@@ -47,9 +48,19 @@ jobs:
 
       # scripts/autoreleasetagger imports only the standard library, so go run
       # downloads no module and needs no retry_on_corruption wrapper.
+      # For fork pull requests, build and run the checker from origin/${BASE_REF}
+      # so an untrusted fork cannot alter the printed tag commands.
       - name: Check required module tags
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
-        run: go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork="${FORK}"
+        run: |
+          if [ "${FORK}" = "true" ]; then
+            checker_dir="${RUNNER_TEMP}/base-checker"
+            git worktree add --detach "${checker_dir}" "origin/${BASE_REF}"
+            trap 'git worktree remove --force "${checker_dir}" || true' EXIT
+            (cd "${checker_dir}" && go run ./scripts/autoreleasetagger -check-required-tags -root "${GITHUB_WORKSPACE}" -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true)
+          else
+            go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=false
+          fi
