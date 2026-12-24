@@ -1231,18 +1231,21 @@ func TestSpanPoolLateWritesAfterFlushAreNoOps(t *testing.T) {
 	lateChild := tr.StartSpan("late-child", ChildOf(rootCtx))
 	defer lateChild.Finish()
 
-	// SetUser on the late child must not write to the released or reused root.
+	// SetUser on the late child must not write to the released root
+	// allocation, whichever live span now reuses it. Check root itself, since
+	// the pool does not always hand the allocation to reused.
 	lateChild.SetUser("late-user")
-	reused.mu.RLock()
-	_, hasUser := reused.meta.Get(keyUserID)
-	reused.mu.RUnlock()
+	root.mu.RLock()
+	_, hasUser := root.meta.Get(keyUserID)
+	root.mu.RUnlock()
 	assert.False(t, hasUser)
 
-	// Rule sampling after the flush must not write to the released or reused root.
+	// Rule sampling after the flush must not write to the released root
+	// allocation either.
 	assert.False(t, tr.rulesSampling.sampleTraceOf(root, trc))
-	reused.mu.RLock()
-	_, hasRate := reused.metrics[keyRulesSamplerAppliedRate]
-	reused.mu.RUnlock()
+	root.mu.RLock()
+	_, hasRate := root.metrics[keyRulesSamplerAppliedRate]
+	root.mu.RUnlock()
 	assert.False(t, hasRate)
 }
 

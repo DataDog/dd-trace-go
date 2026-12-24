@@ -424,17 +424,10 @@ func (s *Span) debugInfo() (name string, spanID, traceID uint64, integration str
 	return
 }
 
-// matchTagsForSampling checks if span tags match the sampling rule tag patterns.
-// Used by rules_sampler.go for tag-based sampling rule matching.
-// Returns true if all tag patterns match, false otherwise.
-func (s *Span) matchTagsForSampling(tagPatterns map[string]func(string) bool) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.matchTagsForSamplingLocked(tagPatterns)
-}
-
-// matchTagsForSamplingLocked is matchTagsForSampling for a caller that already
-// holds s.mu. It takes no lock itself.
+// matchTagsForSamplingLocked checks if span tags match the sampling rule tag
+// patterns. It returns true if all tag patterns match, and false otherwise.
+// rules_sampler.go uses it for tag-based sampling rule matching. The caller
+// must hold s.mu. It takes no lock itself.
 // +checklocksread:s.mu
 func (s *Span) matchTagsForSamplingLocked(tagPatterns map[string]func(string) bool) bool {
 	for k, matchFunc := range tagPatterns {
