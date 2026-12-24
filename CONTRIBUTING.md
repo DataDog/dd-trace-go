@@ -88,10 +88,6 @@ Our CI pipeline includes several automated checks:
 
 - **Errtrack Audit**: `errtrack-audit.yml` runs `scripts/errtrackaudit` on pull requests that touch root-module code. It reports the `internal/log` `Error`/`Warn` call sites that have not adopted the Error Tracking reporting API, grouped by `CODEOWNERS` team and labeled with heuristic triage classifications. The check is non-blocking: it uploads the audit as an artifact and posts the results as a PR comment. Run locally with `make errtrack-audit`.
 
-#### Required Module Tags Workflow
-
-- **Required Module Tags**: `required-module-tags.yml` runs `scripts/autoreleasetagger -check-required-tags` on pull requests that touch any `go.mod`. Every in-repo module that a public module requires at the base branch `version.Tag` must have its tag on `origin`. For a new module, the tagged tree must match the pull request head. It does not run in the merge queue. See `scripts/autoreleasetagger/README.md`. Run locally with `go run ./scripts/autoreleasetagger -check-required-tags -base origin/main`.
-
 #### Customer Simulation Platform (CuSim)
 
 - **CuSim Deployment**: Scheduled GitLab `deploy_to_reliability_env` (from the one-pipeline template) runs deploy [all Go apps](https://github.com/DataDog/datadog-reliability-env/tree/master/apps/go) to CuSim using the latest dd-trace-go release (`released`), the HEAD of `main` (`candidate`), and custom configurations (`experimental`). The job can be triggered by anyone, but CuSim resources are only accessible to Datadog internal contributors.
