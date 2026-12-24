@@ -118,3 +118,20 @@ func TestRemoteConfigMultiPathUpdateIsAtomic(t *testing.T) {
 		p.Shutdown()
 	}
 }
+
+func TestRemoteConfigRepeatedPathSwapsKeepFlags(t *testing.T) {
+	p := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, p)
+
+	current, next := "A", "B"
+	p.rcCallback(remoteconfig.ProductUpdate{current: pathConfig("fa=from-" + current)})
+	for range 200 {
+		st := p.rcCallback(remoteconfig.ProductUpdate{current: nil, next: pathConfig("fa=from-" + next)})
+		require.Equal(t, map[string]rc.ApplyStatus{
+			current: {State: rc.ApplyStateAcknowledged},
+			next:    {State: rc.ApplyStateAcknowledged},
+		}, st)
+		require.Equal(t, "fa=from-"+next, flagValues(p, "fa"))
+		current, next = next, current
+	}
+}
