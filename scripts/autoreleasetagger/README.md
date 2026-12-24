@@ -43,6 +43,10 @@ go run ./scripts/autoreleasetagger --version v2.9.0-rc.1 --disable-push --root .
 [embedmd]:# (tmp/help.txt)
 ```txt
 Usage of ./autoreleasetagger:
+  -base string
+    	Base git ref for -check-required-tags (e.g. origin/main)
+  -check-required-tags
+    	Check that every module required by a public module at the base branch version has its tag on the remote
   -disable-push
     	Disable pushing tags to remote
   -dry-run
@@ -50,17 +54,23 @@ Usage of ./autoreleasetagger:
   -exclude-dirs string
     	Comma-separated list of directories to exclude. Paths are relative to the root directory
   -exclude-modules string
-    	Comma-separated list of modules to exclude
+    	Comma-separated list of modules to exclude entirely (no go.mod update, no tag)
+  -fork
+    	PR comes from a fork (adjusts instructions in -check-required-tags)
   -format string
-    	Output format for errors: "text" or "json" (default "text")
+    	Output format for errors: "text" (default) or "json" (default "text")
+  -head string
+    	Head git ref for -check-required-tags (default "HEAD")
   -loglevel string
     	Log level (debug, info, warn, error) (default "info")
   -remote string
     	Git remote name (default "origin")
   -root string
     	Path to the root directory (defaults to current directory) (default ".")
+  -untag-modules string
+    	Comma-separated list of modules to update go.mod for but not tag or push
   -version string
-    	Target release version (e.g. v2.9.0-rc.2)
+    	Target release version (e.g. v2.9.0-rc.2); in -check-required-tags mode, overrides the base branch version.Tag
 ```
 
 
@@ -210,3 +220,13 @@ git list-local-tags
 # Remove local-only tags
 git remove-local-tags
 ```
+
+## Checking Required Module Tags
+
+Pass `-check-required-tags` to verify that every in-repo module reachable from a public module at the base branch's `version.Tag` has its tag on the remote. For modules added since `-base`, the check also verifies that the tagged module files (excluding nested submodules) match `-head`. Pass `-version` to override reading `version.Tag` from `-base`, and pass `-fork` to print maintainer `git fetch` instructions. Operational errors write to `stderr` with exit code `2`.
+
+```sh
+go run ./scripts/autoreleasetagger -check-required-tags -base origin/main -head HEAD -remote origin
+```
+
+The `Required Module Tags` workflow (`.github/workflows/required-module-tags.yml`) runs this check on pull requests that touch any `go.mod`. It shares `autoreleasetagger`'s exclusion and untagged module lists so the two stay in sync.

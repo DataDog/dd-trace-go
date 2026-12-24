@@ -277,6 +277,7 @@ workflow-gates:
   outdated-integrations.yml: []
   pr-triage-board.yml: []
   pull-request-title-validation.yml: []
+  required-module-tags.yml: []
   smoke-tests.yml: []
   stale.yml: []
   sync-cue-actions.yml: []
@@ -298,6 +299,7 @@ native-path-filters:
   - errtrack-audit.yml
   - ecosystems-label-pr.yml
   - govulncheck.yml
+  - required-module-tags.yml
   - sync-cue-actions.yml
 
 # Ordered. First match wins, so narrow entries precede broad ones.

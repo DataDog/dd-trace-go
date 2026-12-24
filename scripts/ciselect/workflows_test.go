@@ -1670,15 +1670,29 @@ func TestOrchestrionRunsOnTheMergeQueue(t *testing.T) {
 
 // TestOTelcSkipsTheMergeQueue is the counterpart of
 // TestOrchestrionRunsOnTheMergeQueue: the merge queue deliberately excludes
-// the OTelc lane (see .github/AGENTS.md), so the on.push.branches list must
-// keep every merge-queue branch out. GitHub evaluates the entries in order,
+// the OTelc lane (see .github/AGENTS.md).
+func TestOTelcSkipsTheMergeQueue(t *testing.T) {
+	assertSkipsTheMergeQueue(t, "otelc.yml", "OTelc lane")
+}
+
+// TestRequiredModuleTagsSkipsTheMergeQueue keeps the required module tags check
+// out of the merge queue. The workflow relies on pull_request event context and
+// prints tag commands for the pull request head rather than an ephemeral queue
+// commit.
+func TestRequiredModuleTagsSkipsTheMergeQueue(t *testing.T) {
+	assertSkipsTheMergeQueue(t, "required-module-tags.yml", "required module tags lane")
+}
+
+// assertSkipsTheMergeQueue asserts that the on.push.branches list of file
+// keeps every merge-queue branch out. GitHub evaluates the entries in order,
 // so a "!" entry after a positive entry legitimately excludes the queue, and
 // the check honors that ordering. The trigger is decoded as YAML rather than
-// searched as text, because the explanatory comment in otelc.yml itself names
+// searched as text, because the explanatory comment in a workflow can name
 // the forbidden pattern.
-func TestOTelcSkipsTheMergeQueue(t *testing.T) {
+func assertSkipsTheMergeQueue(t *testing.T, file, lane string) {
+	t.Helper()
 	_, _, root := testTable(t)
-	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, file))
 
 	// parseWorkflow handles the decoder's boolean-key rules for the "on"
 	// mapping, but the event list ("on: [push, schedule]") and the single
@@ -1690,9 +1704,9 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 		}
 	}
 	unfiltered := func(why string) {
-		t.Errorf("otelc.yml: %s, so push events run on every branch, including "+
-			"the queue's. The OTelc lane is deliberately excluded from the merge "+
-			"queue (see .github/AGENTS.md).", why)
+		t.Errorf("%s: %s, so push events run on every branch, including "+
+			"the queue's. The %s is deliberately excluded from the merge "+
+			"queue (see .github/AGENTS.md).", file, why, lane)
 	}
 	var patterns []string // on.push.branches entries, if the push event is filtered
 	switch on := onVal.(type) {
@@ -1733,18 +1747,18 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 				for _, pat := range patternList(ignored) {
 					wide, err := queueWideBranchFilter(pat)
 					if err != nil {
-						t.Errorf("otelc.yml: on.push.branches-ignore %q: %v", pat, err)
+						t.Errorf("%s: on.push.branches-ignore %q: %v", file, pat, err)
 						continue
 					}
 					if wide {
 						return
 					}
 				}
-				t.Errorf("otelc.yml: on.push.branches-ignore has no queue-wide pattern " +
-					"(one of the shape mq-working-branch-** or shorter, such as mq-**; " +
-					"a single '*' cannot cross '/'). Branch pushes the list does not " +
-					"ignore run the OTelc lane on a merge-queue branch. The lane is " +
-					"deliberately excluded from the merge queue (see .github/AGENTS.md).")
+				t.Errorf("%s: on.push.branches-ignore has no queue-wide pattern "+
+					"(one of the shape mq-working-branch-** or shorter, such as mq-**; "+
+					"a single '*' cannot cross '/'). Branch pushes the list does not "+
+					"ignore run the %s on a merge-queue branch. The lane is "+
+					"deliberately excluded from the merge queue (see .github/AGENTS.md).", file, lane)
 				return
 			}
 			if push["tags"] != nil || push["tags-ignore"] != nil {
@@ -1755,16 +1769,16 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 		}
 		patterns = patternList(raw)
 	default:
-		t.Errorf("otelc.yml: the on key decoded to %T, want a mapping or a list", onVal)
+		t.Errorf("%s: the on key decoded to %T, want a mapping or a list", file, onVal)
 		return
 	}
 	if offender, err := branchListRunsQueueBranch(patterns); err != nil {
-		t.Errorf("otelc.yml: %v", err)
+		t.Errorf("%s: %v", file, err)
 	} else if offender != "" {
-		t.Errorf("otelc.yml: on.push.branches %q would run the OTelc lane on a "+
+		t.Errorf("%s: on.push.branches %q would run the %s on a "+
 			"merge-queue branch that no later \"!\" entry excludes. The lane is "+
 			"deliberately excluded from the merge queue (see .github/AGENTS.md).",
-			offender)
+			file, offender, lane)
 	}
 }
 

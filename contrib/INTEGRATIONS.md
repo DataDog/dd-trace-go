@@ -440,3 +440,11 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    `go.mod`, such as `contrib/os/otelc`, or to override the inherited list. Add suites outside
    `contrib/` without a `*/otelc` entry to `integration-suites.otelc-extra-suites`. Do not edit
    `.github/workflows/otelc.yml`. See [Wiring the module in](./OTELC.md#wiring-the-module-in).
+7. If a public module (such as `orchestrion/all` or `otelc/all`) requires your new module at the
+   base branch `version.Tag`, tag the new module and push the tag. The tag is `<module dir>/<version>`,
+   for example `contrib/connectrpc.com/connect.v2/v2.N.0-dev` on `main`. The `Required Module Tags`
+   check verifies that the tag exists on `origin` and that its module tree matches the pull request
+   head. Wait to push the tag until code review is approved and the module files are final, because
+   moving a cached Go module tag breaks checksum checks. Then re-run the check and
+   `all-jobs-are-green`. A fork cannot push tags, so a maintainer runs the checker locally from a
+   trusted checkout of the base branch after reviewing the pull request and pushes the tag for you.
