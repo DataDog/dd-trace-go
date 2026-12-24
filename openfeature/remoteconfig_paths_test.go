@@ -135,3 +135,65 @@ func TestRemoteConfigRepeatedPathSwapsKeepFlags(t *testing.T) {
 		current, next = next, current
 	}
 }
+
+func TestRemoteConfigRejectedReplacementKeepsLastValidConfiguration(t *testing.T) {
+	invalid := []byte(`{"format":"CLIENT"}`)
+
+	// replaced returns a provider whose path A was removed while its
+	// replacement B was rejected.
+	replaced := func(t *testing.T) *DatadogProvider {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+		p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+		st := p.rcCallback(remoteconfig.ProductUpdate{"A": nil, "B": invalid})
+		require.Equal(t, rc.ApplyStateAcknowledged, st["A"].State)
+		require.Equal(t, rc.ApplyStateError, st["B"].State)
+		require.NotEmpty(t, st["B"].Error)
+		require.Equal(t, "fa=v1", flagValues(p, "fa"))
+		return p
+	}
+
+	t.Run("removing the rejected path clears", func(t *testing.T) {
+		p := replaced(t)
+		st := p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+		require.Equal(t, rc.ApplyStateAcknowledged, st["B"].State)
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("a second rejected replacement keeps, then removal clears", func(t *testing.T) {
+		p := replaced(t)
+		p.rcCallback(remoteconfig.ProductUpdate{"B": nil, "C": invalid})
+		require.Equal(t, "fa=v1", flagValues(p, "fa"))
+		p.rcCallback(remoteconfig.ProductUpdate{"C": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("correcting the rejected path applies it", func(t *testing.T) {
+		p := replaced(t)
+		p.rcCallback(remoteconfig.ProductUpdate{"B": pathConfig("fa=v2")})
+		require.Equal(t, "fa=v2", flagValues(p, "fa"))
+		p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("rejection delivered before the removal", func(t *testing.T) {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+		p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+		p.rcCallback(remoteconfig.ProductUpdate{"B": invalid})
+		p.rcCallback(remoteconfig.ProductUpdate{"A": nil})
+		require.Equal(t, "fa=v1", flagValues(p, "fa"))
+		p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("rejected update of the path in use, then its removal", func(t *testing.T) {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+		p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+		p.rcCallback(remoteconfig.ProductUpdate{"A": invalid})
+		require.Equal(t, "fa=v1", flagValues(p, "fa"))
+		p.rcCallback(remoteconfig.ProductUpdate{"A": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+}

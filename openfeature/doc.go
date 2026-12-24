@@ -829,7 +829,7 @@
 //   - With Remote Config, each configuration path delivers a complete flag set and
 //     the provider uses one at a time: the most recently applied path, never a
 //     merge of several. Removing a path clears the flags only when that path is
-//     the one in use.
+//     the one in use, and not while another assigned path was rejected.
 //
 // # Additional Resources
 //

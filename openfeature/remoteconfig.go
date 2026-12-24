@@ -53,7 +53,9 @@ func startWithRemoteConfig(config ProviderConfig) (*DatadogProvider, error) {
 // deliveries, and deliveries are taken in sorted path order, so when several
 // paths are delivered together the last valid one in that order is used.
 // Removing a path clears the configuration only when that path is the one in
-// use. The result of the whole update is published in one swap, so a
+// use. If Remote Config still assigns a path whose configuration was rejected,
+// the last valid configuration stays in use until that path is replaced or
+// removed too. The result of the whole update is published in one swap, so a
 // concurrent evaluation sees either the configuration before the update or
 // the one after it.
 func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[string]rc.ApplyStatus {
@@ -63,22 +65,20 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 	p.rcMu.Lock()
 	defer p.rcMu.Unlock()
 
-	changed := false
-	var next *universalFlagsConfiguration
 	for _, path := range paths {
 		if update[path] != nil {
 			continue
 		}
 		statuses[path] = rc.ApplyStatus{State: rc.ApplyStateAcknowledged}
+		delete(p.rcRejected, path)
 		if path != p.rcPath {
-			logOnboarding("remote_config configuration %q removed; it is not the configuration in use, which is unchanged", path)
+			logOnboarding("remote_config configuration %q removed; it is not the configuration in use", path)
 			continue
 		}
-		logOnboarding("remote_config configuration %q removed; no configuration remains in use", path)
+		logOnboarding("remote_config configuration %q removed; it was the configuration in use", path)
 		p.rcPath = ""
-		next = nil
-		changed = true
 	}
+	var next *universalFlagsConfiguration
 	for _, path := range paths {
 		data := update[path]
 		if data == nil {
@@ -87,21 +87,34 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 		config, status := decodeConfigUpdate(path, data)
 		statuses[path] = status
 		if config == nil {
+			if p.rcRejected == nil {
+				p.rcRejected = make(map[string]struct{})
+			}
+			p.rcRejected[path] = struct{}{}
 			continue
 		}
-		if changed && next != nil {
+		delete(p.rcRejected, path)
+		if next != nil {
 			logOnboarding("remote_config configuration %q superseded by %q in the same update", p.rcPath, path)
 		}
 		p.rcPath = path
 		next = config
-		changed = true
 	}
-	if !changed {
+	if next == nil {
+		switch {
+		case p.rcPath != "" || p.getConfiguration() == nil:
+			// The configuration in use, or its absence, is unchanged.
+		case len(p.rcRejected) > 0:
+			logOnboarding("remote_config still assigns a rejected configuration; keeping the last valid one until it is replaced or removed")
+		default:
+			logOnboarding("remote_config assigns no configuration; no configuration remains in use")
+			p.updateConfiguration(nil)
+		}
 		return statuses
 	}
 
 	p.updateConfiguration(next)
-	if next != nil && log.DebugEnabled() {
+	if log.DebugEnabled() {
 		// sdk_env is the environment the Remote Config client reports to the
 		// Agent; config_env is the one the delivered configuration names.
 		logOnboarding("remote_config configuration %q applied successfully (%d flag(s), %d rejected, sdk_env=%s, config_env=%s, created_at=%s)",

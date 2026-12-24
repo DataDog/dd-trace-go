@@ -177,8 +177,12 @@ type DatadogProvider struct {
 	// rcMu serializes Remote Config callbacks. It is never taken while mu is held.
 	rcMu sync.Mutex
 	// rcPath is the Remote Config path whose configuration is in use, or ""
-	// when no Remote Config path is in use. // +checklocks:rcMu
+	// when Remote Config no longer assigns it. // +checklocks:rcMu
 	rcPath string
+	// rcRejected holds the paths Remote Config assigns whose latest content was
+	// rejected. While there is one, removing rcPath keeps the last valid
+	// configuration. // +checklocks:rcMu
+	rcRejected map[string]struct{}
 	// shutdownCalled reports whether ShutdownWithContext has already run. // +checklocks:mu
 	shutdownCalled bool
 	// teardownDone is closed when the teardown goroutine started by
