@@ -58,6 +58,50 @@ func BenchmarkDecodeBase64(b *testing.B) {
 	}
 }
 
+func TestPathwayFromContext(t *testing.T) {
+	p := testPathway()
+	ctx := ContextWithPathway(context.Background(), p)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	valueCtx := context.WithValue(ctx, struct{}{}, "value")
+	for name, ctx := range map[string]context.Context{
+		"direct": ctx,
+		"cancel": cancelCtx,
+		"value":  valueCtx,
+		"nested": context.WithValue(cancelCtx, struct{}{}, "value"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := PathwayFromContext(ctx)
+			assert.True(t, ok)
+			assert.Equal(t, p, got)
+			allocs := testing.AllocsPerRun(100, func() {
+				got, ok = PathwayFromContext(ctx)
+			})
+			assert.Zero(t, allocs)
+			assert.True(t, ok)
+			assert.Equal(t, p, got)
+		})
+	}
+}
+
+func BenchmarkPathwayFromContext(b *testing.B) {
+	ctx := ContextWithPathway(context.Background(), testPathway())
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	for name, ctx := range map[string]context.Context{
+		"direct": ctx,
+		"cancel": cancelCtx,
+		"value":  context.WithValue(ctx, struct{}{}, "value"),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_, _ = PathwayFromContext(ctx)
+			}
+		})
+	}
+}
+
 func BenchmarkPathwayHash(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {

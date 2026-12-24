@@ -96,7 +96,7 @@ type pathwayContext struct {
 
 func (c *pathwayContext) Value(key any) any {
 	if key == activePathwayKey {
-		return c.pathway
+		return &c.pathway
 	}
 	return c.Context.Value(key)
 }
@@ -119,8 +119,8 @@ func PathwayFromContext(ctx context.Context) (p Pathway, ok bool) {
 		return pc.pathway, true
 	}
 	v := ctx.Value(activePathwayKey)
-	if p, ok := v.(Pathway); ok {
-		return p, true
+	if p, ok := v.(*Pathway); ok {
+		return *p, true
 	}
 	return p, false
 }
