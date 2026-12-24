@@ -48,7 +48,7 @@ func TestAddLicenseHeaders(t *testing.T) {
 		}
 	}
 
-	for run := 0; run < 2; run++ {
+	for run := range 2 {
 		cmd := exec.Command("go", "run", "add_license_headers.go", dir)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("run %d: %v\n%s", run, err, output)
