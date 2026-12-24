@@ -39,13 +39,8 @@ var commonLogIgnore = []string{
 	"appsec: ",
 	"telemetry",
 	"Runtime metrics v2 enabled",
-	// logTraceProtocolDowngrade (option.go) runs on every newConfig() and fires
-	// whenever a *reachable* agent doesn't advertise /v1.0/traces. It stays
-	// silent on hosts with no agent, so this entry is a no-op in CI — it is here
-	// for developer machines running a pre-v1 Agent, where the diagnostic would
-	// otherwise leak into every count-based assertion below. (TestStartupLog's
-	// "configured" subtest leaves the package-global log level at DEBUG, so a
-	// stray Debug line is visible to every later test in the package.)
+	// Logged by logTraceProtocolDowngrade on machines with a pre-v1 local Agent.
+	// CI has no Agent, so this entry only matters locally.
 	"does not expose the /v1.0/traces endpoint",
 }
 
@@ -232,11 +227,8 @@ func TestLogAgentReachable(t *testing.T) {
 	assert.Regexp(logPrefixRegexp+` WARN: DIAGNOSTICS Unable to reach agent intake: Post`, tp.Logs()[0])
 }
 
-// TestStartupLogReportsV1Protocol covers the v1 branch of the two fields added
-// to the startup log, and pins that trace_protocol and v1_protocol_available
-// are derived from the same agent snapshot. The golden regexes in
-// TestStartupLog all run under startTestTracer, which forces v0.4, so none of
-// them exercise this path.
+// TestStartupLogReportsV1Protocol covers the v1 startup log fields.
+// TestStartupLog forces v0.4, so it does not cover them.
 func TestStartupLogReportsV1Protocol(t *testing.T) {
 	agent := startTestAgent(t) // advertises /v1.0/traces by default
 	tp := new(log.RecordLogger)

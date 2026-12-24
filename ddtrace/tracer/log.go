@@ -124,14 +124,12 @@ type startupInfo struct {
 	OTelTracesSampler      string            `json:"OTEL_TRACES_SAMPLER,omitempty"`      // OTel equivalent of the trace sampler, or a datadog_* name
 	OTelTracesSamplerArg   string            `json:"OTEL_TRACES_SAMPLER_ARG,omitempty"`  // Ratio of a traceidratio sampler
 
-	TraceProtocol       string `json:"trace_protocol"`        // Datadog trace protocol in use ("0.4" or "1.0"), or traceProtocolNotApplicable when no Datadog trace payload is ever sent
-	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Whether the agent advertises /v1.0/traces
+	TraceProtocol       string `json:"trace_protocol"`        // "0.4", "1.0", or traceProtocolNotApplicable
+	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Agent advertises /v1.0/traces
 }
 
-// traceProtocolNotApplicable is reported in startupInfo.TraceProtocol when the
-// selected trace writer (OTLP export, CI Visibility, log-to-stdout) never
-// sends a Datadog v0.4/v1.0 trace payload, so there is no wire protocol "in
-// use" to derive from the agent's /info response.
+// traceProtocolNotApplicable is the TraceProtocol value when the trace writer
+// sends no Datadog trace payloads (OTLP, CI Visibility, log-to-stdout).
 const traceProtocolNotApplicable = "n/a"
 
 // checkEndpoint tries to connect to the URL specified by endpoint.
@@ -198,10 +196,7 @@ func logStartup(t *tracer) {
 	}
 	af := t.config.agent.load()
 	proto := t.config.effectiveTraceProtocol()
-	// No Datadog trace payload is ever sent in OTLP export/CI Visibility/
-	// log-to-stdout mode, so the protocol derived above from an unrelated
-	// /info snapshot would misreport a value that's never in use (e.g. "0.4"
-	// with no reachable agent at all, while every trace goes out over OTLP).
+	// Without the agent trace writer, no Datadog protocol is in use.
 	traceProtocolStr := traceProtocolNotApplicable
 	if t.config.usesAgentTraceWriter() {
 		traceProtocolStr = internalconfig.TraceProtocolVersionString(proto)

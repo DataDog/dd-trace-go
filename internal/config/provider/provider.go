@@ -108,10 +108,8 @@ func (p *Provider) GetStringWithValidator(key string, def string, validate func(
 	return v
 }
 
-// GetStringWithValidatorOrigin is like GetStringWithValidator but also returns
-// the origin of the winning configuration source. Use this when the caller
-// needs to know where the value came from (e.g. to distinguish a default from
-// an explicit user request).
+// GetStringWithValidatorOrigin is like GetStringWithValidator, but it also
+// returns the origin of the value.
 func (p *Provider) GetStringWithValidatorOrigin(key, def string, validate func(string) bool) (string, telemetry.Origin) {
 	return getWithOrigin(p, key, def, func(v string) (string, bool) {
 		if validate != nil && !validate(v) {

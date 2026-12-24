@@ -344,14 +344,8 @@ func newConfig(opts ...StartOption) (*config, error) {
 	af, protoState := loadAgentFeatures(agentDisabled, agentURL, c.httpClient)
 	c.agent.store(af)
 	c.advanceTraceProtocolState(protoState)
-	// The wire protocol is derived per-use from the requested protocol and the
-	// resolved protocol state (see (*config).effectiveTraceProtocol); nothing
-	// is baked into the transport or downgraded in config here — only a
-	// diagnostic to log and a value to report to config telemetry. Both are
-	// skipped when no Datadog trace payload will ever be sent (CI Visibility,
-	// log-to-stdout, OTLP export): the protocol derived from this /info
-	// response would be meaningless there and could misreport a value that
-	// contradicts the user's explicit setting.
+	// The wire protocol is derived on each use (see effectiveTraceProtocol).
+	// Skip the log and telemetry when no Datadog trace payload is sent.
 	logTraceProtocolDowngrade(c, agentURL, agentDisabled || !c.usesAgentTraceWriter())
 	if c.usesAgentTraceWriter() {
 		c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
@@ -411,28 +405,18 @@ func apmTracingDisabled(c *config) {
 	c.internalConfig.SetRuntimeMetricsV2Enabled(false, internalconfig.OriginCalculated)
 }
 
-// logTraceProtocolDowngrade logs when a user-requested v1.0 trace protocol is
-// denied because the trace-agent does not advertise /v1.0/traces. It logs at
-// Warn only when v1.0 was explicitly requested (as opposed to left at its
-// default), since the default is v1.0 and an unconditional Warn would fire for
-// every user still on a pre-v1 Agent — a fully supported configuration.
-// It inspects c.protocolState so that a 404 on /info (protoV04) is treated as
-// an affirmative denial, whereas an unreachable agent (protoUnknown) stays silent.
-// agentDisabled must already fold in !(*config).usesAgentTraceWriter(): a
-// denied v1 is only worth warning about when a Datadog trace payload is
-// actually going to be sent.
+// logTraceProtocolDowngrade logs when the agent denies a v1.0 request. It warns
+// only for an explicit request. The default logs at debug level, because
+// pre-v1 agents are supported. An unreachable agent logs nothing.
+// agentDisabled must include !c.usesAgentTraceWriter().
 func logTraceProtocolDowngrade(c *config, agentURL *url.URL, agentDisabled bool) {
 	if agentDisabled {
-		// No agent in this mode (Lambda, agentless, tracing disabled, CI
-		// Visibility, OTLP export); a capability warning would be misleading.
 		return
 	}
 	if c.internalConfig.RequestedTraceProtocol() != traceProtocolV1 || traceProtocolState(c.protocolState.Load()) != protoV04 {
 		return // v0.4 was requested, v1 is supported, or support is still unknown.
 	}
-	// DD_TRACE_AGENT_URL may carry credentials for an authenticated proxy, and
-	// unlike the startup log this diagnostic is not gated on
-	// DD_TRACE_STARTUP_LOGS, so redact before logging.
+	// The URL may hold credentials, and this log ignores DD_TRACE_STARTUP_LOGS.
 	safeURL := urlsanitizer.SanitizeURL(agentURL.String())
 	if c.internalConfig.TraceProtocolOrigin() == internalconfig.OriginDefault {
 		log.Debug("trace-agent at %s does not expose the %s endpoint; using trace protocol v0.4",
@@ -761,13 +745,9 @@ func (c *config) agentEnabled() bool {
 	return !c.internalConfig.LogToStdout() && c.internalConfig.TracingEnabled() && !c.internalConfig.CIVisibilityAgentlessActive()
 }
 
-// usesAgentTraceWriter reports whether newUnstartedTracer will select
-// agentTraceWriter as the trace writer, i.e. whether a Datadog v0.4/v1.0
-// trace payload will actually be sent to the agent. It must be kept in sync
-// with the writer-selection if/else chain there: CI Visibility, log-to-stdout,
-// and OTLP export are all selected ahead of the agent writer and never
-// encode a Datadog trace payload, so the requested/effective trace protocol
-// is meaningless in those modes.
+// usesAgentTraceWriter reports whether newUnstartedTracer selects
+// agentTraceWriter, the only writer that sends Datadog trace payloads.
+// Keep it in sync with the writer selection there.
 func (c *config) usesAgentTraceWriter() bool {
 	return !c.internalConfig.CIVisibilityEnabled() && !c.internalConfig.LogToStdout() && !c.internalConfig.OTLPExportMode()
 }

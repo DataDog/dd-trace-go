@@ -239,9 +239,7 @@ type Config struct {
 	// traceProtocolOverridesOTLP reports whether DD_TRACE_AGENT_PROTOCOL_VERSION
 	// explicitly disabled OTLP export during configuration loading.
 	traceProtocolOverridesOTLP bool
-	// traceProtocolOrigin tracks where traceProtocol came from, so callers can
-	// distinguish an explicit request from the default (e.g. to decide whether
-	// a capability downgrade deserves a warning or a debug log).
+	// traceProtocolOrigin is where traceProtocol came from.
 	traceProtocolOrigin telemetry.Origin
 	// effectiveTraceProtocolBits is the last value reported via
 	// ReportEffectiveTraceProtocol, stored as float64 bits so repeated reports
@@ -2049,8 +2047,7 @@ func (c *Config) RequestedTraceProtocol() float64 {
 	return c.traceProtocol
 }
 
-// TraceProtocolOrigin reports where the requested trace protocol came from,
-// distinguishing an explicit user request from the untouched default.
+// TraceProtocolOrigin reports where the requested trace protocol came from.
 func (c *Config) TraceProtocolOrigin() telemetry.Origin {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

@@ -134,11 +134,8 @@ func TestTraceProtocolDecoupling(t *testing.T) {
 	}
 }
 
-// TestUsesAgentTraceWriterMatchesWriterSelection guards against
-// usesAgentTraceWriter drifting from the writer-selection if/else chain in
-// newUnstartedTracer that it must mirror. A mismatch would make
-// ReportEffectiveTraceProtocol and logTraceProtocolDowngrade wrongly report
-// or warn about a wire protocol that either is, or isn't, actually in use.
+// TestUsesAgentTraceWriterMatchesWriterSelection checks that
+// usesAgentTraceWriter matches the writer that newUnstartedTracer selects.
 func TestUsesAgentTraceWriterMatchesWriterSelection(t *testing.T) {
 	restore := setLogWriter(io.Discard)
 	defer restore()

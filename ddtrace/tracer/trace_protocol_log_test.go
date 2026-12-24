@@ -22,10 +22,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 )
 
-// TestTraceProtocolDowngradeLog pins the log-level rule for a denied v1
-// request: Warn only when v1 was explicitly requested (not merely defaulted),
-// so the entire pre-v1 Agent install base — a fully supported configuration —
-// doesn't see a spurious warning on every startup.
+// TestTraceProtocolDowngradeLog checks that a denied v1 request warns only
+// when v1 was set explicitly, not when it is the default.
 func TestTraceProtocolDowngradeLog(t *testing.T) {
 	v04OnlyAgent := func() *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -96,9 +94,7 @@ func TestTraceProtocolDowngradeLog(t *testing.T) {
 		defer srv.Close()
 		u, err := url.Parse(srv.URL)
 		require.NoError(t, err)
-		// Must come from the env var: WithAgentAddr/WithAgentURL rebuild the URL
-		// as {Scheme, Host} and drop userinfo, so an option-driven version of
-		// this test would pass vacuously.
+		// Use the env var. WithAgentURL drops userinfo, so no secret would reach the log.
 		t.Setenv("DD_TRACE_AGENT_URL", "http://user:s3cret@"+u.Host)
 
 		tp := new(log.RecordLogger) // deliberately no Ignore(commonLogIgnore...)
@@ -119,8 +115,7 @@ func TestTraceProtocolDowngradeLog(t *testing.T) {
 
 	t.Run("unreachable agent does not claim a missing endpoint", func(t *testing.T) {
 		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
-		// Port 9 (discard) refuses immediately: /info never answers, so
-		// v1ProtocolAvailable is "unknown", not "denied".
+		// Port 9 refuses the connection, so v1 support stays unknown.
 		t.Setenv("DD_TRACE_AGENT_URL", "http://127.0.0.1:9")
 
 		tp := new(log.RecordLogger)
@@ -156,9 +151,7 @@ func TestTraceProtocolDowngradeLog(t *testing.T) {
 
 	t.Run("pre-7.28 agent (404 on /info) denies v1 and warns", func(t *testing.T) {
 		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
-		// A reachable Agent that 404s on /info is affirmative evidence it
-		// predates /v1.0/traces too (the latter postdates /info support), unlike
-		// a silent, unreachable Agent whose v1 support is merely unknown.
+		// A 404 on /info means the Agent is too old for v1.
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/info" {
 				w.WriteHeader(http.StatusNotFound)
@@ -183,12 +176,8 @@ func TestTraceProtocolDowngradeLog(t *testing.T) {
 	})
 }
 
-// TestOTLPExportModeDoesNotOverrideRequestedProtocolTelemetry pins that
-// selecting a non-agent trace writer (here, OTLP export mode) prevents the
-// agent's /info response from ever overriding DD_TRACE_AGENT_PROTOCOL_VERSION
-// telemetry with a derived "0.4": no Datadog trace payload is sent in this
-// mode, so the agent's lack of /v1.0/traces is not evidence the requested
-// protocol was denied.
+// TestOTLPExportModeDoesNotOverrideRequestedProtocolTelemetry checks that, in
+// OTLP mode, /info never replaces the requested protocol in telemetry.
 func TestOTLPExportModeDoesNotOverrideRequestedProtocolTelemetry(t *testing.T) {
 	telemetryClient := new(telemetrytest.RecordClient)
 	defer telemetry.MockClient(telemetryClient)()
@@ -204,7 +193,7 @@ func TestOTLPExportModeDoesNotOverrideRequestedProtocolTelemetry(t *testing.T) {
 
 	require.False(t, tr.config.usesAgentTraceWriter(), "sanity check: OTLP export mode must not select the agent writer")
 
-	// Exercise the runtime re-report path too, not just the one at startup.
+	// Also cover the report after startup.
 	tr.refreshAgentFeatures()
 
 	for _, c := range telemetryClient.Configuration {
@@ -217,12 +206,8 @@ func TestOTLPExportModeDoesNotOverrideRequestedProtocolTelemetry(t *testing.T) {
 	telemetrytest.CheckConfig(t, telemetryClient.Configuration, "DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")
 }
 
-// TestStartupLogOmitsTraceProtocolForNonAgentWriter pins that the startup
-// log's trace_protocol field never reports a Datadog wire protocol derived
-// from an unrelated agent /info response when no Datadog trace payload is
-// ever sent. Before the fix, OTLP export mode with no reachable agent at all
-// still reported "0.4" — effectiveTraceProtocol's fallback when the agent
-// doesn't advertise v1 — even though every trace goes out over OTLP.
+// TestStartupLogOmitsTraceProtocolForNonAgentWriter checks that OTLP mode
+// logs trace_protocol as n/a, not as "0.4".
 func TestStartupLogOmitsTraceProtocolForNonAgentWriter(t *testing.T) {
 	tp := new(log.RecordLogger)
 	tr, err := newUnstartedTracer(withNoopInfoHTTPClient(), WithLogger(tp), func(c *config) {
@@ -248,9 +233,8 @@ func TestStartupLogOmitsTraceProtocolForNonAgentWriter(t *testing.T) {
 		"OTLP export mode must never report a Datadog wire protocol derived from an unrelated agent /info response")
 }
 
-// TestTraceProtocolDowngradeLoggingAfterStartup verifies that when /info is
-// unreachable at startup, a later poll that establishes v1 denial logs the
-// downgrade diagnostic once.
+// TestTraceProtocolDowngradeLoggingAfterStartup checks that a poll after
+// startup logs a v1 denial once.
 func TestTraceProtocolDowngradeLoggingAfterStartup(t *testing.T) {
 	t.Run("explicit v1 warns once when later poll omits v1", func(t *testing.T) {
 		t.Setenv("DD_TRACE_AGENT_PROTOCOL_VERSION", "1.0")

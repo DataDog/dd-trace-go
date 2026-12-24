@@ -845,20 +845,14 @@ func (t *tracer) refreshAgentFeatures() {
 			return f
 		})
 	}
-	// agentEnabled (which gates pollAgentInfo, and so this call) does not
-	// exclude CI Visibility or OTLP export mode, but usesAgentTraceWriter
-	// does: no Datadog trace payload is ever sent in those modes, so the
-	// protocol derived from this /info response is not worth reporting or
-	// logging.
+	// Polling also runs in CI Visibility and OTLP modes, which send no
+	// Datadog trace payloads. Skip the log and telemetry there.
 	if !t.config.usesAgentTraceWriter() {
 		return
 	}
 	if denied {
-		// Log the downgrade the first time a poll establishes that v1 is
-		// unavailable. Startup stays silent when /info is unreachable, and
-		// ReportEffectiveTraceProtocol already recorded v0.4 at startup, so
-		// that call below returns false when protoUnknown moves to protoV04.
-		// Because protoV04 is terminal, denied is true at most once.
+		// Startup logs nothing when /info is unreachable, so log here.
+		// protoV04 is terminal, so this runs at most once.
 		logTraceProtocolDowngrade(t.config, t.config.internalConfig.AgentURL(), false)
 	}
 	proto := t.config.effectiveTraceProtocol()
