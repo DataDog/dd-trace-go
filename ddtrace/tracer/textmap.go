@@ -802,56 +802,88 @@ type datadogExtractScratch struct {
 	baggageLimitWarned bool
 }
 
-// extractTextMap parses the incoming Datadog headers into a scratch value
-// during the ForeachKey scan and only allocates a *SpanContext once
-// extraction has actually succeeded. This matters because the address of the
-// SpanContext used to be taken unconditionally (via the closure mutating its
-// fields directly), which forced Go's escape analysis to heap-allocate it on
-// every call -- even the very common case of a request with no upstream trace
-// headers, where the result is discarded (nil, ErrSpanContextNotFound). The
-// *trace object built up in s.tr is comparatively cheap: it's only allocated
-// when a sampling-priority or trace-tags header is actually present.
-func (p *propagator) extractTextMap(reader TextMapReader) (*SpanContext, error) {
+// processKey parses a single header key/value pair into s.
+// Checking len(k) before strings.EqualFold rejects non-matching header names
+// in a single integer comparison because strings.EqualFold has no length fast
+// path.
+func (s *datadogExtractScratch) processKey(cfg *PropagatorConfig, k, v string) error {
+	var err error
+	switch {
+	case len(k) == len(cfg.TraceHeader) && strings.EqualFold(k, cfg.TraceHeader):
+		var lowerTid uint64
+		lowerTid, err = parseUint64(v)
+		if err != nil {
+			return ErrSpanContextCorrupted
+		}
+		s.traceID.SetLower(lowerTid)
+	case len(k) == len(cfg.ParentHeader) && strings.EqualFold(k, cfg.ParentHeader):
+		s.spanID, err = parseUint64(v)
+		if err != nil {
+			return ErrSpanContextCorrupted
+		}
+	case len(k) == len(cfg.PriorityHeader) && strings.EqualFold(k, cfg.PriorityHeader):
+		priority, err := strconv.Atoi(v)
+		if err != nil {
+			return ErrSpanContextCorrupted
+		}
+		if s.tr == nil {
+			s.tr = newTrace()
+		}
+		if s.tr.setSamplingPriority(priority, samplernames.Unknown) {
+			s.updated = true
+		}
+	case len(k) == len(originHeader) && strings.EqualFold(k, originHeader):
+		s.origin = v
+	case len(k) == len(traceTagsHeader) && strings.EqualFold(k, traceTagsHeader):
+		s.tr = unmarshalPropagatingTagsIntoTrace(s.tr, v, cfg.MaxTagsHeaderLen)
+	default:
+		if after, ok := cutPrefixFold(k, cfg.BaggagePrefix); ok {
+			s.baggage, s.baggageBytes, s.baggageLimitWarned = addOTBaggageItem(s.baggage, s.baggageBytes, s.baggageLimitWarned, strings.ToLower(after), v)
+		}
+	}
+	return nil
+}
+
+// foreachDatadogHeaders scans a generic TextMapReader via ForeachKey. It is
+// kept as its own function so the closure and its captured scratch value only
+// escape to the heap when a non-builtin carrier takes this fallback path.
+func (p *propagator) foreachDatadogHeaders(reader TextMapReader) (datadogExtractScratch, error) {
 	var s datadogExtractScratch
 	err := reader.ForeachKey(func(k, v string) error {
-		var err error
-		switch {
-		case strings.EqualFold(k, p.cfg.TraceHeader):
-			var lowerTid uint64
-			lowerTid, err = parseUint64(v)
-			if err != nil {
-				return ErrSpanContextCorrupted
-			}
-			s.traceID.SetLower(lowerTid)
-		case strings.EqualFold(k, p.cfg.ParentHeader):
-			s.spanID, err = parseUint64(v)
-			if err != nil {
-				return ErrSpanContextCorrupted
-			}
-		case strings.EqualFold(k, p.cfg.PriorityHeader):
-			priority, err := strconv.Atoi(v)
-			if err != nil {
-				return ErrSpanContextCorrupted
-			}
-			if s.tr == nil {
-				s.tr = newTrace()
-			}
-			if s.tr.setSamplingPriority(priority, samplernames.Unknown) {
-				s.updated = true
-			}
-		case strings.EqualFold(k, originHeader):
-			s.origin = v
-		case strings.EqualFold(k, traceTagsHeader):
-			s.tr = unmarshalPropagatingTagsIntoTrace(s.tr, v, p.cfg.MaxTagsHeaderLen)
-		default:
-			if after, ok := cutPrefixFold(k, p.cfg.BaggagePrefix); ok {
-				s.baggage, s.baggageBytes, s.baggageLimitWarned = addOTBaggageItem(s.baggage, s.baggageBytes, s.baggageLimitWarned, strings.ToLower(after), v)
+		return s.processKey(p.cfg, k, v)
+	})
+	return s, err
+}
+
+// extractTextMap parses the incoming Datadog headers into a scratch value
+// and only allocates a *SpanContext once extraction has actually succeeded.
+// HTTPHeadersCarrier and TextMapCarrier are iterated directly without
+// ForeachKey so the scratch value stays on the stack (zero allocations when no
+// upstream Datadog headers are present); other TextMapReader implementations
+// fall back to foreachDatadogHeaders.
+func (p *propagator) extractTextMap(reader TextMapReader) (*SpanContext, error) {
+	var s datadogExtractScratch
+	switch c := reader.(type) {
+	case HTTPHeadersCarrier:
+		for k, vals := range c {
+			for _, v := range vals {
+				if err := s.processKey(p.cfg, k, v); err != nil {
+					return nil, err
+				}
 			}
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	case TextMapCarrier:
+		for k, v := range c {
+			if err := s.processKey(p.cfg, k, v); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		var err error
+		s, err = p.foreachDatadogHeaders(reader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if s.tr != nil {
 		tid := s.tr.propagatingTag(keyTraceID128)
@@ -1569,13 +1601,41 @@ type w3cExtractScratch struct {
 	baggageLimitWarned bool
 }
 
-// extractTextMap parses the W3C headers into a scratch value during the
-// ForeachKey scan (rather than mutating a *SpanContext directly, which would
-// force it to heap-escape on every call) and only allocates a *SpanContext
-// once a traceparent header has actually been found. Requests with no
-// upstream trace context at all -- the common edge-request case -- never
-// reach the allocation, since an empty parentHeader is exactly the condition
-// under which parseTraceparent itself would return ErrSpanContextNotFound.
+// processKey parses a single W3C header key/value pair into s.
+func (s *w3cExtractScratch) processKey(k, v string) error {
+	switch {
+	case len(k) == len(traceparentHeader) && strings.EqualFold(k, traceparentHeader):
+		if s.parentHeader != "" {
+			return ErrSpanContextCorrupted
+		}
+		s.parentHeader = v
+	case len(k) == len(tracestateHeader) && strings.EqualFold(k, tracestateHeader):
+		s.stateHeader = v
+	default:
+		if after, ok := cutPrefixFold(k, DefaultBaggageHeaderPrefix); ok {
+			s.baggage, s.baggageBytes, s.baggageLimitWarned = addOTBaggageItem(s.baggage, s.baggageBytes, s.baggageLimitWarned, strings.ToLower(after), v)
+		}
+	}
+	return nil
+}
+
+// foreachW3CHeaders scans a generic TextMapReader via ForeachKey. It is kept
+// as its own function so the closure and its captured scratch value only escape
+// to the heap when a non-builtin carrier takes this fallback path.
+func foreachW3CHeaders(reader TextMapReader) (w3cExtractScratch, error) {
+	var s w3cExtractScratch
+	err := reader.ForeachKey(func(k, v string) error {
+		return s.processKey(k, v)
+	})
+	return s, err
+}
+
+// extractTextMap parses the W3C headers into a scratch value and only
+// allocates a *SpanContext once a traceparent header has actually been found.
+// HTTPHeadersCarrier and TextMapCarrier are iterated directly without
+// ForeachKey so the scratch value stays on the stack (zero allocations when no
+// upstream traceparent header is present); other TextMapReader implementations
+// fall back to foreachW3CHeaders.
 //
 // Scope boundary: a *present but malformed* traceparent header still
 // allocates a SpanContext before parseTraceparent gets a chance to reject it,
@@ -1586,23 +1646,27 @@ type w3cExtractScratch struct {
 func (*propagatorW3c) extractTextMap(reader TextMapReader) (*SpanContext, error) {
 	var s w3cExtractScratch
 	// to avoid parsing tracestate header(s) if traceparent is invalid
-	if err := reader.ForeachKey(func(k, v string) error {
-		switch {
-		case strings.EqualFold(k, traceparentHeader):
-			if s.parentHeader != "" {
-				return ErrSpanContextCorrupted
-			}
-			s.parentHeader = v
-		case strings.EqualFold(k, tracestateHeader):
-			s.stateHeader = v
-		default:
-			if after, ok := cutPrefixFold(k, DefaultBaggageHeaderPrefix); ok {
-				s.baggage, s.baggageBytes, s.baggageLimitWarned = addOTBaggageItem(s.baggage, s.baggageBytes, s.baggageLimitWarned, strings.ToLower(after), v)
+	switch c := reader.(type) {
+	case HTTPHeadersCarrier:
+		for k, vals := range c {
+			for _, v := range vals {
+				if err := s.processKey(k, v); err != nil {
+					return nil, err
+				}
 			}
 		}
-		return nil
-	}); err != nil {
-		return nil, err
+	case TextMapCarrier:
+		for k, v := range c {
+			if err := s.processKey(k, v); err != nil {
+				return nil, err
+			}
+		}
+	default:
+		var err error
+		s, err = foreachW3CHeaders(reader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if s.parentHeader == "" {
 		// No traceparent header present. This is exactly the condition under
@@ -1647,11 +1711,20 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 	if headerLen < 55 {
 		return ErrSpanContextCorrupted
 	}
-	parts := strings.SplitN(header, "-", 5) // 5 because we expect 4 required + 1 optional substrings
-	if len(parts) < 4 {
+	rawVersion, rest, ok := strings.Cut(header, "-")
+	if !ok {
 		return ErrSpanContextCorrupted
 	}
-	version := strings.Trim(parts[0], nonWordCutset)
+	rawTraceID, rest, ok := strings.Cut(rest, "-")
+	if !ok {
+		return ErrSpanContextCorrupted
+	}
+	rawSpanID, rest, ok := strings.Cut(rest, "-")
+	if !ok {
+		return ErrSpanContextCorrupted
+	}
+	flags, _, _ := strings.Cut(rest, "-")
+	version := strings.Trim(rawVersion, nonWordCutset)
 	if len(version) != 2 {
 		return ErrSpanContextCorrupted
 	}
@@ -1666,7 +1739,7 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 		return ErrSpanContextCorrupted
 	}
 	// parsing traceID
-	fullTraceID := strings.Trim(parts[1], nonWordCutset)
+	fullTraceID := strings.Trim(rawTraceID, nonWordCutset)
 	if len(fullTraceID) != 32 {
 		return ErrSpanContextCorrupted
 	}
@@ -1682,7 +1755,7 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 		return err
 	}
 	// parsing spanID
-	spanID := strings.Trim(parts[2], nonWordCutset)
+	spanID := strings.Trim(rawSpanID, nonWordCutset)
 	if len(spanID) != 16 {
 		return ErrSpanContextCorrupted
 	}
@@ -1696,7 +1769,6 @@ func parseTraceparent(ctx *SpanContext, header string) error {
 		return ErrSpanContextNotFound
 	}
 	// parsing flags
-	flags := parts[3]
 	f, err := strconv.ParseUint(flags, 16, 8)
 	if err != nil {
 		return ErrSpanContextCorrupted
@@ -1779,15 +1851,13 @@ func parseTracestate(ctx *SpanContext, header string) {
 			needsCleaning = true
 			break
 		}
-		ddMembers := strings.Split(group[len("dd="):], ";")
 		dropDM := false
 		// indicate that backend could reparent this as a root
-		for _, member := range ddMembers {
-			keyVal := strings.SplitN(member, ":", 2)
-			if len(keyVal) != 2 {
+		for member := range strings.SplitSeq(group[len("dd="):], ";") {
+			key, val, ok := strings.Cut(member, ":")
+			if !ok {
 				continue
 			}
-			key, val := keyVal[0], keyVal[1]
 			if key == "o" {
 				ctx.origin = strings.ReplaceAll(val, "~", "=") // +checklocksignore - Initialization time, freshly extracted ctx not yet shared.
 			} else if key == "s" {
@@ -1823,9 +1893,21 @@ func parseTracestate(ctx *SpanContext, header string) {
 				}
 				setPropagatingTagUnsafe(ctx, keyDecisionMaker, val)
 			} else if strings.HasPrefix(key, "t.") {
-				keySuffix := key[len("t."):]
 				val = strings.ReplaceAll(val, "~", "=")
-				setPropagatingTagUnsafe(ctx, "_dd.p."+keySuffix, val)
+				var tagKey string
+				switch key {
+				case "t.tid":
+					tagKey = keyTraceID128
+				case "t.usr.id":
+					tagKey = keyPropagatedUserID
+				case "t.ts":
+					tagKey = keyPropagatedTraceSource
+				case "t.ksr":
+					tagKey = keyKnuthSamplingRate
+				default:
+					tagKey = "_dd.p." + key[len("t."):]
+				}
+				setPropagatingTagUnsafe(ctx, tagKey, val)
 			}
 		}
 	}
