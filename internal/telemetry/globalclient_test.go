@@ -532,6 +532,9 @@ func TestCloseClosesIdleConnectionsAfterLateTickerFlush(t *testing.T) {
 	config.FlushInterval = internal.Range[time.Duration]{Min: 10 * time.Millisecond, Max: 10 * time.Millisecond}
 	c, err := newClient(internal.TracerConfig{Service: "test"}, config)
 	require.NoError(t, err)
+	// Queue a payload so the ticker sends a request even when dependency
+	// collection is disabled.
+	c.ProductStarted(NamespaceTracers)
 	select {
 	case <-rt.requested:
 	case <-time.After(5 * time.Second):
