@@ -384,7 +384,7 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 	// from the same extracted context race here, so elect a single root with a
 	// compare-and-swap. Only the winner gets the flag, so only one span can own
 	// the root release.
-	if context.trace.root.CompareAndSwap(nil, span) {
+	if context.trace.root.Load() == nil && context.trace.root.CompareAndSwap(nil, span) {
 		span.isTraceRoot = true
 	}
 	// put span in context's trace
