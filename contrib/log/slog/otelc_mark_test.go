@@ -65,6 +65,9 @@ func startSpan(t *testing.T) context.Context {
 func TestCorrelatedByOuterSkipsTraceIDFormatting(t *testing.T) {
 	setOtelcEnabled(t, true)
 	ctx := startSpan(t)
+	// Stop background tracer work before counting process-wide allocations.
+	// The span in ctx stays available to the handler.
+	tracer.Stop()
 	ids := correlatedIDs{traceID: "outer trace", spanID: "outer span"}
 	ctx = markCorrelated(ctx, ids)
 	h := &handler{wrapped: slog.DiscardHandler, rootIDs: ids}
