@@ -20,12 +20,12 @@ set -euo pipefail
 #   - testdata directories are skipped: fixtures may need exact bytes.
 #   - A file that already lacked its final newline and still lacks it is not
 #     reported: the change did not introduce it.
-#   - CI runs this in two places, because the jobs are gated by
-#     .github/ci-components.yml: through scripts/lint_go_modules.sh in the `lint`
-#     job (static-lint gate), and directly in the `check-github-actions` job
-#     (static-actions gate), which covers edits to .github/workflows/*.yml and
-#     .gitlab/**. Files that no gate covers (.github/dependabot.yml,
-#     .llm-validation/**) are not checked in CI.
+#   - CI runs this through scripts/lint_go_modules.sh, the `golangci-lint (nested
+#     modules)` step of the `lint` job in static-checks.yml, and `make lint` runs
+#     it locally. That job is gated by .github/ci-components.yml (`static-lint`),
+#     so a change that edits only .github/workflows/*.yml or .gitlab/** (which
+#     enable `static-actions` only) does not reach it. A change that also touches
+#     Go files, scripts/**, contrib/** or .github/workflows/apps/** does.
 
 usage() {
   cat << EOF
