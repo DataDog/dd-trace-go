@@ -401,7 +401,8 @@
 //	            "totalShards": 8192
 //	          }],
 //	          "variationKey": "on"
-//	        }]
+//	        }],
+//	        "doLog": true
 //	      }]
 //	    }
 //	  }

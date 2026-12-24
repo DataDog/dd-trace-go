@@ -348,7 +348,7 @@ func TestMalformedSplitFeatureDecode_ContainsLoggerPanics(t *testing.T) {
 					"features": [
 						{"key": "kept", "value": true, "destinations": ["HOOK_EXPOSURE"]},
 						{"key": "dropped", "value": {"nested": true}, "destinations": ["HOOK_EXPOSURE"]}
-					]}]}]}
+					]}], "doLog": true}]}
 		}
 	}`
 
