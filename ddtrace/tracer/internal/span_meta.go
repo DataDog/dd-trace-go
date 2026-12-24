@@ -34,9 +34,9 @@ var (
 )
 
 // SpanMeta replaces a plain map[string]string for the Span.meta field.
-// Promoted attributes (env, version, language) live in promotedAttrs and are
-// excluded from the flat map m. The msgp codec and iterators merge both
-// sources transparently so the wire format is unchanged.
+// Promoted attributes (env, version, language, runtime-id) live in
+// promotedAttrs and are excluded from the flat map m. The msgp codec and
+// iterators merge both sources transparently so the wire format is unchanged.
 //
 // Set routes promoted keys to promotedAttrs (with copy-on-write) and others
 // to the flat map. Promoted keys never appear in sm.m.
@@ -257,15 +257,17 @@ func (sm *SpanMeta) AttrCount() int {
 
 // Map returns a map containing meta entries.
 //
-// When full is true, promoted attrs (env, version, language) are merged into a
-// new map (one allocation). Use this when the caller needs the complete view,
-// e.g. CI visibility or test helpers.
+// When full is true, promoted attrs (env, version, language, runtime-id) are
+// merged into a new map (one allocation). Use this when the caller needs the
+// complete view, e.g. CI visibility or test helpers.
 //
 // When full is false, the underlying flat map is returned directly
 // (zero allocation). Promoted keys are excluded. Use this when the caller is
-// known to not need promoted keys, e.g. the stats path reads span.kind,
-// _dd.svc_src, HTTP/gRPC status codes, and peer tags — none of which are
-// promoted attributes.
+// known to not need promoted keys. For example, the stats path reads
+// span.kind, _dd.svc_src and HTTP/gRPC status codes, which are never
+// promoted. Peer tags and additional stats tags are read from the same map,
+// so the stats path asks for the full map when one of them is runtime-id
+// (see concentrator.newTracerStatSpan).
 func (sm *SpanMeta) Map(full bool) map[string]string {
 	if !full {
 		return sm.m

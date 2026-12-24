@@ -682,8 +682,9 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 // mechanism in SpanAttributes.Clone() creates a span-specific copy only when
 // a per-span override is needed.
 func buildSharedAttrs(c *config, base, mainSvc *traceinternal.SpanAttributes) {
-	// language="go" is the same for every span — pre-populating avoids a
-	// COW clone on the setMetaInit("language", "go") call in spanStart.
+	// language="go" is the same for every span. spanStart only sets it when
+	// no shared attrs are in use, so these shared attrs must carry it. Without
+	// it, spans that start from them would have no language tag.
 	base.Set(traceinternal.AttrLanguage, "go")
 	mainSvc.Set(traceinternal.AttrLanguage, "go")
 	if rid, ok := c.internalConfig.GlobalTags()[ext.RuntimeID].(string); ok {

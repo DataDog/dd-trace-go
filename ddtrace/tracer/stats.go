@@ -322,8 +322,11 @@ func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscat
 	// or as a peer tag by the agent. Both consumers read this same map, so
 	// request the merged map in those cases.
 	agentInfo := c.cfg.agent.load()
+	// Read the additional tags once, so the runtime-id check and the
+	// concentrator see the same slice and take the config lock once.
+	additionalTags := c.cfg.internalConfig.StatsAdditionalTags()
 	spanMeta := s.meta.Map(false)
-	if slices.Contains(c.cfg.internalConfig.StatsAdditionalTags(), ext.RuntimeID) ||
+	if slices.Contains(additionalTags, ext.RuntimeID) ||
 		slices.Contains(agentInfo.peerTags, ext.RuntimeID) {
 		spanMeta = s.meta.Map(true)
 	}
@@ -374,7 +377,7 @@ func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscat
 		Meta:                    spanMeta,
 		Metrics:                 spanMetrics,
 		PeerTags:                peerTags,
-		AdditionalMetricTagKeys: c.cfg.internalConfig.StatsAdditionalTags(),
+		AdditionalMetricTagKeys: additionalTags,
 		HTTPMethod:              httpMethod,
 		HTTPEndpoint:            httpEndpoint,
 	})
