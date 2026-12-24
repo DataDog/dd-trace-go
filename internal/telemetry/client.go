@@ -355,7 +355,11 @@ func (c *client) flush(payloads []transport.Payload) (int, error) {
 		failedCalls = append(failedCalls, results[:len(results)-1]...)
 		successfulCall := results[len(results)-1]
 		if containsAppClosing(payload) {
+			// A retried app-closing can sit in the queue ahead of newer
+			// payloads. Drop them, so nothing follows app-closing.
 			c.appClosingSent = true
+			nbBytes += successfulCall.PayloadByteSize
+			break
 		}
 
 		if successfulCall.RequestAttempted && !speedIncreased && successfulCall.PayloadByteSize > c.clientConfig.EarlyFlushPayloadSize {
@@ -552,7 +556,23 @@ func (c *client) joinBounded(done <-chan struct{}, what string) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		// The flush did not unwind after the cancel. Leave it; the cancel
-		// prevents any new request from this client.
+		// prevents any new request from this client. The caller closes idle
+		// connections when this returns, but the late request can return its
+		// connection to the idle pool afterwards. Close them again when the
+		// flush ends.
 		log.Debug("telemetry: %s did not unwind after the cancel; Close continues without it", what)
+		go func() {
+			<-done
+			c.closeIdleConnections()
+		}()
+	}
+}
+
+// closeIdleConnections closes the idle connections of the configured HTTP
+// client. The writer copies that client but keeps its transport, so this
+// reaches the pool the writer uses.
+func (c *client) closeIdleConnections() {
+	if c.clientConfig.HTTPClient != nil {
+		c.clientConfig.HTTPClient.CloseIdleConnections()
 	}
 }

@@ -294,18 +294,9 @@ func StopApp() {
 		// Stop the ticker even if a prepared start never returns.
 		c.flushTicker.Stop()
 	}
-	// Callers close idle connections as soon as StopApp returns. If the worker
-	// outlives StopApp, it closes them again so a late request cannot leave its
-	// connection in the idle pool.
-	var returned atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		defer func() {
-			if returned.Load() && c != nil && c.clientConfig.HTTPClient != nil {
-				c.clientConfig.HTTPClient.CloseIdleConnections()
-			}
-		}()
 		flushes.Wait()
 		client.Flush()
 		client.Close()
@@ -314,7 +305,6 @@ func StopApp() {
 		// Cancel the writer if a startup or final flush exceeds the grace period.
 		// This also prevents a late startup from opening a new connection.
 		c.joinBounded(done, "telemetry shutdown")
-		returned.Store(true)
 		return
 	}
 	// Other Client implementations are test doubles. They have no writer to cancel.

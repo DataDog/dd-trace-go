@@ -8,6 +8,7 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -406,6 +407,41 @@ func TestNoFlushAfterAppClosing(t *testing.T) {
 	assert.Len(t, writer.Payloads(), len(payloads), "a flush sent payloads after app-closing")
 }
 
+// failOnceWriter fails its first Flush with a retryable error, then records
+// every payload it receives.
+type failOnceWriter struct {
+	internal.RecordWriter
+	failed atomic.Bool
+}
+
+func (w *failOnceWriter) Flush(p transport.Payload) ([]internal.EndpointRequestResult, error) {
+	if w.failed.CompareAndSwap(false, true) {
+		err := errors.New("temporary failure")
+		return []internal.EndpointRequestResult{{Error: err, RequestAttempted: true, StatusCode: http.StatusServiceUnavailable}}, err
+	}
+	return w.RecordWriter.Flush(p)
+}
+
+// TestRetriedAppClosingStaysLast covers an app-closing send that fails and
+// stays queued. The next flush queues new payloads behind it. Once app-closing
+// is delivered, the payloads behind it must be dropped.
+func TestRetriedAppClosingStaysLast(t *testing.T) {
+	c, _ := newRecordedTestClient(t)
+	writer := &failOnceWriter{}
+	c.writer = writer
+
+	c.AppStop()
+	c.Flush()
+	require.Empty(t, writer.Payloads(), "the first app-closing send was expected to fail")
+
+	c.ProductStarted(NamespaceTracers)
+	c.RegisterAppConfig("late_config", true, OriginCode)
+	c.Flush()
+	payloads := writer.Payloads()
+	require.NotEmpty(t, payloads)
+	assert.True(t, containsAppClosing(payloads[len(payloads)-1]), "a payload was sent after app-closing")
+}
+
 // ctxIgnoringTransport ignores request cancellation. It holds every request
 // until release closes, then delegates to next.
 type ctxIgnoringTransport struct {
@@ -470,6 +506,44 @@ func TestStopAppClosesIdleConnectionsAfterLateFlush(t *testing.T) {
 	releaseAll()
 	require.Eventually(t, func() bool { return rt.idleClose.Load() > 0 },
 		10*time.Second, 10*time.Millisecond, "the shutdown worker did not close idle connections after the late flush")
+}
+
+// TestCloseClosesIdleConnectionsAfterLateTickerFlush covers a direct Close,
+// as the tracer does for a client that did not become global. A ticker flush
+// on a transport that ignores the cancel outlives Close. Its connection must
+// not stay in the idle pool once the flush ends.
+func TestCloseClosesIdleConnectionsAfterLateTickerFlush(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	rt := &ctxIgnoringTransport{
+		next:      &http.Transport{},
+		requested: make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	t.Cleanup(releaseAll)
+
+	config := defaultConfig(ClientConfig{AgentURL: srv.URL, HTTPClient: &http.Client{Transport: rt}})
+	config.FlushInterval = internal.Range[time.Duration]{Min: 10 * time.Millisecond, Max: 10 * time.Millisecond}
+	c, err := newClient(internal.TracerConfig{Service: "test"}, config)
+	require.NoError(t, err)
+	select {
+	case <-rt.requested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the ticker request did not reach the transport")
+	}
+
+	require.NoError(t, c.Close())
+	assert.Zero(t, rt.idleClose.Load(), "Close closed idle connections before the late flush ended")
+
+	releaseAll()
+	require.Eventually(t, func() bool { return rt.idleClose.Load() > 0 },
+		10*time.Second, 10*time.Millisecond, "idle connections were not closed after the late ticker flush")
 }
 
 func TestStopAppCancelsStalledFlush(t *testing.T) {
