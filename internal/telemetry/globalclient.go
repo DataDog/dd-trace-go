@@ -214,18 +214,20 @@ func advanceGlobalClientLifecycle() *sync.WaitGroup {
 	return flushes
 }
 
-// clearGlobalClient removes the global client when it still is c, and
-// returns the removed client. It returns nil when no global client is set or
-// another client replaced c. The caller must close the returned client: this
-// function does not close it, because the caller may run on one of the
-// client's own goroutines, and Close joins those goroutines.
-func clearGlobalClient(c Client) Client {
+// disableGlobalClient turns telemetry off and removes the global client when
+// it still is c, and returns the removed client. It does nothing and returns
+// nil when no global client is set or another client replaced c. The caller
+// must close the returned client: this function does not close it, because
+// the caller may run on one of the client's own goroutines, and Close joins
+// those goroutines.
+func disableGlobalClient(c Client) Client {
 	globalClientLifecycle.Lock()
 	defer globalClientLifecycle.Unlock()
 	cur := GlobalClient()
 	if cur == nil || cur != c {
 		return nil
 	}
+	telemetryClientEnabled = false
 	advanceGlobalClientLifecycle()
 	globalClient.Store(nil)
 	return cur
@@ -292,9 +294,18 @@ func StopApp() {
 		// Stop the ticker even if a prepared start never returns.
 		c.flushTicker.Stop()
 	}
+	// Callers close idle connections as soon as StopApp returns. If the worker
+	// outlives StopApp, it closes them again so a late request cannot leave its
+	// connection in the idle pool.
+	var returned atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer func() {
+			if returned.Load() && c != nil && c.clientConfig.HTTPClient != nil {
+				c.clientConfig.HTTPClient.CloseIdleConnections()
+			}
+		}()
 		flushes.Wait()
 		client.Flush()
 		client.Close()
@@ -303,6 +314,7 @@ func StopApp() {
 		// Cancel the writer if a startup or final flush exceeds the grace period.
 		// This also prevents a late startup from opening a new connection.
 		c.joinBounded(done, "telemetry shutdown")
+		returned.Store(true)
 		return
 	}
 	// Other Client implementations are test doubles. They have no writer to cancel.

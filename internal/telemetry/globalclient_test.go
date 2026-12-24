@@ -7,6 +7,7 @@ package telemetry
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -348,6 +349,127 @@ func TestCloseBoundsWaitOnAppStartedFlush(t *testing.T) {
 		defer c.startFlushMu.Unlock()
 		return c.startFlushDone == nil
 	}, 5*time.Second, 10*time.Millisecond, "the app-started flush goroutine did not exit after the cancel")
+}
+
+// newRecordedTestClient returns a client that records payloads instead of
+// sending them, and that never flushes on its own.
+func newRecordedTestClient(t *testing.T) (*client, *internal.RecordWriter) {
+	t.Helper()
+	config := defaultConfig(ClientConfig{})
+	config.AgentURL = "http://localhost:8126"
+	config.FlushInterval = internal.Range[time.Duration]{Min: time.Hour, Max: time.Hour}
+	c, err := newClient(internal.TracerConfig{Service: "test-service", Env: "test-env", Version: "1.0.0"}, config)
+	require.NoError(t, err)
+	writer := &internal.RecordWriter{}
+	c.writer = writer
+	t.Cleanup(func() { _ = c.Close() })
+	return c, writer
+}
+
+// TestRetiredClientPanicKeepsReplacementEnabled covers a flush that outlives
+// shutdown and panics after another client became global. The panic must not
+// turn off telemetry for the replacement.
+func TestRetiredClientPanicKeepsReplacementEnabled(t *testing.T) {
+	telemetryEnabledOnce = sync.Once{}
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+	t.Cleanup(func() { telemetryEnabledOnce = sync.Once{} })
+	require.False(t, Disabled())
+	SwapClient(nil)
+	t.Cleanup(func() { SwapClient(nil) })
+
+	retired, _ := newRecordedTestClient(t)
+	replacement, _ := newRecordedTestClient(t)
+	SwapClient(replacement)
+
+	retired.AddFlushTicker(func(Client) { panic("boom") })
+	retired.Flush()
+
+	assert.False(t, Disabled(), "a retired client's panic turned off telemetry")
+	assert.Same(t, replacement, GlobalClient())
+}
+
+// TestNoFlushAfterAppClosing covers a flush that runs after StopApp sent
+// app-closing, such as a tracer flush that outlived its shutdown deadline.
+// The late flush must not send payloads after app-closing.
+func TestNoFlushAfterAppClosing(t *testing.T) {
+	c, writer := newRecordedTestClient(t)
+
+	c.AppStop()
+	c.Flush()
+	payloads := writer.Payloads()
+	require.NotEmpty(t, payloads)
+	require.True(t, containsAppClosing(payloads[len(payloads)-1]), "the final flush did not send app-closing")
+
+	c.ProductStarted(NamespaceTracers)
+	c.RegisterAppConfig("late_config", true, OriginCode)
+	c.Flush()
+	assert.Len(t, writer.Payloads(), len(payloads), "a flush sent payloads after app-closing")
+}
+
+// ctxIgnoringTransport ignores request cancellation. It holds every request
+// until release closes, then delegates to next.
+type ctxIgnoringTransport struct {
+	next      *http.Transport
+	requested chan struct{}
+	release   chan struct{}
+	once      sync.Once
+	idleClose atomic.Int32
+}
+
+func (rt *ctxIgnoringTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	rt.once.Do(func() { close(rt.requested) })
+	<-rt.release
+	return rt.next.RoundTrip(r.WithContext(context.Background()))
+}
+
+func (rt *ctxIgnoringTransport) CloseIdleConnections() {
+	rt.idleClose.Add(1)
+	rt.next.CloseIdleConnections()
+}
+
+// TestStopAppClosesIdleConnectionsAfterLateFlush covers a transport that
+// ignores the cancel in StopApp. The caller closes idle connections when
+// StopApp returns, before the late request ends. The shutdown worker must close
+// them again once the request returns its connection to the idle pool.
+func TestStopAppClosesIdleConnectionsAfterLateFlush(t *testing.T) {
+	telemetryEnabledOnce = sync.Once{}
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+	t.Cleanup(func() { telemetryEnabledOnce = sync.Once{} })
+	SwapClient(nil)
+	t.Cleanup(func() { SwapClient(nil) })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	rt := &ctxIgnoringTransport{
+		next:      &http.Transport{},
+		requested: make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	t.Cleanup(releaseAll)
+
+	config := defaultConfig(ClientConfig{AgentURL: srv.URL, HTTPClient: &http.Client{Transport: rt}})
+	config.FlushInterval = internal.Range[time.Duration]{Min: time.Hour, Max: time.Hour}
+	c, err := newClient(internal.TracerConfig{Service: "test"}, config)
+	require.NoError(t, err)
+	require.True(t, StartApp(c))
+	select {
+	case <-rt.requested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the startup request did not reach the transport")
+	}
+
+	StopApp()
+	assert.Zero(t, rt.idleClose.Load(), "StopApp closed idle connections before the late flush ended")
+
+	releaseAll()
+	require.Eventually(t, func() bool { return rt.idleClose.Load() > 0 },
+		10*time.Second, 10*time.Millisecond, "the shutdown worker did not close idle connections after the late flush")
 }
 
 func TestStopAppCancelsStalledFlush(t *testing.T) {

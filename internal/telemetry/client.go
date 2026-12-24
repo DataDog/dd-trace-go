@@ -129,6 +129,9 @@ type client struct {
 	startFlushClaimed bool
 	// flushMu is used to ensure that only one flush is happening at a time
 	flushMu sync.Mutex
+	// appClosingSent reports that the app-closing event was delivered. Later
+	// flushes send nothing, so no payload follows app-closing.
+	appClosingSent bool // guarded by flushMu
 
 	// writer is the writer to use to send the payloads to the backend or the agent
 	writer internal.Writer
@@ -240,8 +243,9 @@ func (c *client) Flush() {
 		} else {
 			log.Warn("panic while flushing telemetry data, stopping telemetry!")
 		}
-		telemetryClientEnabled = false
-		if old := clearGlobalClient(c); old != nil {
+		// Turn telemetry off only if c is still the global client. A retired
+		// client must not turn off the client that replaced it.
+		if old := disableGlobalClient(c); old != nil {
 			// Close joins the goroutine that runs this Flush, so Close must not
 			// run here. A new goroutine closes the client after this Flush
 			// returns, which is also when the ticker goroutine can exit.
@@ -287,6 +291,22 @@ func (c *client) Flush() {
 	}
 }
 
+// containsAppClosing reports whether payload carries the app-closing event,
+// alone or inside a message batch.
+func containsAppClosing(payload transport.Payload) bool {
+	switch p := payload.(type) {
+	case transport.AppClosing:
+		return true
+	case transport.MessageBatch:
+		for _, m := range p {
+			if m.RequestType == transport.RequestTypeAppClosing {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *client) transform(payloads []transport.Payload) []transport.Payload {
 	c.flushMapperMu.Lock()
 	defer c.flushMapperMu.Unlock()
@@ -299,6 +319,9 @@ func (c *client) transform(payloads []transport.Payload) []transport.Payload {
 func (c *client) flush(payloads []transport.Payload) (int, error) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
+	if c.appClosingSent {
+		return 0, nil
+	}
 	payloads = c.transform(payloads)
 
 	if c.payloadQueue.IsEmpty() && len(payloads) == 0 {
@@ -331,6 +354,9 @@ func (c *client) flush(payloads []transport.Payload) (int, error) {
 
 		failedCalls = append(failedCalls, results[:len(results)-1]...)
 		successfulCall := results[len(results)-1]
+		if containsAppClosing(payload) {
+			c.appClosingSent = true
+		}
 
 		if successfulCall.RequestAttempted && !speedIncreased && successfulCall.PayloadByteSize > c.clientConfig.EarlyFlushPayloadSize {
 			// We increase the speed of the flushTicker to try to flush the remaining bodies faster as we are at risk of sending too large bodies to the backend
