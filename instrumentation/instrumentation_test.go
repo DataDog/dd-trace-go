@@ -6,16 +6,22 @@
 package instrumentation
 
 import (
+	"context"
 	"math"
+	"net/http"
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
+	"github.com/DataDog/dd-trace-go/v2/internal"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
 )
@@ -175,4 +181,78 @@ func TestServiceNameWithSourceAllocs(t *testing.T) {
 	require.Zero(t, controlAllocs, "control tracer.Tag option should not allocate")
 	allocs := testing.AllocsPerRun(1000, func() { opt(cfg) })
 	require.Zero(t, allocs, "ServiceNameWithSource option should not allocate per apply")
+}
+
+func TestInstrumentationSpanContextFromContext(t *testing.T) {
+	instr := &Instrumentation{}
+
+	t.Run("nil and empty context", func(t *testing.T) {
+		sc, ok := instr.SpanContextFromContext(nil)
+		require.False(t, ok)
+		require.Nil(t, sc)
+
+		sc, ok = instr.SpanContextFromContext(context.Background())
+		require.False(t, ok)
+		require.Nil(t, sc)
+	})
+
+	t.Run("live, detached, and fallback key", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		span, ctx := tracer.StartSpanFromContext(context.Background(), "op")
+		defer span.Finish()
+
+		sc, ok := instr.SpanContextFromContext(ctx)
+		require.True(t, ok)
+		require.Equal(t, span.Context().TraceIDLower(), sc.TraceIDLower())
+		require.Equal(t, span.Context().SpanID(), sc.SpanID())
+
+		detachedCtx := tracer.ContextWithSpan(ctx, nil)
+		sc, ok = instr.SpanContextFromContext(detachedCtx)
+		require.False(t, ok)
+		require.Nil(t, sc)
+
+		// Fallback when only ActiveSpanKey is present without a snapshot.
+		rawCtx := context.WithValue(context.Background(), internal.ActiveSpanKey, span)
+		sc, ok = instr.SpanContextFromContext(rawCtx)
+		require.True(t, ok)
+		require.Equal(t, span.Context().SpanID(), sc.SpanID())
+	})
+
+	t.Run("inject after span pool recycle", func(t *testing.T) {
+		tr, _, err := tracertest.Bootstrap(t, tracer.WithSpanPool(true), tracer.WithLogger(testutils.DiscardLogger()))
+		require.NoError(t, err)
+
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := 1; ; i++ {
+				select {
+				case <-done:
+					return
+				default:
+					tracer.StartSpan("other").Finish()
+					if i%256 == 0 {
+						tr.Flush()
+					}
+				}
+			}
+		})
+		t.Cleanup(func() { close(done); wg.Wait() })
+
+		for range 100 {
+			parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+			want := strconv.FormatUint(parent.Context().TraceIDLower(), 10)
+			parent.Finish()
+			tr.Flush()
+			time.Sleep(time.Millisecond)
+
+			spanCtx, ok := instr.SpanContextFromContext(ctx)
+			require.True(t, ok)
+			header := http.Header{}
+			require.NoError(t, tracer.Inject(spanCtx, tracer.HTTPHeadersCarrier(header)))
+			require.Equal(t, want, header.Get(tracer.DefaultTraceIDHeader))
+		}
+	})
 }

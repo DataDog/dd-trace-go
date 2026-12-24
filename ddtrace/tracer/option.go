@@ -1740,6 +1740,9 @@ func withForceAgentWriter() StartOption {
 
 // WithSpanPool controls whether finished spans are recycled via sync.Pool.
 // When enabled, spans are pooled for reduced allocation overhead.
+// A pooled span can be reused for a new span after it is released. Callers must not
+// use a *Span after calling Finish. This includes calling its methods, calling its
+// Context, and logging it. Such a call can read or change another span's data.
 // This is equivalent to the DD_TRACER_EXPERIMENTAL_SPAN_POOL_ENABLED environment variable.
 func WithSpanPool(enabled bool) StartOption {
 	return func(c *config) {
