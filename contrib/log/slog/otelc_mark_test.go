@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
@@ -64,10 +65,12 @@ func startSpan(t *testing.T) context.Context {
 
 func TestCorrelatedByOuterSkipsTraceIDFormatting(t *testing.T) {
 	setOtelcEnabled(t, true)
-	ctx := startSpan(t)
-	// Stop background tracer work before counting process-wide allocations.
-	// The span in ctx stays available to the handler.
-	tracer.Stop()
+	// Avoid real tracer workers in this process-wide allocation check.
+	mt := mocktracer.Start()
+	t.Cleanup(mt.Stop)
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "test", tracer.WithSpanID(123456789))
+	span.Finish()
+	mt.Stop()
 	ids := correlatedIDs{traceID: "outer trace", spanID: "outer span"}
 	ctx = markCorrelated(ctx, ids)
 	h := &handler{wrapped: slog.DiscardHandler, rootIDs: ids}
