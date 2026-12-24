@@ -16,6 +16,19 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 )
 
+// rawTagsCacheEntry wraps a serialized x-datadog-tags header string for
+// lock-free atomic.Pointer storage on trace.
+type rawTagsCacheEntry struct {
+	header string
+}
+
+// isDatadogPropagatingTag reports whether key is serialized into the
+// x-datadog-tags header. W3C headers are stored in propagatingTags but skipped
+// by marshalPropagatingTags, so updating them does not invalidate rawTagsCache.
+func isDatadogPropagatingTag(key string) bool {
+	return key != tracestateHeader && key != traceparentHeader
+}
+
 // loadPropagatingTags returns the current propagating-tags snapshot. The
 // returned map must not be modified.
 func (t *trace) loadPropagatingTags() map[string]string {
@@ -77,16 +90,27 @@ func (t *trace) copyOnWriteSet(key, value string) {
 	if oldMap != nil && oldMap[key] == value {
 		return // value unchanged — skip allocation
 	}
+	affectsDDTags := isDatadogPropagatingTag(key)
+	if affectsDDTags {
+		t.propagatingTagsGen.Add(1)
+		t.rawTagsCache.Store(nil)
+	}
 	if oldMap == nil {
 		if key == keyDecisionMaker {
 			if pre := prebuiltDMSnap(value); pre != nil {
 				t.prebuiltDM = true
 				t.propagatingTags.Store(pre)
+				if affectsDDTags {
+					t.propagatingTagsGen.Add(1)
+				}
 				return
 			}
 		}
 		t.prebuiltDM = false
 		t.propagatingTags.Store(map[string]string{key: value})
+		if affectsDDTags {
+			t.propagatingTagsGen.Add(1)
+		}
 		return
 	}
 	n := len(oldMap)
@@ -98,6 +122,9 @@ func (t *trace) copyOnWriteSet(key, value string) {
 	m[key] = value
 	t.prebuiltDM = false
 	t.propagatingTags.Store(m)
+	if affectsDDTags {
+		t.propagatingTagsGen.Add(1)
+	}
 }
 
 // copyOnWriteDelete removes key from the propagating-tags map.
@@ -112,6 +139,11 @@ func (t *trace) copyOnWriteDelete(key string) {
 	if _, exists := oldMap[key]; !exists {
 		return
 	}
+	affectsDDTags := isDatadogPropagatingTag(key)
+	if affectsDDTags {
+		t.propagatingTagsGen.Add(1)
+		t.rawTagsCache.Store(nil)
+	}
 	m := make(map[string]string, len(oldMap)-1)
 	for k, v := range oldMap {
 		if k != key {
@@ -120,6 +152,9 @@ func (t *trace) copyOnWriteDelete(key string) {
 	}
 	t.prebuiltDM = false
 	t.propagatingTags.Store(m)
+	if affectsDDTags {
+		t.propagatingTagsGen.Add(1)
+	}
 }
 
 func (t *trace) hasPropagatingTag(k string) bool {
@@ -170,6 +205,10 @@ func (t *trace) setPropagatingTagUnsafe(key, value string) {
 		t.propagatingTags.Store(m)
 	}
 	m[key] = value
+	if isDatadogPropagatingTag(key) {
+		t.rawTagsCache.Store(nil)
+		t.propagatingTagsGen.Add(2)
+	}
 	if key == keyDecisionMaker {
 		t.dm = parseDecisionMaker(value)
 	}
@@ -239,6 +278,8 @@ func (t *trace) unsetPropagatingTagLocked(key string) {
 func (t *trace) replacePropagatingTags(tags map[string]string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.propagatingTagsGen.Add(1)
+	t.rawTagsCache.Store(nil)
 	t.prebuiltDM = false
 	if len(tags) == 0 {
 		// Typed nil keeps the atomic.Value type consistent across all stores
@@ -256,6 +297,47 @@ func (t *trace) replacePropagatingTags(tags map[string]string) {
 			t.dm = 0
 		}
 	}
+	t.propagatingTagsGen.Add(1)
+}
+
+// setExtractedPropagatingTags installs a freshly-parsed propagating-tags map
+// directly (taking ownership without cloning) and caches rawHeader for
+// verbatim passthrough when rawValid is true.
+func (t *trace) setExtractedPropagatingTags(tags map[string]string, rawHeader string, rawValid bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.propagatingTagsGen.Add(1)
+	t.rawTagsCache.Store(nil)
+	t.prebuiltDM = false
+	if len(tags) == 0 {
+		t.propagatingTags.Store(map[string]string(nil))
+		t.dm = 0
+	} else {
+		t.propagatingTags.Store(tags)
+		if dm, ok := tags[keyDecisionMaker]; ok {
+			t.dm = parseDecisionMaker(dm)
+		} else {
+			t.dm = 0
+		}
+		if rawValid {
+			t.rawTagsCache.Store(&rawTagsCacheEntry{header: rawHeader})
+		}
+	}
+	t.propagatingTagsGen.Add(1)
+}
+
+// cacheRawTagsHeader publishes a marshaled x-datadog-tags header if no
+// non-W3C propagating tag mutation occurred since gen was captured.
+func (t *trace) cacheRawTagsHeader(gen uint64, header string) {
+	if gen&1 != 0 {
+		// A writer was mid-mutation when gen was captured; skip caching.
+		return
+	}
+	t.mu.Lock()
+	if t.propagatingTagsGen.Load() == gen {
+		t.rawTagsCache.Store(&rawTagsCacheEntry{header: header})
+	}
+	t.mu.Unlock()
 }
 
 func (t *trace) propagatingTagsLen() int {
