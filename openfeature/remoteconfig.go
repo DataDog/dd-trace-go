@@ -65,6 +65,14 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 	p.rcMu.Lock()
 	defer p.rcMu.Unlock()
 
+	// A new client, for example after a tracer restart, delivers every path it
+	// is assigned and never reports the removal of the previous client's paths.
+	if id := remoteconfig.ClientID(); id != "" && id != p.rcClientID {
+		p.rcClientID = id
+		p.rcPath = ""
+		clear(p.rcRejected)
+	}
+
 	for _, path := range paths {
 		if update[path] != nil {
 			continue
@@ -107,7 +115,7 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 		case len(p.rcRejected) > 0:
 			logOnboarding("remote_config still assigns a rejected configuration; keeping the last valid one until it is replaced or removed")
 		default:
-			logOnboarding("remote_config assigns no configuration; no configuration remains in use")
+			logOnboarding("remote_config removed the configuration in use without a valid replacement; no configuration remains in use")
 			p.updateConfiguration(nil)
 		}
 		return statuses

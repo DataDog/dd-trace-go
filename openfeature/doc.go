@@ -828,8 +828,10 @@
 //   - Provider shutdown doesn't fully unsubscribe from Remote Config yet (remote_config source only)
 //   - With Remote Config, each configuration path delivers a complete flag set and
 //     the provider uses one at a time: the most recently applied path, never a
-//     merge of several. Removing a path clears the flags only when that path is
-//     the one in use, and not while another assigned path was rejected.
+//     merge of several. Removing the path in use clears the flags, unless another
+//     assigned path was rejected: the last valid flags then stay in use until a
+//     valid configuration arrives or no rejected path remains assigned. A provider
+//     created while several valid paths are assigned uses the last in sorted order.
 //
 // # Additional Resources
 //

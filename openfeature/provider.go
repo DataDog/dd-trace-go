@@ -183,6 +183,9 @@ type DatadogProvider struct {
 	// rejected. While there is one, removing rcPath keeps the last valid
 	// configuration. // +checklocks:rcMu
 	rcRejected map[string]struct{}
+	// rcClientID is the Remote Config client that delivered rcPath and
+	// rcRejected. // +checklocks:rcMu
+	rcClientID string
 	// shutdownCalled reports whether ShutdownWithContext has already run. // +checklocks:mu
 	shutdownCalled bool
 	// teardownDone is closed when the teardown goroutine started by

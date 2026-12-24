@@ -15,6 +15,7 @@ import (
 	of "github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/require"
 
+	internalffe "github.com/DataDog/dd-trace-go/v2/internal/openfeature"
 	"github.com/DataDog/dd-trace-go/v2/internal/remoteconfig"
 )
 
@@ -196,4 +197,93 @@ func TestRemoteConfigRejectedReplacementKeepsLastValidConfiguration(t *testing.T
 		p.rcCallback(remoteconfig.ProductUpdate{"A": nil})
 		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
 	})
+}
+
+func TestRemoteConfigUpdatePublishesOnce(t *testing.T) {
+	p := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, p)
+	p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+	require.Empty(t, p.EventChannel())
+
+	p.rcCallback(remoteconfig.ProductUpdate{"A": nil, "C": pathConfig("fa=c"), "D": pathConfig("fa=d")})
+	require.Len(t, p.EventChannel(), 1)
+	require.Equal(t, of.ProviderConfigChange, (<-p.EventChannel()).EventType)
+}
+
+func TestRemoteConfigRejectedPaths(t *testing.T) {
+	invalid := []byte(`{"format":"CLIENT"}`)
+	apply := func(t *testing.T, updates ...remoteconfig.ProductUpdate) *DatadogProvider {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+		for _, update := range updates {
+			p.rcCallback(update)
+		}
+		return p
+	}
+
+	t.Run("a corrected path no longer keeps the configuration", func(t *testing.T) {
+		p := apply(t,
+			remoteconfig.ProductUpdate{"B": invalid},
+			remoteconfig.ProductUpdate{"B": pathConfig("fa=from-b")},
+			remoteconfig.ProductUpdate{"C": pathConfig("fa=from-c")},
+			remoteconfig.ProductUpdate{"C": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("a valid delivery does not forget another rejected path", func(t *testing.T) {
+		p := apply(t,
+			remoteconfig.ProductUpdate{"B": invalid},
+			remoteconfig.ProductUpdate{"C": pathConfig("fa=from-c")},
+			remoteconfig.ProductUpdate{"C": nil})
+		require.Equal(t, "fa=from-c", flagValues(p, "fa"))
+		p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+		require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	})
+
+	t.Run("removing a rejected path with nothing in use emits no event", func(t *testing.T) {
+		p := apply(t, remoteconfig.ProductUpdate{"B": invalid}, remoteconfig.ProductUpdate{"B": nil})
+		require.Empty(t, p.EventChannel())
+	})
+}
+
+// A new Remote Config client never reports the removal of paths that only the
+// previous client delivered, so they must not keep the configuration in use.
+func TestRemoteConfigClientRestartForgetsPaths(t *testing.T) {
+	invalid := []byte(`{"format":"CLIENT"}`)
+	for name, tc := range map[string]struct {
+		before                  []remoteconfig.ProductUpdate
+		afterRestart, removeAll remoteconfig.ProductUpdate
+	}{
+		"rejected path": {
+			before:       []remoteconfig.ProductUpdate{{"A": pathConfig("fa=v1")}, {"B": invalid}},
+			afterRestart: remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")},
+			removeAll:    remoteconfig.ProductUpdate{"A": nil},
+		},
+		"path in use": {
+			before:       []remoteconfig.ProductUpdate{{"A": pathConfig("fa=v1")}},
+			afterRestart: remoteconfig.ProductUpdate{"B": invalid},
+			removeAll:    remoteconfig.ProductUpdate{"B": nil},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			internalffe.ResetForTest()
+			t.Cleanup(internalffe.ResetForTest)
+			t.Cleanup(remoteconfig.Reset)
+			require.NoError(t, internalffe.SubscribeProvider())
+			p, err := startWithRemoteConfig(ProviderConfig{})
+			require.NoError(t, err)
+			cleanupProvider(t, p)
+			for _, update := range tc.before {
+				internalffe.ForwardForTest(update)
+			}
+
+			remoteconfig.Stop()
+			require.NoError(t, internalffe.SubscribeProvider())
+			require.Equal(t, "fa=v1", flagValues(p, "fa"))
+			internalffe.ForwardForTest(tc.afterRestart)
+			require.Equal(t, "fa=v1", flagValues(p, "fa"))
+			internalffe.ForwardForTest(tc.removeAll)
+			require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+		})
+	}
 }
