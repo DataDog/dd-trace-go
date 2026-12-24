@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
 	otlpcommon "go.opentelemetry.io/proto/otlp/common/v1"
 	otlpresource "go.opentelemetry.io/proto/otlp/resource/v1"
 	otlptrace "go.opentelemetry.io/proto/otlp/trace/v1"
@@ -533,36 +534,87 @@ func TestConvertSpanAttributesOtelSemanticsFiltersDatadogOnlyMetrics(t *testing.
 }
 
 func TestConvertSpanAttributesWithMetaStruct(t *testing.T) {
-	s := newBasicSpan("op")
-	s.meta = tinternal.NewSpanMetaFromMap(map[string]string{"tag": "val"})
-	s.metaStruct = map[string]any{
-		"nested": map[string]any{"a": "b"},
-		"simple": map[string]string{"x": "y"},
+	raw, err := msgp.AppendIntf(nil, map[string]any{"k": "v"})
+	require.NoError(t, err)
+
+	for _, otelSemantics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("otelSemantics=%t", otelSemantics), func(t *testing.T) {
+			s := newBasicSpan("op")
+			s.meta.Set("custom", "shadowed-meta")
+			s.meta.Set("invalid", "fallback-meta")
+			s.meta.Set("nested-typed-nil", "fallback-nested-nil")
+			s.metrics = map[string]float64{"raw": 42, "custom": 17}
+			s.metaStruct = metaStructMap{
+				"custom":                 map[string]any{"nested": []any{"value", true}},
+				"raw":                    msgp.Raw(raw),
+				"typed-nil":              (*msgp.Raw)(nil),
+				"nested-typed-nil":       map[string]any{"x": (*msgp.Raw)(nil)},
+				"nested-slice-typed-nil": []any{(*msgp.Raw)(nil)},
+				"invalid":                failingMarshaler{},
+			}
+
+			rawAttrs := convertSpanAttributes(s, "", otelSemantics, nil)
+			seen := make(map[string]int, len(rawAttrs))
+			for _, kv := range rawAttrs {
+				seen[kv.Key]++
+			}
+			for key, count := range seen {
+				assert.Equal(t, 1, count, "duplicate OTLP attribute key %q", key)
+			}
+
+			attrs := keyValuesToMap(rawAttrs)
+			assert.Equal(t, "fallback-meta", attrs["invalid"])
+			assert.Equal(t, "fallback-nested-nil", attrs["nested-typed-nil"])
+			assert.NotContains(t, attrs, "nested-slice-typed-nil")
+			assert.Equal(t, raw, attrs["raw"])
+
+			require.IsType(t, []byte(nil), attrs["custom"])
+			value, rest, err := msgp.ReadIntfBytes(attrs["custom"].([]byte))
+			require.NoError(t, err)
+			assert.Empty(t, rest)
+			assert.Equal(t, s.metaStruct["custom"], value)
+
+			require.IsType(t, []byte(nil), attrs["typed-nil"])
+			nilVal, rest, err := msgp.ReadIntfBytes(attrs["typed-nil"].([]byte))
+			require.NoError(t, err)
+			assert.Empty(t, rest)
+			assert.Nil(t, nilVal)
+		})
 	}
 
-	attrs := convertSpanAttributes(s, "", false, nil)
+	for _, otelSemantics := range []bool{false, true} {
+		t.Run(fmt.Sprintf("survives max attribute cap/otelSemantics=%t", otelSemantics), func(t *testing.T) {
+			s := newBasicSpan("op")
+			for i := range maxAttributesCount {
+				s.meta.Set(fmt.Sprintf("key-%d", i), "val")
+			}
+			const (
+				appsecReport = `{"triggers":[]}`
+				iastReport   = `{"vulnerabilities":[]}`
+			)
+			s.meta.Set("_dd.appsec.json", appsecReport)
+			s.meta.Set("_dd.iast.json", iastReport)
+			s.metaStruct = metaStructMap{
+				"_dd.stack":         map[string]any{"exploit": []any{}},
+				"custom-structured": map[string]any{"k": "v"},
+			}
 
-	var nestedKV, simpleKV *otlpcommon.KeyValue
-	for _, kv := range attrs {
-		switch kv.Key {
-		case "nested":
-			nestedKV = kv
-		case "simple":
-			simpleKV = kv
-		}
+			attrs := convertSpanAttributes(s, "", otelSemantics, nil)
+			assert.Len(t, attrs, maxAttributesCount)
+			seen := make(map[string]int, len(attrs))
+			for _, kv := range attrs {
+				seen[kv.Key]++
+			}
+			for key, count := range seen {
+				assert.Equal(t, 1, count, "duplicate OTLP attribute key %q", key)
+			}
+			m := keyValuesToMap(attrs)
+			assert.Contains(t, m, "_dd.stack")
+			assert.Equal(t, appsecReport, m["_dd.appsec.json"])
+			assert.Equal(t, iastReport, m["_dd.iast.json"])
+			assert.NotContains(t, m, "custom-structured")
+		})
 	}
-
-	require.NotNil(t, nestedKV, "nested metaStruct key should be present")
-	kvlist := nestedKV.Value.GetKvlistValue()
-	require.NotNil(t, kvlist)
-	assert.Equal(t, "a", kvlist.Values[0].Key)
-	assert.Equal(t, "b", kvlist.Values[0].Value.GetStringValue())
-
-	require.NotNil(t, simpleKV, "simple metaStruct key should be present")
-	kvlist = simpleKV.Value.GetKvlistValue()
-	require.NotNil(t, kvlist)
-	assert.Equal(t, "x", kvlist.Values[0].Key)
-	assert.Equal(t, "y", kvlist.Values[0].Value.GetStringValue())
 }
 
 func TestConvertSpanAttributesMaxLimit(t *testing.T) {
@@ -573,6 +625,216 @@ func TestConvertSpanAttributesMaxLimit(t *testing.T) {
 
 	attrs := convertSpanAttributes(s, "other-service", false, nil)
 	assert.LessOrEqual(t, len(attrs), maxAttributesCount)
+}
+
+// TestConvertSpanAttributesKeepsDatadogKeysOverLimit verifies that the attribute
+// limit drops user tags before the keys Datadog ingestion depends on.
+func TestConvertSpanAttributesKeepsDatadogKeysOverLimit(t *testing.T) {
+	assertUniqueKeys := func(t *testing.T, attrs []*otlpcommon.KeyValue) {
+		t.Helper()
+		seen := make(map[string]int, len(attrs))
+		for _, kv := range attrs {
+			seen[kv.Key]++
+		}
+		for key, count := range seen {
+			assert.Equal(t, 1, count, "duplicate OTLP attribute key %q", key)
+		}
+	}
+
+	t.Run("meta metrics and metaStruct", func(t *testing.T) {
+		s := newBasicSpan("op")
+		// The user meta keys alone exceed the limit, so meta must keep the Datadog keys too.
+		for i := range 200 {
+			s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+		}
+		for i := range 100 {
+			s.metrics[fmt.Sprintf("user-metric-%d", i)] = float64(i)
+		}
+		s.meta.Set("_dd.appsec.json", `{"triggers":[]}`)
+		s.meta.Set("_dd.p.dm", "-4")
+		s.meta.Set("_dd.both", "shadowed")
+		s.meta.Set("_dd.fallback", "plain-fallback")
+		s.meta.Set("_dd.resource_dup", "same")
+		s.meta.Set("appsec.event", "true")
+		s.meta.Set("appsec.blocked", "true")
+		s.meta.Set("appsec.events.users.login.success.track", "true")
+		s.metrics["_dd.appsec.enabled"] = 1
+		s.metrics[keySamplingPriority] = 2
+		s.metrics[sampleRateMetricKey] = 0.5
+		s.metaStruct = metaStructMap{
+			"_dd.stack":         map[string]any{"exploit": []any{}},
+			"_dd.custom_struct": map[string]any{"k": "v"},
+			"_dd.both":          map[string]any{"structured": true},
+			"_dd.fallback":      failingMarshaler{},
+			"custom-structured": map[string]any{"drop": true},
+		}
+		resourceAttrs := map[string]string{"_dd.resource_dup": "same"}
+
+		for _, otelSemantics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("otelSemantics=%t", otelSemantics), func(t *testing.T) {
+				attrs := convertSpanAttributes(s, "", otelSemantics, resourceAttrs)
+				assert.Len(t, attrs, maxAttributesCount)
+				assertUniqueKeys(t, attrs)
+				m := keyValuesToMap(attrs)
+				assert.Equal(t, `{"triggers":[]}`, m["_dd.appsec.json"])
+				assert.Equal(t, "-4", m["_dd.p.dm"])
+				assert.Equal(t, "true", m["appsec.event"])
+				assert.Equal(t, "true", m["appsec.blocked"])
+				assert.Equal(t, "true", m["appsec.events.users.login.success.track"])
+				assert.Equal(t, 1.0, m["_dd.appsec.enabled"])
+				assert.Equal(t, 2.0, m[keySamplingPriority])
+				assert.Equal(t, 0.5, m[sampleRateMetricKey])
+				assert.Equal(t, "plain-fallback", m["_dd.fallback"])
+				assert.NotContains(t, m, "_dd.resource_dup")
+				assert.NotContains(t, m, "custom-structured")
+				assert.IsType(t, []byte(nil), m["_dd.stack"])
+				assert.IsType(t, []byte(nil), m["_dd.custom_struct"])
+				require.IsType(t, []byte(nil), m["_dd.both"])
+				val, rest, err := msgp.ReadIntfBytes(m["_dd.both"].([]byte))
+				require.NoError(t, err)
+				assert.Empty(t, rest)
+				assert.Equal(t, map[string]any{"structured": true}, val)
+			})
+		}
+	})
+
+	t.Run("more than limit Datadog keys still caps and keeps security and metric priority", func(t *testing.T) {
+		s := newBasicSpan("op")
+		for i := range 150 {
+			s.meta.Set(fmt.Sprintf("_dd.p.k%d", i), "val")
+		}
+		for i := range 50 {
+			s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+		}
+		s.meta.Set("_dd.appsec.json", `{"triggers":[]}`)
+		s.meta.Set("_dd.iast.json", `{"vulnerabilities":[]}`)
+		s.metrics[keySamplingPriority] = 2
+		s.metrics[sampleRateMetricKey] = 0.25
+		s.metrics["_dd.appsec.enabled"] = 1
+		s.metaStruct = metaStructMap{
+			"_dd.stack": map[string]any{"exploit": []any{}},
+		}
+
+		for _, otelSemantics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("otelSemantics=%t", otelSemantics), func(t *testing.T) {
+				attrs := convertSpanAttributes(s, "", otelSemantics, nil)
+				assert.Len(t, attrs, maxAttributesCount)
+				assertUniqueKeys(t, attrs)
+				m := keyValuesToMap(attrs)
+				assert.Equal(t, `{"triggers":[]}`, m["_dd.appsec.json"])
+				assert.Equal(t, `{"vulnerabilities":[]}`, m["_dd.iast.json"])
+				assert.IsType(t, []byte(nil), m["_dd.stack"])
+				assert.Equal(t, 2.0, m[keySamplingPriority])
+				assert.Equal(t, 0.25, m[sampleRateMetricKey])
+				assert.Equal(t, 1.0, m["_dd.appsec.enabled"])
+				for i := range 50 {
+					assert.NotContains(t, m, fmt.Sprintf("user-meta-%d", i))
+				}
+			})
+		}
+	})
+
+	t.Run("boundary at 128 vs 129 maxAttrs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			userMeta     int
+			wantKeptUser int
+		}{
+			// 3 fixed + 1 _dd.p.dm + 1 _sampling_priority_v1 + 123 user = 128 (single pass).
+			{name: "exact_128", userMeta: 123, wantKeptUser: 123},
+			// 3 fixed + 1 _dd.p.dm + 1 _sampling_priority_v1 + 124 user = 129 (two passes).
+			{name: "over_129", userMeta: 124, wantKeptUser: 123},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := newBasicSpan("op")
+				for i := range tc.userMeta {
+					s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+				}
+				s.meta.Set("_dd.p.dm", "-4")
+				s.metrics[keySamplingPriority] = 2
+
+				attrs := convertSpanAttributes(s, "", false, nil)
+				assert.Len(t, attrs, maxAttributesCount)
+				assertUniqueKeys(t, attrs)
+				m := keyValuesToMap(attrs)
+				assert.Equal(t, "-4", m["_dd.p.dm"])
+				assert.Equal(t, 2.0, m[keySamplingPriority])
+				keptUser := 0
+				for i := range tc.userMeta {
+					if _, ok := m[fmt.Sprintf("user-meta-%d", i)]; ok {
+						keptUser++
+					}
+				}
+				assert.Equal(t, tc.wantKeptUser, keptUser)
+			})
+		}
+	})
+
+	t.Run("pass 2 emits user metrics and metaStruct when room remains", func(t *testing.T) {
+		s := newBasicSpan("op")
+		s.meta.Set("_dd.p.dm", "-4")
+		s.metrics[keySamplingPriority] = 2
+		for i := range 40 {
+			s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+			s.metrics[fmt.Sprintf("user-metric-%d", i)] = float64(i)
+		}
+		s.metaStruct = make(metaStructMap, 60)
+		for i := range 60 {
+			s.metaStruct[fmt.Sprintf("user-struct-%d", i)] = map[string]any{"i": i}
+		}
+
+		for _, otelSemantics := range []bool{false, true} {
+			t.Run(fmt.Sprintf("otelSemantics=%t", otelSemantics), func(t *testing.T) {
+				attrs := convertSpanAttributes(s, "", otelSemantics, nil)
+				assert.Len(t, attrs, maxAttributesCount)
+				assertUniqueKeys(t, attrs)
+				m := keyValuesToMap(attrs)
+				assert.Equal(t, "-4", m["_dd.p.dm"])
+				assert.Equal(t, 2.0, m[keySamplingPriority])
+				for i := range 40 {
+					assert.Equal(t, "val", m[fmt.Sprintf("user-meta-%d", i)])
+					assert.Equal(t, float64(i), m[fmt.Sprintf("user-metric-%d", i)])
+				}
+				keptStruct := 0
+				for i := range 60 {
+					if v, ok := m[fmt.Sprintf("user-struct-%d", i)]; ok {
+						assert.IsType(t, []byte(nil), v)
+						keptStruct++
+					}
+				}
+				fixedAttrs := 3
+				if otelSemantics {
+					fixedAttrs = 0
+				}
+				// Remaining slots after fixed attrs, 2 Datadog keys, 40 user meta, 40 user metrics.
+				assert.Equal(t, maxAttributesCount-fixedAttrs-2-40-40, keptStruct)
+			})
+		}
+	})
+}
+
+func BenchmarkConvertSpanAttributes(b *testing.B) {
+	for _, bc := range []struct {
+		name  string
+		count int
+	}{
+		{"typical", 20},
+		{"large", 200},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			s := newBasicSpan("op")
+			for i := range bc.count / 2 {
+				s.meta.Set(fmt.Sprintf("user-meta-%d", i), "val")
+				s.metrics[fmt.Sprintf("user-metric-%d", i)] = float64(i)
+			}
+			s.meta.Set("_dd.p.dm", "-4")
+			s.metrics["_sampling_priority_v1"] = 1
+			b.ReportAllocs()
+			for b.Loop() {
+				convertSpanAttributes(s, "", false, nil)
+			}
+		})
+	}
 }
 
 func TestConvertSpanAttributesPriorityOrder(t *testing.T) {
@@ -791,90 +1053,7 @@ func TestConvertSpanTraceStateOtel(t *testing.T) {
 	})
 }
 
-func TestAnyToOTLPValue(t *testing.T) {
-	t.Run("string", func(t *testing.T) {
-		av := anyToOTLPValue("hello")
-		assert.Equal(t, "hello", av.GetStringValue())
-	})
-
-	t.Run("bool", func(t *testing.T) {
-		av := anyToOTLPValue(true)
-		assert.Equal(t, true, av.GetBoolValue())
-	})
-
-	t.Run("int64", func(t *testing.T) {
-		av := anyToOTLPValue(int64(42))
-		assert.Equal(t, int64(42), av.GetIntValue())
-	})
-
-	t.Run("uint64", func(t *testing.T) {
-		av := anyToOTLPValue(uint64(64))
-		assert.Equal(t, int64(64), av.GetIntValue())
-	})
-
-	t.Run("float32", func(t *testing.T) {
-		av := anyToOTLPValue(float32(2.5))
-		assert.InDelta(t, 2.5, av.GetDoubleValue(), 1e-6)
-	})
-
-	t.Run("float64", func(t *testing.T) {
-		av := anyToOTLPValue(3.14)
-		assert.Equal(t, 3.14, av.GetDoubleValue())
-	})
-
-	t.Run("[]any", func(t *testing.T) {
-		av := anyToOTLPValue([]any{"a", int64(1), true})
-		arr := av.GetArrayValue()
-		require.NotNil(t, arr)
-		require.Len(t, arr.Values, 3)
-		assert.Equal(t, "a", arr.Values[0].GetStringValue())
-		assert.Equal(t, int64(1), arr.Values[1].GetIntValue())
-		assert.Equal(t, true, arr.Values[2].GetBoolValue())
-	})
-
-	t.Run("map[string]any", func(t *testing.T) {
-		av := anyToOTLPValue(map[string]any{"k": "v"})
-		kvlist := av.GetKvlistValue()
-		require.NotNil(t, kvlist)
-		require.Len(t, kvlist.Values, 1)
-		assert.Equal(t, "k", kvlist.Values[0].Key)
-		assert.Equal(t, "v", kvlist.Values[0].Value.GetStringValue())
-	})
-
-	t.Run("map[string]string", func(t *testing.T) {
-		av := anyToOTLPValue(map[string]string{"x": "y"})
-		kvlist := av.GetKvlistValue()
-		require.NotNil(t, kvlist)
-		require.Len(t, kvlist.Values, 1)
-		assert.Equal(t, "x", kvlist.Values[0].Key)
-		assert.Equal(t, "y", kvlist.Values[0].Value.GetStringValue())
-	})
-
-	t.Run("nested map", func(t *testing.T) {
-		av := anyToOTLPValue(map[string]any{
-			"triggers": []any{map[string]any{"id": "1"}},
-		})
-		kvlist := av.GetKvlistValue()
-		require.NotNil(t, kvlist)
-		require.Len(t, kvlist.Values, 1)
-		assert.Equal(t, "triggers", kvlist.Values[0].Key)
-		inner := kvlist.Values[0].Value.GetArrayValue()
-		require.NotNil(t, inner)
-		require.Len(t, inner.Values, 1)
-		innerMap := inner.Values[0].GetKvlistValue()
-		require.NotNil(t, innerMap)
-		assert.Equal(t, "1", innerMap.Values[0].Value.GetStringValue())
-	})
-
-	t.Run("default JSON fallback", func(t *testing.T) {
-		type custom struct{ A string }
-		av := anyToOTLPValue(custom{A: "test"})
-		assert.Contains(t, av.GetStringValue(), `"A":"test"`)
-	})
-}
-
 // keyValuesToMap converts []*otlpcommon.KeyValue into a map for easier assertion.
-// Values are returned as any (string or float64 for double).
 func keyValuesToMap(kvs []*otlpcommon.KeyValue) map[string]any {
 	m := make(map[string]any)
 	for _, kv := range kvs {
@@ -884,6 +1063,8 @@ func keyValuesToMap(kvs []*otlpcommon.KeyValue) map[string]any {
 		switch v := kv.Value.Value.(type) {
 		case *otlpcommon.AnyValue_StringValue:
 			m[kv.Key] = v.StringValue
+		case *otlpcommon.AnyValue_BytesValue:
+			m[kv.Key] = v.BytesValue
 		case *otlpcommon.AnyValue_DoubleValue:
 			m[kv.Key] = v.DoubleValue
 		case *otlpcommon.AnyValue_IntValue:

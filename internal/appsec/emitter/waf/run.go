@@ -59,7 +59,7 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 	}
 
 	wafTimeout := errors.Is(err, waferrors.ErrTimeout)
-	rateLimited := op.AddEvents(result.Events...)
+	op.AddEvents(result.Events...)
 	metrics := op.GetMetricsInstance()
 	// Only a WAF-scope block_request contributes to the waf.requests block outcome.
 	// A monitor-only run never requests a block, so it does not change the block
@@ -90,9 +90,16 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 	}
 	op.AbsorbDerivatives(result.Derivatives)
 
-	// Set the trace to ManualKeep if the WAF instructed us to keep it.
+	// Set the trace to ManualKeep if the WAF instructed us to keep it, and if the limiter admits it.
+	// The limiter only decides about the keep. It never removes events.
+	rateLimited := false
 	if result.Keep {
-		op.SetTag(ext.ManualKeep, samplernames.AppSec)
+		if op.allowKeep() {
+			op.SetTag(ext.ManualKeep, samplernames.AppSec)
+		} else {
+			rateLimited = true
+			log.Error("appsec: this WAF keep request was denied by the AppSec trace rate limit") //errtrack:ignore expected global trace rate limiting on the request path
+		}
 	}
 
 	if result.HasEvents() {
@@ -100,14 +107,14 @@ func (op *ContextOperation) runWAF(eventReceiver dyngo.Operation, runner libddwa
 	}
 
 	if metrics != nil {
-		metrics.IncWafError(addrs, err)
+		errCode := metrics.IncWafError(addrs, err)
 		metrics.RegisterWafRun(addrs, result.TimerStats, RequestMilestones{
 			requestBlocked: blocking,
 			blockFailure:   blockFailure,
 			ruleTriggered:  result.HasEvents(),
 			wafTimeout:     wafTimeout,
 			rateLimited:    rateLimited,
-			wafError:       err != nil && !wafTimeout,
+			wafError:       errCode != 0, // a real error is reported also when the run timed out
 		})
 	}
 }
@@ -143,6 +150,15 @@ func RunSimpleSubcontext(ctx context.Context, addrs addresses.RunAddressData, er
 	ctxOp, ok := dyngo.FindOperation[ContextOperation](ctx)
 	if !ok {
 		log.Error("%s", errorLog) //errtrack:ignore request context lacks AppSec instrumentation
+		return nil
+	}
+	// Filter before allocating a native subcontext: streamed messages may contain
+	// only addresses that the active rules do not inspect (e.g. gRPC responses).
+	maps.DeleteFunc(addrs.Data, func(key string, _ any) bool {
+		_, supported := ctxOp.supportedAddresses[key]
+		return !supported
+	})
+	if len(addrs.Data) == 0 {
 		return nil
 	}
 	var err error

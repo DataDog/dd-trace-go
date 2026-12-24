@@ -45,12 +45,12 @@ func requireNoTick(t *testing.T, timer *time.Timer) {
 }
 
 // An expired timer keeps its value in an asynchronous channel. A reset must
-// remove that value, or the new deadline expires at once.
+// not return a timer with that value, or the new deadline expires at once.
 func TestResetTimerDropsExpiredTick(t *testing.T) {
 	timer := time.NewTimer(time.Millisecond)
-	defer timer.Stop()
+	defer func() { timer.Stop() }()
 	waitQueuedTick(t, timer)
-	resetTimer(timer, time.Hour)
+	timer = resetTimer(timer, time.Hour)
 	requireNoTick(t, timer)
 }
 
@@ -62,10 +62,10 @@ func TestTimeoutRemovedDeadlineExpiredBeforeRemoval(t *testing.T) {
 	inner := &timeoutDeadline{at: time.Now().Add(time.Millisecond), message: "inner timeout"}
 	layer := &timeoutLayer{deadlines: []*timeoutDeadline{outer, inner}}
 	timer := time.NewTimer(time.Until(inner.at))
-	defer timer.Stop()
+	defer func() { timer.Stop() }()
 	// The inner deadline expires. Nothing receives its tick.
 	waitQueuedTick(t, timer)
-	layer.updateDeadline(timer, timeoutEvent{deadline: inner})
+	timer = layer.updateDeadline(timer, timeoutEvent{deadline: inner})
 	require.Equal(t, []*timeoutDeadline{outer}, layer.deadlines)
 	requireNoTick(t, timer)
 }

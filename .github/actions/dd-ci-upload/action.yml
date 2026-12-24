@@ -26,14 +26,18 @@ runs:
       run: echo "DD_CI_CLI_BUILD=win-x64" >> $GITHUB_ENV
     - if: runner.os == 'macOS'
       shell: bash
-      run: echo "DD_CI_CLI_BUILD=darwin-x64" >> $GITHUB_ENV
+      run: >-
+        echo "DD_CI_CLI_BUILD=${{ runner.arch == 'ARM64' &&
+        'darwin-arm64' || 'darwin-x64' }}" >> $GITHUB_ENV
     - if: runner.os == 'Linux'
       shell: bash
-      run: echo "DD_CI_CLI_BUILD=linux-x64" >> $GITHUB_ENV
+      run: >-
+        echo "DD_CI_CLI_BUILD=${{ runner.arch == 'ARM64' &&
+        'linux-arm64' || 'linux-x64' }}" >> $GITHUB_ENV
 
     - name: Datadog CI CLI cache
       id: dd-ci-cli-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ./datadog-ci
         key: datadog-ci-cli-${{ env.DD_CI_CLI_BUILD }}
@@ -45,9 +49,19 @@ runs:
         base="https://github.com/DataDog/datadog-ci/releases/latest/download"
         # Only one retry: this action runs in many workflows, often in if: always() steps, and a
         # blackholed connection costs curl's 300s connect timeout per attempt.
-        curl -L --fail --retry 1 --retry-all-errors --retry-delay 2 --retry-connrefused "${base}/datadog-ci_${{ env.DD_CI_CLI_BUILD }}" \
+        curl -L --fail --retry 1 --retry-all-errors --retry-delay 2 --retry-connrefused --connect-timeout 10 --max-time 60 "${base}/datadog-ci_${{ env.DD_CI_CLI_BUILD }}" \
           --output datadog-ci
         chmod +x datadog-ci
+
+    - name: Save Datadog CI CLI cache
+      if: >-
+        steps.dd-ci-cli-cache.outputs.cache-hit != 'true' &&
+        (github.event_name == 'schedule' || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      continue-on-error: true
+      with:
+        path: ./datadog-ci
+        key: ${{ steps.dd-ci-cli-cache.outputs.cache-primary-key }}
 
     - name: Add CodeOwners to JUnit files
       shell: bash

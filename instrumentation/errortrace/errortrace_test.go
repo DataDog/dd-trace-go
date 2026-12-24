@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
+
 	"github.com/stretchr/testify/assert"
 )
 
@@ -175,6 +177,54 @@ func TestErrorStack(t *testing.T) {
 		// With new stacktrace package, may still capture some frames even with large skip
 		assert.NotNil(stack)
 	})
+}
+
+type queryError struct{ cause error }
+
+func (e *queryError) Error() string { return "query failed: " + e.cause.Error() }
+func (e *queryError) Unwrap() error { return e.cause }
+
+// TestWrapKeepsOuterError checks that wrapping an error whose chain already
+// holds a TracerError keeps that error, and reuses the stack recorded for the
+// TracerError.
+func TestWrapKeepsOuterError(t *testing.T) {
+	sentinel := errors.New("timeout")
+	traced := Wrap(sentinel)
+
+	t.Run("fmt.Errorf", func(t *testing.T) {
+		err := fmt.Errorf("loading user 42: %w", traced)
+		wrapped := Wrap(err)
+
+		assert.Equal(t, "loading user 42: timeout", wrapped.Error())
+		assert.Equal(t, err, wrapped.Unwrap())
+		assert.ErrorIs(t, wrapped, sentinel)
+		assert.Equal(t, traced.Format(), wrapped.Format())
+	})
+
+	t.Run("custom error type", func(t *testing.T) {
+		err := &queryError{cause: traced}
+		wrapped := Wrap(err)
+
+		var qe *queryError
+		assert.ErrorAs(t, wrapped, &qe)
+		assert.Equal(t, "query failed: timeout", wrapped.Error())
+		assert.Equal(t, traced.Format(), wrapped.Format())
+	})
+}
+
+// TestWrapTypedNilInChain checks that wrapping an error whose chain holds a
+// nil *TracerError does not panic, and records a new stack.
+func TestWrapTypedNilInChain(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+	err := fmt.Errorf("op: %w", Wrap(nil))
+
+	var wrapped *TracerError
+	assert.NotPanics(t, func() { wrapped = Wrap(err) })
+	if assert.NotNil(t, wrapped) {
+		assert.Equal(t, "op: <nil>", wrapped.Error())
+		assert.Equal(t, err, wrapped.Unwrap())
+		assert.NotEmpty(t, wrapped.Format())
+	}
 }
 
 func TestUnwrap(t *testing.T) {

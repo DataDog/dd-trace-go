@@ -28,7 +28,7 @@ func ddTagValue(ddtags, key string) (string, bool) {
 // assertCanonicalAgentRequest and assertRFC0013Body are the internal-package
 // counterparts of the identically-named helpers in e2e_test.go (external
 // package crashtracker_test). The duplication is forced by that internal/
-// external split — these tests exercise buildRequestAndClient/uploadReport
+// external split — these tests exercise uploadReport and its request builder
 // directly rather than through a spawned subprocess — but the two copies
 // must assert at least the same things, or the wire contract they're meant
 // to guard silently drifts between them.
@@ -54,6 +54,9 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	}
 	if report["ddsource"] != "crashtracker" {
 		t.Errorf("ddsource = %v, want crashtracker", report["ddsource"])
+	}
+	if report["status"] != "emergency" {
+		t.Errorf("status = %v, want emergency", report["status"])
 	}
 	if _, ok := report["timestamp"].(float64); !ok {
 		t.Errorf("timestamp type = %T, want number", report["timestamp"])
@@ -97,7 +100,7 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 	}
 	// A report is permitted to have no primary stack at all (crashingThread
 	// returns nil for a dump with zero parsed threads) or a present-but-empty
-	// one (reportIncomplete's Stack.Incomplete case, when parseFrames bails
+	// one (reportIncomplete's Stack.Incomplete case, when the parser bails
 	// before capturing a single frame): asserting non-empty frames
 	// unconditionally would fail on a shape production is allowed to emit.
 	// Only assert format/frames when the stack is both present and complete.

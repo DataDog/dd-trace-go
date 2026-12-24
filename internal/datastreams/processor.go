@@ -600,6 +600,13 @@ func (p *Processor) SetCheckpoint(ctx context.Context, edgeTags ...string) conte
 
 func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.CheckpointParams, edgeTags ...string) context.Context {
 	parent, hasParent := PathwayFromContext(ctx)
+	direction := directionTag(edgeTags)
+	if hasParent && direction != "" && direction == parent.direction {
+		// Loop protection: a checkpoint in the same direction as the one before it, such as a
+		// second produce on the context the first produce returned, is set on the pathway the
+		// first one was set on. Otherwise every repeat would add a hop and a new pair.
+		parent, hasParent = parent.closestOpposite()
+	}
 	parentHash := uint64(0)
 	now := p.time()
 	pathwayStart := now
@@ -623,6 +630,11 @@ func (p *Processor) SetCheckpointWithParams(ctx context.Context, params options.
 		hash:         p.hashCache.get(service, p.env, edgeTags, processTags, containerTagsHash, parentHash),
 		pathwayStart: pathwayStart,
 		edgeStart:    now,
+
+		direction:                direction,
+		closestOppositeHash:      parentHash,
+		closestOppositeEdgeStart: edgeStart,
+		hasClosestOpposite:       hasParent,
 	}
 	dropped := p.in.push(&processorInput{typ: pointTypeStats, point: statsPoint{
 		serviceName:    service,

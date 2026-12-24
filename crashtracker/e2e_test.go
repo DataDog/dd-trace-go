@@ -3,32 +3,27 @@
 // This product includes software developed at Datadog (https://www.datadoghq.com/).
 // Copyright 2016-present Datadog, Inc.
 
-// Package crashtracker_test contains end-to-end tests for the crashtracker
-// package. The tests exercise the full chain: crash victim process →
-// monitor child → mock Error Tracking intake.
-//
-// Subprocess roles are driven by the _CRASHTRACKER_E2E env var:
-//
-//   - "panic": calls Start() via DD_* env config, then panics — the monitor
-//     uploads the report using the env-resolved config.
-//   - "panic-with-options": calls Start(opts...) with only programmatic
-//     options (no DD_TRACE_AGENT_URL etc. in the environment), then panics —
-//     proves options cross the process boundary to the monitor.
-//   - "clean": calls Start() and exits cleanly — no report expected. There is
-//     no Stop to call: process exit alone closes the crash pipe.
-//
-// TestMain intercepts these roles before any test function runs.
+// Package crashtracker_test exercises supervisor, application, and intake
+// processes through the public API. TestMain selects application helper roles.
 package crashtracker_test
 
 import (
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -51,18 +46,20 @@ func ddTagValue(ddtags, key string) (string, bool) {
 	return "", false
 }
 
+type optionsTransport struct{}
+
+func (optionsTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Header.Set("X-Crashtracker-Options", "custom-client")
+	return http.DefaultTransport.RoundTrip(r)
+}
+
 const e2eRoleEnv = "_CRASHTRACKER_E2E"
 
-// TestMain intercepts re-executions of the test binary that serve as crash
-// victim subprocesses. The crashtracker package's own init() already handles
-// the monitor-grandchild role (DD_CRASHTRACKING_IS_MONITOR_PROCESS=1), so
-// TestMain only needs to handle the crash-victim roles.
+// TestMain selects the same application role in both re-executed processes.
 func TestMain(m *testing.M) {
+	crashtracker.WatchTestProcessOwner()
 	switch os.Getenv(e2eRoleEnv) {
 	case "panic":
-		// Crash victim: start the crashtracker (spawns monitor grandchild) then panic.
-		// DD_TRACE_AGENT_URL in the env tells both spawnMonitor and the monitor
-		// grandchild where to send the report.
 		if err := crashtracker.Start(); err != nil {
 			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
 			os.Exit(1)
@@ -70,15 +67,12 @@ func TestMain(m *testing.M) {
 		panic("e2e test crash")
 
 	case "panic-with-options":
-		// Crash victim: start with only programmatic options, no DD_TRACE_AGENT_URL
-		// in the environment. If options are not forwarded to the monitor, the
-		// monitor falls back to the default agent URL and the mock server never
-		// receives a report, timing out the test.
 		if err := crashtracker.Start(
 			crashtracker.WithService("e2e-options-svc"),
 			crashtracker.WithEnv("e2e-options-env"),
 			crashtracker.WithVersion("9.9.9"),
 			crashtracker.WithAgentURL(os.Getenv("_CRASHTRACKER_E2E_AGENT_URL")),
+			crashtracker.WithHTTPClient(&http.Client{Transport: optionsTransport{}}),
 		); err != nil {
 			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
 			os.Exit(1)
@@ -86,39 +80,174 @@ func TestMain(m *testing.M) {
 		panic("e2e options crash")
 
 	case "clean":
-		// Clean exit: start, then exit without a crash. The monitor should see
-		// EOF on the pipe with no data and exit without uploading. Process exit
-		// closes the pipe; there is no Stop to call.
 		if err := crashtracker.Start(); err != nil {
 			os.Exit(1)
 		}
 		os.Exit(0)
 
-	case "panic-many-goroutines":
-		// Crash victim with more live goroutines than maxReportThreads, run
-		// with GOTRACEBACK=all (set by the test in this subprocess's env) so
-		// the crash dump actually records all of them, not just the crashing
-		// one. Exercises the real spawnMonitor/SIGPIPE-prone diagnostics path
-		// end to end at the goroutine count that previously lost the report
-		// entirely, not just capThreads in isolation.
+	case "panic-large-dump":
+		// GOTRACEBACK=all includes enough goroutines to exercise truncation.
 		if err := crashtracker.Start(); err != nil {
 			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
 			os.Exit(1)
 		}
-		const manyGoroutines = 150
+		const manyGoroutines = 2000
+		var ready sync.WaitGroup
+		ready.Add(manyGoroutines)
 		block := make(chan struct{})
 		for range manyGoroutines {
-			go func() { <-block }()
+			go func() {
+				ready.Done()
+				<-block
+			}()
 		}
-		time.Sleep(200 * time.Millisecond) // let the goroutines actually park before crashing
+		ready.Wait()
 		panic("e2e many-goroutines crash")
+
+	case "stderr-pattern":
+		if err := crashtracker.Start(); err != nil {
+			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
+			os.Exit(1)
+		}
+		// A test can hold the writes back until it has set up the stderr of the supervisor.
+		if goFile := os.Getenv(e2eGoFileEnv); goFile != "" {
+			for {
+				if _, err := os.Stat(goFile); err == nil {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}
+		size, err := strconv.Atoi(os.Getenv(e2eStderrBytesEnv))
+		if err != nil {
+			os.Exit(1)
+		}
+		writeStderrPattern(size)
+		os.Exit(stderrPatternExitCode)
+
+	case "stderr-mode":
+		if err := crashtracker.Start(); err != nil {
+			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
+			os.Exit(1)
+		}
+		info, err := os.Stderr.Stat()
+		if err != nil {
+			os.Exit(1)
+		}
+		if err := os.WriteFile(os.Getenv(e2eGoFileEnv), []byte(info.Mode().String()), 0o600); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+
+	case "crash-map-writes", "crash-map-writes-large-stderr", "crash-mutex-unlock", "crash-rwmutex-runlock",
+		"crash-stack-overflow", "crash-nil-deref", "crash-repanic":
+		if err := crashtracker.Start(); err != nil {
+			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
+			os.Exit(1)
+		}
+		crashWithKind(os.Getenv(e2eRoleEnv))
 	}
 	os.Exit(m.Run())
 }
 
-// TestE2ECrashReport_Panic verifies the full crash → monitor → intake chain.
-// It spawns a crash-victim subprocess that panics, then waits for the monitor
-// grandchild to POST a valid errorsintake report to the mock server.
+const (
+	// e2eGoFileEnv names a file. The stderr-pattern role waits for it to exist.
+	// The stderr-mode role writes its result to it.
+	e2eGoFileEnv = "_CRASHTRACKER_E2E_GO_FILE"
+	// e2eStderrBytesEnv sets how many bytes the stderr-pattern role writes.
+	e2eStderrBytesEnv     = "_CRASHTRACKER_E2E_STDERR_BYTES"
+	stderrPatternExitCode = 7
+)
+
+// stderrPattern returns the size bytes that the stderr-pattern role writes.
+func stderrPattern(size int) []byte {
+	var b bytes.Buffer
+	for i := 0; b.Len() < size; i++ {
+		fmt.Fprintf(&b, "line %06d %s\n", i, strings.Repeat("x", i%97))
+	}
+	return b.Bytes()[:size]
+}
+
+// writeStderrPattern writes stderrPattern in uneven pieces.
+func writeStderrPattern(size int) {
+	pattern := stderrPattern(size)
+	for piece := 1; len(pattern) > 0; piece = piece%4999 + 1237 {
+		n := min(piece, len(pattern))
+		_, _ = os.Stderr.Write(pattern[:n])
+		pattern = pattern[n:]
+	}
+}
+
+// crashWithKind crashes the process with the Go crash kind that the role names.
+func crashWithKind(role string) {
+	switch role {
+	case "crash-map-writes-large-stderr":
+		writeLargeFatalStderr()
+		fallthrough
+	case "crash-map-writes":
+		runtime.GOMAXPROCS(max(runtime.GOMAXPROCS(0), 2))
+		m := make(map[int]int)
+		ready := make(chan struct{}, 2)
+		begin := make(chan struct{})
+		for range 2 {
+			go func() {
+				ready <- struct{}{}
+				<-begin
+				for {
+					for i := range 1024 {
+						m[i] = i
+					}
+				}
+			}()
+		}
+		<-ready
+		<-ready
+		close(begin)
+		select {}
+	case "crash-mutex-unlock":
+		var mu sync.Mutex
+		mu.Unlock()
+	case "crash-rwmutex-runlock":
+		var mu sync.RWMutex
+		mu.RUnlock()
+	case "crash-stack-overflow":
+		debug.SetMaxStack(32 * 1024)
+		recurseForever()
+	case "crash-nil-deref":
+		*nilInt() = 1
+	case "crash-repanic":
+		defer func() { panic("repanic after: " + fmt.Sprint(recover())) }()
+		panic("first")
+	}
+}
+
+func writeLargeFatalStderr() {
+	if _, err := os.Stderr.WriteString("fatal error: concurrent map writes\n\n"); err != nil {
+		os.Exit(1)
+	}
+	const goroutine = "goroutine 2 [chan receive]:\nmain.worker()\n\t/app/main.go:12\n\n"
+	chunk := []byte(strings.Repeat(goroutine, 1024))
+	for written := 0; written < 10<<20; written += len(chunk) {
+		if _, err := os.Stderr.Write(chunk); err != nil {
+			os.Exit(1)
+		}
+	}
+	// The runtime still writes the crash stack to the crash file. Close stderr
+	// so the runtime cannot write a second fatal header after the large output.
+	if err := os.Stderr.Close(); err != nil {
+		os.Exit(1)
+	}
+}
+
+//go:noinline
+func nilInt() *int { return nil }
+
+//go:noinline
+func recurseForever() {
+	recurseForever()
+}
+
+// TestE2ECrashReport_Panic verifies the supervisor-to-intake path.
 func TestE2ECrashReport_Panic(t *testing.T) {
 	t.Parallel()
 
@@ -135,9 +264,6 @@ func TestE2ECrashReport_Panic(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Spawn the crash-victim subprocess. It inherits DD_TRACE_AGENT_URL so
-	// both its own buildRequestAndClient and the monitor grandchild's
-	// AgentURLFromEnv() resolve to the mock server.
 	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.v=false")
 	cmd.Env = append(filterE2EEnv(os.Environ()),
 		e2eRoleEnv+"=panic",
@@ -146,88 +272,77 @@ func TestE2ECrashReport_Panic(t *testing.T) {
 	)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatalf("spawn crash victim: %v", err)
 	}
 	// The victim panics, so non-zero exit is expected.
-	_ = waitForVictim(t, cmd, 15*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 
-	// Wait for the monitor grandchild to deliver the crash report.
+	// The supervisor must deliver the report before it exits.
 	select {
 	case body := <-received:
 		assertCrashReport(t, body, "panic", "e2e test crash")
 
 	case <-time.After(15 * time.Second):
-		t.Fatal("timeout waiting for crash report from monitor")
+		t.Fatal("timeout waiting for crash report from supervisor")
 	}
 }
 
-// TestE2ECrashReport_ManyGoroutines proves a crash with more goroutines than
-// maxReportThreads still delivers a report end to end. This exercises the
-// real monitor process (spawnMonitor's diagnostics wiring included), not
-// just capThreads in isolation: it is the case that previously lost the
-// report entirely once the goroutine count crossed maxReportThreads, because
-// the monitor's own truncation-warning log line killed it with SIGPIPE
-// before it could upload (see the monitor.go stdout/stderr fix). GOTRACEBACK
-// must be set to "all" here, in the victim's environment before it starts,
-// since the default "single" only records the crashing goroutine — none of
-// the other e2e tests exercise multi-goroutine reports at all.
-func TestE2ECrashReport_ManyGoroutines(t *testing.T) {
-	t.Parallel()
-
+func TestSupervisorLargeCrashDump(t *testing.T) {
 	received := make(chan []byte, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assertCanonicalAgentRequest(t, r)
-		body := decompressGzipBody(t, r)
 		select {
-		case received <- body:
+		case received <- decompressGzipBody(t, r):
 		default:
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	defer srv.Close()
-
-	cmd := exec.Command(os.Args[0], "-test.run=^$", "-test.v=false")
-	cmd.Env = append(filterE2EEnv(os.Environ()),
-		e2eRoleEnv+"=panic-many-goroutines",
-		"DD_TRACE_AGENT_URL="+srv.URL,
-		"DD_CRASHTRACKING_ENABLED=true",
-		"GOTRACEBACK=all",
-	)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("spawn crash victim: %v", err)
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(filterE2EEnv(os.Environ()), e2eRoleEnv+"=panic-large-dump",
+		"DD_TRACE_AGENT_URL="+srv.URL, "DD_CRASHTRACKING_ENABLED=true",
+		"GOTRACEBACK=all", "GORACE=atexit_sleep_ms=0")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
+		t.Fatal(err)
 	}
-	_ = waitForVictim(t, cmd, 15*time.Second)
-
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
+	if stderr.Len() <= 64*1024 {
+		t.Fatalf("crash output = %d bytes, want more than 64 KiB", stderr.Len())
+	}
 	select {
 	case body := <-received:
-		report := assertRFC0013Body(t, body)
-		errObj := report["error"].(map[string]any)
-		threads, _ := errObj["threads"].([]any)
-		// maxReportThreads=100 is the exact cap; the victim's own goroutines
-		// (150) plus runtime/testing-internal ones comfortably exceed it, so
-		// this proves truncation engaged rather than merely "some threads
-		// arrived".
+		report := assertCrashReport(t, body, "panic", "e2e many-goroutines crash")
+		threads, _ := report["error"].(map[string]any)["threads"].([]any)
 		if len(threads) != 100 {
-			t.Errorf("error.threads length = %d, want exactly 100 (the maxReportThreads cap)", len(threads))
+			t.Errorf("error.threads length = %d, want 100", len(threads))
 		}
-
-	case <-time.After(15 * time.Second):
-		t.Fatal("timeout waiting for crash report from monitor")
+		t.Logf("supervisor delivered a report from %d bytes of crash output", stderr.Len())
+	default:
+		t.Fatal("large crash dump did not reach the intake")
 	}
 }
 
-// TestE2ECrashReport_PanicWithOptions verifies that options passed to Start
-// (not DD_* env vars) reach the monitor process and control its upload
-// destination and tags. This is the end-to-end proof that config forwarding
-// across the process boundary works.
+// TestE2ECrashReport_PanicWithOptions verifies programmatic configuration,
+// including the HTTP client, through the public Start path.
 func TestE2ECrashReport_PanicWithOptions(t *testing.T) {
 	t.Parallel()
 
 	received := make(chan []byte, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Crashtracker-Options") != "custom-client" {
+			t.Error("supervisor did not use WithHTTPClient")
+		}
 		assertCanonicalAgentRequest(t, r)
 		body := decompressGzipBody(t, r)
 		select {
@@ -249,10 +364,14 @@ func TestE2ECrashReport_PanicWithOptions(t *testing.T) {
 	)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatalf("spawn crash victim: %v", err)
 	}
-	_ = waitForVictim(t, cmd, 15*time.Second)
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
+		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
+			t.Fatal(err)
+		}
+	}
 
 	select {
 	case body := <-received:
@@ -269,12 +388,12 @@ func TestE2ECrashReport_PanicWithOptions(t *testing.T) {
 		}
 
 	case <-time.After(15 * time.Second):
-		t.Fatal("timeout waiting for crash report; options may not be forwarded to the monitor")
+		t.Fatal("timeout waiting for crash report; supervisor may not have applied options")
 	}
 }
 
 // TestE2ECrashReport_CleanExit verifies that a clean process exit does NOT
-// produce a crash report: the monitor sees EOF with no data and exits quietly.
+// produce a crash report.
 func TestE2ECrashReport_CleanExit(t *testing.T) {
 	t.Parallel()
 
@@ -296,18 +415,14 @@ func TestE2ECrashReport_CleanExit(t *testing.T) {
 	)
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
-	if err := cmd.Start(); err != nil {
+	if err := crashtracker.StartTestProcess(t, cmd); err != nil {
 		t.Fatalf("spawn crash victim: %v", err)
 	}
-	if err := waitForVictim(t, cmd, 15*time.Second); err != nil {
+	if err := crashtracker.WaitTestProcess(t, cmd, 15*time.Second); err != nil {
 		// Clean exit should succeed.
 		t.Fatalf("crash victim exited non-zero: %v", err)
 	}
 
-	// Give the monitor a generous window to (incorrectly) post a report: the
-	// assertion is that none ever arrives, so a window short enough for a
-	// merely-slow monitor to pass (CI under load, or the other e2e tests'
-	// subprocesses contending) would prove nothing.
 	select {
 	case <-posted:
 		t.Error("crash report was posted on clean exit; want none")
@@ -345,7 +460,7 @@ func decompressGzipBody(t *testing.T, r *http.Request) []byte {
 
 // assertCrashReport validates the structure and key fields of an errorsintake
 // crash report payload.
-func assertCrashReport(t *testing.T, body []byte, wantType, wantMsgSubstr string) {
+func assertCrashReport(t *testing.T, body []byte, wantType, wantMsgSubstr string) map[string]any {
 	t.Helper()
 
 	if len(body) == 0 {
@@ -368,6 +483,7 @@ func assertCrashReport(t *testing.T, body []byte, wantType, wantMsgSubstr string
 	if !strings.Contains(ddtags, "language_name:go") {
 		t.Errorf("ddtags = %q, want it to contain \"language_name:go\"", ddtags)
 	}
+	return report
 }
 
 func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
@@ -428,7 +544,7 @@ func assertRFC0013Body(t *testing.T, body []byte) map[string]any {
 
 	// A report is permitted to have no primary stack at all (crashingThread
 	// returns nil for a dump with zero parsed threads) or a present-but-empty
-	// one (reportIncomplete's Stack.Incomplete case, when parseFrames bails
+	// one (reportIncomplete's Stack.Incomplete case, when the parser bails
 	// before capturing a single frame): asserting non-empty frames
 	// unconditionally would fail on a shape production is allowed to emit.
 	// Only assert format/frames when the stack is both present and complete.
@@ -486,7 +602,7 @@ func filterE2EEnv(env []string) []string {
 			// environment that dogfoods its own tracer) would otherwise make
 			// defaultConfig resolve the crash-victim subprocess into agentless
 			// mode, which takes precedence over the test's WithAgentURL/
-			// DD_TRACE_AGENT_URL (see buildRequestAndClient). The subprocess
+			// DD_TRACE_AGENT_URL (see resolveUploadTarget). The subprocess
 			// would then try to upload its synthetic crash to the real
 			// configured site instead of the test's mock server, and the test
 			// would hang waiting on a report that never arrives. DD_SITE
@@ -504,31 +620,11 @@ func filterE2EEnv(env []string) []string {
 	return filtered
 }
 
-// TestFilterE2EEnvStripsAPIKeyAndSite proves the fix for the bug where an
-// ambient DD_API_KEY survived filtering and forced a crash-victim subprocess
-// into agentless mode, bypassing the test's mock intake entirely.
 func TestFilterE2EEnvStripsAPIKeyAndSite(t *testing.T) {
-	in := []string{
-		"PATH=/usr/bin",
-		"DD_API_KEY=some-real-key",
-		"DD_SITE=datadoghq.com",
-		"DD_ENV=prod",
-	}
-	out := filterE2EEnv(in)
-
-	for _, kv := range out {
-		if strings.HasPrefix(kv, "DD_API_KEY=") || strings.HasPrefix(kv, "DD_SITE=") {
-			t.Errorf("filterE2EEnv(%v) = %v, want DD_API_KEY/DD_SITE stripped", in, out)
-		}
-	}
-	found := false
-	for _, kv := range out {
-		if kv == "DD_ENV=prod" {
-			found = true
-		}
-	}
-	if !found {
-		t.Errorf("filterE2EEnv(%v) = %v, want DD_ENV to survive (only DD_API_KEY/DD_SITE are stripped)", in, out)
+	want := []string{"PATH=/usr/bin", "DD_ENV=prod"}
+	in := append(slices.Clone(want), "DD_API_KEY=dummy", "DD-API-KEY=dummy", "DD_SITE=datadoghq.com")
+	if got := filterE2EEnv(in); !slices.Equal(got, want) {
+		t.Errorf("filterE2EEnv = %v, want %v", got, want)
 	}
 }
 
@@ -545,26 +641,4 @@ func TestFilterE2EEnvStripsHyphenatedAPIKeyAlias(t *testing.T) {
 			t.Errorf("filterE2EEnv(%v) = %v, want DD-API-KEY stripped", in, out)
 		}
 	}
-}
-
-// waitForVictim waits for the crash-victim subprocess to exit, bounded by
-// timeout. Without this bound, a victim that hangs during startup (before
-// ever reaching Start or the deliberate crash) would block here indefinitely,
-// so a test's own "wait for the report" timeout below would never even begin:
-// the two waits are sequential, not one deadline covering both. On timeout
-// the victim is killed and reaped so the failure is reported promptly rather
-// than surfacing later as an outer go test -timeout or CI job timeout.
-func waitForVictim(t *testing.T, cmd *exec.Cmd, timeout time.Duration) error {
-	t.Helper()
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(timeout):
-		_ = cmd.Process.Kill()
-		<-done // reap
-		t.Fatalf("timeout waiting for crash victim (pid %d) to exit", cmd.Process.Pid)
-	}
-	return nil
 }

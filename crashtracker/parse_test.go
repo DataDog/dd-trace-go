@@ -9,15 +9,18 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/DataDog/gostackparse"
 )
 
 func TestSplitDumpHandlesOversizedLine(t *testing.T) {
-	// A single line longer than the scanner's token limit (maxCrashDumpSize)
-	// trips bufio.Scanner's ErrTooLong. This is the only producer of a thread
+	// A single line as long as the whole dump cap (maxCrashDumpSize) cannot be
+	// a message line. This is the only producer of a thread
 	// with Incomplete: true and zero frames, and it feeds reportIncomplete, so
 	// it decides whether a torn dump is reported as partial or silently as
 	// complete — worth covering even though a dump this size is rare. A
@@ -44,6 +47,32 @@ func TestSplitDumpHandlesOversizedLine(t *testing.T) {
 	}
 }
 
+// TestSplitDumpFindsEveryHeaderForm checks that every goroutine header form
+// ends the preamble. Label values are quoted and can contain "]", "}" and ":".
+func TestSplitDumpFindsEveryHeaderForm(t *testing.T) {
+	headers := map[string]string{
+		"standard":      "goroutine 7 [running]:",
+		"system":        "goroutine 7 gp=0xc000102000 m=0 mp=0x1008 [running, locked to thread]:",
+		"go1.26 labels": `goroutine 7 [running labels:{"handler": "check]out}: x"}]:`,
+		"go1.27 labels": `goroutine 7 [running] {handler: "check]out}: x"}:`,
+	}
+	for name, header := range headers {
+		t.Run(name, func(t *testing.T) {
+			preamble, threads := splitDump([]byte("panic: boom\n\n" + header + "\nmain.f()\n\t/a.go:1 +0x2\n"))
+
+			if len(preamble) != 2 || preamble[0] != "panic: boom" || preamble[1] != "" {
+				t.Errorf("preamble = %q, want the two lines before the header", preamble)
+			}
+			if len(threads) != 1 {
+				t.Fatalf("len(threads) = %d, want 1", len(threads))
+			}
+			if !threads[0].Crashed || threads[0].Name != "goroutine 7" || threads[0].Stack.Incomplete {
+				t.Errorf("threads[0] = %+v, want crashed goroutine 7 with complete stack", threads[0])
+			}
+		})
+	}
+}
+
 func TestParseCrashDump(t *testing.T) {
 	tests := []struct {
 		name              string
@@ -57,6 +86,8 @@ func TestParseCrashDump(t *testing.T) {
 		wantSignal        bool
 		wantSigName       string
 		wantSigNo         int
+		wantSigCode       int
+		wantSigAddr       string
 	}{
 		{
 			name:        "panic",
@@ -78,6 +109,8 @@ func TestParseCrashDump(t *testing.T) {
 			wantSignal:  true,
 			wantSigName: "SIGSEGV",
 			wantSigNo:   11,
+			wantSigCode: 2,
+			wantSigAddr: "0x0",
 		},
 		{
 			name:              "deadlock",
@@ -128,6 +161,9 @@ func TestParseCrashDump(t *testing.T) {
 
 			if r.DDSource != "crashtracker" {
 				t.Errorf("DDSource = %q, want %q", r.DDSource, "crashtracker")
+			}
+			if r.Status != "emergency" {
+				t.Errorf("Status = %q, want %q", r.Status, "emergency")
 			}
 			if r.Timestamp <= 0 {
 				t.Errorf("Timestamp = %d, want > 0", r.Timestamp)
@@ -228,6 +264,9 @@ func TestParseCrashDump(t *testing.T) {
 				}
 				if r.SigInfo.SiSigno != tt.wantSigNo {
 					t.Errorf("SigInfo.SiSigno = %d, want %d", r.SigInfo.SiSigno, tt.wantSigNo)
+				}
+				if r.SigInfo.SiCode != tt.wantSigCode || r.SigInfo.SiAddr != tt.wantSigAddr {
+					t.Errorf("signal code and address = %d and %q, want %d and %q", r.SigInfo.SiCode, r.SigInfo.SiAddr, tt.wantSigCode, tt.wantSigAddr)
 				}
 			} else if r.SigInfo != nil {
 				t.Errorf("SigInfo = %+v, want nil for a non-signal crash", r.SigInfo)
@@ -345,16 +384,110 @@ func TestErrorMessageMultilinePanic(t *testing.T) {
 }
 
 func TestErrorMessageRecoveredNestedPanic(t *testing.T) {
-	// A panic recovered and re-raised during deferred cleanup prints the
-	// original panic, then the final one that actually terminated the
-	// process, as additional preamble lines before the blank separator.
-	// collectPanicMessage does not special-case this shape — it just
-	// continues to the blank line — so this proves the final panic is no
-	// longer silently dropped.
-	preamble := []string{"panic: first", "\tpanic: second [recovered]", ""}
-	got := errorMessage(preamble, nil)
-	if !strings.Contains(got, "second") {
-		t.Errorf("errorMessage() = %q, want it to contain the recovered panic %q", got, "second")
+	// A panic recovered and then followed by another panic prints each panic
+	// on its own line: the earlier ones first, the later ones indented with a
+	// tab. Only the last panic ended the process, so its value is the message.
+	for _, tt := range []struct {
+		preamble []string
+		want     string
+	}{
+		{[]string{"panic: first [recovered]", "\tpanic: second", ""}, "second"},
+		{[]string{"panic: first", "\tpanic: second [recovered]", ""}, "second"},
+		{[]string{"panic: first [recovered]", "\tpanic: second [recovered]", "\tpanic: third", ""}, "third"},
+		{[]string{"panic: boom [recovered, repanicked]", ""}, "boom"},
+	} {
+		if got := errorMessage(tt.preamble, nil); got != tt.want {
+			t.Errorf("errorMessage(%q) = %q, want %q", tt.preamble, got, tt.want)
+		}
+	}
+}
+
+func TestErrorMessageSignalPanicKeepsOnlyPanicValue(t *testing.T) {
+	preamble := []string{
+		"panic: runtime error: invalid memory address or nil pointer dereference",
+		"[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x2be9a0]",
+		"",
+	}
+	sigInfo := parseSignal(preamble)
+	got := errorMessage(preamble, sigInfo)
+	want := "runtime error: invalid memory address or nil pointer dereference"
+	if got != want {
+		t.Errorf("errorMessage() = %q, want %q", got, want)
+	}
+}
+
+func TestErrorMessageSignalWithoutPanicDropsRegisters(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		line string
+		want string
+	}{
+		{
+			name: "pc",
+			line: "[signal SIGSEGV: segmentation violation code=0x1 addr=0x8 pc=0x2be9a0]",
+			want: "signal SIGSEGV: segmentation violation code=0x1 addr=0x8",
+		},
+		{
+			name: "sp_and_fp",
+			line: "[signal SIGSEGV: segmentation violation code=0x1 addr=0x8 sp=0xc000010000 fp=0xc000010080]",
+			want: "signal SIGSEGV: segmentation violation code=0x1 addr=0x8",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			preamble := []string{
+				"fatal error: unexpected signal during runtime execution",
+				tt.line,
+				"",
+			}
+			_, message := classifyError(preamble, nil, nil, parseSignal(preamble), stderrCrashLines{})
+			if message != tt.want {
+				t.Errorf("message = %q, want %q", message, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassifyErrorPanicKeepsRegisterText(t *testing.T) {
+	preamble := []string{
+		"panic: bad frame pc=0x1234 sp=0x5678 fp=0x9abc",
+		"",
+	}
+	errType, message := classifyError(preamble, nil, nil, nil, stderrCrashLines{})
+	want := "bad frame pc=0x1234 sp=0x5678 fp=0x9abc"
+	if errType != "panic" || message != want {
+		t.Errorf("classifyError() = (%q, %q), want (%q, %q)", errType, message, "panic", want)
+	}
+}
+
+func TestParseCrashDumpWithStderr(t *testing.T) {
+	for _, tt := range crashKinds {
+		if tt.wantStderr == "" || tt.wantType != "runtime.plainError" {
+			continue
+		}
+		t.Run(tt.name, func(t *testing.T) {
+			fd := readFixture(t, tt.name+"_fd_go126.txt")
+			var scanner stderrLineScanner
+			scanner.scan([]byte("application output\n"))
+			scanner.scan(readFixture(t, tt.name+"_stderr_go126.txt"))
+			r := parseCrashDumpWithStderr(fd, scanner.snapshot())
+			want := tt.wantStderr
+			if tt.name == "stack_exhaustion" {
+				want = "stack overflow (goroutine stack exceeds 32768-byte limit)"
+			}
+			if r.Error.Type != "runtime.plainError" || r.Error.Message != want {
+				t.Errorf("error = (%q, %q), want (runtime.plainError, %q)", r.Error.Type, r.Error.Message, want)
+			}
+		})
+	}
+}
+
+func TestParseCrashDumpIgnoresStderrForPanic(t *testing.T) {
+	// A fatal error line in the application's own output must not replace
+	// the message of a normal panic.
+	fd := readFixture(t, "panic_string_fd_go126.txt")
+	r := parseCrashDumpWithStderr(fd, stderrCrashLines{fatal: "fatal error: logged by the application"})
+	if r.Error.Type != "panic" || r.Error.Message != "boom" {
+		t.Errorf("error = (%q, %q), want (panic, boom)", r.Error.Type, r.Error.Message)
 	}
 }
 
@@ -386,13 +519,17 @@ func TestErrorTypeWindowsException(t *testing.T) {
 	}
 }
 
-func TestCapThreadsKeepsCrashedGoroutineWhenTruncating(t *testing.T) {
-	threads := make([]Thread, maxReportThreads*2)
+func TestReportThreadsKeepsCrashedGoroutineWhenTruncating(t *testing.T) {
+	goroutines := make([]*gostackparse.Goroutine, maxReportThreads*2)
+	for i := range goroutines {
+		goroutines[i] = &gostackparse.Goroutine{ID: i + 1, State: "chan receive"}
+	}
 	// Mark a goroutine well past the cap as the crashed one, so retaining it
 	// proves truncation is not just a prefix slice.
-	threads[len(threads)-1].Crashed = true
+	last := goroutines[len(goroutines)-1]
+	last.State = "running"
 
-	kept := capThreads(threads)
+	kept := reportThreads(goroutines)
 
 	if len(kept) != maxReportThreads {
 		t.Fatalf("len(kept) = %d, want %d", len(kept), maxReportThreads)
@@ -406,35 +543,11 @@ func TestCapThreadsKeepsCrashedGoroutineWhenTruncating(t *testing.T) {
 	if crashed != 1 {
 		t.Errorf("crashed goroutine count = %d, want exactly 1", crashed)
 	}
-	if !kept[0].Crashed {
-		t.Error("crashed goroutine was not retained")
+	if want := "goroutine " + strconv.Itoa(last.ID); !kept[0].Crashed || kept[0].Name != want {
+		t.Errorf("first thread = %q (crashed=%t), want the crashed %q", kept[0].Name, kept[0].Crashed, want)
 	}
-}
-
-func TestParseFramesCapsDeepStack(t *testing.T) {
-	// Synthesize a goroutine stack far deeper than maxFramesPerThread, the
-	// shape a real stack-overflow crash produces: one goroutine, thousands of
-	// (function, location) line pairs. maxReportThreads (goroutine count)
-	// does nothing to bound this — the cap under test is per-goroutine.
-	const depth = maxFramesPerThread * 2
-	lines := make([]string, 0, depth*2)
-	for range depth {
-		lines = append(lines,
-			"main.recurse(0x1)",
-			"\t/tmp/main.go:10 +0x20",
-		)
-	}
-
-	frames, incomplete, consumed := parseFrames(lines)
-
-	if len(frames) != maxFramesPerThread {
-		t.Errorf("len(frames) = %d, want %d", len(frames), maxFramesPerThread)
-	}
-	if !incomplete {
-		t.Error("incomplete = false, want true for a capped stack")
-	}
-	if consumed != len(lines) {
-		t.Errorf("consumed = %d, want %d (all input lines, even past the cap)", consumed, len(lines))
+	if kept[1].Name != "goroutine 1" {
+		t.Errorf("second thread = %q, want the first goroutine in dump order", kept[1].Name)
 	}
 }
 
@@ -456,57 +569,172 @@ func TestParseSignalDoesNotPopulateSiCodeHuman(t *testing.T) {
 	}
 }
 
-func TestParseFramesContinuesPastElisionMarker(t *testing.T) {
-	// Shape of a real captured stack-overflow dump (runtime/traceback.go
-	// prints the innermost 50 and outermost 50 logical frames and elides the
-	// middle): a few inner frames, the elision marker, then the resumed
-	// outer frames down to main.main/runtime.main. Trimmed to a handful of
-	// frames on each side rather than the real dump's 16-million-frame gap.
-	lines := []string{
-		"main.recurse(0x0?)",
-		"\t/tmp/main.go:10 +0x34",
-		"main.recurse(0x0?)",
-		"\t/tmp/main.go:10 +0x34",
-		"...16777082 frames elided...",
-		"main.recurse(0x20?)",
-		"\t/tmp/main.go:10 +0x34",
-		"main.main()",
-		"\t/tmp/main.go:14 +0x24",
-		"runtime.main()",
-		"\t/usr/local/go/src/runtime/proc.go:290 +0x2b4",
-	}
+// crashKinds lists the type and message that every Go crash kind reports. The
+// fd message is for the crash output file. The stderr message is for the text
+// that the runtime writes to stderr, which the supervisor tees. An empty stderr
+// message means the kind has no stderr fixture because stderr adds nothing.
+var crashKinds = []struct {
+	name          string
+	wantType      string
+	wantFDMessage string
+	wantStderr    string
+}{
+	{"concurrent_map_write", "runtime.plainError", "fatal error in main.writeMap" + missingFatalMessage, "concurrent map writes"},
+	{"concurrent_map_read_write", "runtime.plainError", "fatal error in main.crash" + missingFatalMessage, "concurrent map read and map write"},
+	{"deadlock", "runtime.plainError", "possible deadlock" + missingFatalMessage, "all goroutines are asleep - deadlock!"},
+	{"stack_exhaustion", "runtime.plainError", "stack overflow", "stack overflow"},
+	{"mutex_unlock", "runtime.plainError", "fatal error in main.crash" + missingFatalMessage, "sync: unlock of unlocked mutex"},
+	{"rwmutex_runlock", "runtime.plainError", "fatal error in main.crash" + missingFatalMessage, "sync: RUnlock of unlocked RWMutex"},
+	{"nil_deref", "SIGSEGV", "runtime error: invalid memory address or nil pointer dereference", ""},
+	{"repanic", "panic", "repanic after: first", ""},
+	{"panic_struct", "panic", "(main.point)", ""},
+	{"panic_string", "panic", "boom", ""},
+	{"panic_error", "panic", "boom error", ""},
+	{"panic_wrapped_error", "panic", "wrapped: inner error", ""},
+	{"panic_custom_error", "panic", "custom error 7", ""},
+	{"panic_int", "panic", "42", ""},
+	{"panic_nil", "panic", "panic called with nil argument", ""},
+	{"index_out_of_range", "panic", "runtime error: index out of range [118] with length 3", ""},
+	{"nil_map_write", "panic", "assignment to entry in nil map", ""},
+	{"send_closed_channel", "panic", "send on closed channel", ""},
+	{"close_closed_channel", "panic", "close of closed channel", ""},
+	{"type_assertion", "panic", "interface conversion: interface {} is string, not int", ""},
+	{"divide_by_zero", "panic", "runtime error: integer divide by zero", ""},
+	{"panic_goroutine", "panic", "goroutine boom", ""},
+}
 
-	frames, incomplete, consumed := parseFrames(lines)
+const missingFatalMessage = " (message not in crash output, golang/go#76859)"
 
-	if !incomplete {
-		t.Error("incomplete = false, want true: frames were elided")
-	}
-	if consumed != len(lines) {
-		t.Errorf("consumed = %d, want %d (all lines, including those after the marker)", consumed, len(lines))
-	}
-	// 2 frames before the marker + 3 after (recurse, main.main, runtime.main):
-	// the marker itself contributes no frame.
-	if len(frames) != 5 {
-		t.Fatalf("len(frames) = %d, want 5", len(frames))
-	}
-	last := frames[len(frames)-1]
-	if last.Function != "runtime.main" {
-		t.Errorf("last frame = %+v, want the resumed runtime.main frame to survive", last)
+func TestParseCrashDumpCrashOutputFixtures(t *testing.T) {
+	volatile := regexp.MustCompile(`0x[0-9a-fA-F]+|\b(pc|sp|fp)=`)
+	for _, tt := range crashKinds {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, shape := range []string{"fd", "stderr"} {
+				wantMessage := tt.wantFDMessage
+				if shape == "stderr" {
+					if tt.wantStderr == "" {
+						continue
+					}
+					wantMessage = tt.wantStderr
+				}
+				t.Run(shape, func(t *testing.T) {
+					r := parseCrashDump(readFixture(t, tt.name+"_"+shape+"_go126.txt"))
+					if r.Error.Type != tt.wantType {
+						t.Errorf("Error.Type = %q, want %q", r.Error.Type, tt.wantType)
+					}
+					if r.Error.Message != wantMessage {
+						t.Errorf("Error.Message = %q, want %q", r.Error.Message, wantMessage)
+					}
+					if volatile.MatchString(r.Error.Message) {
+						t.Errorf("Error.Message = %q, want no address, pc, sp or fp", r.Error.Message)
+					}
+					if tt.name == "nil_deref" {
+						if r.SigInfo == nil || r.SigInfo.SiSignoHuman != "SIGSEGV" || r.SigInfo.SiSigno != 11 || r.SigInfo.SiCode != 1 || r.SigInfo.SiAddr != "0x0" {
+							t.Errorf("SigInfo = %+v, want SIGSEGV with code 1 and address 0x0", r.SigInfo)
+						}
+					} else if r.SigInfo != nil {
+						t.Errorf("SigInfo = %+v, want nil", r.SigInfo)
+					}
+					if r.Error.Stack == nil || len(r.Error.Stack.Frames) == 0 {
+						t.Fatal("Error.Stack has no frames")
+					}
+				})
+			}
+		})
 	}
 }
 
-func TestParseCrashDumpSignalDetails(t *testing.T) {
-	dump := readFixture(t, "sigsegv.txt")
-	r := parseCrashDump(dump)
+func TestParseCrashDumpFatalFrames(t *testing.T) {
+	for _, fn := range []string{"runtime.throw", "runtime.fatal", "runtime.fatalthrow", "runtime.fatalpanic", "internal/runtime/maps.fatal"} {
+		t.Run(fn, func(t *testing.T) {
+			dump := "\ngoroutine 12 [running]:\n" + fn + "(0x1234)\n\t/runtime/panic.go:1 +0x20\nmain.writeMap(0x5678)\n\t/app/main.go:10 +0x10\n"
+			r := parseCrashDump([]byte(dump))
+			if r.Error.Type != "runtime.plainError" {
+				t.Errorf("Error.Type = %q, want runtime.plainError", r.Error.Type)
+			}
+			want := "fatal error in main.writeMap (message not in crash output, golang/go#76859)"
+			if r.Error.Message != want {
+				t.Errorf("Error.Message = %q, want %q", r.Error.Message, want)
+			}
+		})
+	}
+}
 
-	if r.SigInfo == nil {
-		t.Fatal("SigInfo is nil")
+func TestParseCrashDumpFatalFramesWithoutUserFrame(t *testing.T) {
+	for _, dump := range []string{
+		"\ngoroutine 1 [running]:\nruntime.throw(0x1)\n\t/runtime/panic.go:1229\n",
+		"\nruntime stack:\nruntime.throw(0x1)\n\t/runtime/panic.go:1229\n",
+	} {
+		r := parseCrashDump([]byte(dump))
+		want := "fatal error (message not in crash output, golang/go#76859)"
+		if r.Error.Type != "runtime.plainError" || r.Error.Message != want {
+			t.Errorf("error = (%q, %q), want (runtime.plainError, %q)", r.Error.Type, r.Error.Message, want)
+		}
 	}
-	if r.SigInfo.SiCode != 2 {
-		t.Errorf("SigInfo.SiCode = %d, want 2", r.SigInfo.SiCode)
+}
+
+func TestParseCrashDumpUnknownPreambleIsNotDeadlock(t *testing.T) {
+	dump := []byte("unknown preamble\n\ngoroutine 1 [select (no cases)]:\nmain.main()\n\t/app/main.go:10\n")
+	r := parseCrashDump(dump)
+	if r.Error.Type != "runtime.plainError" || r.Error.Message != "unknown preamble" {
+		t.Errorf("error = (%q, %q), want (runtime.plainError, unknown preamble)", r.Error.Type, r.Error.Message)
 	}
-	if r.SigInfo.SiAddr != "0x0" {
-		t.Errorf("SigInfo.SiAddr = %q, want %q", r.SigInfo.SiAddr, "0x0")
+}
+
+func TestParseCrashDumpHeaderlessRunningIsNotDeadlock(t *testing.T) {
+	dump := []byte("\ngoroutine 1 [running]:\nmain.main()\n\t/app/main.go:10\n")
+	r := parseCrashDump(dump)
+	want := "fatal error in main.main" + missingFatalMessage
+	if r.Error.Type != "runtime.plainError" || r.Error.Message != want {
+		t.Errorf("error = (%q, %q), want (runtime.plainError, %q)", r.Error.Type, r.Error.Message, want)
+	}
+}
+
+func TestParseCrashDumpHeaderlessRunningLockedToThread(t *testing.T) {
+	dump := []byte(`
+goroutine 1 [chan receive]:
+main.main()
+	/app/main.go:10
+
+goroutine 2 [running, locked to thread]:
+sync.(*Mutex).Unlock(...)
+	/runtime/sync/mutex.go:65
+main.crash()
+	/app/main.go:20
+`)
+	r := parseCrashDump(dump)
+	want := "fatal error in main.crash" + missingFatalMessage
+	if r.Error.Type != "runtime.plainError" || r.Error.Message != want {
+		t.Errorf("error = (%q, %q), want (runtime.plainError, %q)", r.Error.Type, r.Error.Message, want)
+	}
+	if len(r.Error.Threads) != 2 {
+		t.Fatalf("len(Error.Threads) = %d, want 2", len(r.Error.Threads))
+	}
+	for _, thread := range r.Error.Threads {
+		if want := thread.Name == "goroutine 2"; thread.Crashed != want {
+			t.Errorf("%s Crashed = %t, want %t", thread.Name, thread.Crashed, want)
+		}
+	}
+}
+
+func TestParseCrashDumpPreambleOverridesFatalFrames(t *testing.T) {
+	for _, tt := range []struct {
+		preamble string
+		wantType string
+		wantMsg  string
+	}{
+		{"panic: original panic\n", "panic", "original panic"},
+		{"fatal error: original fatal\n", "runtime.plainError", "original fatal"},
+		{"SIGABRT: abort\n", "SIGABRT", "SIGABRT: abort"},
+		{"Exception 0xc0000005 0x0 0x18 0x1234\n", "WindowsException", "Exception 0xc0000005 0x0 0x18 0x1234"},
+	} {
+		t.Run(tt.wantType, func(t *testing.T) {
+			dump := tt.preamble + "\ngoroutine 1 [running]:\nruntime.fatalpanic(0x1)\n\t/runtime/panic.go:1456\nmain.main()\n\t/app/main.go:10\n"
+			r := parseCrashDump([]byte(dump))
+			if r.Error.Type != tt.wantType || r.Error.Message != tt.wantMsg {
+				t.Errorf("error = (%q, %q), want (%q, %q)", r.Error.Type, r.Error.Message, tt.wantType, tt.wantMsg)
+			}
+		})
 	}
 }
 

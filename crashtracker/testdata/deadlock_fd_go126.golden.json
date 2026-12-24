@@ -1,0 +1,56 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "runtime.plainError",
+    "message": "possible deadlock (message not in crash output, golang/go#76859)",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 126
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 126
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "select (no cases)"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}

@@ -20,6 +20,7 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	"github.com/DataDog/dd-trace-go/v2/internal/normalizer"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
@@ -29,6 +30,13 @@ import (
 
 //go:linkname decodeTestingPayload github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.decodeTestingPayload
 func decodeTestingPayload(buf []byte) (map[string]any, error)
+
+// SkipIfWindowsExceptionRecoveryBroken skips t on Windows toolchains where
+// recovering a panic raised by the exception mechanism can corrupt the heap,
+// for contrib tests, which cannot reach the internal helper.
+func SkipIfWindowsExceptionRecoveryBroken(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+}
 
 func SetGlobalServiceName(t *testing.T, val string) {
 	t.Helper()
@@ -115,7 +123,7 @@ func StartAppSec(t *testing.T, opts ...config.StartOption) {
 }
 
 func StartAppSecBench(b *testing.B) {
-	// maximize rate limit to prevent the spam of "too many WAF events" errors
+	// maximize rate limit to prevent the spam of "this WAF keep request was denied by the AppSec trace rate limit" errors
 	// 1000000000 = time.Second.Nanoseconds() is the largest value that we are able to set here
 	b.Setenv("DD_APPSEC_TRACE_RATE_LIMIT", "1000000000")
 	appsec.Start()

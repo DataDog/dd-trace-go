@@ -84,6 +84,10 @@ Our CI pipeline includes several automated checks:
 
 - **Config Audit**: Runs `make config-audit` to report the migration status of each `DD_*` environment-variable configuration relative to `internal/config`. The check is non-blocking — it does not prevent a PR from merging, but posts the audit results as a PR comment. Run locally with `make config-audit`.
 
+#### Error Tracking Audit Workflow
+
+- **Errtrack Audit**: `errtrack-audit.yml` runs `scripts/errtrackaudit` on pull requests that touch root-module code. It reports the `internal/log` `Error`/`Warn` call sites that have not adopted the Error Tracking reporting API, grouped by `CODEOWNERS` team and labeled with heuristic triage classifications. The check is non-blocking: it uploads the audit as an artifact and posts the results as a PR comment. Run locally with `make errtrack-audit`.
+
 #### Customer Simulation Platform (CuSim)
 
 - **CuSim Deployment**: Scheduled GitLab `deploy_to_reliability_env` (from the one-pipeline template) runs deploy [all Go apps](https://github.com/DataDog/datadog-reliability-env/tree/master/apps/go) to CuSim using the latest dd-trace-go release (`released`), the HEAD of `main` (`candidate`), and custom configurations (`experimental`). The job can be triggered by anyone, but CuSim resources are only accessible to Datadog internal contributors.
@@ -133,7 +137,8 @@ Some things worth knowing before editing the table:
   `go test -tags depgraph ./scripts/ciselect/` in the `Main Branch and Release
   Tests` workflow.
 - The merge queue is not gated. Everything gating a pull request still runs in
-  full on `mq-working-branch-*` before a commit can land on `main`.
+  full on `mq-working-branch-*` before a commit can land on `main`, unless the
+  queue deliberately excludes the lane (see [`.github/AGENTS.md`](./.github/AGENTS.md)).
 
 To see what a change set resolves to, without pushing:
 
@@ -208,6 +213,7 @@ To keep them in agreement, entries are restricted to the subset on which both be
 | `/path/to/file.go` | Anchored at the repository root, matches exactly one file. |
 | `/path/to/prefix*` | Anchored filename prefix. Matches files and directories whose names start with `prefix` in that directory, including contents of matching directories. Only one trailing `*` after a nonempty filename prefix is supported. |
 | `*suffix` | Matches any path ending in `suffix`, at any depth. Only one leading `*` is supported, and the suffix may not contain `/`. |
+| `prefix*suffix` | Matches any file or directory name that starts with `prefix` and ends with `suffix`, at any depth (for example `appsec_*.go`). Only one `*` is supported, and the pattern may not contain `/`. |
 
 Later entries take precedence over earlier ones. There is no catch-all `*` entry: every path is owned explicitly, so **a new top-level directory or root-level file needs a new entry**. `make lint/misc` fails otherwise.
 
@@ -400,9 +406,11 @@ Please view our contrib [README.md](contrib/README.md) for information on integr
 
 When working with environment variables, direct use of `os.Getenv` and `os.LookupEnv` is not permitted. Instead, all environment variables must be validated against an [allowed list](./internal/env/supported_configurations.gen.go) using `env.Get` and `env.Lookup` from the [`internal/env`](./internal/env.go) package (or [`instrumentation/env`](./instrumentation/env/env.go) when working on contrib packages). This validation system helps us automatically detect newly introduced variables and ensures they are properly documented and tracked.
 
+Tracer configuration belongs in `internal/config`, the single source of truth (see its [README](./internal/config/README.md)).
+
 Once a new environment variable is added to the codebase, Datadog maintainers will also add it to Datadog's internal configuration registry for tracking and documentation purposes.
 
-Upon each tracer release, new configuration keys are automatically tagged by our [CI pipeline](./.gitlab/config-validation.yml) to track when they were introduced.
+Upon each tracer release, new configuration keys are automatically tagged by the GitLab `update_central_configurations_version_range_v2` job (declared in [.gitlab-ci.yml](./.gitlab-ci.yml), extending the one-pipeline template pinned in [.gitlab/one-pipeline.locked.yml](./.gitlab/one-pipeline.locked.yml)) to track when they were introduced.
 
 #### Overriding automatic test retries
 
@@ -428,8 +436,10 @@ The `configinverter` tool provides a command to add new environment variable key
 go run ./scripts/configinverter/main.go add DD_MY_NEW_KEY
 ```
 
+`add`, like test auto-detection (below), writes `FIX_ME` placeholders for the key's `type` and `default` in the JSON file. Replace them, set `"sensitive": true` for keys whose values are secrets so configuration telemetry omits them, then run `go run ./scripts/configinverter/main.go generate` again.
+
 After adding it to the codebase the key also needs to be added to the [registry](https://feature-parity.us1.prod.dog/#/configurations?viewType=configurations) by an **internal contributor**.
-If the key already exists in the registry because another language already registred it this step can be skipped.
+If the key already exists in the registry because another language already registered it this step can be skipped.
 Not adding the key to the registry will fail the CI step in charge of checking the local file against the registry.
 
 #### Auto-detection via tests
@@ -451,12 +461,12 @@ go run ./scripts/configinverter/main.go generate
 ```
 
 After adding it to the codebase the key also needs to be added to the [registry](https://feature-parity.us1.prod.dog/#/configurations?viewType=configurations) by an **internal contributor**.
-If the key already exists in the registry because another language already registred it this step can be skipped.
+If the key already exists in the registry because another language already registered it this step can be skipped.
 Not adding the key to the registry will fail the CI step in charge of checking the local file against the registry.
 
 #### Handling related CI failures
 
-The GitLab `validate_supported_configurations_local_file` job validates the JSON file content against Datadog's [configuration registry](https://feature-parity.us1.prod.dog/#/configurations?viewType=configurations) to ensure every configuration key is properly registered and documented. If keys are missing from the registry, the job will fail and display the list of missing keys in the output. These keys must be added to the internal registry by Datadog maintainers for the check to pass, the key will need to be documented before merging the PR onto main.
+The GitLab `validate_supported_configurations_v2_local_file` job validates the JSON file content against Datadog's [configuration registry](https://feature-parity.us1.prod.dog/#/configurations?viewType=configurations) to ensure every configuration key is properly registered and documented. If keys are missing from the registry, the job will fail and display the list of missing keys in the output. These keys must be added to the internal registry by Datadog maintainers for the check to pass, the key will need to be documented before merging the PR onto main.
 
 Additionally, multiple CI jobs include a [step](./.github/actions/supported_configurations_validation/action.yml) that checks for newly discovered environment variables during test execution and will fail if keys are missing from the generated list. To resolve this failure, use one of the two methods described above to add the key to the generated list.
 
@@ -487,15 +497,16 @@ make fix-modules
 make generate
 ```
 
-This is neccessary because dd-trace-go is a multi-module repository.
+This is necessary because dd-trace-go is a multi-module repository.
 
 ### Benchmarks
 
-Some benchmarks will run on any new PR commits, the results will be commented into the PR on completion.
+On a PR, CI runs the registered benchmarks that the change can affect, and comments the results into the PR. See
+[`.gitlab/benchmarks/micro/README.md`](./.gitlab/benchmarks/micro/README.md) for how CI selects them.
 
 #### Adding a new benchmark
 
-To add a benchmark that runs on every PR, edit [`.gitlab/benchmarks/micro/gitlab-ci.yml`](./.gitlab/benchmarks/micro/gitlab-ci.yml)
+To register a benchmark, edit [`.gitlab/benchmarks/micro/gitlab-ci.yml`](./.gitlab/benchmarks/micro/gitlab-ci.yml)
 and append your top-level benchmark function name (e.g. `BenchmarkMyThing`) to the `BENCHMARKS` variable of one of the
 `microbenchmarks-N` groups, using the pipe character (`|`) as the separator.
 
@@ -503,6 +514,7 @@ A few things to keep in mind:
 
 - The value is a top-level benchmark function name (`func BenchmarkMyThing(b *testing.B)`), not a sub-benchmark. It is
   matched with `go test -bench ^BenchmarkMyThing$`, so all of its `b.Run` sub-benchmarks run and are reported individually.
+  If more than one package declares the name, see the micro README for the `dir.BenchmarkMyThing` form.
 - The benchmark must live in a package that isn't excluded by the runner (it skips `orchestrion`, `civisibility`,
   `scripts`, and `tools`).
 - Keep at most `44 / CPUS_PER_BENCHMARK` entries per group (the groups run in parallel across the job's CPUs). Add your

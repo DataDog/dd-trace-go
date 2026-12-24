@@ -4,6 +4,14 @@ set -eu
 
 report_error=0
 BUILD_TAGS="${BUILD_TAGS:-}"
+CORE_SHARD="${CORE_SHARD:-all}"
+case "$CORE_SHARD" in
+  all | gotesting | other) ;;
+  *)
+    echo "Invalid CORE_SHARD: $CORE_SHARD (expected all, gotesting, or other)" >&2
+    exit 1
+    ;;
+esac
 
 TEST_RESULTS="${TEST_RESULTS:-.}"
 mkdir -p "$TEST_RESULTS"
@@ -17,8 +25,38 @@ github\.com/DataDog/dd-trace-go/v2/internal/civisibility/utils|\
 github\.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo|\
 github\.com/DataDog/dd-trace-go/v2/instrumentation/httptrace)$"
 
-mapfile -t SHUFFLE_PACKAGES < <($GO_CMD list ./... | grep -v /contrib/ | grep -Ev "$NO_SHUFFLE_PATTERN")
-mapfile -t NO_SHUFFLE_PACKAGES < <($GO_CMD list ./... | grep -v /contrib/ | grep -E "$NO_SHUFFLE_PATTERN")
+# go list ./... lists the packages of the root module only. The contrib
+# packages with a go.mod of their own are tested by ci_test_contrib.sh, and the
+# ones without, such as contrib/confluentinc/confluent-kafka-go/kafkatrace,
+# belong to the root module and are tested here.
+GOTESTING_PKG="github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting"
+ALL_PACKAGES="$($GO_CMD list ./...)"
+mapfile -t SHUFFLE_PACKAGES < <(grep -Ev "$NO_SHUFFLE_PATTERN" <<< "$ALL_PACKAGES" || true)
+mapfile -t NO_SHUFFLE_PACKAGES < <(grep -E "$NO_SHUFFLE_PATTERN" <<< "$ALL_PACKAGES" || true)
+if [[ ${#SHUFFLE_PACKAGES[@]} -eq 0 || ${#NO_SHUFFLE_PACKAGES[@]} -eq 0 ]]; then
+  echo "go list ./... returned unexpected empty package group" >&2
+  exit 1
+fi
+
+case "$CORE_SHARD" in
+  gotesting)
+    SELECTED_PACKAGES="$(printf '%s\n' "${SHUFFLE_PACKAGES[@]}" | grep -Fx "$GOTESTING_PKG")" || {
+      echo "CORE_SHARD=$CORE_SHARD selected no packages: $GOTESTING_PKG not found" >&2
+      exit 1
+    }
+    mapfile -t SHUFFLE_PACKAGES <<< "$SELECTED_PACKAGES"
+    ;;
+  other)
+    SELECTED_PACKAGES="$(printf '%s\n' "${SHUFFLE_PACKAGES[@]}" | grep -Fxv "$GOTESTING_PKG")" || {
+      echo "CORE_SHARD=$CORE_SHARD selected no packages" >&2
+      exit 1
+    }
+    mapfile -t SHUFFLE_PACKAGES <<< "$SELECTED_PACKAGES"
+    ;;
+esac
+
+# Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+"$GO_CMD" tool -n covdata > /dev/null
 
 # Set +e so that we run all test commands even if one fails
 set +e
@@ -47,19 +85,30 @@ else
   echo "Running standard tests for core packages"
 fi
 
-# Run tests with shuffle for packages that support it
-gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -shuffle=on -coverprofile=coverage.txt -covermode=atomic "${SHUFFLE_PACKAGES[@]}"
+# Same opt-in pattern as RERUN_ARGS: only the dynamic-analysis lanes set
+# GO_TEST_TIMEOUT. A degraded runner can slow -race debug/deadlock
+# instrumented binaries several-fold, exhausting Go's default 10m per-binary
+# budget; --rerun-fails can't rescue a whole-binary timeout, so the lane raises
+# it (30m). Unset keeps the default for every other caller.
+TIMEOUT_ARGS=()
+if [[ -n "${GO_TEST_TIMEOUT:-}" ]]; then
+  TIMEOUT_ARGS=(-timeout="$GO_TEST_TIMEOUT")
+  echo "Raising per-binary test timeout to ${GO_TEST_TIMEOUT}"
+fi
+
+gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -shuffle=on -coverprofile=coverage.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${SHUFFLE_PACKAGES[@]}"
 test_exit=$?
 [[ $test_exit -ne 0 ]] && report_error=1
 
-# Run tests without shuffle for packages that don't support it yet
-gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-noshuffle.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -coverprofile=coverage-noshuffle.txt -covermode=atomic "${NO_SHUFFLE_PACKAGES[@]}"
-test_exit=$?
-[[ $test_exit -ne 0 ]] && report_error=1
+if [[ "$CORE_SHARD" != "gotesting" ]]; then
+  gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-noshuffle.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -coverprofile=coverage-noshuffle.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} "${NO_SHUFFLE_PACKAGES[@]}"
+  test_exit=$?
+  [[ $test_exit -ne 0 ]] && report_error=1
 
-cd ./internal/exectracetest
-gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-exectrace.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -coverprofile=coverage.txt -covermode=atomic ./...
-test_exit=$?
-[[ $test_exit -ne 0 ]] && report_error=1
+  cd ./internal/exectracetest
+  gotestsum --raw-command ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-exectrace.xml" -- "$GO_CMD" test -json -v -race "$TAGS_ARG" -coverprofile=coverage.txt -covermode=atomic ${TIMEOUT_ARGS[@]+"${TIMEOUT_ARGS[@]}"} ./...
+  test_exit=$?
+  [[ $test_exit -ne 0 ]] && report_error=1
+fi
 
 exit $report_error

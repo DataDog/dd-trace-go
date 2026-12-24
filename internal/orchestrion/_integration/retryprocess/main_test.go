@@ -32,6 +32,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/integrations/gotesting"
 	civisibilitynet "github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils/net"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 const orchestrionRetryProcessIncompleteTransportEnv = "ORCHESTRION_RETRY_PROCESS_INCOMPLETE_TRANSPORT"
@@ -191,6 +192,7 @@ func (c *orchestrionRetryProcessControlTransport) close() {
 
 type orchestrionRetryProcessParentHarness struct {
 	server                     *httptest.Server
+	readCacheRoot              string
 	tracer                     mocktracer.Tracer
 	settingsRequests           atomic.Int32
 	knownTestsRequests         atomic.Int32
@@ -202,8 +204,8 @@ type orchestrionRetryProcessParentHarness struct {
 }
 
 func TestMain(m *testing.M) {
-	if !built.WithOrchestrion {
-		panic("Orchestrion is not enabled, please run this test with orchestrion")
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		panic("this test suite must be run with either orchestrion or otelc enabled")
 	}
 	if orchestrionRetryProcessChild() {
 		_ = os.Setenv(constants.APIKeyEnvironmentVariable, orchestrionRetryProcessChildAPIKey)
@@ -596,7 +598,16 @@ func newOrchestrionRetryProcessParentHarnessWithConfig(
 	settingsID, apiKey string,
 	config orchestrionRetryProcessHarnessConfig,
 ) *orchestrionRetryProcessParentHarness {
+	// httptest ports can be reused between scenario subprocesses, so keep mock
+	// CI Visibility responses out of the shared short-lived read cache. Falling
+	// back to the shared cache would let a scenario read another one's settings.
+	readCacheRoot, err := os.MkdirTemp("", "dd-trace-go-orchestrion-retryprocess-read-cache-*")
+	if err != nil {
+		panic(fmt.Sprintf("isolate CI Visibility read cache for retry process harness: %v", err))
+	}
+	civisibilitynet.SetReadCacheHooksForTesting(readCacheRoot, nil, nil, nil, nil)
 	harness := &orchestrionRetryProcessParentHarness{
+		readCacheRoot:              readCacheRoot,
 		expectedManagementRequests: config.managementData != nil,
 		expectedKnownTestsRequests: config.efdRetries > 0,
 	}
@@ -698,6 +709,8 @@ func newOrchestrionRetryProcessParentHarnessWithConfig(
 
 func (h *orchestrionRetryProcessParentHarness) close() {
 	h.server.Close()
+	civisibilitynet.ResetReadCacheHooksForTesting()
+	_ = os.RemoveAll(h.readCacheRoot)
 }
 
 func (h *orchestrionRetryProcessParentHarness) assertRequests(name string) {

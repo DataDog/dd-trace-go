@@ -286,6 +286,20 @@ func StopApp() {
 	}
 }
 
+// WaitForStartAppFlush waits until every app-started flush goroutine launched
+// by StartApp returns. An in-flight flush can park its keep-alive connection in
+// the idle pool after a caller has closed idle connections, so callers such as
+// tracer.Stop must wait first to prevent that connection from leaking.
+//
+// It waits only for the attempts admitted to the current lifecycle generation.
+// StopApp already joins the attempts of the generation it ends.
+func WaitForStartAppFlush() {
+	globalClientLifecycle.Lock()
+	flushes := globalClientLifecycle.startAppFlushes
+	globalClientLifecycle.Unlock()
+	flushes.Wait()
+}
+
 var (
 	telemetryClientEnabled bool
 	telemetryEnabledOnce   sync.Once

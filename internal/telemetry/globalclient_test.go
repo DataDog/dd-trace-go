@@ -37,6 +37,92 @@ func TestDisabledCachesInitialEnv(t *testing.T) {
 	telemetryEnabledOnce = sync.Once{}
 }
 
+// blockingWriter holds every Flush until release is closed.
+type blockingWriter struct {
+	started  chan struct{}
+	release  chan struct{}
+	once     sync.Once
+	inFlight atomic.Int32
+}
+
+func (w *blockingWriter) Flush(transport.Payload) ([]internal.EndpointRequestResult, error) {
+	w.inFlight.Add(1)
+	defer w.inFlight.Add(-1)
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return []internal.EndpointRequestResult{{PayloadByteSize: 1, CallDuration: time.Nanosecond}}, nil
+}
+
+// Cancel does nothing. The tests release every Flush through release.
+func (w *blockingWriter) Cancel() {}
+
+// TestCloseWaitsForStartAppFlush covers tracer.Stop, which closes its
+// telemetry client and then its HTTP client's idle connections. If Close
+// returned while the StartApp flush was still sending, that request's
+// keep-alive connection would go back to the idle pool after the cleanup and
+// leak (goleak reports it in the tracer tests when a real agent is running).
+func TestCloseWaitsForStartAppFlush(t *testing.T) {
+	telemetryEnabledOnce = sync.Once{}
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+	t.Cleanup(func() { telemetryEnabledOnce = sync.Once{} })
+	require.Nil(t, GlobalClient())
+
+	config := defaultConfig(ClientConfig{})
+	config.AgentURL = "http://localhost:8126"
+	config.FlushInterval = internal.Range[time.Duration]{Min: time.Hour, Max: time.Hour}
+	c, err := newClient(internal.TracerConfig{Service: "test-service", Env: "test-env", Version: "1.0.0"}, config)
+	require.NoError(t, err)
+	writer := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	c.writer = writer
+	t.Cleanup(WaitForStartAppFlush)
+	t.Cleanup(func() { SwapClient(nil) })
+
+	StartApp(c)
+	<-writer.started
+	time.AfterFunc(50*time.Millisecond, func() { close(writer.release) })
+
+	require.NoError(t, c.Close())
+	assert.Zero(t, writer.inFlight.Load(), "Close returned while the StartApp flush was still sending")
+}
+
+// TestConcurrentStartAppSameClient makes sure two StartApp calls racing with
+// the same client don't deadlock by closing the client being installed.
+func TestConcurrentStartAppSameClient(t *testing.T) {
+	telemetryEnabledOnce = sync.Once{}
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+	t.Cleanup(func() { telemetryEnabledOnce = sync.Once{} })
+	require.Nil(t, GlobalClient())
+
+	config := defaultConfig(ClientConfig{})
+	config.AgentURL = "http://localhost:8126"
+	config.FlushInterval = internal.Range[time.Duration]{Min: time.Hour, Max: time.Hour}
+	c, err := newClient(internal.TracerConfig{Service: "test-service", Env: "test-env", Version: "1.0.0"}, config)
+	require.NoError(t, err)
+	writer := &blockingWriter{started: make(chan struct{}), release: make(chan struct{})}
+	c.writer = writer
+	t.Cleanup(WaitForStartAppFlush)
+	t.Cleanup(func() { SwapClient(nil) })
+	t.Cleanup(func() { writer.once.Do(func() {}); close(writer.release) })
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 8 {
+		wg.Go(func() {
+			<-start
+			StartApp(c)
+		})
+	}
+	close(start)
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("concurrent StartApp calls deadlocked")
+	}
+	assert.Equal(t, Client(c), GlobalClient())
+}
+
 // TestLog_QueuedBeforeStartApp_CapturesCallSiteStacktrace reproduces the bug
 // WithStacktrace() actually captures nothing itself — the real capture used
 // to happen inside loggerBackend.add, at replay time for a call queued
@@ -796,4 +882,57 @@ func TestConcurrentStartAppSingleClientKeepsFlushWorking(t *testing.T) {
 	c.Flush()
 	require.Eventually(t, func() bool { return requests.Load() > 0 }, 5*time.Second, 10*time.Millisecond,
 		"the client cannot send after concurrent StartApp: the writer was canceled")
+}
+
+// flushGateClient blocks in Flush until releaseFlush closes. It lets a test
+// hold the app-started flush open while StartApp has already returned.
+type flushGateClient struct {
+	Client
+	releaseFlush chan struct{}
+}
+
+func (c *flushGateClient) AppStart()    {}
+func (c *flushGateClient) Close() error { return nil }
+func (c *flushGateClient) Flush()       { <-c.releaseFlush }
+
+// TestWaitForStartAppFlushBlocksUntilStartupFlushReturns pins the contract
+// tracer.Stop relies on: the wait returns only after every flush goroutine
+// launched by StartApp finishes. Stop waits before CloseIdleConnections, so a
+// late flush cannot strand a keep-alive connection in the idle pool.
+func TestWaitForStartAppFlushBlocksUntilStartupFlushReturns(t *testing.T) {
+	// Force telemetry enabled; an earlier test may have cached the env var as
+	// disabled. Consume the lazy init first so the cache below sticks.
+	_ = Disabled()
+	savedEnabled := telemetryClientEnabled
+	telemetryClientEnabled = true
+	defer func() { telemetryClientEnabled = savedEnabled }()
+
+	// Reset the global slot and the recorders, as MockClient does.
+	SwapClient(nil)
+	globalClientRecorder.Clear()
+	metricsHandleSwappablePointers.Clear()
+	defer SwapClient(nil)
+
+	client := &flushGateClient{releaseFlush: make(chan struct{})}
+	StartApp(client)
+
+	waitDone := make(chan struct{})
+	go func() {
+		WaitForStartAppFlush()
+		close(waitDone)
+	}()
+
+	select {
+	case <-waitDone:
+		t.Fatal("WaitForStartAppFlush returned while the startup flush was in flight")
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	close(client.releaseFlush)
+
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForStartAppFlush did not return after the startup flush finished")
+	}
 }

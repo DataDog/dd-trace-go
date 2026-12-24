@@ -9,22 +9,22 @@
 // tracked file resolves to an owner, and that GitHub and CI Visibility resolve
 // that owner identically.
 //
-// GitHub and CI Visibility do not implement the same matching rules: GitHub
-// follows gitignore semantics, while CI Visibility uses the simpler matcher in
-// internal/civisibility/utils. Rather than reconcile the two after the fact,
-// this tool restricts patterns to the subset on which they provably agree:
+// GitHub follows gitignore semantics. This tool resolves GitHub's ownership
+// with its own small matcher and compares it with CI Visibility's GitHub
+// matcher in internal/civisibility/utils/codeownership. The small matcher
+// implements only this subset, so patterns are restricted to it:
 //
 //	/path/to/dir/   anchored, applies to everything beneath it
 //	/path/to/file   anchored, exact match
 //	/path/prefix*   anchored filename prefix, including matching directories
 //	*suffix         suffix match at any depth
+//	prefix*suffix   name match at any depth, with one "*" and no "/"
 //
-// Patterns outside that subset are rejected, so ownership cannot silently
-// diverge between the two consumers. In particular: gitignore wildcards
-// beyond a single leading suffix or trailing anchored-prefix "*" are rejected
-// because GitHub interprets them but CI Visibility treats them as literal
-// characters, and "@" is rejected because CI Visibility's parser treats any
-// pattern token containing it as an owner rather than part of the path.
+// Patterns outside that subset are rejected, so the comparison stays
+// meaningful. The subset dates from CI Visibility's previous matcher, which
+// treated other wildcards as literal characters and any pattern token
+// containing "@" as an owner. The current matcher handles both, so the subset
+// could grow along with this tool's matcher.
 package main
 
 import (
@@ -37,7 +37,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils"
+	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils/codeownership"
 )
 
 // codeownersPath is the repository-relative location of the CODEOWNERS file.
@@ -59,7 +59,7 @@ type kind int
 const (
 	kindDir    kind = iota // "/path/" applies to everything beneath the directory
 	kindFile               // "/path/file" applies to exactly one file
-	kindSuffix             // "*suffix" applies to any path with that suffix
+	kindName               // "prefix*suffix" applies to any path with a matching name
 	kindPrefix             // "/path/prefix*" applies to names starting with the prefix
 )
 
@@ -69,10 +69,21 @@ type rule struct {
 	pattern string
 	kind    kind
 	// match is the pattern reduced to the string compared against a path:
-	// the leading "/" is dropped for anchored patterns; the leading or
-	// trailing "*" is dropped for suffix or prefix patterns, respectively.
-	match  string
-	owners []string
+	// the leading "/" is dropped for anchored patterns, and the trailing "*"
+	// is dropped for anchored prefix patterns. For name patterns, match is
+	// the part after the "*".
+	match string
+	// namePrefix is the part before the "*" of a name pattern. It is empty
+	// for a "*suffix" pattern.
+	namePrefix string
+	owners     []string
+}
+
+// matchesName reports whether a single path component matches a name pattern.
+func (r rule) matchesName(name string) bool {
+	return len(name) >= len(r.namePrefix)+len(r.match) &&
+		strings.HasPrefix(name, r.namePrefix) &&
+		strings.HasSuffix(name, r.match)
 }
 
 // matches reports whether the rule applies to the given repository-relative path.
@@ -82,17 +93,15 @@ func (r rule) matches(path string) bool {
 		return strings.HasPrefix(path, r.match)
 	case kindFile:
 		return path == r.match
-	case kindSuffix:
-		if strings.HasSuffix(path, r.match) {
-			return true
-		}
+	case kindName:
 		// gitignore matches an unanchored pattern against every path
 		// component, and matching a directory implies matching its entire
-		// subtree. A suffix pattern can therefore match a directory name
+		// subtree. A name pattern can therefore match a directory name
 		// partway through the path, not just the final filename: "*special"
-		// must own "foo/special/child.go" the same way GitHub does.
-		for i := 0; i < len(path); i++ {
-			if path[i] == '/' && strings.HasSuffix(path[:i], r.match) {
+		// must own "foo/special/child.go" the same way GitHub does. The "*"
+		// does not match "/", so each component is compared separately.
+		for name := range strings.SplitSeq(path, "/") {
+			if r.matchesName(name) {
 				return true
 			}
 		}
@@ -119,10 +128,9 @@ func run() error {
 		return err
 	}
 
-	// A trailing slash is what makes a directory pattern recursive for CI
-	// Visibility, so an anchored pattern naming a directory must carry one.
-	// GitHub would apply it recursively either way, which is exactly the
-	// divergence this check exists to prevent.
+	// This tool's matcher applies an anchored pattern recursively only with a
+	// trailing slash, so an anchored pattern naming a directory must carry one.
+	// GitHub applies it recursively either way.
 	var problems []string
 	for _, r := range rules {
 		if r.kind != kindFile {
@@ -130,12 +138,12 @@ func run() error {
 		}
 		if isDirPrefix(files, r.match) {
 			problems = append(problems, fmt.Sprintf(
-				"%s:%d: %q names a directory but has no trailing slash; write %q so it applies recursively for CI Visibility too",
+				"%s:%d: %q names a directory but has no trailing slash; write %q, the form this check supports for directories",
 				codeownersPath, r.line, r.pattern, r.pattern+"/"))
 		}
 	}
 
-	civis, err := utils.NewCodeOwners(codeownersPath)
+	civis, err := codeownership.Load(codeownersPath, codeownership.GitHub)
 	if err != nil {
 		return fmt.Errorf("parsing %s with the CI Visibility matcher: %w", codeownersPath, err)
 	}
@@ -152,8 +160,8 @@ func run() error {
 		var civisOwners []string
 		civisPattern := "(none)"
 		if matched {
-			civisOwners = entry.Owners
-			civisPattern = entry.Pattern
+			civisOwners = entry.Owners()
+			civisPattern = "matched"
 		}
 		if normalize(owners) != normalize(civisOwners) {
 			diverged = append(diverged, fmt.Sprintf(
@@ -204,7 +212,7 @@ func parse(path string) ([]rule, error) {
 		fields := strings.Fields(text)
 		pattern, owners := fields[0], fields[1:]
 
-		k, match, err := classify(pattern)
+		k, namePrefix, match, err := classify(pattern)
 		if err != nil {
 			problems = append(problems, fmt.Sprintf("%s:%d: %q: %s", path, line, pattern, err))
 			continue
@@ -216,17 +224,16 @@ func parse(path string) ([]rule, error) {
 		for _, o := range owners {
 			switch {
 			case !strings.Contains(o, "@"):
-				// The CI Visibility parser treats any term containing "@" as
-				// an owner and everything else as part of the pattern, so a
-				// stray token would silently corrupt the entry.
+				// GitHub, and CI Visibility, skip an entry with a token that is
+				// not an owner, so a stray token would silently drop the entry.
 				problems = append(problems, fmt.Sprintf(
-					"%s:%d: %q is not an owner; trailing comments are not supported on entry lines", path, line, o))
+					"%s:%d: %q is not an owner; this check does not support trailing comments on entry lines", path, line, o))
 			case !ownerPattern.MatchString(o):
 				problems = append(problems, fmt.Sprintf(
 					`%s:%d: %q is not a valid owner; use "@user", "@org/team", or an email address`, path, line, o))
 			}
 		}
-		rules = append(rules, rule{line: line, pattern: pattern, kind: k, match: match, owners: owners})
+		rules = append(rules, rule{line: line, pattern: pattern, kind: k, match: match, namePrefix: namePrefix, owners: owners})
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
@@ -237,55 +244,58 @@ func parse(path string) ([]rule, error) {
 	return rules, nil
 }
 
-// unsupportedWildcards are gitignore metacharacters, beyond a single leading
-// suffix or trailing anchored-prefix "*", that GitHub interprets but CI
-// Visibility treats as literal characters.
+// unsupportedWildcards are gitignore metacharacters, beyond a single "*" in
+// a name pattern or a trailing anchored-prefix "*", that this tool's matcher
+// does not implement.
 const unsupportedWildcards = "*?[]\\"
 
-// classify validates a pattern and reduces it to its comparison form.
-func classify(pattern string) (kind, string, error) {
-	// The CI Visibility parser treats any pattern token containing "@" as an
-	// owner, not part of the path (see internal/civisibility/utils), so a
-	// path containing "@" can never be reliably matched there regardless of
-	// formatting.
+// classify validates a pattern and reduces it to its comparison form. For a
+// name pattern, namePrefix and match are the parts before and after the "*".
+// For all other patterns, namePrefix is empty.
+func classify(pattern string) (k kind, namePrefix, match string, err error) {
+	// The subset excludes "@" in a path, which CI Visibility's previous
+	// matcher parsed as an owner.
 	if strings.Contains(pattern, "@") {
-		return 0, "", errors.New(`"@" in a path is parsed as an owner by CI Visibility rather than the pattern; rename the path or use a directory-level rule instead`)
+		return 0, "", "", errors.New(`"@" in a path is outside the pattern subset this check supports; rename the path or use a directory-level rule instead`)
+	}
+	if strings.HasPrefix(pattern, "!") {
+		return 0, "", "", errors.New(`CODEOWNERS does not support patterns starting with "!"`)
 	}
 
 	switch {
-	case strings.HasPrefix(pattern, "*"):
-		suffix := pattern[1:]
+	case !strings.HasPrefix(pattern, "/") && strings.Contains(pattern, "*"):
+		prefix, suffix, _ := strings.Cut(pattern, "*")
 		switch {
-		case suffix == "":
-			return 0, "", errors.New(`the "*" catch-all is not allowed; every path must have an explicit owner`)
-		case strings.Contains(suffix, "/"):
-			return 0, "", errors.New(`a "*" pattern must be a bare suffix containing no "/", e.g. "*appsec.go"`)
-		case strings.ContainsAny(suffix, unsupportedWildcards):
-			return 0, "", errors.New(`"*", "?", "[", "]", and "\" are gitignore wildcards that CI Visibility treats as literal characters; use a plain suffix`)
+		case pattern == "*":
+			return 0, "", "", errors.New(`the "*" catch-all is not allowed; every path must have an explicit owner`)
+		case strings.Contains(pattern, "/"):
+			return 0, "", "", errors.New(`an unanchored "*" pattern must be a file name containing no "/", e.g. "*appsec.go" or "appsec_*.go"`)
+		case strings.ContainsAny(prefix+suffix, unsupportedWildcards):
+			return 0, "", "", errors.New(`only one "*" is supported; "?", "[", "]", and "\" are gitignore wildcards outside the pattern subset this check supports`)
 		}
-		return kindSuffix, suffix, nil
+		return kindName, prefix, suffix, nil
 
 	case strings.HasPrefix(pattern, "/"):
 		if strings.HasSuffix(pattern, "*") && !strings.HasSuffix(pattern, "/*") {
 			prefix := pattern[1 : len(pattern)-1]
 			if !strings.ContainsAny(prefix, unsupportedWildcards) {
-				return kindPrefix, prefix, nil
+				return kindPrefix, "", prefix, nil
 			}
 		}
 		if strings.ContainsAny(pattern, unsupportedWildcards) {
-			return 0, "", errors.New(`anchored paths support only one trailing "*" after a filename prefix; use "/dir/", "/path/prefix*", or "*suffix"`)
+			return 0, "", "", errors.New(`anchored paths support only one trailing "*" after a filename prefix; use "/dir/", "/path/prefix*", "*suffix", or "prefix*suffix"`)
 		}
 		match := pattern[1:]
 		if strings.HasSuffix(pattern, "/") {
 			if match == "" {
-				return 0, "", errors.New(`the "/" catch-all is not allowed; every path must have an explicit owner`)
+				return 0, "", "", errors.New(`the "/" catch-all is not allowed; every path must have an explicit owner`)
 			}
-			return kindDir, match, nil
+			return kindDir, "", match, nil
 		}
-		return kindFile, match, nil
+		return kindFile, "", match, nil
 
 	default:
-		return 0, "", errors.New(`pattern must be anchored with a leading "/" or be a "*suffix" pattern`)
+		return 0, "", "", errors.New(`pattern must be anchored with a leading "/", or be a file name with one "*" such as "*suffix" or "prefix*suffix"`)
 	}
 }
 

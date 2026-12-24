@@ -17,6 +17,18 @@ func Test(t *testing.T) {
 	harness.Run(t, new(TestCase))
 }
 
+func TestAliasedImport(t *testing.T) {
+	harness.Run(t, new(TestCaseAliasedImport))
+}
+
+func TestAliasedImportSpreads(t *testing.T) {
+	harness.Run(t, new(TestCaseAliasedImportSpreads))
+}
+
+func TestAppendArgsEdgeCases(t *testing.T) {
+	harness.Run(t, new(TestCaseAppendArgsEdgeCases))
+}
+
 func TestBidiStream(t *testing.T) {
 	harness.Run(t, new(TestCaseBidiStream))
 }
@@ -29,8 +41,28 @@ func TestClientStreamSimple(t *testing.T) {
 	harness.Run(t, new(TestCaseClientStreamSimple))
 }
 
+func TestDependency(t *testing.T) {
+	harness.Run(t, new(TestCaseDependency))
+}
+
+func TestExplicitTypeArgs(t *testing.T) {
+	harness.Run(t, new(TestCaseExplicitTypeArgs))
+}
+
+func TestManualInterceptors(t *testing.T) {
+	harness.Run(t, new(TestCaseManualInterceptors))
+}
+
+func TestMultiValueHandlers(t *testing.T) {
+	harness.Run(t, new(TestCaseMultiValueHandlers))
+}
+
 func TestNestedClientOptions(t *testing.T) {
 	harness.Run(t, new(TestCaseNestedClientOptions))
+}
+
+func TestOnlyImportUse(t *testing.T) {
+	harness.Run(t, new(TestCaseOnlyImportUse))
 }
 
 func TestServerStream(t *testing.T) {
@@ -43,6 +75,10 @@ func TestServerStreamSimple(t *testing.T) {
 
 func TestSharedOptions(t *testing.T) {
 	harness.Run(t, new(TestCaseSharedOptions))
+}
+
+func TestSpreadOptions(t *testing.T) {
+	harness.Run(t, new(TestCaseSpreadOptions))
 }
 
 func TestUnarySimple(t *testing.T) {

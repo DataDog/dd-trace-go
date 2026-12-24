@@ -65,6 +65,7 @@ var contribIntegrations = map[string]struct {
 	"github.com/confluentinc/confluent-kafka-go":     {"Kafka (confluent)", false},
 	"github.com/confluentinc/confluent-kafka-go/v2":  {"Kafka (confluent) v2", false},
 	"connectrpc.com/connect":                         {"Connect RPC", false},
+	"connectrpc.com/connect/v2":                      {"Connect RPC v2", false},
 	"database/sql":                                   {"SQL", false},
 	"github.com/dimfeld/httptreemux/v5":              {"HTTP Treemux", false},
 	"github.com/elastic/go-elasticsearch/v6":         {"Elasticsearch v6", false},
@@ -171,7 +172,8 @@ type config struct {
 	propagator Propagator
 
 	// httpClient specifies the HTTP client to be used by the agent's transport.
-	httpClient *http.Client
+	httpClient             *http.Client
+	httpClientIsDefaultUDS bool
 
 	// agentTransport, if set, is applied as the HTTP client's round-tripper
 	// unconditionally after newConfig builds c.httpClient — including after
@@ -255,6 +257,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 			// If we're connecting over UDS we can just rely on the agent to provide the hostname
 			log.Debug("connecting to agent over unix, do not set hostname on any traces")
 			c.httpClient = internal.UDSClient(rawAgentURL.Path, cmp.Or(c.internalConfig.AgentTimeout(), defaultHTTPTimeout))
+			c.httpClientIsDefaultUDS = true
 		} else {
 			c.httpClient = internal.DefaultHTTPClient(c.internalConfig.AgentTimeout(), false)
 		}
@@ -267,6 +270,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 	// last so it always wins. For testing only — see config.agentTransport.
 	if c.agentTransport != nil {
 		c.httpClient = &http.Client{Transport: c.agentTransport}
+		c.httpClientIsDefaultUDS = false
 	}
 	WithGlobalTag(ext.RuntimeID, globalconfig.RuntimeID())(c)
 	// TODO: env/version/service fall back to global tags when unset. This runs
@@ -560,6 +564,11 @@ func (a *atomicAgentFeatures) update(fn func(agentFeatures) agentFeatures) {
 // previous snapshot" during a poll.
 var errAgentFeaturesNotSupported = errors.New("agent does not support /info")
 
+// agentInfoBodyLimit bounds how much of the /info response body the tracer
+// reads. A larger body is rejected as a transport/capacity failure, not a
+// decode failure.
+const agentInfoBodyLimit = 1 << 20
+
 type agentFeaturesDecodeError struct {
 	err error
 }
@@ -624,10 +633,15 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 	// (connection reset, truncated response, cancellation), and those failures
 	// are transport errors, not malformed agent responses — they must stay
 	// local-only rather than reach Error Tracking as agentFeaturesDecodeError.
-	// Parsing the buffered bytes can then only fail for protocol reasons.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// One byte is read beyond the limit so an oversized body is rejected here
+	// as a capacity failure; a clean EOF at exactly the limit would otherwise
+	// hand the decoder truncated JSON and produce a false decode error.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, agentInfoBodyLimit+1))
 	if err != nil {
 		return agentFeatures{}, fmt.Errorf("reading features: %w", err)
+	}
+	if len(body) > agentInfoBodyLimit {
+		return agentFeatures{}, fmt.Errorf("agent info response exceeds %d bytes", agentInfoBodyLimit)
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&info); err != nil {
 		return agentFeatures{}, &agentFeaturesDecodeError{err: err}
@@ -858,7 +872,7 @@ func (c *config) surfaceStatsOverride(a agentFeatures) {
 			"protocol loses the `lang` dimension. This overrides the configured "+
 			"DD_TRACE_STATS_COMPUTATION_ENABLED=false. Upgrade the trace-agent to 7.79.0 or later, or "+
 			"set DD_TRACE_AGENT_PROTOCOL_VERSION=0.4, to restore the configured behavior.",
-			a.AgentVersion)
+			a.AgentVersion) //errtrack:ignore expected agent compatibility warning
 	case prev == 2:
 		// Report only on the way back down. Reporting the effective value
 		// unconditionally would shadow the user's own origin for
@@ -1338,6 +1352,22 @@ func WithPartialFlushing(numSpans int) StartOption {
 	}
 }
 
+// WithPayloadQueueSize sets the size of the buffer that holds finished traces
+// waiting to be encoded and sent to the agent. When the queue is full, new
+// traces are dropped and reported through the datadog.tracer.traces_dropped
+// metric with the reason:queue_full tag. The default is 1000. This can also
+// be configured by setting DD_TRACE_PAYLOAD_QUEUE_SIZE. Values outside the
+// range 1 to 10000 are ignored and the default is used: a value below 1
+// would leave the queue unbuffered and drop almost every trace, and each
+// queue slot retains a whole trace chunk until the worker drains it, so a
+// larger queue can retain large amounts of memory while the worker is
+// stalled.
+func WithPayloadQueueSize(size int) StartOption {
+	return func(c *config) {
+		c.internalConfig.SetPayloadQueueSize(size, internalconfig.OriginCode)
+	}
+}
+
 // WithStatsComputation enables or disables client-side stats computation,
 // allowing the tracer to compute stats from traces. This can reduce network
 // traffic to the Datadog Agent, and produce more accurate stats data.
@@ -1435,6 +1465,8 @@ func WithDynamicInstrumentationEnabled(enabled bool) StartOption {
 }
 
 // Tag sets the given key/value pair as a tag on the started Span.
+// As with [Span.SetTag], the bytes of string keys and values must not change
+// after the call, because they are retained and encoded later.
 func Tag(k string, v any) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {
@@ -1485,7 +1517,8 @@ func WithTags(tags map[string]any) StartSpanOption {
 	}
 }
 
-// ServiceName sets the given service name on the started span. For example "http.server".
+// ServiceName sets the service name on the started span, for example "http.server".
+// It takes precedence over a service name supplied by the integration in the same start options.
 func ServiceName(name string) StartSpanOption {
 	return Tag(ext.ServiceName, name)
 }
@@ -1633,7 +1666,7 @@ func WithTestDefaults(statsdClient any) StartOption {
 			statsdClient = &statsd.NoOpClientDirect{}
 		}
 		c.statsdClient = statsdClient.(internal.StatsdClient)
-		c.ddTransport = newDummyTransport()
+		c.ddTransport = discardTransport{}
 	}
 }
 
