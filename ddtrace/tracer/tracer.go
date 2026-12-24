@@ -814,6 +814,7 @@ func (t *tracer) refreshAgentFeatures() {
 		// v1 became unavailable.
 		return
 	}
+	denied := false
 	if err != nil {
 		// errAgentFeaturesNotSupported means the agent returned 404 on /info,
 		// i.e. it doesn't support /info at all. Unlike a generic fetch error,
@@ -821,12 +822,12 @@ func (t *tracer) refreshAgentFeatures() {
 		// /info support, so an agent without /info cannot serve v1 either.
 		// Leave every other dynamic field at its last-known-good value — we
 		// have no fresh snapshot to refresh them from.
-		t.config.advanceTraceProtocolState(protoV04)
+		denied = t.config.advanceTraceProtocolState(protoV04)
 	} else {
 		if newFeatures.v1TracesAdvertised {
 			t.config.advanceTraceProtocolState(protoV1)
 		} else {
-			t.config.advanceTraceProtocolState(protoV04)
+			denied = t.config.advanceTraceProtocolState(protoV04)
 		}
 		// Atomically graft the startup-frozen static fields from the current
 		// snapshot onto the fresh dynamic snapshot. update() handles the CAS
@@ -847,6 +848,16 @@ func (t *tracer) refreshAgentFeatures() {
 			f.hasTelemetryProxy = current.hasTelemetryProxy
 			return f
 		})
+	}
+	// Polling also runs in CI Visibility and OTLP modes, which send no
+	// Datadog trace payloads. Skip the log and telemetry there.
+	if !t.config.usesAgentTraceWriter() {
+		return
+	}
+	if denied {
+		// Startup logs nothing when /info is unreachable, so log here.
+		// protoV04 is terminal, so this runs at most once.
+		logTraceProtocolDowngrade(t.config, t.config.internalConfig.AgentURL(), false)
 	}
 	proto := t.config.effectiveTraceProtocol()
 	if t.config.internalConfig.ReportEffectiveTraceProtocol(proto) {
