@@ -1203,7 +1203,7 @@ func TestSpanPoolRootFlagOnlyOnRoot(t *testing.T) {
 
 	assert.True(t, root.isTraceRoot)
 	assert.False(t, child.isTraceRoot)
-	assert.Same(t, root, root.context.trace.root)
+	assert.Same(t, root, root.context.trace.root.Load())
 }
 
 // TestSpanPoolLateWritesAfterFlushAreNoOps checks that late calls on a context whose trace

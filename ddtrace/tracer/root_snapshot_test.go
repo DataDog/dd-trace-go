@@ -6,6 +6,7 @@
 package tracer
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -83,37 +84,39 @@ func TestRuleSamplingRacesWithFlush(t *testing.T) {
 	}
 }
 
-// TestRootSnapshotNotOverwrittenOnLateChildReuse checks that a late child that reuses
-// the root's pooled *Span address does not overwrite the root snapshot on its full flush.
+// TestRootSnapshotNotOverwrittenOnLateChildReuse checks that a late child at
+// the root's former address does not overwrite the snapshot on its full flush.
+// It reuses the root allocation directly, because sync.Pool does not promise
+// to return a given allocation, and race builds drop pooled values at random.
 func TestRootSnapshotNotOverwrittenOnLateChildReuse(t *testing.T) {
-	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(true))
+	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(false))
 	require.NoError(t, err)
 	defer stop()
 
-	var root *Span
-	var trc *trace
-	var reused bool
-	for range 10 {
-		root = tr.StartSpan("root", ServiceName("svc-web"), ResourceName("/checkout"), SpanType("web"))
-		trc = root.context.trace
-		rootCtx := root.Context()
-		root.Finish()
-		flush(1)
-		transport.Traces()
-		require.True(t, trc.isFlushed())
+	root := tr.StartSpan("root", ServiceName("svc-web"), ResourceName("/checkout"), SpanType("web"))
+	rootCtx := root.Context()
+	trc := rootCtx.trace
+	root.Finish()
+	flush(1)
+	transport.Traces()
+	require.True(t, trc.isFlushed())
 
-		lateChild := tr.StartSpan("db", ChildOf(rootCtx), ServiceName("svc-postgres"), ResourceName("SELECT 1"), SpanType("sql"))
-		sameAddr := lateChild == root
-		lateChild.Finish()
-		flush(1)
-		transport.Traces()
-
-		if sameAddr {
-			reused = true
-			break
-		}
-	}
-	require.True(t, reused, "expected late child to reuse pooled root span")
+	// Reinitialize the root allocation as a late child of the flushed trace,
+	// the same way the pool would hand it to a new span.
+	root.clear()
+	root.name = "db"
+	root.service = "svc-postgres"
+	root.resource = "SELECT 1"
+	root.spanType = "sql"
+	root.start = now()
+	root.spanID = generateSpanID(root.start)
+	root.traceID = rootCtx.traceID.Lower()
+	root.parentID = rootCtx.spanID
+	root.context = newSpanContext(root, rootCtx)
+	require.False(t, root.isTraceRoot)
+	root.Finish()
+	flush(1)
+	transport.Traces()
 
 	snap := rootSnapshotOf(root, trc)
 	assert.Equal(t, "svc-web", snap.service)
@@ -168,7 +171,7 @@ func TestDeferredRootOutOfOrderChunks(t *testing.T) {
 	root.spanType = "web"
 	root.isTraceRoot = true
 	trc := root.context.trace
-	trc.root = root
+	trc.root.Store(root)
 	trc.rootPendingChunks.Store(2)
 
 	child := newBasicSpan("child")
@@ -245,4 +248,56 @@ func TestRootSnapshotFallbackReadersAfterReuse(t *testing.T) {
 	_, err = p.push(spanList{lateChild})
 	require.NoError(t, err)
 	assert.Equal(t, "svc-orig", p.chunkAttr["service"].value)
+}
+
+// TestConcurrentStartsFromExtractedContextElectOneRoot checks that spans that
+// start concurrently from the same extracted context elect a single trace root.
+// Two roots would let partial flushing release one span to the pool twice. Run
+// it with -race: it also checks that the endpoint profiler and CI Visibility
+// routing do not read the root service while the root is still starting.
+func TestConcurrentStartsFromExtractedContextElectOneRoot(t *testing.T) {
+	tr, transport, flush, stop, err := startTestTracer(t,
+		WithSpanPool(true),
+		WithPartialFlushing(1),
+		WithProfilerEndpoints(true),
+	)
+	require.NoError(t, err)
+	defer stop()
+
+	const starts = 8
+	for range 50 {
+		sctx, err := tr.Extract(TextMapCarrier{
+			DefaultTraceIDHeader:  "1",
+			DefaultParentIDHeader: "2",
+			DefaultPriorityHeader: "1",
+		})
+		require.NoError(t, err)
+
+		spans := make([]*Span, starts)
+		ready := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range starts {
+			wg.Go(func() {
+				<-ready
+				spans[i] = tr.StartSpan("op", ChildOf(sctx), ResourceName("/res"), SpanType("web"))
+			})
+		}
+		close(ready)
+		wg.Wait()
+
+		roots := 0
+		for _, s := range spans {
+			if s.isTraceRoot {
+				roots++
+				assert.Same(t, s, sctx.trace.root.Load())
+			}
+		}
+		assert.Equal(t, 1, roots)
+
+		for _, s := range spans {
+			s.Finish()
+		}
+		flush(-1)
+		transport.Traces()
+	}
 }

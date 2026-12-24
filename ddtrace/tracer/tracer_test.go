@@ -713,7 +713,7 @@ func TestSamplingDecision(t *testing.T) {
 			if s.metrics[keySamplingPriority] == ext.PriorityUserKeep {
 				keptTotal++
 				keptTraces[s.traceID] = struct{}{}
-				if s.context.trace.root.spanID != s.spanID {
+				if s.context.trace.root.Load().spanID != s.spanID {
 					keptChildren++
 				}
 			}

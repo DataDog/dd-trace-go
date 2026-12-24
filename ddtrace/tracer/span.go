@@ -747,7 +747,7 @@ func (s *Span) Root() *Span {
 	if ctx.trace == nil {
 		return nil
 	}
-	return ctx.trace.root
+	return ctx.trace.root.Load()
 }
 
 // SetUser associates user information to the current trace which the

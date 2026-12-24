@@ -380,9 +380,11 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 			context.trace = newTrace()
 		}
 	}
-	if context.trace.root == nil {
-		// first span in the trace can safely be assumed to be the root
-		context.trace.root = span
+	// The first span in the trace is the root. Spans that start concurrently
+	// from the same extracted context race here, so elect a single root with a
+	// compare-and-swap. Only the winner gets the flag, so only one span can own
+	// the root release.
+	if context.trace.root.CompareAndSwap(nil, span) {
 		span.isTraceRoot = true
 	}
 	// put span in context's trace
@@ -715,8 +717,10 @@ type trace struct {
 	// root specifies the root of the trace, if known; it is nil when a span
 	// context is extracted from a carrier, at which point there are no spans in
 	// the trace yet.
-	// Write-once during initialization in newSpanContext, read-only afterward.
-	root *Span
+	// newSpanContext sets it once with a compare-and-swap. Spans can start
+	// concurrently from the same extracted context, so only one of them may
+	// win and become the root.
+	root atomic.Pointer[Span]
 
 	// rootFlushed is set when partial flushing sends the local root before the
 	// trace completes. The root must stay out of the pool while unfinished spans
@@ -1291,7 +1295,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 	willSend := decisionKeep == samplingDecision(atomic.LoadUint32((*uint32)(&t.samplingDecision)))
 	spansToRelease := finishedSpans
 	var deferredRoot *trace
-	if t.root != nil {
+	if t.root.Load() != nil {
 		for i, s2 := range finishedSpans {
 			if s2.isTraceRoot {
 				t.rootFlushed = true
