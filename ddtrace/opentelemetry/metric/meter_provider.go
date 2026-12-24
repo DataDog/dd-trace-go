@@ -10,8 +10,6 @@ import (
 	"strings"
 
 	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
-	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/sdk/metric"
@@ -39,7 +37,13 @@ func init() {
 		if err != nil {
 			return false, err
 		}
-		return installed, startGoRuntimeMetrics(ctx)
+		if err := startGoRuntimeMetrics(ctx); err != nil {
+			if !installed {
+				return installed, err
+			}
+			return installed, &otelmetricsinstall.RuntimeRegistrationError{Err: err}
+		}
+		return installed, nil
 	}
 	otelmetricsinstall.ShutdownHook = func(ctx context.Context) error {
 		p := installedProvider
@@ -123,20 +127,10 @@ func NewMeterProviderWithContext(ctx context.Context, opts ...Option) (otelmetri
 		return nil, err
 	}
 
-	// If the caller configured a temporality selector (via WithDeltaTemporality,
-	// WithCumulativeTemporality, or WithTemporalitySelector), append it to the
-	// per-protocol exporter option slices so it overrides the hardcoded delta
-	// default that buildHTTPExporterOptions/buildGRPCExporterOptions set first.
-	// The build functions use last-wins ordering, so this append is sufficient.
-	if cfg.temporalitySelector != nil {
-		cfg.httpExporterOptions = append(cfg.httpExporterOptions,
-			otlpmetrichttp.WithTemporalitySelector(cfg.temporalitySelector))
-		cfg.grpcExporterOptions = append(cfg.grpcExporterOptions,
-			otlpmetricgrpc.WithTemporalitySelector(cfg.temporalitySelector))
-	}
-
-	// Create OTLP exporter with DD defaults (supports both HTTP and gRPC)
-	exporter, err := newDatadogOTLPExporter(ctx, cfg.httpExporterOptions, cfg.grpcExporterOptions)
+	// Create OTLP exporter with DD defaults (supports both HTTP and gRPC).
+	// A caller-configured temporality selector (WithDeltaTemporality,
+	// WithCumulativeTemporality, WithTemporalitySelector) overrides the delta default.
+	exporter, err := newDatadogOTLPExporter(ctx, cfg.httpExporterOptions, cfg.grpcExporterOptions, cfg.temporalitySelector)
 	if err != nil {
 		return nil, err
 	}

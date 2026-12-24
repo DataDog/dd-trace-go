@@ -31,7 +31,7 @@ on:
 
 env:
   GOPROXY: "https://proxy.golang.org|direct" # fall back to `direct` on any proxy error (5xx, timeout, dropped stream) -- not just 404/410, which is all a comma-separated GOPROXY falls through on
-  SYSTEM_TESTS_REF: db6e40eb51c2bcf5dfbf9b716f44ebfe11ec2a84 # Automated: Updated by .github/workflows/update-system-tests.yml.
+  SYSTEM_TESTS_REF: c651866936e0c8fbc0eed96d8fb6331b05ce4cb8 # Automated: Updated by .github/workflows/update-system-tests.yml.
 
 permissions:
   contents: read
@@ -56,6 +56,10 @@ jobs:
         id: detect
         uses: ./.github/actions/changed-components
   parametric-tests:
+    strategy:
+      matrix:
+        shard: [1, 2, 3, 4]
+    timeout-minutes: 30
     needs: [changes]
     if: >-
       (github.event_name != 'pull_request'
@@ -83,9 +87,15 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "oldstable"
+          # Workspace root is system-tests (no go.sum) and Go builds run inside
+          # the parametric container, so setup-go's built-in cache never hits.
+          cache: false
 
       - name: Build runner
         uses: ./.github/actions/install_runner
 
       - name: Run
-        run: ./run.sh PARAMETRIC
+        run: >-
+          ./run.sh PARAMETRIC
+          --splits=${{ strategy.job-total }}
+          --group=${{ matrix.shard }}

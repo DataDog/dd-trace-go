@@ -31,9 +31,11 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	appsecConfig "github.com/DataDog/dd-trace-go/v2/internal/appsec/config"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/crashtrackerstate"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
+	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	llmobsconfig "github.com/DataDog/dd-trace-go/v2/internal/llmobs/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -133,6 +135,8 @@ type tracer struct {
 
 	// stopOnce ensures the tracer is stopped exactly once.
 	stopOnce sync.Once
+	// telemetryStopOnce ensures telemetry shutdown runs once across concurrent Stop calls.
+	telemetryStopOnce sync.Once
 
 	// wg waits for all goroutines to exit when stopping.
 	wg sync.WaitGroup
@@ -249,6 +253,15 @@ func reportInitTime(start time.Time) {
 // any running tracer, meaning that calling it several times will result in a restart
 // of the tracer by replacing the current instance with a new one.
 func Start(opts ...StartOption) error {
+	if crashtrackerstate.SupervisorPending() {
+		log.Debug("tracer.Start deferred: this process becomes the crashtracker supervisor.")
+		crashtrackerstate.Defer(func() {
+			if err := Start(opts...); err != nil {
+				log.Error("Deferred tracer start failed: %s", err.Error())
+			}
+		})
+		return nil
+	}
 	return start(false, opts...)
 }
 
@@ -295,7 +308,7 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 	if t.config.otelRuntimeMetricsShouldBeEnabled {
 		installed, err := otelmetricsinstall.StartHook(gocontext.Background())
 		if err != nil {
-			log.Error("Failed to start OTel runtime metrics: %v", err.Error())
+			reportOtelRuntimeMetricsStartError(err)
 			t.config.otelRuntimeMetricsShouldBeEnabled = false
 		} else {
 			log.Debug("OTel runtime metrics enabled.")
@@ -313,7 +326,7 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 			// configuration conflict rather than a tracer failure.
 			l.Warn("Failed to enable runtime metrics v2: another runtime metrics emitter is already running in this process; the tracer will not emit runtime metrics v2 (set DD_RUNTIME_METRICS_V2_ENABLED=false to silence)", "err", err.Error())
 		} else {
-			l.Error("Failed to enable runtime metrics v2", "err", err.Error())
+			l.Error("Failed to enable runtime metrics v2", "err", err.Error()) //errtrack:ignore duplicate runtime-metrics emitter is application process state
 		}
 	}
 
@@ -394,6 +407,10 @@ func buildLLMObsConfig(c *config) (llmobsconfig.Config, error) {
 	}
 	if c.llmobsHTTPClient != nil {
 		cfg.TracerConfig.HTTPClient = c.llmobsHTTPClient
+	} else if resolvedAgentless && c.httpClientIsDefaultUDS {
+		// The tracer client targets the agent and may dial its Unix socket
+		// regardless of the intake URL.
+		cfg.TracerConfig.HTTPClient = nil
 	}
 	return cfg, nil
 }
@@ -414,14 +431,22 @@ func (t *tracer) startAppSec() {
 			if errors.Is(err, remoteconfig.ErrClientNotStarted) {
 				log.Debug("remoteconfig: client not started, remote configuration is disabled")
 			} else {
-				log.Warn("Remote config startup error: %s", err.Error())
+				reportRemoteConfigStartupError(err)
 			}
 		}
 	}
 	appsecopts := make([]appsecConfig.StartOption, 0, len(t.config.appsecStartOptions)+2)
 	appsecopts = append(appsecopts, t.config.appsecStartOptions...)
-	appsecopts = append(appsecopts, appsecConfig.WithRCConfig(cfg), appsecConfig.WithMetaStructAvailable(t.config.agent.load().metaStructAvailable))
+	appsecopts = append(appsecopts, appsecConfig.WithRCConfig(cfg), appsecConfig.WithMetaStructAvailable(t.metaStructAvailable()))
 	appsec.Start(appsecopts...)
+}
+
+// metaStructAvailable reports whether callers with a JSON fallback
+// (App and API Protection, Span.SetMetaStruct) can emit meta_struct tags.
+// In OTLP mode this returns false: agent discovery does not tell us whether
+// the OTLP receiver can restore structured report bytes.
+func (t *tracer) metaStructAvailable() bool {
+	return t.config.agent.load().metaStructAvailable && !t.otlpExportMode
 }
 
 // storeConfig stores the process level tracing context both in an in-memory file and
@@ -455,7 +480,7 @@ func storeConfig(c *config) {
 		// condition, not an actionable SDK defect, and reporting it would create
 		// fleet-wide false positives for hardened deployments (e.g. gVisor,
 		// locked-down seccomp profiles).
-		log.Error("failed to store the configuration: %s", err.Error())
+		log.Error("failed to store the configuration: %s", err.Error()) //errtrack:ignore runtime environment can deny memfd creation
 	}
 
 	err = otelprocesscontext.PublishProcessContext(metadata.toProcessContext())
@@ -550,9 +575,6 @@ func SetUser(s *Span, id string, opts ...UserMonitoringOption) {
 	s.SetUser(id, opts...)
 }
 
-// payloadQueueSize is the buffer size of the trace channel.
-const payloadQueueSize = 1000
-
 func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 	c, err := newConfig(opts...)
 	if err != nil {
@@ -560,7 +582,7 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 	}
 	statsd, err := newStatsdClient(c)
 	if err != nil {
-		log.Error("Runtime and health metrics disabled: %s", err.Error())
+		log.Error("Runtime and health metrics disabled: %s", err.Error()) //errtrack:ignore StatsD configuration or network failure
 		// We are not failing here because the error could be cause by
 		// a transitory issue.
 	}
@@ -601,7 +623,7 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 	if v := c.internalConfig.LogDirectory(); v != "" {
 		logFile, err = log.OpenFileAtPath(v)
 		if err != nil {
-			log.Warn("%s", err.Error())
+			log.Warn("%s", err.Error()) //errtrack:ignore user-selected log path failure
 			c.internalConfig.SetLogDirectory("", telemetry.OriginCalculated)
 		}
 	}
@@ -624,7 +646,7 @@ func newUnstartedTracer(opts ...StartOption) (t *tracer, err error) {
 		config:           c,
 		otlpExportMode:   otlpExportMode,
 		traceWriter:      writer,
-		out:              make(chan *chunk, payloadQueueSize),
+		out:              make(chan *chunk, c.internalConfig.PayloadQueueSize()),
 		stop:             make(chan struct{}),
 		flush:            make(chan chan<- struct{}),
 		rulesSampling:    rulesSampler,
@@ -683,6 +705,20 @@ func buildSharedAttrs(c *config, base, mainSvc *traceinternal.SpanAttributes) {
 // defaultAgentInfoPollInterval is the default interval at which the tracer
 // polls the agent's /info endpoint for capability updates.
 const defaultAgentInfoPollInterval = 5 * time.Second
+
+func reportOtelRuntimeMetricsStartError(err error) {
+	if registrationErr, ok := errors.AsType[*otelmetricsinstall.RuntimeRegistrationError](err); ok {
+		log.Error("Failed to start OTel runtime metrics: %v", err.Error()) //errtrack:ignore reported by ReportError below
+		telemetrylog.ReportError("Failed to start OTel runtime metrics", registrationErr.Err)
+		return
+	}
+	log.Error("Failed to start OTel runtime metrics: %v", err.Error()) //errtrack:ignore metrics exporter configuration or environment failure
+}
+
+func reportRemoteConfigStartupError(err error) {
+	log.Warn("Remote config startup error: %s", err.Error()) //errtrack:ignore reported by ReportError below
+	telemetrylog.ReportError("Remote config startup error", err)
+}
 
 // newTracer creates a new tracer and starts it.
 // NOTE: This function does NOT set the global tracer, which is required for
@@ -778,6 +814,7 @@ func (t *tracer) refreshAgentFeatures() {
 		// v1 became unavailable.
 		return
 	}
+	denied := false
 	if err != nil {
 		// errAgentFeaturesNotSupported means the agent returned 404 on /info,
 		// i.e. it doesn't support /info at all. Unlike a generic fetch error,
@@ -785,12 +822,12 @@ func (t *tracer) refreshAgentFeatures() {
 		// /info support, so an agent without /info cannot serve v1 either.
 		// Leave every other dynamic field at its last-known-good value — we
 		// have no fresh snapshot to refresh them from.
-		t.config.advanceTraceProtocolState(protoV04)
+		denied = t.config.advanceTraceProtocolState(protoV04)
 	} else {
 		if newFeatures.v1TracesAdvertised {
 			t.config.advanceTraceProtocolState(protoV1)
 		} else {
-			t.config.advanceTraceProtocolState(protoV04)
+			denied = t.config.advanceTraceProtocolState(protoV04)
 		}
 		// Atomically graft the startup-frozen static fields from the current
 		// snapshot onto the fresh dynamic snapshot. update() handles the CAS
@@ -811,6 +848,16 @@ func (t *tracer) refreshAgentFeatures() {
 			f.hasTelemetryProxy = current.hasTelemetryProxy
 			return f
 		})
+	}
+	// Polling also runs in CI Visibility and OTLP modes, which send no
+	// Datadog trace payloads. Skip the log and telemetry there.
+	if !t.config.usesAgentTraceWriter() {
+		return
+	}
+	if denied {
+		// Startup logs nothing when /info is unreachable, so log here.
+		// protoV04 is terminal, so this runs at most once.
+		logTraceProtocolDowngrade(t.config, t.config.internalConfig.AgentURL(), false)
 	}
 	proto := t.config.effectiveTraceProtocol()
 	if t.config.internalConfig.ReportEffectiveTraceProtocol(proto) {
@@ -934,10 +981,22 @@ func (c *chunk) releasableSpans() []*Span {
 	return c.spans
 }
 
+// clear drops references to spans held by this chunk and its slice backing
+// arrays, including trace.initialSpans when this chunk is trace.finalChunk.
+func (c *chunk) clear() {
+	clear(c.spans)
+	clear(c.spansToRelease)
+	c.spans = nil
+	c.spansToRelease = nil
+}
+
 func (t *tracer) processOutChunk(trace *chunk) {
+	origSpans := trace.spans
 	spansToRelease := trace.releasableSpans()
 	if trace.filterRejected {
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+		clear(origSpans)
+		trace.clear()
 		return
 	}
 	t.sampleChunk(trace)
@@ -945,6 +1004,8 @@ func (t *tracer) processOutChunk(trace *chunk) {
 		t.traceWriter.add(trace.spans)
 	}
 	releaseSpans(t.config.internalConfig.SpanPoolEnabled(), spansToRelease)
+	clear(origSpans)
+	trace.clear()
 }
 
 // sampleChunk applies single-span sampling to the provided trace.
@@ -981,6 +1042,7 @@ func (t *tracer) pushChunk(trace *chunk) {
 	tracerstats.Signal(tracerstats.SpansFinished, uint32(len(trace.spans)))
 	select {
 	case <-t.stop:
+		trace.clear()
 		return
 	default:
 	}
@@ -999,11 +1061,12 @@ func (t *tracer) pushChunk(trace *chunk) {
 		// finish() while s.mu is held. clear() acquires s.mu to serialize
 		// after finish(), so calling it here deadlocks the same goroutine.
 		// Dropped spans are GC'd instead.
+		trace.clear()
 	}
 	select {
 	case <-t.logDroppedTraces.C:
 		if t := atomic.SwapUint32(&t.totalTracesDropped, 0); t > 0 {
-			log.Error("%d traces dropped through payload queue", t)
+			log.Error("%d traces dropped through payload queue", t) //errtrack:ignore expected queue capacity already reported as a count
 		}
 	default:
 	}
@@ -1070,7 +1133,8 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	if id == 0 {
 		id = generateSpanID(startTime)
 	}
-	span := acquireSpan(poolEnabled)
+	needsNewTrace := context == nil || context.baggageOnly || context.trace == nil // +checklocksignore - Read-only after init.
+	span, preCtx, preTrace := acquireSpanWithContext(poolEnabled, needsNewTrace)
 	span.name = operationName
 	span.service = parentService // inherit from parent if available
 	span.serviceSource = parentServiceSource
@@ -1080,6 +1144,14 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	span.start = startTime
 	span.integration = "manual"
 	span.meta.SwapSharedAttrs(sharedAttrs) // COW: shared until a per-span field is set
+	metaHint := len(opts.Tags)
+	if needsNewTrace && metaHint > 0 {
+		// Root spans also receive trace-level tags on finish (_dd.p.dm, _dd.p.tid,
+		// _dd.sdk.otlp_export, git metadata), so include them in the map sizing hint
+		// to avoid allocating a small map and immediately rehashing it.
+		metaHint += 4
+	}
+	span.meta.ReserveIfLargeEnough(metaHint)
 
 	span.spanLinks = append(span.spanLinks, opts.SpanLinks...)
 
@@ -1102,7 +1174,10 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
 	// context.trace.root = span, making the nil check unreliable afterward.
 	isRootSpan := context == nil || context.trace == nil || context.trace.root == nil
-	span.context = newSpanContext(span, context)
+	span.context = initSpanContext(preCtx, preTrace, span, context)
+	if isRootSpan && context != nil && illmobs.Enabled() {
+		activateInboundLLMObsContext(span.context)
+	}
 	if pprofContext != nil {
 		setLLMObsPropagatingTags(pprofContext, span.context)
 	}
@@ -1236,7 +1311,7 @@ func (t *tracer) startSpan(operationName, ciVisibilityTracerType string, options
 		case t.abandonedSpansDebugger.In <- newAbandonedSpanCandidate(span, false):
 			// ok
 		default:
-			log.Error("Abandoned spans channel full, disregarding span.")
+			log.Error("Abandoned spans channel full, disregarding span.") //errtrack:ignore per-span queue capacity limit
 		}
 	}
 	if span.metrics[keyTopLevel] == 1 {
@@ -1348,7 +1423,7 @@ func (t *tracer) Stop() {
 		ctx, cancel := gocontext.WithTimeout(gocontext.Background(), 5*time.Second)
 		defer cancel()
 		if err := otelmetricsinstall.ShutdownHook(ctx); err != nil {
-			log.Error("Failed to shut down OTel meter provider: %v", err.Error())
+			log.Error("Failed to shut down OTel meter provider: %v", err.Error()) //errtrack:ignore exporter or network shutdown failure
 		}
 	}
 	t.statsd.Close()
@@ -1357,12 +1432,42 @@ func (t *tracer) Stop() {
 	}
 	appsec.Stop()
 	remoteconfig.Stop()
+	// Flush telemetry before closing the log file so StopApp diagnostics still land.
+	// Interim tracer/profiler ownership handshake for the global telemetry client;
+	// to be superseded by shared client control (see TODO at newTracer, APMAPI-1771).
+	t.telemetryStopOnce.Do(func() {
+		client := t.telemetry
+		t.telemetry = nil
+		if client == nil {
+			return
+		}
+		telemetry.ProductStopped(telemetry.NamespaceTracers)
+		if telemetry.GlobalClient() != client {
+			// StartApp ignored this client because another product already owns
+			// the global one. Close the leftover so its ticker does not leak.
+			client.Close()
+			return
+		}
+		if traceprof.ProfilerEnabled() {
+			// Profiler started after us and still shares this client. Mark the
+			// tracer product stopped and flush, but leave the app running.
+			// TODO: profiler.Stop() never stops telemetry, so when the profiler is
+			// the last product to stop, app-stopped is never sent and the client's
+			// ticker goroutine lives until process exit. Follow-up: profiler.Stop()
+			// should send ProductStopped(NamespaceProfilers) and StopApp() when it
+			// owns the global client.
+			client.Flush()
+			return
+		}
+		telemetry.StopApp()
+	})
+	// StartApp sends the app-started payload from a background goroutine. An
+	// in-flight flush can park its keep-alive connection in the idle pool after
+	// CloseIdleConnections runs, so wait for the flush first.
+	telemetry.WaitForStartAppFlush()
 	// Close log file last to account for any logs from the above calls
 	if t.logFile != nil {
 		t.logFile.Close()
-	}
-	if t.telemetry != nil {
-		t.telemetry.Close()
 	}
 	t.config.httpClient.CloseIdleConnections()
 }
@@ -1503,7 +1608,7 @@ func (t *tracer) submitAbandonedSpan(s *Span, finished bool) {
 	case t.abandonedSpansDebugger.In <- newAbandonedSpanCandidate(s, finished):
 		// ok
 	default:
-		log.Error("Abandoned spans channel full, disregarding span.")
+		log.Error("Abandoned spans channel full, disregarding span.") //errtrack:ignore per-span queue capacity limit
 	}
 }
 
@@ -1512,9 +1617,12 @@ func (t *tracer) submitChunk(c *chunk) {
 	if c.filterRejected {
 		t.emitFilterDrop(len(c.spans))
 	} else {
-		stats := make([]*tracerStatSpan, 0, len(c.spans))
-		for _, span := range c.spans {
+		var stats []*tracerStatSpan
+		for i, span := range c.spans {
 			if span != nil && span.statSpan != nil {
+				if stats == nil {
+					stats = make([]*tracerStatSpan, 0, len(c.spans)-i)
+				}
 				stats = append(stats, span.statSpan)
 			}
 		}

@@ -7,6 +7,10 @@ package wrap
 
 import (
 	"net/http"
+	"net/url"
+	pathpkg "path"
+	"reflect"
+	"sync"
 
 	internal "github.com/DataDog/dd-trace-go/contrib/net/http/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/contrib/net/http/v2/internal/pattern"
@@ -78,6 +82,98 @@ func (mux *ServeMux) HandleFunc(pttrn string, handlerFunc func(http.ResponseWrit
 	mux.Handle(pttrn, http.HandlerFunc(handlerFunc))
 }
 
+// matchedRoute returns the route that ServeMux selects for r, for API Security,
+// given the handler and the pattern that ServeMux.Handler returns for r: it is
+// known before AppSec can block the request, and a handler that changes its path
+// values (SetPathValue) does not change it. Its path is the path that ServeMux
+// matches: the escaped path, cleaned but for CONNECT.
+//
+// A redirect that ServeMux generates gets the registered pattern that it leads to,
+// but for CONNECT: the pattern of its trailing-slash redirect is the redirect
+// path, which is request data, and gets no route. A request that ServeMux answers
+// without a pattern ("*") gets no route, as all requests with
+// GODEBUG=httpmuxgo121=1, whose patterns are literal paths.
+func matchedRoute(mux *http.ServeMux, r *http.Request, h http.Handler, pttrn string) httpsec.MatchedRoute {
+	if r.RequestURI == "*" || legacyServeMux() || r.Method == http.MethodConnect && !isPattern(mux, r, h, pttrn) {
+		return httpsec.MatchedRoute{}
+	}
+	path := r.URL.EscapedPath()
+	if r.Method != http.MethodConnect {
+		path = cleanPath(path)
+	}
+	return httpsec.MatchedRoute{Route: pattern.Route(pttrn), Path: path}
+}
+
+// isPattern reports that pttrn, which mux.Handler returns with h for the
+// CONNECT request r, is a registered pattern. ServeMux generates a redirect
+// handler for the trailing-slash redirect of a CONNECT request, with the redirect
+// path as its pattern, which is request data. A registered pattern matches r: a
+// ServeMux with only that pattern serves r with its handler. From Go 1.27, the
+// redirect path is r's escaped path with a "/" added, so it never matches r: that
+// ServeMux redirects r again, or rejects the path as a pattern. Before, it is r's
+// cleaned path with a "/" added, which matches r when cleaning shortens the path
+// (/a/b/.. redirects to /a/), as a registered pattern /a/ does. ServeMux redirects
+// when r's path with a "/" added matches a pattern exactly: a registered pattern
+// serves that path itself.
+func isPattern(mux *http.ServeMux, r *http.Request, h http.Handler, pttrn string) (registered bool) {
+	if reflect.TypeOf(h) != redirectHandlerType {
+		return true
+	}
+	if cleaned := cleanPath(r.URL.Path); cleaned != r.URL.Path && pttrn == cleaned+"/" {
+		slashed := r.Clone(r.Context())
+		slashed.URL.Path += "/"
+		if slashed.URL.RawPath != "" {
+			slashed.URL.RawPath += "/"
+		}
+		_, served := mux.Handler(slashed)
+		return served == pttrn
+	}
+	defer func() {
+		if recover() != nil {
+			registered = false
+		}
+	}()
+	probe := http.NewServeMux()
+	probe.Handle(pttrn, patternProbe{})
+	served, _ := probe.Handler(r)
+	return served == http.Handler(patternProbe{})
+}
+
+// patternProbe is the handler of the probe ServeMux of isPattern.
+type patternProbe struct{}
+
+func (patternProbe) ServeHTTP(http.ResponseWriter, *http.Request) {}
+
+// redirectHandlerType is the type of the handler of a redirect that ServeMux
+// generates.
+var redirectHandlerType = reflect.TypeOf(http.RedirectHandler("/", http.StatusTemporaryRedirect))
+
+// legacyServeMux reports that ServeMux uses the matcher of GODEBUG=httpmuxgo121=1,
+// which net/http selects when it starts: a probe ServeMux does not match a
+// wildcard.
+var legacyServeMux = sync.OnceValue(func() bool {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/{a}", func(http.ResponseWriter, *http.Request) {})
+	_, pttrn := mux.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: "/x"}})
+	return pttrn != "/{a}"
+})
+
+// cleanPath returns the path that ServeMux redirects a request to: path.Clean,
+// which keeps a trailing "/".
+func cleanPath(p string) string {
+	if p == "" {
+		return "/"
+	}
+	if p[0] != '/' {
+		p = "/" + p
+	}
+	cleaned := pathpkg.Clean(p)
+	if p[len(p)-1] == '/' && cleaned != "/" {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
 // ServeHTTP dispatches the request to the handler
 // whose pattern most closely matches the request URL.
 // We only need to rewrite this function to be able to trace
@@ -88,7 +184,7 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// get the resource associated to this request
-	_, pttrn := mux.Handler(r)
+	h, pttrn := mux.Handler(r)
 	var route string
 	if mux.cfg.OTelSemanticsEnabled {
 		route = pattern.Path(pttrn)
@@ -102,7 +198,8 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	so := make([]tracer.StartSpanOption, len(mux.cfg.SpanOpts), len(mux.cfg.SpanOpts)+1)
 	copy(so, mux.cfg.SpanOpts)
 	so = append(so, httptrace.HeaderTagsFromRequest(r, mux.cfg.HeaderTags))
-	TraceAndServe(mux.ServeMux, w, r, &httptrace.ServeConfig{
+	matched := matchedRoute(mux.ServeMux, r, h, pttrn)
+	traceAndServe(mux.ServeMux, w, r, &httptrace.ServeConfig{
 		Service:              mux.cfg.ServiceName,
 		ServiceSource:        mux.cfg.ServiceSource,
 		Framework:            "net/http",
@@ -111,5 +208,5 @@ func (mux *ServeMux) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Route:                route,
 		OTelSemanticsEnabled: &mux.cfg.OTelSemanticsEnabled,
 		IsStatusError:        mux.cfg.IsStatusError,
-	})
+	}, &matched)
 }

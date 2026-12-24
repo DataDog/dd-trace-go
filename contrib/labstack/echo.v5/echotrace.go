@@ -149,9 +149,12 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			// serve the request to the next middleware
 			err := next(c)
 			var echoStatus int
-			if err != nil && !shouldIgnoreError(cfg, err) {
+			// errIgnored is set when WithErrorCheck excludes err. The status is still
+			// the one err produces, only the error is not reported.
+			errIgnored := err != nil && shouldIgnoreError(cfg, err)
+			if err != nil {
 				echoStatus = statusFromError(cfg, c, err)
-				if cfg.isStatusError(echoStatus) {
+				if !errIgnored && cfg.isStatusError(echoStatus) {
 					finishOpts = append(finishOpts, tracer.WithError(err))
 				}
 			} else if status := responseStatus(c); status > 0 {
@@ -171,7 +174,7 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			}
 			defer func() {
 				finishSpans(echoStatus, func(status int) bool {
-					if cfg.isStatusError(status) {
+					if !errIgnored && cfg.isStatusError(status) {
 						if statusErr := errorFromStatusCode(status); !shouldIgnoreError(cfg, statusErr) {
 							return true
 						}

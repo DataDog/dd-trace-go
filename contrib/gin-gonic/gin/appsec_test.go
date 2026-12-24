@@ -490,3 +490,49 @@ func TestBlocking(t *testing.T) {
 		}
 	})
 }
+
+func TestAppSecPanic(t *testing.T) {
+	testutils.StartAppSec(t)
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	// With AppSec on the handler chain runs inside useAppSec, so a panic there
+	// must still be seen by the middleware and reported as a 500.
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(Middleware("appsec"))
+	router.GET("/boom", func(*gin.Context) {
+		panic("boom")
+	})
+
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+	require.Equal(t, http.StatusInternalServerError, w.Code)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	require.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+	require.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+}
+
+// TestHidesEscapedColon checks that a route that gin reports with more ":name"
+// than gin bound name, as gin (v1.11+) reports an escaped "\:", is not reported.
+func TestHidesEscapedColon(t *testing.T) {
+	for _, tc := range []struct {
+		route  string
+		params gin.Params
+		want   bool
+	}{
+		{"/build:id/:id", gin.Params{{Key: "id", Value: "sample"}}, true},
+		{"/d/:id/:id", gin.Params{{Key: "id", Value: "1"}, {Key: "id", Value: "2"}}, false},
+		{"/actions/build:start", nil, false},
+		{"/users/:id", gin.Params{{Key: "id", Value: "1"}}, false},
+		{"/a:b/:id", gin.Params{{Key: "id", Value: "1"}}, false},
+		{"/build:id/:id/*rest", gin.Params{{Key: "id", Value: "x"}, {Key: "rest", Value: "/y"}}, true},
+		{"/build:id/*id", gin.Params{{Key: "id", Value: "/y"}}, true},
+		{"/files/:dir/*path", gin.Params{{Key: "dir", Value: "a"}, {Key: "path", Value: "/b"}}, false},
+		{"/d/:id/:id/*rest", gin.Params{{Key: "id", Value: "1"}, {Key: "id", Value: "2"}, {Key: "rest", Value: "/z"}}, false},
+	} {
+		require.Equal(t, tc.want, hidesEscapedColon(tc.route, tc.params), tc.route)
+	}
+}

@@ -34,6 +34,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
@@ -63,6 +64,80 @@ func (r *agentInfoJSONRoundTripper) RoundTrip(*http.Request) (*http.Response, er
 		Header:     make(http.Header),
 		Body:       io.NopCloser(strings.NewReader(r.body)),
 	}, nil
+}
+
+func TestLLMObsClientWithUnixAgent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix domain sockets")
+	}
+	// Keep the path below the Unix socket path limit on macOS.
+	dir, err := os.MkdirTemp("", "dd")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "apm.sock")
+	t.Setenv("DD_TRACE_AGENT_URL", "unix://"+socket)
+	t.Setenv("DD_LLMOBS_AGENTLESS_ENABLED", "")
+
+	t.Setenv("DD_API_KEY", "0123456789abcdef0123456789abcdef")
+	cfg, err := newConfig(WithLLMObsMLApp("test"))
+	require.NoError(t, err)
+	llm, err := buildLLMObsConfig(cfg)
+	require.NoError(t, err)
+	require.True(t, llm.AgentlessEnabled)
+
+	// The agent starts after the tracer has selected agentless mode.
+	listener, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	agent := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/info" {
+			fmt.Fprint(w, `{"endpoints":["/evp_proxy/v2/"]}`)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	agent.Listener.Close()
+	agent.Listener = listener
+	agent.Start()
+	defer agent.Close()
+
+	intake := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	closed := make(chan struct{}, 1)
+	intake.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			closed <- struct{}{}
+		}
+	}
+	intake.StartTLS()
+	defer intake.Close()
+	require.NoError(t, llmobs.Start(llm, &llmobsTracerAdapter{}, nil))
+	t.Cleanup(llmobs.Stop)
+	active, err := llmobs.ActiveLLMObs()
+	require.NoError(t, err)
+	client := active.Config.TracerConfig.HTTPClient
+	client.Transport.(*http.Transport).TLSClientConfig = intake.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	resp, err := client.Get(intake.URL)
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+	llmobs.Stop()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("idle intake connection still open after LLMObs shutdown")
+	}
+
+	// A tracer starting after agent discovery should still use the socket.
+	cfg, err = newConfig()
+	require.NoError(t, err)
+	llm, err = buildLLMObsConfig(cfg)
+	require.NoError(t, err)
+	require.False(t, llm.AgentlessEnabled)
+	resp, err = llm.TracerConfig.HTTPClient.Get(cfg.internalConfig.AgentURL().String())
+	require.NoError(t, err)
+	resp.Body.Close()
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 }
 
 func TestFetchAgentFeaturesTraceFilters(t *testing.T) {
@@ -461,7 +536,7 @@ func TestAgentIntegration(t *testing.T) {
 		defer clearIntegrationsForTests()
 
 		cfg.loadContribIntegrations(nil)
-		assert.Equal(t, 62, len(cfg.integrations))
+		assert.Equal(t, 63, len(cfg.integrations))
 		for integrationName, v := range cfg.integrations {
 			assert.False(t, v.Instrumented, "integrationName=%s", integrationName)
 		}
@@ -1196,6 +1271,79 @@ func TestTraceRetry(t *testing.T) {
 		c, err := newTestConfig(WithRetryInterval(10))
 		assert.NoError(t, err)
 		assert.Equal(t, 10*time.Second, c.internalConfig.RetryInterval())
+	})
+}
+
+func TestPayloadQueueSize(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		c, err := newTestConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
+	})
+	// Reading DD_TRACE_PAYLOAD_QUEUE_SIZE goes through internal/config's
+	// provider, whose env source reads via internal/env (never os.Getenv).
+	t.Run("env var", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "2000")
+		c, err := newTestConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, 2000, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("env var sets queue capacity", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "2000")
+		tr, err := newUnstartedTracer(WithAgentTimeout(2), withNoopInfoHTTPClient())
+		require.NoError(t, err)
+		defer tr.statsd.Close()
+		assert.Equal(t, 2000, cap(tr.out))
+	})
+	// The channel allocation in newUnstartedTracer panics with
+	// "makechan: size out of range" for unbounded values, so the config
+	// must clamp before it reaches make(chan *chunk, ...).
+	t.Run("env var above max keeps default capacity", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "1000000000000")
+		tr, err := newUnstartedTracer(WithAgentTimeout(2), withNoopInfoHTTPClient())
+		require.NoError(t, err)
+		defer tr.statsd.Close()
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, cap(tr.out))
+	})
+	t.Run("env var below 1 falls back to default", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "0")
+		c, err := newTestConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("non-numeric env var falls back to default", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "one-thousand")
+		c, err := newTestConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("env var above max falls back to default", func(t *testing.T) {
+		// A value this large would panic with "makechan: size out of range".
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "1000000000000")
+		c, err := newTestConfig()
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("option", func(t *testing.T) {
+		c, err := newTestConfig(WithPayloadQueueSize(2500))
+		assert.NoError(t, err)
+		assert.Equal(t, 2500, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("option overrides env var", func(t *testing.T) {
+		t.Setenv("DD_TRACE_PAYLOAD_QUEUE_SIZE", "2000")
+		c, err := newTestConfig(WithPayloadQueueSize(2500))
+		assert.NoError(t, err)
+		assert.Equal(t, 2500, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("option below 1 falls back to default", func(t *testing.T) {
+		c, err := newTestConfig(WithPayloadQueueSize(0))
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
+	})
+	t.Run("option above max falls back to default", func(t *testing.T) {
+		c, err := newTestConfig(WithPayloadQueueSize(internalconfig.MaxPayloadQueueSize + 1))
+		assert.NoError(t, err)
+		assert.Equal(t, internalconfig.DefaultPayloadQueueSize, c.internalConfig.PayloadQueueSize())
 	})
 }
 
@@ -2821,4 +2969,22 @@ func TestAgentEnabledWithAgentlessEnvOnly(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, c.agentEnabled(), "agent must remain enabled when CI Visibility is off")
 	assert.False(t, c.internalConfig.CIVisibilityAgentlessActive(), "agentless mode must not be active without CI Visibility")
+}
+
+func TestLLMObsAgentlessKeepsCustomHTTPClient(t *testing.T) {
+	for _, agentURL := range []string{"http://localhost:8126", "unix:///unused.sock"} {
+		for _, agentless := range []string{"true", ""} {
+			t.Run(agentURL+"/agentless="+agentless, func(t *testing.T) {
+				t.Setenv("DD_TRACE_AGENT_URL", agentURL)
+				t.Setenv("DD_LLMOBS_AGENTLESS_ENABLED", agentless)
+				client := &http.Client{Transport: &agentInfoJSONRoundTripper{body: "{}"}}
+				cfg, err := newConfig(WithHTTPClient(client))
+				require.NoError(t, err)
+				llm, err := buildLLMObsConfig(cfg)
+				require.NoError(t, err)
+				require.True(t, llm.AgentlessEnabled)
+				require.Same(t, client, llm.TracerConfig.HTTPClient)
+			})
+		}
+	}
 }

@@ -38,6 +38,9 @@ type ServeConfig struct {
 	// RouteSet reports whether a router resolved Route, including an empty result when no route matched.
 	// When true, TraceAndServe does not infer an OpenTelemetry route from Request.Pattern.
 	RouteSet bool
+	// Endpoint is the http.endpoint value when the caller already computed it with [HTTPEndpoint], for
+	// example from a cleaned request path. When empty, it is computed from Route and the request.
+	Endpoint string
 	// Internal: This field exists to avoid per-request global lookups.
 	// For internal use, it must match the resolved global config DD_TRACE_OTEL_SEMANTICS_ENABLED,
 	// as this option is not configurable per-request.
@@ -66,6 +69,20 @@ type ServeConfig struct {
 // It returns the "traced" http.ResponseWriter and http.Request, an additional afterHandle function
 // that should be executed after the Handler runs, and a handled bool that instructs if the request has been handled
 // or not - in case it was handled, the original handler should not run.
+//
+// A deferred afterHandle records a panic of the handler with [RecordPanic] and panics again with the same value.
+//
+// The returned writer records a Flush or a Hijack as "response started", so
+// that AppSec does not write a block response after a response that is already
+// sent. This applies when the handler calls Flush or Hijack on the returned
+// writer, directly or through [http.ResponseController]. A Flush counts only
+// when it is known to be on the wire: the writer directly under it is a known
+// server writer (net/http, golang.org/x/net/http2, httptest.ResponseRecorder),
+// or another writer from BeforeHandle that recorded it. A successful Hijack
+// always counts. In all other cases the behavior is unchanged. For example,
+// these are not counted: a pass-through writer between the server and
+// BeforeHandle that forwards Flush, and an Unwrap-only writer there that lets a
+// [http.ResponseController] go around the returned writer.
 func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (http.ResponseWriter, *http.Request, func(), bool) {
 	if cfg == nil {
 		cfg = new(ServeConfig)
@@ -80,7 +97,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	if cfg.Resource != "" {
 		opts = append(opts, tracer.ResourceName(cfg.Resource))
 	}
-	endpointOpt, endpointFn := handleHTTPEndpoint(cfg.Route, r)
+	endpointOpt, endpointFn := handleHTTPEndpoint(cfg.Route, cfg.Endpoint, r)
 	opts = append(opts, endpointOpt)
 
 	appsecEnabled := appsec.Enabled()
@@ -99,27 +116,39 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	span, ctx, finishSpans := startRequestSpan(r, ipTags, opts...)
 	rw, ddrw := wrapResponseWriter(w)
 	rt := r.WithContext(ctx)
-	closeSpan := func() {
-		finishSpans(ddrw.status, cfg.IsStatusError, cfg.FinishOpts...)
-	}
-	afterHandle := closeSpan
+	var secAfterHandle func()
 	handled := false
 	if appsecEnabled {
 		appsecConfig := &httpsec.Config{
-			Framework:   cfg.Framework,
-			Route:       renamedRoute(cfg.Route, endpointFn(), r.URL.EscapedPath()),
-			RouteParams: cfg.RouteParams,
-			ClientIP:    clientIP,
+			Framework:     cfg.Framework,
+			Route:         renamedRoute(cfg.Route, endpointFn(), r.URL.EscapedPath()),
+			RouteInferred: cfg.Route == "",
+			RouteParams:   cfg.RouteParams,
+			ClientIP:      clientIP,
 		}
 
-		secW, secReq, secAfterHandle, secHandled := httpsec.BeforeHandle(rw, rt, AppSecSpanTagSetter(span, otelSemanticsEnabled()), appsecConfig)
-		afterHandle = func() {
-			secAfterHandle()
-			closeSpan()
+		rw, rt, secAfterHandle, handled = httpsec.BeforeHandle(rw, rt, AppSecSpanTagSetter(span, otelSemanticsEnabled()), appsecConfig)
+	}
+	afterHandle := func() {
+		var v any
+		if !recoverHidesNilPanics() {
+			v = recover()
 		}
-		rw = secW
-		rt = secReq
-		handled = secHandled
+		panicked := v != nil && v != http.ErrAbortHandler
+		if panicked {
+			recordPanic(span, v, noDebugStackFinishOpts(cfg.FinishOpts))
+		}
+		if secAfterHandle != nil {
+			secAfterHandle()
+		}
+		status := ddrw.Status()
+		if panicked && !ddrw.Committed() {
+			status = http.StatusInternalServerError
+		}
+		finishSpans(status, cfg.IsStatusError, cfg.FinishOpts...)
+		if v != nil {
+			panic(v)
+		}
 	}
 	return rw, rt, afterHandle, handled
 }
@@ -127,7 +156,7 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 // HTTPEndpointTag returns a start option that sets http.route (when non-empty) and http.endpoint,
 // using HTTPEndpoint to select the endpoint value.
 func HTTPEndpointTag(route string, r *http.Request) tracer.StartSpanOption {
-	opt, _ := handleHTTPEndpoint(route, r)
+	opt, _ := handleHTTPEndpoint(route, "", r)
 	return opt
 }
 
@@ -149,10 +178,9 @@ func HTTPEndpoint(route string, r *http.Request) (string, bool) {
 	return route, true
 }
 
-// handleHTTPEndpoint tags the span with http.endpoint based on the resource renaming configuration and returns the computed endpoint.
-func handleHTTPEndpoint(route string, r *http.Request) (tracer.StartSpanOption, func() string) {
-	var endpoint string
-
+// handleHTTPEndpoint tags the span with http.endpoint and returns the endpoint. A non-empty endpoint is used
+// as is; otherwise it is computed from the resource renaming configuration.
+func handleHTTPEndpoint(route, endpoint string, r *http.Request) (tracer.StartSpanOption, func() string) {
 	return func(sc *tracer.StartSpanConfig) {
 			if sc.Tags == nil {
 				return
@@ -161,11 +189,13 @@ func handleHTTPEndpoint(route string, r *http.Request) (tracer.StartSpanOption, 
 				sc.Tags[ext.HTTPRoute] = route
 			}
 
-			var ok bool
-			endpoint, ok = HTTPEndpoint(route, r)
-			if ok {
-				sc.Tags[ext.HTTPEndpoint] = endpoint
+			if endpoint == "" {
+				var ok bool
+				if endpoint, ok = HTTPEndpoint(route, r); !ok {
+					return
+				}
 			}
+			sc.Tags[ext.HTTPEndpoint] = endpoint
 		}, func() string {
 			return endpoint
 		}

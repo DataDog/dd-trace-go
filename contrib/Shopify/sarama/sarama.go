@@ -12,6 +12,7 @@ package sarama // import "github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/
 import (
 	"context"
 	"math"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/datastreams/options"
@@ -64,6 +65,9 @@ func newConsumerSpanConfig(cfg *config) *tracer.StartSpanConfig {
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 	}
+	if len(cfg.brokerAddrs) > 0 {
+		opts = append(opts, tracer.Tag(ext.KafkaBootstrapServers, strings.Join(cfg.brokerAddrs, ",")))
+	}
 	return tracer.NewStartSpanConfig(opts...)
 }
 
@@ -76,6 +80,18 @@ func WrapPartitionConsumer(pc sarama.PartitionConsumer, opts ...Option) sarama.P
 	for _, opt := range opts {
 		opt.apply(cfg)
 	}
+	wrapped := wrapPartitionConsumer(pc, cfg)
+	// Each call starts a fetch of its own, so wrapping N partition consumers
+	// starts N fetches. Wrap the consumer instead to share one fetch.
+	if cfg.dataStreamsEnabled && len(cfg.brokerAddrs) > 0 {
+		wrapped.closeAsync = append(wrapped.closeAsync, startClusterIDFetch(cfg))
+	}
+	return wrapped
+}
+
+// wrapPartitionConsumer wraps pc with the given config. It does not start a
+// cluster ID fetch: the owner of cfg is responsible for it.
+func wrapPartitionConsumer(pc sarama.PartitionConsumer, cfg *config) *partitionConsumer {
 	instr.Logger().Debug("contrib/Shopify/sarama: Wrapping Partition Consumer: %#v", cfg)
 	wrapped := &partitionConsumer{
 		PartitionConsumer: pc,
@@ -131,27 +147,24 @@ func WrapPartitionConsumer(pc sarama.PartitionConsumer, opts ...Option) sarama.P
 		}
 		close(wrapped.messages)
 	}()
-	if cfg.dataStreamsEnabled && len(cfg.brokerAddrs) > 0 {
-		wrapped.closeAsync = append(wrapped.closeAsync, startClusterIDFetch(cfg))
-	}
 	return wrapped
 }
 
 type consumer struct {
 	sarama.Consumer
-	opts       []Option
 	cfg        *config
 	closeAsync []func()
 }
 
 // ConsumePartition invokes Consumer.ConsumePartition and wraps the resulting
-// PartitionConsumer.
+// PartitionConsumer. The PartitionConsumer shares the consumer's config, so it
+// reports the cluster ID fetched by the consumer without fetching it again.
 func (c *consumer) ConsumePartition(topic string, partition int32, offset int64) (sarama.PartitionConsumer, error) {
 	pc, err := c.Consumer.ConsumePartition(topic, partition, offset)
 	if err != nil {
 		return pc, err
 	}
-	return WrapPartitionConsumer(pc, c.opts...), nil
+	return wrapPartitionConsumer(pc, c.cfg), nil
 }
 
 // Close shuts down the consumer and cancels any in-flight async jobs.
@@ -173,7 +186,6 @@ func WrapConsumer(c sarama.Consumer, opts ...Option) sarama.Consumer {
 	}
 	wrapped := &consumer{
 		Consumer: c,
-		opts:     opts,
 		cfg:      cfg,
 	}
 	if cfg.dataStreamsEnabled && len(cfg.brokerAddrs) > 0 {
@@ -189,10 +201,11 @@ type syncProducer struct {
 	closeAsync []func() // async jobs to cancel and wait for on Close
 	// spanCfg holds the tags that are constant for every message produced
 	// through this producer (component, span kind, messaging system, service
-	// name, and any static analytics rate). It is built once when the
-	// producer is wrapped (see newProducerSpanConfig) and merged into each
-	// message span via WithStartSpanConfig, instead of rebuilding a Tag()
-	// closure per tag on every message.
+	// name, any static analytics rate, and the bootstrap servers set with
+	// WithBrokers). It is built once when the producer is wrapped (see
+	// newProducerSpanConfig) and merged into each message span via
+	// WithStartSpanConfig, instead of rebuilding a Tag() closure per tag on
+	// every message.
 	spanCfg *tracer.StartSpanConfig
 }
 
@@ -266,26 +279,108 @@ func WrapSyncProducer(saramaConfig *sarama.Config, producer sarama.SyncProducer,
 
 type asyncProducer struct {
 	sarama.AsyncProducer
-	input      chan *sarama.ProducerMessage
-	successes  chan *sarama.ProducerMessage
-	errors     chan *sarama.ProducerError
+	input     chan *sarama.ProducerMessage
+	successes chan *sarama.ProducerMessage
+	errors    chan *sarama.ProducerError
+	// flush carries waitForInput requests to the forwarding goroutine, which
+	// closes the request channel once no earlier message is waiting for Sarama.
+	flush chan chan struct{}
+	// closing carries Close's request for the errors the caller has not read.
+	// See Close.
+	closing chan chan *sarama.ProducerError
+	// done is closed when the forwarding goroutine exits.
+	done       chan struct{}
 	closeAsync []func() // async jobs to cancel and wait for on Close
 }
 
-// Close shuts down the async producer and cancels any in-flight async jobs.
+// waitForInput returns once every message the caller sent on Input before
+// this call has been handed to the underlying producer's Input channel, or
+// once the forwarding goroutine has exited.
+//
+// A send on the wrapper's Input completes as soon as the forwarding goroutine
+// receives the message, before it is passed to Sarama. Without this barrier a
+// Close, AsyncClose, CommitTxn or AbortTxn issued right after a send can reach
+// Sarama before the message does. Sarama orders these operations after
+// earlier messages because they go through its own input channel.
+//
+// While a caller waits here, the forwarding goroutine keeps reading Sarama's
+// successes and errors, so the wait never depends on the caller reading them.
+func (p *asyncProducer) waitForInput() {
+	ready := make(chan struct{})
+	select {
+	case p.flush <- ready:
+	case <-p.done:
+		return
+	}
+	select {
+	case <-ready:
+	case <-p.done:
+	}
+}
+
+// CommitTxn commits the current transaction, including every message sent
+// on Input before the call.
+func (p *asyncProducer) CommitTxn() error {
+	p.waitForInput()
+	return p.AsyncProducer.CommitTxn()
+}
+
+// AbortTxn aborts the current transaction, including every message sent on
+// Input before the call.
+func (p *asyncProducer) AbortTxn() error {
+	p.waitForInput()
+	return p.AsyncProducer.AbortTxn()
+}
+
+// Close shuts down the async producer after every message sent on Input
+// before the call has been handed to it, and cancels any in-flight async jobs.
+//
+// Like Sarama's Close, it returns the errors that the caller has not read from
+// Errors as sarama.ProducerErrors, in order, and discards the successes that
+// the caller has not read. That includes the errors that the wrapper has
+// already taken from Sarama, for example while waiting for earlier input. A
+// caller that reads Errors during Close gets each error either from Errors or
+// in the returned error, not both.
 func (p *asyncProducer) Close() error {
+	p.waitForInput()
 	for _, stop := range p.closeAsync {
 		stop()
 	}
-	return p.AsyncProducer.Close()
+	unread := make(chan *sarama.ProducerError)
+	select {
+	case p.closing <- unread:
+	case <-p.done:
+		// The forwarding goroutine has stopped because Sarama's result
+		// channels are closed, so there is nothing left to collect.
+		return p.AsyncProducer.Close()
+	}
+	// Sarama's Close would compete with the forwarding goroutine for the
+	// remaining errors, so shut Sarama down without it and let the forwarding
+	// goroutine hand over every error the caller doesn't read.
+	p.AsyncProducer.AsyncClose()
+	var errs sarama.ProducerErrors
+	for err := range unread {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		return errs
+	}
+	return nil
 }
 
-// AsyncClose triggers a shutdown of the producer and cancels any in-flight async jobs.
+// AsyncClose triggers a shutdown of the producer and cancels any in-flight
+// async jobs. It stops the async jobs before it returns, and does not wait for
+// earlier input: the shutdown reaches the underlying producer in the
+// background, after every message sent on Input before the call, while the
+// caller drains Successes and Errors.
 func (p *asyncProducer) AsyncClose() {
 	for _, stop := range p.closeAsync {
 		stop()
 	}
-	p.AsyncProducer.AsyncClose()
+	go func() {
+		p.waitForInput()
+		p.AsyncProducer.AsyncClose()
+	}()
 }
 
 // Input returns the input channel.
@@ -329,31 +424,161 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 		input:         make(chan *sarama.ProducerMessage),
 		successes:     make(chan *sarama.ProducerMessage),
 		errors:        make(chan *sarama.ProducerError),
+		flush:         make(chan chan struct{}),
+		closing:       make(chan chan *sarama.ProducerError),
+		done:          make(chan struct{}),
 	}
 	go func() {
 		spans := make(map[uint64]*tracer.Span)
+		var pendingMsg *sarama.ProducerMessage
+		var pendingSpan *tracer.Span
+		// Results read from Sarama that the caller has not received yet, in
+		// order. A new result is normally read only when its queue is empty,
+		// which keeps Sarama's backpressure on callers that don't read
+		// results. While waitForInput callers wait, every result is read, so
+		// Sarama can always make room to accept pendingMsg.
+		var successQueue []*sarama.ProducerMessage
+		var errorQueue []*sarama.ProducerError
+		// waitForInput requests waiting for pendingMsg to reach Sarama.
+		var waiters []chan struct{}
+		// unreadForClose is set once Close is collecting the errors that the
+		// caller doesn't read. From then on, every result is read from Sarama
+		// and each queued error goes to the caller or to Close, whichever
+		// takes it first, as when Sarama's Close and the caller both read
+		// Sarama's error channel.
+		var unreadForClose chan *sarama.ProducerError
+		// Sarama closes its errors channel before its successes channel, and
+		// results can still be buffered in the one that is open, so both are
+		// read until they are closed. Once either is closed, Sarama is
+		// shutting down and accepts no more input.
+		var successesClosed, errorsClosed bool
+		defer func() {
+			if unreadForClose != nil {
+				close(unreadForClose)
+			}
+		}()
 		defer close(wrapped.input)
 		defer close(wrapped.successes)
 		defer close(wrapped.errors)
+		// shutdown finishes the span of a message Sarama never accepted,
+		// releases waitForInput callers and hands over the results that were
+		// already read from Sarama: to Close if it is collecting them, which
+		// discards the successes as Sarama's Close does, or else to the caller.
+		shutdown := func() {
+			if pendingSpan != nil {
+				pendingSpan.Finish(tracer.WithError(sarama.ErrShuttingDown))
+			}
+			close(wrapped.done)
+			if unreadForClose != nil {
+				for _, err := range errorQueue {
+					unreadForClose <- err
+				}
+				return
+			}
+			for len(successQueue) > 0 || len(errorQueue) > 0 {
+				var successesToCaller chan<- *sarama.ProducerMessage
+				var nextSuccess *sarama.ProducerMessage
+				if len(successQueue) > 0 {
+					successesToCaller, nextSuccess = wrapped.successes, successQueue[0]
+				}
+				var errorsToCaller chan<- *sarama.ProducerError
+				var nextError *sarama.ProducerError
+				if len(errorQueue) > 0 {
+					errorsToCaller, nextError = wrapped.errors, errorQueue[0]
+				}
+				select {
+				case successesToCaller <- nextSuccess:
+					successQueue = successQueue[1:]
+				case errorsToCaller <- nextError:
+					errorQueue = errorQueue[1:]
+				}
+			}
+		}
 		for {
+			// Nil channels disable select cases. Every send stays in this
+			// select so that no single blocked channel stalls the others.
+			var inputFromCaller <-chan *sarama.ProducerMessage
+			var inputToSarama chan<- *sarama.ProducerMessage
+			if !successesClosed && !errorsClosed {
+				if pendingMsg == nil {
+					inputFromCaller = wrapped.input
+				} else {
+					inputToSarama = p.Input()
+				}
+			}
+			// Read every result while a waitForInput caller or Close waits,
+			// so neither depends on the caller reading results.
+			waiting := len(waiters) > 0 || unreadForClose != nil
+			var successesFromSarama <-chan *sarama.ProducerMessage
+			var successesToCaller chan<- *sarama.ProducerMessage
+			var nextSuccess *sarama.ProducerMessage
+			if !successesClosed && (len(successQueue) == 0 || waiting) {
+				successesFromSarama = p.Successes()
+			}
+			if len(successQueue) > 0 {
+				successesToCaller, nextSuccess = wrapped.successes, successQueue[0]
+			}
+			var errorsFromSarama <-chan *sarama.ProducerError
+			var errorsToCaller chan<- *sarama.ProducerError
+			var nextError *sarama.ProducerError
+			if !errorsClosed && (len(errorQueue) == 0 || waiting) {
+				errorsFromSarama = p.Errors()
+			}
+			var errorsToClose chan<- *sarama.ProducerError
+			if len(errorQueue) > 0 {
+				errorsToCaller, nextError = wrapped.errors, errorQueue[0]
+				errorsToClose = unreadForClose
+			}
 			select {
-			case msg := <-wrapped.input:
+			case unread := <-wrapped.closing:
+				if unreadForClose != nil {
+					// Close was called twice; the first call collects the errors.
+					close(unread)
+				} else {
+					unreadForClose = unread
+				}
+			case ready := <-wrapped.flush:
+				// Every message received from the caller before this request
+				// is either pendingMsg or already with Sarama.
+				if pendingMsg == nil {
+					close(ready)
+				} else {
+					waiters = append(waiters, ready)
+				}
+			case msg := <-inputFromCaller:
+				// Sarama ignores a nil message.
+				if msg == nil {
+					continue
+				}
 				span := startProducerSpan(cfg, spanCfg, saramaConfig.Version, msg)
 				setProduceCheckpoint(cfg.dataStreamsEnabled, cfg.ClusterID(), msg, saramaConfig.Version)
-				p.Input() <- msg
 				if saramaConfig.Producer.Return.Successes {
 					spanID := span.Context().SpanID()
 					spans[spanID] = span
-				} else {
+				}
+				pendingMsg = msg
+				pendingSpan = span
+			case inputToSarama <- pendingMsg:
+				if !saramaConfig.Producer.Return.Successes {
 					// if returning successes isn't enabled, we just finish the
 					// span right away because there's no way to know when it will
 					// be done
-					span.Finish()
+					pendingSpan.Finish()
 				}
-			case msg, ok := <-p.Successes():
+				pendingMsg = nil
+				pendingSpan = nil
+				for _, ready := range waiters {
+					close(ready)
+				}
+				waiters = nil
+			case msg, ok := <-successesFromSarama:
 				if !ok {
-					// producer was closed, so exit
-					return
+					successesClosed = true
+					if errorsClosed {
+						shutdown()
+						return
+					}
+					continue
 				}
 				if cfg.dataStreamsEnabled {
 					// we only track Kafka lag if returning successes is enabled. Otherwise, we have no way to know to which partition data was sent to.
@@ -366,11 +591,18 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 						finishProducerSpan(span, msg.Partition, msg.Offset, nil)
 					}
 				}
-				wrapped.successes <- msg
-			case err, ok := <-p.Errors():
+				successQueue = append(successQueue, msg)
+			case successesToCaller <- nextSuccess:
+				successQueue[0] = nil
+				successQueue = successQueue[1:]
+			case err, ok := <-errorsFromSarama:
 				if !ok {
-					// producer was closed
-					return
+					errorsClosed = true
+					if successesClosed {
+						shutdown()
+						return
+					}
+					continue
 				}
 				if spanctx, spanFound := getSpanContext(err.Msg); spanFound {
 					spanID := spanctx.SpanID()
@@ -379,7 +611,13 @@ func WrapAsyncProducer(saramaConfig *sarama.Config, p sarama.AsyncProducer, opts
 						span.Finish(tracer.WithError(err))
 					}
 				}
-				wrapped.errors <- err
+				errorQueue = append(errorQueue, err)
+			case errorsToCaller <- nextError:
+				errorQueue[0] = nil
+				errorQueue = errorQueue[1:]
+			case errorsToClose <- nextError:
+				errorQueue[0] = nil
+				errorQueue = errorQueue[1:]
 			}
 		}
 	}()
@@ -402,6 +640,9 @@ func newProducerSpanConfig(cfg *config) *tracer.StartSpanConfig {
 	}
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
+	}
+	if len(cfg.brokerAddrs) > 0 {
+		opts = append(opts, tracer.Tag(ext.KafkaBootstrapServers, strings.Join(cfg.brokerAddrs, ",")))
 	}
 	return tracer.NewStartSpanConfig(opts...)
 }
@@ -491,7 +732,7 @@ func setConsumeCheckpoint(enabled bool, groupID string, clusterID string, msg *s
 	if groupID != "" {
 		// only track Kafka lag if a consumer group is set.
 		// since there is no ack mechanism, we consider that messages read are committed right away.
-		tracer.TrackKafkaCommitOffsetWithCluster(clusterID, groupID, msg.Topic, msg.Partition, msg.Offset)
+		tracer.TrackKafkaCommitOffsetWithCluster(clusterID, groupID, msg.Topic, msg.Partition, msg.Offset+1)
 	}
 }
 

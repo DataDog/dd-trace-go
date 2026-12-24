@@ -16,11 +16,14 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	tinternal "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer/internal"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace"
 	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
+	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/samplernames"
 	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
@@ -631,6 +634,22 @@ func TestSpanSetMetaStruct(t *testing.T) {
 		})
 	}
 
+	t.Run("otlp export mode", func(t *testing.T) {
+		tracer, _, _, stop, err := startTestTracer(t, func(c *config) {
+			c.internalConfig.SetOTLPExportMode(true, internalconfig.OriginCode)
+		})
+		require.NoError(t, err)
+		defer stop()
+
+		agentFeatures := tracer.config.agent.load()
+		agentFeatures.metaStructAvailable = true
+		tracer.config.agent.store(agentFeatures)
+
+		span := newBasicSpan("web.request")
+		assert.False(t, span.SetMetaStruct("key", &testMsgpStruct{A: "test"}))
+		assert.NotContains(t, span.metaStruct, "key")
+	})
+
 	t.Run("concurrent", func(t *testing.T) {
 		tracer, _, _, stop, err := startTestTracer(t)
 		require.NoError(t, err)
@@ -712,7 +731,29 @@ func TestSpanSetTagError(t *testing.T) {
 		v, _ := span.meta.Get(ext.ErrorHandlingStack)
 		assert.NotEmpty(t, v)
 	})
+
+	t.Run("message-copied", func(t *testing.T) {
+		for name, record := range map[string]func(*Span, error){
+			"SetTag": func(s *Span, err error) { s.SetTag(ext.Error, err) },
+			"Finish": func(s *Span, err error) { s.Finish(WithError(err)) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				span := newBasicSpan("web.request")
+				err := &bufferViewError{buf: []byte("/first")}
+				record(span, err)
+				copy(err.buf, "/secnd")
+				v, _ := span.meta.Get(ext.ErrorMsg)
+				assert.Equal(t, "/first", v)
+			})
+		}
+	})
 }
+
+// bufferViewError returns a zero-copy view of buf from Error, like errors built
+// from request values in zero-copy frameworks such as Fiber.
+type bufferViewError struct{ buf []byte }
+
+func (e *bufferViewError) Error() string { return unsafe.String(&e.buf[0], len(e.buf)) }
 
 func TestTraceManualKeepAndManualDrop(t *testing.T) {
 	for _, scenario := range []struct {
@@ -1072,6 +1113,144 @@ func TestErrorStack(t *testing.T) {
 	})
 }
 
+type unwrapPanicError struct{}
+
+func (unwrapPanicError) Error() string { return "unwrap panic" }
+func (unwrapPanicError) Unwrap() error { panic("unwrapPanicError.Unwrap") }
+
+// TestErrorStackTracerError checks that error.stack holds the stack that
+// errortrace recorded for the error, not only its message.
+func TestErrorStackTracerError(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	traced := errortrace.New("Something wrong")
+	require.NotEmpty(t, traced.Format())
+
+	t.Run("SetTag", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, traced)
+		span.Finish()
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("NoDebugStack", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(traced), NoDebugStack())
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("wrapped", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(fmt.Errorf("loading: %w", traced)))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Equal(t, traced.Format(), stack)
+	})
+
+	t.Run("plain error", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(errors.New("plain")))
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("Unwrap panics", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		assert.NotPanics(t, func() { span.Finish(WithError(unwrapPanicError{})) })
+		assert.False(t, span.meta.Has(ext.ErrorStack))
+	})
+
+	t.Run("no frames replaces an earlier stack", func(t *testing.T) {
+		empty := errortrace.WrapN(errors.New("no frames"), 1000)
+		require.Empty(t, empty.Format())
+
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, traced)
+		span.Finish(WithError(empty))
+		stack, _ := span.meta.Get(ext.ErrorStack)
+		assert.Empty(t, stack)
+	})
+}
+
+type invoiceError struct{ err error }
+
+func (e *invoiceError) Error() string { return "invoice: " + e.err.Error() }
+func (e *invoiceError) Unwrap() error { return e.err }
+
+type paymentError struct{}
+
+func (*paymentError) Error() string { return "payment declined" }
+
+// TestErrorType checks that error.type skips errors created by fmt.Errorf with
+// a single %w, so wrapping an error does not change its type.
+func TestErrorType(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	errType := func(t *testing.T, err error) string {
+		t.Helper()
+		span := tracer.StartSpan("test")
+		span.SetTag(ext.Error, err)
+		span.Finish()
+		v, _ := span.meta.Get(ext.ErrorType)
+		return v
+	}
+
+	errRecordNotFound := errors.New("record not found")
+
+	t.Run("wrap verb does not change the type", func(t *testing.T) {
+		withV := fmt.Errorf("load invoice: %v", errRecordNotFound)
+		withW := fmt.Errorf("load invoice: %w", errRecordNotFound)
+		require.Equal(t, withV.Error(), withW.Error())
+		assert.Equal(t, "*errors.errorString", errType(t, withV))
+		assert.Equal(t, "*errors.errorString", errType(t, withW))
+	})
+
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"unwrapped", errRecordNotFound, "*errors.errorString"},
+		{"wrapped twice", fmt.Errorf("handler: %w", fmt.Errorf("load invoice: %w", errRecordNotFound)), "*errors.errorString"},
+		{"wrapped domain error", fmt.Errorf("load: %w", &paymentError{}), "*tracer.paymentError"},
+		{"domain error wrapping a sentinel", fmt.Errorf("load: %w", &invoiceError{errRecordNotFound}), "*tracer.invoiceError"},
+		{"wrapped errortrace error", fmt.Errorf("load: %w", errortrace.New("boom")), "*errortrace.TracerError"},
+		{"wrapped nil", fmt.Errorf("load: %w", nil), "*fmt.wrapError"},
+		// Use paymentError: its Error does not dereference a nil receiver. A
+		// recovered nil dereference can crash the test binary on Windows
+		// (golang/go#81238).
+		{"wrapped typed-nil", fmt.Errorf("load: %w", (*paymentError)(nil)), "*tracer.paymentError"},
+		{"wrapped panicking unwrap", fmt.Errorf("load: %w", unwrapPanicError{}), "tracer.unwrapPanicError"},
+		{"errortrace wrapping %w", errortrace.Wrap(fmt.Errorf("load: %w", &paymentError{})), "*errortrace.TracerError"},
+		{"several %w", fmt.Errorf("load: %w, %w", errRecordNotFound, &paymentError{}), "*fmt.wrapErrors"},
+		{"wrapped several %w", fmt.Errorf("load: %w", fmt.Errorf("%w, %w", errRecordNotFound, &paymentError{})), "*fmt.wrapErrors"},
+		{"errors.Join", errors.Join(errRecordNotFound, &paymentError{}), "*errors.joinError"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, errType(t, tt.err))
+		})
+	}
+
+	t.Run("WithError", func(t *testing.T) {
+		span := tracer.StartSpan("test")
+		span.Finish(WithError(fmt.Errorf("load invoice: %w", errRecordNotFound)))
+		v, _ := span.meta.Get(ext.ErrorType)
+		assert.Equal(t, "*errors.errorString", v)
+	})
+}
+
 func TestSpanError(t *testing.T) {
 	assert := assert.New(t)
 	tracer, err := newTracer(withTransport(newDefaultTransport()))
@@ -1257,6 +1436,125 @@ func TestSpanErrorNoStackTrace(t *testing.T) {
 		assert.Equal("", errStack)
 		assert.Equal("test", errMsg)
 		assert.Equal("*errors.errorString", errType)
+	})
+}
+
+//go:noinline
+func indexPastEnd(s []int, i int) int { return s[i] }
+
+func TestSpanPanicError(t *testing.T) {
+	for _, debugStack := range []bool{true, false} {
+		t.Run(fmt.Sprintf("debug stack %t", debugStack), func(t *testing.T) {
+			tracer, _, _, stop, err := startTestTracer(t, WithDebugStack(debugStack))
+			require.NoError(t, err)
+			defer stop()
+
+			span := tracer.StartSpan("web.request")
+			func() {
+				defer func() {
+					span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+				}()
+				indexPastEnd([]int{1, 2, 3}, 5)
+			}()
+
+			errMsg, _ := getMeta(span, ext.ErrorMsg)
+			errType, _ := getMeta(span, ext.ErrorType)
+			errStack, _ := getMeta(span, ext.ErrorStack)
+			handlingStack, _ := getMeta(span, ext.ErrorHandlingStack)
+			assert.Equal(t, int32(1), span.error)
+			assert.Equal(t, "runtime error: index out of range [5] with length 3", errMsg)
+			assert.Equal(t, "runtime.boundsError", errType)
+			if !debugStack {
+				assert.Empty(t, errStack)
+				assert.Empty(t, handlingStack)
+				return
+			}
+			assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+			assert.Equal(t, errStack, handlingStack)
+		})
+	}
+}
+
+// A NoStack panic error, set for a handler that configured NoDebugStack,
+// records the message and type without capturing any stack.
+func TestSpanPanicErrorNoStack(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	span.SetTag(ext.Error, sharedinternal.PanicError{Value: "boom", NoStack: true})
+
+	assert.Equal(t, int32(1), span.error)
+	errMsg, _ := getMeta(span, ext.ErrorMsg)
+	assert.Equal(t, "handler panicked", errMsg)
+	errType, _ := getMeta(span, ext.ErrorType)
+	assert.Equal(t, "string", errType)
+	_, ok := getMeta(span, ext.ErrorStack)
+	assert.False(t, ok, "error.stack must not be captured")
+	_, ok = getMeta(span, ext.ErrorHandlingStack)
+	assert.False(t, ok, "error.handling_stack must not be captured")
+}
+
+// A panic that enough middleware layers recover and raise again pushes the
+// first runtime.gopanic boundary past what a depth-limited capture keeps, so
+// the recorded stack must still be attributed to the original panic site.
+func TestSpanPanicErrorDeepRepanic(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	span := tracer.StartSpan("web.request")
+	func() {
+		defer func() {
+			span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
+		}()
+		repanicThroughLayers(12)
+	}()
+
+	errStack, _ := getMeta(span, ext.ErrorStack)
+	assert.True(t, strings.HasPrefix(errStack, "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer.indexPastEnd\n"), errStack)
+}
+
+//go:noinline
+func repanicThroughLayers(depth int) {
+	if depth == 0 {
+		indexPastEnd([]int{1, 2, 3}, 5)
+		return
+	}
+	defer func() { panic(recover()) }()
+	repanicThroughLayers(depth - 1)
+}
+
+func TestSpanStatusError(t *testing.T) {
+	statusErr := sharedinternal.StatusError{Err: errors.New("500: Internal Server Error"), ErrorType: "500"}
+
+	t.Run("no error yet", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		_, hasStack := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "500: Internal Server Error", errMsg)
+		assert.Equal(t, "500", errType)
+		assert.False(t, hasStack)
+	})
+
+	t.Run("keeps the existing error", func(t *testing.T) {
+		span := newBasicSpan("web.request")
+		span.SetTag(ext.Error, errors.New("charge declined"))
+		wantStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		span.SetTag(ext.ErrorNoStackTrace, statusErr)
+
+		errMsg, _ := getMeta(span, ext.ErrorMsg)
+		errType, _ := getMeta(span, ext.ErrorType)
+		errStack, _ := getMeta(span, ext.ErrorHandlingStack)
+		assert.Equal(t, int32(1), span.error)
+		assert.Equal(t, "charge declined", errMsg)
+		assert.Equal(t, "*errors.errorString", errType)
+		assert.Equal(t, wantStack, errStack)
 	})
 }
 
@@ -2159,4 +2457,33 @@ func TestSpanErrorStackNoDebugStackInteraction(t *testing.T) {
 	)
 	errorStack, _ := getMeta(sp, "error.stack")
 	assert.Equal(t, "boom", errorStack)
+}
+
+func TestSpanFinished(t *testing.T) {
+	assert.True(t, spanFinished(nil))
+
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	s := tracer.StartSpan("op")
+	assert.False(t, spanFinished(s))
+	s.Finish()
+	assert.True(t, spanFinished(s))
+}
+
+// A borrowed OpenTelemetry view of the span must stop recording when tracing is
+// disabled: the tracer drops the span, but the span is finished.
+func TestSpanFinishedTracingDisabled(t *testing.T) {
+	tracer, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+	t.Cleanup(func() { internalconfig.CreateNew() })
+
+	// The span must start while tracing is on, because startSpan returns nil
+	// when tracing is already off.
+	s := tracer.StartSpan("op")
+	tracer.config.internalConfig.SetTracingEnabled(false, telemetry.OriginCode, internalconfig.ProductTracer)
+	s.Finish()
+	assert.True(t, spanFinished(s))
 }

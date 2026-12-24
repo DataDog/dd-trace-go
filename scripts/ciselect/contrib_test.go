@@ -36,12 +36,18 @@ func TestSelectContribModules(t *testing.T) {
 			notWant: []string{"contrib/net/http", "contrib/database/sql"},
 		},
 		{
+			name:    "an otelc hook module narrows to its own module",
+			files:   []string{"contrib/database/sql/otelc/hooks.go"},
+			want:    []string{"contrib/database/sql/otelc"},
+			notWant: []string{"contrib/gin-gonic/gin/otelc"},
+		},
+		{
 			name:  "a widely required contrib pulls in its dependents",
 			files: []string{"contrib/net/http/http.go"},
 			want: []string{
 				"contrib/net/http",
 				"contrib/labstack/echo.v4",
-				"contrib/gorilla/mux",
+				"contrib/dimfeld/httptreemux.v5",
 			},
 			notWant: []string{"contrib/database/sql"},
 		},
@@ -65,6 +71,12 @@ func TestSelectContribModules(t *testing.T) {
 			// "contrib/" prefix rule would have narrowed this to nothing.
 			files:   []string{"contrib/os/os.go"},
 			wantAll: true,
+		},
+		{
+			name:    "a root-module package under contrib/ selects its measured dependents",
+			files:   []string{"contrib/connectrpc.com/connecttrace/config.go"},
+			want:    []string{"contrib/connectrpc.com/connect", "contrib/connectrpc.com/connect.v2"},
+			notWant: []string{"contrib/gin-gonic/gin", "contrib/net/http"},
 		},
 		{
 			name:    "an unclassified path selects everything",

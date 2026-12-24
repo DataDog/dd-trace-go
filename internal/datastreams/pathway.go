@@ -10,12 +10,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math/rand"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
-var hashableEdgeTags = map[string]struct{}{"event_type": {}, "exchange": {}, "group": {}, "kafka_cluster_id": {}, "topic": {}, "type": {}, "direction": {}, "segment_name": {}}
+var hashableEdgeTags = map[string]struct{}{"event_type": {}, "exchange": {}, "group": {}, "kafka_cluster_id": {}, "subscription": {}, "topic": {}, "type": {}, "direction": {}, "segment_name": {}}
 
 func isWellFormedEdgeTag(t string) bool {
 	if before, _, ok := strings.Cut(t, ":"); ok {
@@ -28,7 +29,11 @@ func isWellFormedEdgeTag(t string) bool {
 
 func nodeHash(service, env string, edgeTags, processTags []string, containerTagsHash string) uint64 {
 	h := fnv.New64()
-	sort.Strings(edgeTags)
+	// edgeTags is often the caller's variadic slice, possibly shared across goroutines, so never sort it in place.
+	if !sort.StringsAreSorted(edgeTags) {
+		edgeTags = slices.Clone(edgeTags)
+		sort.Strings(edgeTags)
+	}
 	h.Write([]byte(service))
 	h.Write([]byte(env))
 	for _, t := range edgeTags {
@@ -86,6 +91,41 @@ type Pathway struct {
 	pathwayStart time.Time
 	// edgeStart is the start of the previous node.
 	edgeStart time.Time
+
+	// The fields below implement loop protection, as in the Java and Python tracers. They are not
+	// encoded, so a pathway decoded from a carrier has no direction and never collapses.
+
+	// direction is the "direction:" edge tag of the checkpoint that made this pathway, or "" if it had none.
+	direction string
+	// closestOppositeHash and closestOppositeEdgeStart are the hash and edge start of the pathway the
+	// current run of same-direction checkpoints was set on. hasClosestOpposite is false when that run
+	// started from a context with no pathway.
+	closestOppositeHash      uint64
+	closestOppositeEdgeStart time.Time
+	hasClosestOpposite       bool
+}
+
+// closestOpposite returns the pathway the current run of same-direction checkpoints was set on,
+// and false if the run started from a context with no pathway.
+func (p Pathway) closestOpposite() (Pathway, bool) {
+	if !p.hasClosestOpposite {
+		return Pathway{}, false
+	}
+	return Pathway{
+		hash:         p.closestOppositeHash,
+		pathwayStart: p.pathwayStart,
+		edgeStart:    p.closestOppositeEdgeStart,
+	}, true
+}
+
+// directionTag returns the "direction:" edge tag in edgeTags, or "" if there is none.
+func directionTag(edgeTags []string) string {
+	for _, t := range edgeTags {
+		if strings.HasPrefix(t, "direction:") {
+			return t
+		}
+	}
+	return ""
 }
 
 // Merge merges multiple pathways into one.

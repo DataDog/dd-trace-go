@@ -33,16 +33,28 @@ const (
 
 var instr = internal.Instr
 
-func EnrichOperation(ctx context.Context, span *tracer.Span, in middleware.InitializeInput, operation string) {
+// enricher adds the Datadog trace context and the Data Streams checkpoint to SNS requests.
+// The zero value injects the trace context.
+type enricher struct {
+	noInject bool
+}
+
+// NewEnricher returns an enricher that writes the trace context into the request only if inject is true.
+// The span tags and the Data Streams checkpoint are recorded either way.
+func NewEnricher(inject bool) *enricher {
+	return &enricher{noInject: !inject}
+}
+
+func (e *enricher) EnrichOperation(ctx context.Context, span *tracer.Span, in middleware.InitializeInput, operation string) {
 	switch operation {
 	case "Publish":
-		handlePublish(ctx, span, in)
+		e.handlePublish(ctx, span, in)
 	case "PublishBatch":
-		handlePublishBatch(ctx, span, in)
+		e.handlePublishBatch(ctx, span, in)
 	}
 }
 
-func handlePublish(ctx context.Context, span *tracer.Span, in middleware.InitializeInput) {
+func (e *enricher) handlePublish(ctx context.Context, span *tracer.Span, in middleware.InitializeInput) {
 	params, ok := in.Parameters.(*sns.PublishInput)
 	if !ok {
 		instr.Logger().Debug("Unable to read PublishInput params")
@@ -52,6 +64,9 @@ func handlePublish(ctx context.Context, span *tracer.Span, in middleware.Initial
 	traceContext, err := getTraceContext(ctx, span, destinationName(params.TopicArn, params.TargetArn), int64(publishInputSize(params)))
 	if err != nil {
 		instr.Logger().Debug("Unable to get trace context: %s", err.Error())
+		return
+	}
+	if e.noInject {
 		return
 	}
 
@@ -67,7 +82,7 @@ func handlePublish(ctx context.Context, span *tracer.Span, in middleware.Initial
 	injectTraceContext(traceContext, params.MessageAttributes)
 }
 
-func handlePublishBatch(ctx context.Context, span *tracer.Span, in middleware.InitializeInput) {
+func (e *enricher) handlePublishBatch(ctx context.Context, span *tracer.Span, in middleware.InitializeInput) {
 	params, ok := in.Parameters.(*sns.PublishBatchInput)
 	if !ok {
 		instr.Logger().Debug("Unable to read PublishBatch params")
@@ -85,6 +100,9 @@ func handlePublishBatch(ctx context.Context, span *tracer.Span, in middleware.In
 		)
 		if err != nil {
 			instr.Logger().Debug("Unable to get trace context: %s", err.Error())
+			continue
+		}
+		if e.noInject {
 			continue
 		}
 		ctxSize := attributeSize(datadogKey, traceContext)
@@ -108,15 +126,19 @@ func getTraceContext(ctx context.Context, span *tracer.Span, destination string,
 		return types.MessageAttributeValue{}, err
 	}
 
-	checkpointCtx, ok := tracer.SetDataStreamsCheckpointWithParams(
-		ctx,
-		options.CheckpointParams{PayloadSize: payloadSize},
-		"direction:out",
-		"type:sns",
-		"topic:"+destination,
-	)
-	if ok {
-		datastreams.InjectToBase64Carrier(checkpointCtx, carrier)
+	// Publishes with no destination (phone numbers, malformed endpoint ARNs) carry only the trace
+	// context, so they don't all share one edge with an empty topic.
+	if destination != "" {
+		checkpointCtx, ok := tracer.SetDataStreamsCheckpointWithParams(
+			ctx,
+			options.CheckpointParams{PayloadSize: payloadSize},
+			"direction:out",
+			"type:sns",
+			"topic:"+destination,
+		)
+		if ok {
+			datastreams.InjectToBase64Carrier(checkpointCtx, carrier)
+		}
 	}
 
 	jsonBytes, err := json.Marshal(carrier)
@@ -200,10 +222,31 @@ func destinationName(topicArn *string, targetArn *string) string {
 	case topicArn != nil && *topicArn != "":
 		return arnResourceName(*topicArn)
 	case targetArn != nil && *targetArn != "":
-		return arnResourceName(*targetArn)
+		return targetName(*targetArn)
 	default:
 		return ""
 	}
+}
+
+// targetName returns the DSM topic for a publish TargetArn, or "" if none can be derived.
+// A mobile platform endpoint ARN (arn:aws:sns:region:account:endpoint/platform/application/id)
+// maps to its platform application: the endpoint id is per device, and using it would make
+// every device its own topic.
+func targetName(arn string) string {
+	resource := arnResourceName(arn)
+	endpoint, ok := strings.CutPrefix(resource, "endpoint/")
+	if !ok {
+		return resource
+	}
+	platform, endpoint, ok := strings.Cut(endpoint, "/")
+	if !ok || platform == "" {
+		return ""
+	}
+	application, id, ok := strings.Cut(endpoint, "/")
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return ""
+	}
+	return application
 }
 
 func arnResourceName(arn string) string {

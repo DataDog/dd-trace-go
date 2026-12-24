@@ -62,10 +62,17 @@ tags="$(jq -cn \
 # a cold miss, so the setup-go action adds a `restored` field
 # ("true" when the module cache is non-empty after the restore). With it,
 # a non-exact restore reports hit/partial when `restored` is "true" and
-# miss/miss when it is "false"; without it the result stays miss/miss, the
-# contract this series has always had, where `miss` means "not an exact
-# hit". The offline collector in scripts/citiming applies the same rule,
+# miss/miss when it is "false"; without it the result stays miss/miss,
+# where `miss` means "not an exact hit" (the series contract). The
+# offline collector in scripts/citiming applies the same rule,
 # reporting an absent `restored` as unknown.
+#
+# The setup-go action also adds restore_source (exact / default / branch /
+# none, `default` marking a default-branch fallback restore) and dep_match
+# to setup_go entries that ran the cloudx provider; both become tags on
+# that entry's series only, so the seed program can split restores by
+# source and by dependency match. Entries without the fields (github-cache
+# restores, the tools entry) carry only the common tags.
 jq -cn \
   --argjson metrics "$CACHE_METRICS" \
   --argjson timestamp "$(date +%s)" \
@@ -74,12 +81,28 @@ jq -cn \
   def runtime_tags:
     ["runtime.name:" + $metrics.runtime.name,
      "runtime.version:" + (if $metrics.runtime.version == ""
-     then "unknown" else $metrics.runtime.version end)];
-  def count_series($name; $result):
+     then "unknown" else $metrics.runtime.version end)]
+    + (if ($metrics.runtime | has("key")) and $metrics.runtime.key != null
+       then ["runtime.key:" + $metrics.runtime.key] else [] end);
+  # The save post never reports its own outcome in these series: save
+  # health is gauge-only (ci.cache.pool.*, scripts/citiming pool).
+  def seed_tags($entry):
+    (if ($entry | has("restore_source"))
+     then ["restore_source:" + $entry.restore_source] else [] end)
+    + (if ($entry | has("dep_match"))
+       then ["dep_match:" + $entry.dep_match] else [] end)
+    + (if ($entry | has("seed_key"))
+       then ["seed_key:" + (if $entry.seed_key == "true"
+         then "true" else "false" end)] else [] end)
+    + (if ($entry | has("save"))
+       then ["save_mode:" + (if $entry.save == "true"
+         then "seed" else "restore_only" end)] else [] end);
+  def count_series($name; $result; $entry):
     {metric: "ci.step.cache.restore", type: 1, interval: 1,
      points: [{timestamp: $timestamp, value: 1}],
      tags: ($tags + runtime_tags + ["cache_name:" + $name,
-            "outcome:" + $result[0], "hit_type:" + $result[1]])};
+            "outcome:" + $result[0], "hit_type:" + $result[1]]
+            + seed_tags($entry))};
   def size_series($measurement):
     {metric: "ci.cache.disk_size_bytes", type: 3,
      points: [{timestamp: $timestamp,
@@ -105,8 +128,8 @@ jq -cn \
     else empty
     end;
   {series: ([$metrics.restores[] as $restore |
-              $restore | restore_result
-              | count_series($restore.name; .)] +
+              ($restore | restore_result) as $result
+              | count_series($restore.name; $result; $restore)] +
             [$sizes | split("\n")[] | select(length > 0) |
               split("\t") | size_series(.)])}
 '

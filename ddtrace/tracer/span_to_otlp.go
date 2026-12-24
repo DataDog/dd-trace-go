@@ -7,19 +7,21 @@ package tracer
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/tinylib/msgp/msgp"
 	otlpcommon "go.opentelemetry.io/proto/otlp/common/v1"
 	otlpresource "go.opentelemetry.io/proto/otlp/resource/v1"
 	otlptrace "go.opentelemetry.io/proto/otlp/trace/v1"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 )
 
@@ -297,57 +299,138 @@ var ddOnlyAttributeKeys = map[string]struct{}{
 	ext.SpanKind:           {},
 }
 
-// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
-func convertSpanAttributes(s *Span, defaultServiceName string, otelSemantics bool, resourceAttrs map[string]string) []*otlpcommon.KeyValue {
-	n := s.meta.Count() + len(s.metrics) + len(s.metaStruct) + 3
-	if s.service != defaultServiceName {
-		n++
-	}
-	attrs := make([]*otlpcommon.KeyValue, 0, min(n, maxAttributesCount))
+// prioritySpanAttributes are security attributes that should not be evicted by
+// other span tags (including other _dd.* keys) when a span exceeds the
+// 128-attribute OTLP cap.
+var prioritySpanAttributes = [...]string{
+	"_dd.appsec.json",
+	"_dd.iast.json",
+	"_dd.stack",
+}
 
-	if !otelSemantics {
-		if !addAttribute(&attrs, "operation.name", otlpStringValue(s.name)) {
-			return attrs
-		}
-		if !addAttribute(&attrs, "resource.name", otlpStringValue(s.resource)) {
-			return attrs
-		}
-		if !addAttribute(&attrs, "span.type", otlpStringValue(s.spanType)) {
-			return attrs
+// prioritySpanMetrics are critical tracer metrics that should not be evicted by
+// other _dd.* tags (such as inbound _dd.p.* tracestate keys) when a span exceeds
+// the 128-attribute OTLP cap.
+var prioritySpanMetrics = [...]string{
+	keySamplingPriority,
+	sampleRateMetricKey,
+	"_dd.appsec.enabled",
+}
+
+// isDatadogIngestionKey reports whether Datadog ingestion depends on the tag.
+// The attribute limit drops user tags before these keys.
+func isDatadogIngestionKey(key string) bool {
+	if len(key) == 0 {
+		return false
+	}
+	switch key[0] {
+	case '_':
+		return strings.HasPrefix(key, "_dd.") ||
+			key == keySamplingPriority ||
+			key == sampleRateMetricKey
+	case 'a':
+		return key == "appsec.event" ||
+			key == "appsec.blocked" ||
+			strings.HasPrefix(key, "appsec.events.")
+	default:
+		return false
+	}
+}
+
+type spanAttrEncoder struct {
+	s                         *Span
+	otelSemantics             bool
+	resourceAttrs             map[string]string
+	attrs                     []*otlpcommon.KeyValue
+	encodedMetaStruct         map[string]bool
+	emittedPriority           [len(prioritySpanAttributes)]bool
+	hasEmittedPriority        bool
+	emittedPriorityMetrics    [len(prioritySpanMetrics)]bool
+	hasEmittedPriorityMetrics bool
+}
+
+func (e *spanAttrEncoder) encodeMetaStruct(key string, structured any) *otlpcommon.AnyValue {
+	av := otlpMetaStructValue(key, structured)
+	if e.encodedMetaStruct == nil {
+		e.encodedMetaStruct = make(map[string]bool)
+	}
+	e.encodedMetaStruct[key] = av != nil
+	return av
+}
+
+// add emits key/value, preferring any structured meta_struct form in the
+// ordinary attribute's slot instead of spending an extra slot.
+// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
+func (e *spanAttrEncoder) add(key string, value *otlpcommon.AnyValue) bool {
+	if e.hasEmittedPriority {
+		for i, pk := range prioritySpanAttributes {
+			if e.emittedPriority[i] && key == pk {
+				return true
+			}
 		}
 	}
-	if s.service != defaultServiceName {
-		if !addAttribute(&attrs, "service.name", otlpStringValue(s.service)) {
-			return attrs
+	if structured, ok := e.s.metaStruct[key]; ok {
+		if encoded, attempted := e.encodedMetaStruct[key]; attempted {
+			if encoded {
+				return true // already emitted under this key
+			}
+		} else if av := e.encodeMetaStruct(key, structured); av != nil {
+			value = av
 		}
 	}
-	for key, value := range s.meta.All() {
-		if v, ok := resourceAttrs[key]; ok && v == value {
+	return addAttribute(&e.attrs, key, value)
+}
+
+func (e *spanAttrEncoder) isEmittedPriorityMetric(key string) bool {
+	if !e.hasEmittedPriorityMetrics {
+		return false
+	}
+	for i, pk := range prioritySpanMetrics {
+		if e.emittedPriorityMetrics[i] && key == pk {
+			return true
+		}
+	}
+	return false
+}
+
+// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
+func (e *spanAttrEncoder) emitPass(limited, datadogPass bool) bool {
+	for key, value := range e.s.meta.All() {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if v, ok := e.resourceAttrs[key]; ok && v == value {
 			continue // already carried by the resource
 		}
-		if otelSemantics {
+		if e.otelSemantics {
 			if _, skip := ddOnlyAttributeKeys[key]; skip {
 				continue
 			}
 		}
 		av := otlpStringValue(value)
-		if otelSemantics {
+		if e.otelSemantics {
 			if _, isInt := otelIntMetricKeys[key]; isInt {
-				if value, err := strconv.ParseInt(value, 10, 64); err == nil {
-					av = otlpIntValue(value)
+				if parsed, err := strconv.ParseInt(value, 10, 64); err == nil {
+					av = otlpIntValue(parsed)
 				}
 			}
 		}
-		if !addAttribute(&attrs, key, av) {
-			return attrs
+		if !e.add(key, av) {
+			return false
 		}
 	}
-	for key, value := range s.metrics {
-		if otelSemantics {
+	for key, value := range e.s.metrics {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if e.isEmittedPriorityMetric(key) {
+			continue
+		}
+		if e.otelSemantics {
 			if _, skip := ddOnlyAttributeKeys[key]; skip {
 				continue
 			}
-			if _, exists := s.meta.Get(key); exists {
+			if _, exists := e.s.meta.Get(key); exists {
 				continue
 			}
 		}
@@ -357,16 +440,138 @@ func convertSpanAttributes(s *Span, defaultServiceName string, otelSemantics boo
 		} else {
 			av = otlpDoubleValue(value)
 		}
-		if !addAttribute(&attrs, key, av) {
-			return attrs
+		if !e.add(key, av) {
+			return false
 		}
 	}
-	for key, value := range s.metaStruct {
-		if !addAttribute(&attrs, key, anyToOTLPValue(value)) {
-			return attrs
+	// Non-priority structured metadata uses whatever space remains in this pass.
+	for key, value := range e.s.metaStruct {
+		if limited && isDatadogIngestionKey(key) != datadogPass {
+			continue
+		}
+		if _, attempted := e.encodedMetaStruct[key]; attempted {
+			continue
+		}
+		if av := otlpMetaStructValue(key, value); av != nil && !addAttribute(&e.attrs, key, av) {
+			return false
 		}
 	}
-	return attrs
+	return true
+}
+
+// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
+func convertSpanAttributes(s *Span, defaultServiceName string, otelSemantics bool, resourceAttrs map[string]string) []*otlpcommon.KeyValue {
+	// Upper bound on emitted attributes (+3 for operation.name, resource.name, span.type).
+	// limited relies on maxAttrs never undercounting emitted attributes.
+	maxAttrs := s.meta.Count() + len(s.metrics) + len(s.metaStruct) + 3
+	if s.service != defaultServiceName {
+		maxAttrs++
+	}
+	e := spanAttrEncoder{
+		s:             s,
+		otelSemantics: otelSemantics,
+		resourceAttrs: resourceAttrs,
+		attrs:         make([]*otlpcommon.KeyValue, 0, min(maxAttrs, maxAttributesCount)),
+	}
+
+	if !otelSemantics {
+		if !addAttribute(&e.attrs, "operation.name", otlpStringValue(s.name)) {
+			return e.attrs
+		}
+		if !addAttribute(&e.attrs, "resource.name", otlpStringValue(s.resource)) {
+			return e.attrs
+		}
+		if !addAttribute(&e.attrs, "span.type", otlpStringValue(s.spanType)) {
+			return e.attrs
+		}
+	}
+	if s.service != defaultServiceName {
+		if !addAttribute(&e.attrs, "service.name", otlpStringValue(s.service)) {
+			return e.attrs
+		}
+	}
+
+	for i, key := range prioritySpanAttributes {
+		if structured, ok := s.metaStruct[key]; ok {
+			if av := e.encodeMetaStruct(key, structured); av != nil {
+				e.emittedPriority[i] = true
+				e.hasEmittedPriority = true
+				if !addAttribute(&e.attrs, key, av) {
+					return e.attrs
+				}
+				continue
+			}
+		}
+		value, ok := s.meta.Get(key)
+		if !ok {
+			continue
+		}
+		if v, ok := resourceAttrs[key]; ok && v == value {
+			continue // already carried by the resource
+		}
+		e.emittedPriority[i] = true
+		e.hasEmittedPriority = true
+		if !addAttribute(&e.attrs, key, otlpStringValue(value)) {
+			return e.attrs
+		}
+	}
+
+	// When the span may exceed the limit, emit critical tracer metrics and
+	// Datadog ingestion keys first so that the limit drops user tags instead.
+	// Otherwise one pass is enough.
+	limited := maxAttrs > maxAttributesCount
+	if limited {
+		for i, key := range prioritySpanMetrics {
+			value, ok := s.metrics[key]
+			if !ok {
+				continue
+			}
+			if otelSemantics {
+				if _, exists := s.meta.Get(key); exists {
+					continue
+				}
+			}
+			e.emittedPriorityMetrics[i] = true
+			e.hasEmittedPriorityMetrics = true
+			if !e.add(key, otlpDoubleValue(value)) {
+				return e.attrs
+			}
+		}
+		if !e.emitPass(true, true) {
+			return e.attrs
+		}
+	}
+	e.emitPass(limited, false)
+	return e.attrs
+}
+
+// otlpMetaStructValue encodes a single meta_struct entry to OTLP bytesValue,
+// logging a warning and returning nil if encoding fails.
+func otlpMetaStructValue(key string, value any) *otlpcommon.AnyValue {
+	// Carry the same per-entry MessagePack bytes as the native span encoder.
+	data, err := marshalMetaStructValue(value)
+	if err != nil {
+		log.Warn("failed to serialize meta_struct value for key %s: %s", key, err.Error()) //errtrack:ignore per-span payload encoding; report only an aggregate at a non-hot boundary
+		return nil
+	}
+	return otlpBytesValue(data)
+}
+
+// marshalMetaStructValue encodes a single meta_struct value using MessagePack,
+// normalizing top-level typed-nil pointers to MessagePack nil and recovering
+// panics (such as nested typed-nil Marshaler/Extension pointers inside maps or
+// slices) per entry so a malformed value cannot crash OTLP export.
+func marshalMetaStructValue(value any) (data []byte, err error) {
+	if rv := reflect.ValueOf(value); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return msgp.AppendNil(nil), nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			data = nil
+			err = fmt.Errorf("panic marshaling meta_struct value: %v", r)
+		}
+	}()
+	return msgp.AppendIntf(nil, value)
 }
 
 func convertMapToOTLPAttributesString(ddAttributes map[string]string) []*otlpcommon.KeyValue {
@@ -435,6 +640,10 @@ func otlpIntValue(i int64) *otlpcommon.AnyValue {
 	return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_IntValue{IntValue: i}}
 }
 
+func otlpBytesValue(b []byte) *otlpcommon.AnyValue {
+	return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_BytesValue{BytesValue: b}}
+}
+
 func otlpArrayValue(arr *spanEventArrayAttribute) *otlpcommon.AnyValue {
 	if arr == nil {
 		return nil
@@ -446,62 +655,6 @@ func otlpArrayValue(arr *spanEventArrayAttribute) *otlpcommon.AnyValue {
 		}
 	}
 	return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_ArrayValue{ArrayValue: &otlpcommon.ArrayValue{Values: values}}}
-}
-
-// anyToOTLPValue converts an arbitrary Go value to an OTLP AnyValue.
-// Handles primitives, maps, and slices recursively. For types that don't map
-// directly to OTLP, falls back to JSON-encoding as a string.
-func anyToOTLPValue(v any) *otlpcommon.AnyValue {
-	switch val := v.(type) {
-	case string:
-		return otlpStringValue(val)
-	case bool:
-		return otlpBoolValue(val)
-	case int64:
-		return otlpIntValue(val)
-	case uint64:
-		return otlpIntValue(int64(val))
-	case float32:
-		return otlpDoubleValue(float64(val))
-	case float64:
-		return otlpDoubleValue(val)
-	case []any:
-		values := make([]*otlpcommon.AnyValue, 0, len(val))
-		for _, elem := range val {
-			if av := anyToOTLPValue(elem); av != nil {
-				values = append(values, av)
-			}
-		}
-		return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_ArrayValue{
-			ArrayValue: &otlpcommon.ArrayValue{Values: values},
-		}}
-	case map[string]any:
-		kvs := make([]*otlpcommon.KeyValue, 0, len(val))
-		for k, elem := range val {
-			if av := anyToOTLPValue(elem); av != nil {
-				kvs = append(kvs, otlpKeyValue(k, av))
-			}
-		}
-		return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_KvlistValue{
-			KvlistValue: &otlpcommon.KeyValueList{Values: kvs},
-		}}
-	case map[string]string:
-		kvs := make([]*otlpcommon.KeyValue, 0, len(val))
-		for k, elem := range val {
-			kvs = append(kvs, otlpKeyValue(k, otlpStringValue(elem)))
-		}
-		return &otlpcommon.AnyValue{Value: &otlpcommon.AnyValue_KvlistValue{
-			KvlistValue: &otlpcommon.KeyValueList{Values: kvs},
-		}}
-	default:
-		// Types without a natural OTLP mapping (e.g. custom structs) are
-		// JSON-encoded into a string as a best-effort fallback.
-		b, err := json.Marshal(val)
-		if err != nil {
-			return otlpStringValue(fmt.Sprintf("%v", val))
-		}
-		return otlpStringValue(string(b))
-	}
 }
 
 func spanEventArrayAttributeValueToAnyValue(v *spanEventArrayAttributeValue) *otlpcommon.AnyValue {

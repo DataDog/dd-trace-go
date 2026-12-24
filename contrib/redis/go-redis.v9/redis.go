@@ -13,6 +13,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -29,6 +31,12 @@ func init() {
 
 type datadogHook struct {
 	*params
+	// marks is set in an otelc build for non-*redis.Client hooks (Ring and
+	// Cluster) so nested shard hooks skip commands already traced outside.
+	marks bool
+	// replaced is set in an otelc build when the application wraps the client
+	// again, so that only the newer hook traces it.
+	replaced atomic.Bool
 }
 
 // params holds the tracer and a set of parameters which are recorded with every trace.
@@ -54,6 +62,12 @@ func NewClient(opt *redis.Options, opts ...ClientOption) redis.UniversalClient {
 
 // WrapClient adds a hook to the given client that traces with the default tracer under
 // the service name "redis".
+//
+// In an otelc build, standalone *redis.Client hooks rely on pointer-identity
+// hook replacement rather than per-command context marking. Calling WrapClient
+// on a Client.WithTimeout clone or a struct embedding *redis.Client that was
+// already auto-instrumented attaches a second active hook and emits duplicate
+// spans.
 func WrapClient(client redis.UniversalClient, opts ...ClientOption) {
 	cfg := new(clientConfig)
 	defaults(cfg)
@@ -66,7 +80,10 @@ func WrapClient(client redis.UniversalClient, opts ...ClientOption) {
 	}
 	hookParams.spanCfg = newSpanConfig(cfg, additionalTagOptions(client))
 
-	client.AddHook(&datadogHook{params: hookParams})
+	_, isClient := client.(*redis.Client)
+	h := &datadogHook{params: hookParams, marks: !isClient}
+	replaceHook(client, h)
+	client.AddHook(h)
 }
 
 // newSpanConfig builds the base StartSpanConfig holding the tags that stay
@@ -131,6 +148,9 @@ func additionalTagOptions(client redis.UniversalClient) []tracer.StartSpanOption
 
 func (ddh *datadogHook) DialHook(hook redis.DialHook) redis.DialHook {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if ddh.replaced.Load() {
+			return hook(ctx, network, addr)
+		}
 		// Every tag DialHook sets is static (constant for the client's
 		// lifetime), so the span can start from spanCfg alone, with no
 		// per-call tag map.
@@ -149,6 +169,10 @@ func (ddh *datadogHook) DialHook(hook redis.DialHook) redis.DialHook {
 
 func (ddh *datadogHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 	return func(ctx context.Context, cmd redis.Cmder) error {
+		ctx, skip := markOrSkip(ctx, ddh, cmd)
+		if skip {
+			return hook(ctx, cmd)
+		}
 		raw := cmd.String()
 		// Preserve the formatted command's casing and first-word resource, but
 		// allow argument-free generic commands whose String contains no space.
@@ -156,11 +180,11 @@ func (ddh *datadogHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 		length := strings.Count(raw, " ")
 		p := ddh.params
 		tags := map[string]any{
-			ext.ResourceName:    resource,
+			ext.ResourceName:    toValidUTF8(resource),
 			"redis.args_length": strconv.Itoa(length),
 		}
 		if !p.config.skipRaw {
-			tags["redis.raw_command"] = raw
+			tags["redis.raw_command"] = toValidUTF8(raw)
 		}
 		span, ctx := tracer.StartSpanFromContext(ctx, p.config.spanName,
 			tracer.WithTags(tags),
@@ -180,13 +204,17 @@ func (ddh *datadogHook) ProcessHook(hook redis.ProcessHook) redis.ProcessHook {
 
 func (ddh *datadogHook) ProcessPipelineHook(hook redis.ProcessPipelineHook) redis.ProcessPipelineHook {
 	return func(ctx context.Context, cmds []redis.Cmder) error {
+		ctx, skip := markOrSkipPipeline(ctx, ddh, cmds)
+		if skip {
+			return hook(ctx, cmds)
+		}
 		p := ddh.params
 		tags := map[string]any{
 			ext.ResourceName:        "redis.pipeline",
 			"redis.pipeline_length": strconv.Itoa(len(cmds)),
 		}
 		if !p.config.skipRaw {
-			tags["redis.raw_command"] = commandsToString(cmds)
+			tags["redis.raw_command"] = toValidUTF8(commandsToString(cmds))
 		}
 		span, ctx := tracer.StartSpanFromContext(ctx, p.config.spanName,
 			tracer.WithTags(tags),
@@ -202,6 +230,18 @@ func (ddh *datadogHook) ProcessPipelineHook(hook redis.ProcessPipelineHook) redi
 		span.Finish(finishOpts...)
 		return err
 	}
+}
+
+// toValidUTF8 replaces invalid UTF-8 in s with U+FFFD. go-redis formats command
+// arguments byte for byte, so binary keys and values would otherwise end up in
+// span tags, which must be valid UTF-8.
+func toValidUTF8(s string) string {
+	// utf8.ValidString is much faster than strings.ToValidUTF8 on ASCII, the
+	// common case.
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
 }
 
 // commandsToString returns a string representation of a slice of redis Commands, separated by newlines.

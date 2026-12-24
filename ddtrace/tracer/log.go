@@ -95,6 +95,7 @@ type startupInfo struct {
 	MetricsOTelEnabled        bool `json:"DD_METRICS_OTEL_ENABLED"`         // Resolved OTel metrics feature flag
 	LogsOTelEnabled           bool `json:"DD_LOGS_OTEL_ENABLED"`            // Resolved OTel logs feature flag
 	TraceOTelSemanticsEnabled bool `json:"DD_TRACE_OTEL_SEMANTICS_ENABLED"` // Resolved OTel semantics feature flag
+	TraceOTelEnabled          bool `json:"DD_TRACE_OTEL_ENABLED"`           // Resolved OTel API bridge feature flag
 
 	OTelTracesExporter  string            `json:"OTEL_TRACES_EXPORTER,omitempty"`                // "otlp" when traces are exported over OTLP
 	OTLPTracesEndpoint  string            `json:"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,omitempty"`  // Sanitized OTLP traces URL
@@ -122,7 +123,14 @@ type startupInfo struct {
 	OTelPropagators        string            `json:"OTEL_PROPAGATORS,omitempty"`         // Propagators, when inject and extract match
 	OTelTracesSampler      string            `json:"OTEL_TRACES_SAMPLER,omitempty"`      // OTel equivalent of the trace sampler, or a datadog_* name
 	OTelTracesSamplerArg   string            `json:"OTEL_TRACES_SAMPLER_ARG,omitempty"`  // Ratio of a traceidratio sampler
+
+	TraceProtocol       string `json:"trace_protocol"`        // "0.4", "1.0", or traceProtocolNotApplicable
+	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Agent advertises /v1.0/traces
 }
+
+// traceProtocolNotApplicable is the TraceProtocol value when the trace writer
+// sends no Datadog trace payloads (OTLP, CI Visibility, log-to-stdout).
+const traceProtocolNotApplicable = "n/a"
 
 // checkEndpoint tries to connect to the URL specified by endpoint.
 // If the endpoint is not reachable, checkEndpoint returns an error
@@ -188,6 +196,11 @@ func logStartup(t *tracer) {
 	}
 	af := t.config.agent.load()
 	proto := t.config.effectiveTraceProtocol()
+	// Without the agent trace writer, no Datadog protocol is in use.
+	traceProtocolStr := traceProtocolNotApplicable
+	if t.config.usesAgentTraceWriter() {
+		traceProtocolStr = internalconfig.TraceProtocolVersionString(proto)
+	}
 
 	// Determine the agent URL to use in the logs.
 	// Use the source URL from internalConfig for unix sockets (before UDS rewriting).
@@ -236,6 +249,8 @@ func logStartup(t *tracer) {
 		TracingAsTransport:          t.config.tracingAsTransport,
 		DogstatsdAddr:               t.config.internalConfig.DogstatsdAddr(),
 		DataStreamsEnabled:          t.config.internalConfig.DataStreamsMonitoringEnabled(),
+		TraceProtocol:               traceProtocolStr,
+		V1ProtocolAvailable:         af.v1TracesAdvertised,
 	}
 	if limit, ok := t.rulesSampling.TraceRateLimit(); ok {
 		info.SampleRateLimit = fmt.Sprintf("%v", limit)
@@ -276,6 +291,7 @@ func (t *tracer) addOTelStartupInfo(info *startupInfo) {
 	info.MetricsOTelEnabled = cfg.RuntimeMetricsOtelEnabled()
 	info.LogsOTelEnabled = cfg.LogsOTelEnabled()
 	info.TraceOTelSemanticsEnabled = cfg.OTelSemanticsEnabled()
+	info.TraceOTelEnabled = cfg.TraceOTelEnabled()
 
 	tracesOTLP := t.otlpTracesPipelineEnabled()
 	metricsOTLP := t.config.otelRuntimeMetricsShouldBeEnabled
@@ -283,11 +299,13 @@ func (t *tracer) addOTelStartupInfo(info *startupInfo) {
 	// started exports runtime metrics with settings the tracer cannot read.
 	ownMeterProvider := metricsOTLP && t.config.otelMeterProviderInstalled
 	semantics := cfg.OTelSemanticsEnabled() && cfg.TracingEnabled()
+	// The bridge links the OpenTelemetry trace API to the tracer only in Orchestrion builds.
+	bridge := cfg.TraceOTelEnabled() && orchestrion.Enabled()
 	// DD_LOGS_OTEL_ENABLED alone does not count: the tracer never starts the
 	// OTel logs pipeline and cannot tell whether ddtrace/opentelemetry/log is
 	// linked or started.
 	spanMetricsOTLP := t.otlpSpanMetricsEnabled()
-	info.OTelEnabled = tracesOTLP || metricsOTLP || semantics || spanMetricsOTLP
+	info.OTelEnabled = tracesOTLP || metricsOTLP || semantics || spanMetricsOTLP || bridge
 
 	if tracesOTLP {
 		info.OTLPTracesEndpoint = sanitizeOTLPEndpoint(cfg.OTLPTraceURL())
@@ -476,9 +494,17 @@ func otlpScheme(insecure bool) string {
 	return "https"
 }
 
+// otlpHTTPProtocol returns the HTTP protocol to report for protocol: "http/json"
+// or "http/protobuf", which is also what "http" means.
+func otlpHTTPProtocol(protocol string) string {
+	if protocol == "http/json" {
+		return "http/json"
+	}
+	return "http/protobuf"
+}
+
 // runtimeMetricsExporterInfo returns the transport of the OTel MeterProvider
-// exporter, built the way ddtrace/opentelemetry/metric builds it, including
-// its http/protobuf fallback for unsupported protocols.
+// exporter, built the way ddtrace/opentelemetry/metric builds it.
 func runtimeMetricsExporterInfo(cfg *internalconfig.Config) otlpExporterInfo {
 	if cfg.RuntimeMetricsProtocol() == "grpc" {
 		return otlpExporterInfo{
@@ -489,7 +515,7 @@ func runtimeMetricsExporterInfo(cfg *internalconfig.Config) otlpExporterInfo {
 	}
 	return otlpExporterInfo{
 		endpoint: sanitizeOTLPEndpoint(cfg.RuntimeMetricsHTTPURL()),
-		protocol: "http/protobuf",
+		protocol: otlpHTTPProtocol(cfg.RuntimeMetricsProtocol()),
 		headers:  cfg.RuntimeMetricsHeaders(),
 	}
 }
@@ -507,10 +533,11 @@ func otlpLogsEndpoint(cfg *internalconfig.Config) (endpoint, protocol string) {
 		}
 		return sanitizeOTLPEndpoint(otlpScheme(insecure) + "://" + target), "grpc"
 	}
+	httpProtocol := otlpHTTPProtocol(cfg.OTLPLogsProtocol())
 	if raw := cfg.OTLPLogsHTTPURL(); raw != "" {
 		u, err := url.Parse(raw)
 		if err != nil {
-			return "", "http/protobuf"
+			return "", httpProtocol
 		}
 		// The SDK keeps only the decoded path, so /a%2Fb is sent as /a/b.
 		u.RawPath = ""
@@ -518,10 +545,10 @@ func otlpLogsEndpoint(cfg *internalconfig.Config) (endpoint, protocol string) {
 		if u.Scheme != "" {
 			u.Scheme = otlpScheme(u.Scheme != "https")
 		}
-		return sanitizeOTLPEndpoint(u.String()), "http/protobuf"
+		return sanitizeOTLPEndpoint(u.String()), httpProtocol
 	}
 	host, path, insecure := cfg.OTLPLogsAgentHTTPEndpoint()
-	return (&url.URL{Scheme: otlpScheme(insecure), Host: host, Path: path}).String(), "http/protobuf"
+	return (&url.URL{Scheme: otlpScheme(insecure), Host: host, Path: path}).String(), httpProtocol
 }
 
 // redactOTLPHeaders returns headers with every value redacted. It never

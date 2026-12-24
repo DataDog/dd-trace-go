@@ -45,6 +45,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/stableconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/urlsanitizer"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
@@ -65,6 +66,7 @@ var contribIntegrations = map[string]struct {
 	"github.com/confluentinc/confluent-kafka-go":     {"Kafka (confluent)", false},
 	"github.com/confluentinc/confluent-kafka-go/v2":  {"Kafka (confluent) v2", false},
 	"connectrpc.com/connect":                         {"Connect RPC", false},
+	"connectrpc.com/connect/v2":                      {"Connect RPC v2", false},
 	"database/sql":                                   {"SQL", false},
 	"github.com/dimfeld/httptreemux/v5":              {"HTTP Treemux", false},
 	"github.com/elastic/go-elasticsearch/v6":         {"Elasticsearch v6", false},
@@ -171,7 +173,8 @@ type config struct {
 	propagator Propagator
 
 	// httpClient specifies the HTTP client to be used by the agent's transport.
-	httpClient *http.Client
+	httpClient             *http.Client
+	httpClientIsDefaultUDS bool
 
 	// agentTransport, if set, is applied as the HTTP client's round-tripper
 	// unconditionally after newConfig builds c.httpClient — including after
@@ -255,6 +258,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 			// If we're connecting over UDS we can just rely on the agent to provide the hostname
 			log.Debug("connecting to agent over unix, do not set hostname on any traces")
 			c.httpClient = internal.UDSClient(rawAgentURL.Path, cmp.Or(c.internalConfig.AgentTimeout(), defaultHTTPTimeout))
+			c.httpClientIsDefaultUDS = true
 		} else {
 			c.httpClient = internal.DefaultHTTPClient(c.internalConfig.AgentTimeout(), false)
 		}
@@ -267,6 +271,7 @@ func newConfig(opts ...StartOption) (*config, error) {
 	// last so it always wins. For testing only — see config.agentTransport.
 	if c.agentTransport != nil {
 		c.httpClient = &http.Client{Transport: c.agentTransport}
+		c.httpClientIsDefaultUDS = false
 	}
 	WithGlobalTag(ext.RuntimeID, globalconfig.RuntimeID())(c)
 	// TODO: env/version/service fall back to global tags when unset. This runs
@@ -343,11 +348,12 @@ func newConfig(opts ...StartOption) (*config, error) {
 	af, protoState := loadAgentFeatures(agentDisabled, agentURL, c.httpClient)
 	c.agent.store(af)
 	c.advanceTraceProtocolState(protoState)
-	// The wire protocol is derived per-use from the requested protocol and the
-	// resolved protocol state (see (*config).effectiveTraceProtocol); nothing
-	// is baked into the transport or downgraded in config here. Report the
-	// resolved value to config telemetry so it reflects what is on the wire.
-	c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
+	// The wire protocol is derived on each use (see effectiveTraceProtocol).
+	// Skip the log and telemetry when no Datadog trace payload is sent.
+	logTraceProtocolDowngrade(c, agentURL, agentDisabled || !c.usesAgentTraceWriter())
+	if c.usesAgentTraceWriter() {
+		c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
+	}
 
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -401,6 +407,28 @@ func apmTracingDisabled(c *config) {
 	// tell the agent we computed them, so it doesn't do it either.
 	c.internalConfig.SetRuntimeMetricsEnabled(false, internalconfig.OriginCalculated)
 	c.internalConfig.SetRuntimeMetricsV2Enabled(false, internalconfig.OriginCalculated)
+}
+
+// logTraceProtocolDowngrade logs when the agent denies a v1.0 request. It warns
+// only for an explicit request. The default logs at debug level, because
+// pre-v1 agents are supported. An unreachable agent logs nothing.
+// agentDisabled must include !c.usesAgentTraceWriter().
+func logTraceProtocolDowngrade(c *config, agentURL *url.URL, agentDisabled bool) {
+	if agentDisabled {
+		return
+	}
+	if c.internalConfig.RequestedTraceProtocol() != traceProtocolV1 || traceProtocolState(c.protocolState.Load()) != protoV04 {
+		return // v0.4 was requested, v1 is supported, or support is still unknown.
+	}
+	// The URL may hold credentials, and this log ignores DD_TRACE_STARTUP_LOGS.
+	safeURL := urlsanitizer.SanitizeURL(agentURL.String())
+	if c.internalConfig.TraceProtocolOrigin() == internalconfig.OriginDefault {
+		log.Debug("trace-agent at %s does not expose the %s endpoint; using trace protocol v0.4",
+			safeURL, tracesAPIPathV1)
+		return
+	}
+	log.Warn("trace protocol v1.0 was requested but the trace-agent at %s does not expose the %s endpoint; falling back to v0.4. Upgrade the Datadog Agent to enable v1.0.",
+		safeURL, tracesAPIPathV1)
 }
 
 // traceTransportHeaders returns the headers to send with Datadog agent trace
@@ -560,6 +588,11 @@ func (a *atomicAgentFeatures) update(fn func(agentFeatures) agentFeatures) {
 // previous snapshot" during a poll.
 var errAgentFeaturesNotSupported = errors.New("agent does not support /info")
 
+// agentInfoBodyLimit bounds how much of the /info response body the tracer
+// reads. A larger body is rejected as a transport/capacity failure, not a
+// decode failure.
+const agentInfoBodyLimit = 1 << 20
+
 type agentFeaturesDecodeError struct {
 	err error
 }
@@ -624,10 +657,15 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 	// (connection reset, truncated response, cancellation), and those failures
 	// are transport errors, not malformed agent responses — they must stay
 	// local-only rather than reach Error Tracking as agentFeaturesDecodeError.
-	// Parsing the buffered bytes can then only fail for protocol reasons.
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// One byte is read beyond the limit so an oversized body is rejected here
+	// as a capacity failure; a clean EOF at exactly the limit would otherwise
+	// hand the decoder truncated JSON and produce a false decode error.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, agentInfoBodyLimit+1))
 	if err != nil {
 		return agentFeatures{}, fmt.Errorf("reading features: %w", err)
+	}
+	if len(body) > agentInfoBodyLimit {
+		return agentFeatures{}, fmt.Errorf("agent info response exceeds %d bytes", agentInfoBodyLimit)
 	}
 	if err := json.NewDecoder(bytes.NewReader(body)).Decode(&info); err != nil {
 		return agentFeatures{}, &agentFeaturesDecodeError{err: err}
@@ -709,6 +747,13 @@ func loadAgentFeatures(agentDisabled bool, agentURL *url.URL, httpClient *http.C
 // tracer itself is disabled, or in CI visibility agentless mode.
 func (c *config) agentEnabled() bool {
 	return !c.internalConfig.LogToStdout() && c.internalConfig.TracingEnabled() && !c.internalConfig.CIVisibilityAgentlessActive()
+}
+
+// usesAgentTraceWriter reports whether newUnstartedTracer selects
+// agentTraceWriter, the only writer that sends Datadog trace payloads.
+// Keep it in sync with the writer selection there.
+func (c *config) usesAgentTraceWriter() bool {
+	return !c.internalConfig.CIVisibilityEnabled() && !c.internalConfig.LogToStdout() && !c.internalConfig.OTLPExportMode()
 }
 
 // MarkIntegrationImported labels the given integration as imported
@@ -858,7 +903,7 @@ func (c *config) surfaceStatsOverride(a agentFeatures) {
 			"protocol loses the `lang` dimension. This overrides the configured "+
 			"DD_TRACE_STATS_COMPUTATION_ENABLED=false. Upgrade the trace-agent to 7.79.0 or later, or "+
 			"set DD_TRACE_AGENT_PROTOCOL_VERSION=0.4, to restore the configured behavior.",
-			a.AgentVersion)
+			a.AgentVersion) //errtrack:ignore expected agent compatibility warning
 	case prev == 2:
 		// Report only on the way back down. Reporting the effective value
 		// unconditionally would shadow the user's own origin for
@@ -1338,6 +1383,22 @@ func WithPartialFlushing(numSpans int) StartOption {
 	}
 }
 
+// WithPayloadQueueSize sets the size of the buffer that holds finished traces
+// waiting to be encoded and sent to the agent. When the queue is full, new
+// traces are dropped and reported through the datadog.tracer.traces_dropped
+// metric with the reason:queue_full tag. The default is 1000. This can also
+// be configured by setting DD_TRACE_PAYLOAD_QUEUE_SIZE. Values outside the
+// range 1 to 10000 are ignored and the default is used: a value below 1
+// would leave the queue unbuffered and drop almost every trace, and each
+// queue slot retains a whole trace chunk until the worker drains it, so a
+// larger queue can retain large amounts of memory while the worker is
+// stalled.
+func WithPayloadQueueSize(size int) StartOption {
+	return func(c *config) {
+		c.internalConfig.SetPayloadQueueSize(size, internalconfig.OriginCode)
+	}
+}
+
 // WithStatsComputation enables or disables client-side stats computation,
 // allowing the tracer to compute stats from traces. This can reduce network
 // traffic to the Datadog Agent, and produce more accurate stats data.
@@ -1435,6 +1496,8 @@ func WithDynamicInstrumentationEnabled(enabled bool) StartOption {
 }
 
 // Tag sets the given key/value pair as a tag on the started Span.
+// As with [Span.SetTag], the bytes of string keys and values must not change
+// after the call, because they are retained and encoded later.
 func Tag(k string, v any) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		if cfg.Tags == nil {
@@ -1485,7 +1548,8 @@ func WithTags(tags map[string]any) StartSpanOption {
 	}
 }
 
-// ServiceName sets the given service name on the started span. For example "http.server".
+// ServiceName sets the service name on the started span, for example "http.server".
+// It takes precedence over a service name supplied by the integration in the same start options.
 func ServiceName(name string) StartSpanOption {
 	return Tag(ext.ServiceName, name)
 }
@@ -1633,7 +1697,7 @@ func WithTestDefaults(statsdClient any) StartOption {
 			statsdClient = &statsd.NoOpClientDirect{}
 		}
 		c.statsdClient = statsdClient.(internal.StatsdClient)
-		c.ddTransport = newDummyTransport()
+		c.ddTransport = discardTransport{}
 	}
 }
 

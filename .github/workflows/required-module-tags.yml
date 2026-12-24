@@ -1,0 +1,72 @@
+name: Required Module Tags
+
+# Every in-repo module that a public module requires at the base branch's
+# version.Tag must have its tag on origin. For a module added by the pull
+# request, the tag's directory tree must also match the pull request head.
+# scripts/autoreleasetagger (-check-required-tags) owns the rule and messages.
+#
+# There is no push trigger, so the merge queue never runs this lane: the
+# workflow relies on pull_request event context and prints tag commands for the
+# pull request head rather than an ephemeral merge-queue commit.
+#
+# Pushing a tag does not trigger a pull_request event. Re-run this job and
+# all-jobs-are-green after pushing the tag.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    paths:
+      - 'go.mod'
+      - '**/go.mod'
+      - 'scripts/autoreleasetagger/**'
+      - '.github/workflows/required-module-tags.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  required-module-tags:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the pull request tip
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Fetch the base branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: git fetch --no-tags --depth=1 origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # scripts/autoreleasetagger imports only the standard library, so go run
+      # downloads no module and needs no retry_on_corruption wrapper.
+      # For fork pull requests, prefer the checker on origin/${BASE_REF} when it
+      # exists; -fork=true also withholds copy-paste tag commands and directs
+      # maintainers to run the checker locally from a trusted checkout.
+      - name: Check required module tags
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FORK: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          if [ "${FORK}" = "true" ]; then
+            checker_dir="${RUNNER_TEMP}/base-checker"
+            git worktree add --detach "${checker_dir}" "origin/${BASE_REF}"
+            trap 'git worktree remove --force "${checker_dir}" || true' EXIT
+            if git -C "${checker_dir}" grep -q -- '-check-required-tags' scripts/autoreleasetagger; then
+              (cd "${checker_dir}" && go run ./scripts/autoreleasetagger -check-required-tags -root "${GITHUB_WORKSPACE}" -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true)
+            else
+              go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=true
+            fi
+          else
+            go run ./scripts/autoreleasetagger -check-required-tags -base "origin/${BASE_REF}" -head "${HEAD_SHA}" -remote origin -fork=false
+          fi

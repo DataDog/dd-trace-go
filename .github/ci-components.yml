@@ -63,6 +63,168 @@ groups:
     - static-actions
     - static-docs
 
+# Per-integration-suite targeting for the two lanes that run
+# internal/orchestrion/_integration (orchestrion and otelc). scripts/ciselect
+# maps each changed path to the suites that exercise it, so the lanes run only
+# what a change can affect instead of the whole matrix. Fail-open: any gated
+# path that cannot be narrowed escalates its lane to every suite, except a
+# suite directory whose import closure stays outside the otelc set, which
+# turns that lane off for the path. `selectSuites` also rewrites both lanes'
+# gates: on when a lane has a selection, off when every gate-on path was
+# suppressed. The otelc suite set is derived from otelc-extra-suites below
+# plus every explicit or inherited */otelc entry in modules.
+integration-suites:
+  # Suites under internal/orchestrion/_integration that run with otelc but are
+  # not mapped by an explicit or inherited */otelc entry in modules below (core
+  # suites and suites for code outside contrib/, such as gls).
+  otelc-extra-suites:
+    - otelc
+    - gls
+    - gls-leak
+    - gls-unfinished
+    - otelc-autostart
+    - dd-span
+    - crashtracker
+    - otel_api
+    - otel_api_disabled
+    - otel_api_provider
+    - otelhttp
+    - profiler-autostart
+    # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
+    # civisibility_failnow_benchmark needs -bench and is in neither lane.
+    - civisibility
+    - civisibility_failnow
+    - civisibility_failnow_retry
+    - gotesting
+    - parallel_testing_retries
+    - retryprocess
+  # Modules so cross-cutting that a change affects suites which never import
+  # them: the weavers inject `net/http` spans into more than 20 suites, and
+  # the `slog` aspect and otelc rules link `WrapHandler` into every
+  # `slog.New` caller (the `echo.v5` suite calls it) with no contrib import. A
+  # change in one of these runs every gated lane in full instead of a narrowed
+  # set.
+  shared-modules:
+    - contrib/net/http
+    - contrib/net/http/otelc
+    - contrib/log/slog
+    - contrib/log/slog/otelc
+  # Every module under contrib/ or instrumentation/ needs a suite list.
+  # A contrib/<name>/otelc module inherits its parent's list unless an
+  # explicit entry overrides it. If the parent has no go.mod, add an explicit
+  # entry for the otelc module, such as contrib/os/otelc.
+  # An empty list means that a change to the module runs every suite in its
+  # lanes. Name only suites directly under internal/orchestrion/_integration.
+  # The internal helper directory is not a suite.
+  modules:
+    contrib/99designs/gqlgen: [ 99designs.gqlgen ]
+    contrib/aerospike/aerospike-client-go.v7: [ aerospike.v7 ]
+    contrib/aws/aws-sdk-go: [ aws.v1 ]
+    contrib/aws/aws-sdk-go-v2: [ aws.v2 ]
+    contrib/aws/datadog-lambda-go: [ aws_lambda ]
+    contrib/aws/datadog-lambda-go/test/integration_tests/error: []
+    contrib/aws/datadog-lambda-go/test/integration_tests/hello: []
+    contrib/azure/apim-callout: []
+    contrib/bradfitz/gomemcache: []
+    contrib/cloud.google.com/go/pubsub.v1: [ gcp_pubsub.v1 ]
+    contrib/cloud.google.com/go/pubsub.v2: [ gcp_pubsub.v2 ]
+    contrib/cloudevents/sdk-go.v2: [ cloudevents ]
+    contrib/confluentinc/confluent-kafka-go/kafka: [ confluent-kafka-go.v1 ]
+    contrib/confluentinc/confluent-kafka-go/kafka.v2: [ confluent-kafka-go.v2 ]
+    contrib/connectrpc.com/connect: [ connectrpc ]
+    contrib/connectrpc.com/connect.v2: [ connectrpc.v2 ]
+    contrib/database/sql: [ sql ]
+    contrib/dimfeld/httptreemux.v5: []
+    contrib/elastic/go-elasticsearch.v6: [ go-elasticsearch ]
+    contrib/emicklei/go-restful.v3: []
+    contrib/envoyproxy/go-control-plane: []
+    contrib/gin-gonic/gin: [ gin ]
+    contrib/globalsign/mgo: []
+    contrib/go-chi/chi: [ chi, chi-ignored, chi-mixed ]
+    contrib/go-chi/chi.v5: [ chi.v5, chi.v5-ignored, chi.v5-mixed ]
+    contrib/go-pg/pg.v10: []
+    contrib/go-redis/redis: [ go-redis.v0 ]
+    contrib/go-redis/redis.v7: [ go-redis.v7 ]
+    contrib/go-redis/redis.v8: [ go-redis.v8 ]
+    contrib/go.mongodb.org/mongo-driver: [ mongo ]
+    contrib/go.mongodb.org/mongo-driver.v2: [mongo, mongo.v2]
+    contrib/go.uber.org/zap: [ zap ]
+    contrib/gocql/gocql: [ gocql ]
+    contrib/gofiber/fiber.v2: [ fiber.v2 ]
+    contrib/gomodule/redigo: [ redigo ]
+    contrib/google.golang.org/api: []
+    contrib/google.golang.org/api/internal/gen_endpoints: []
+    contrib/google.golang.org/grpc: [ grpc ]
+    contrib/gorilla/mux: [ gorilla_mux ]
+    contrib/gorm.io/gorm.v1: [ gorm ]
+    contrib/graph-gophers/graphql-go: [ graph-gophers ]
+    contrib/graphql-go/graphql: [ graphql-go ]
+    contrib/haproxy/stream-processing-offload: []
+    contrib/hashicorp/consul: []
+    contrib/hashicorp/vault: [ vault ]
+    contrib/IBM/sarama: [ ibm_sarama ]
+    contrib/jackc/pgx.v5: [ pgx ]
+    contrib/jmoiron/sqlx: []
+    contrib/julienschmidt/httprouter: [ julienschmidt_httprouter ]
+    contrib/k8s.io/client-go: [ k8s_client_go ]
+    contrib/k8s.io/gateway-api: []
+    contrib/labstack/echo.v4: [ echo.v4 ]
+    contrib/labstack/echo.v5: [ echo.v5 ]
+    contrib/log/slog: [ slog ]
+    contrib/mark3labs/mcp-go: []
+    contrib/miekg/dns: []
+    contrib/modelcontextprotocol/go-sdk: []
+    contrib/net/http: [ net_http ]
+    contrib/olivere/elastic.v5: []
+    contrib/opensearch-project/opensearch-go.v4: [ opensearch-go.v4 ]
+    contrib/os/otelc: [ os ]
+    contrib/redis/go-redis.v9: [ go-redis.v9 ]
+    contrib/redis/rueidis: [ rueidis ]
+    contrib/rs/zerolog: [ zerolog ]
+    contrib/segmentio/kafka-go: [ segmentio_kafka.v0 ]
+    contrib/Shopify/sarama: [ shopify_sarama ]
+    contrib/sirupsen/logrus: [ logrus ]
+    contrib/syndtr/goleveldb: []
+    contrib/tidwall/buntdb: []
+    contrib/twitchtv/twirp: [ twirp ]
+    contrib/twitchtv/twirp/otelc: [ twirp, twirp_quantize ]
+    contrib/twmb/franz-go: [ twmb_franz_go ]
+    contrib/uptrace/bun: []
+    contrib/urfave/negroni: []
+    contrib/valkey-io/valkey-go: [ valkey-go ]
+    contrib/valyala/fasthttp: [ valyala_fasthttp ]
+    instrumentation/internal/namingschematest: []
+    instrumentation/internal/validationtest: []
+    instrumentation/testutils/containers:
+      [
+        aerospike.v7,
+        aws.v1,
+        aws.v2,
+        confluent-kafka-go.v1,
+        confluent-kafka-go.v2,
+        gcp_pubsub.v1,
+        gcp_pubsub.v2,
+        go-elasticsearch,
+        go-redis.v0,
+        go-redis.v7,
+        go-redis.v8,
+        go-redis.v9,
+        gocql,
+        ibm_sarama,
+        mongo,
+        mongo.v2,
+        opensearch-go.v4,
+        pgx,
+        redigo,
+        rueidis,
+        segmentio_kafka.v0,
+        shopify_sarama,
+        twmb_franz_go,
+        valkey-go,
+        vault,
+      ]
+    instrumentation/testutils/grpc: []
+
 # Which gate each workflow owns. Editing a workflow file enables its own gate
 # (plus static-actions) and nothing else; ciselect additionally walks
 # `uses: ./.github/workflows/<file>` edges so editing a reusable workflow
@@ -95,10 +257,12 @@ workflow-gates:
   apidiff-check.yml: []
   appsec.yml: []
   build-metrics.yml: []
+  cache-pool-metrics.yml: []
   code_freeze_check.yml: []
   code_freeze_end.yml: []
   code_freeze_start.yml: []
   config-audit.yml: []
+  errtrack-audit.yml: []
   docker-build-and-push.yml: []
   docker-images-release.yml: []
   dora-metrics.yml: []
@@ -111,14 +275,15 @@ workflow-gates:
   lambda-integration-tests.yml: []
   needs-triage.yml: []
   outdated-integrations.yml: []
+  pr-triage-board.yml: []
   pull-request-title-validation.yml: []
+  required-module-tags.yml: []
   smoke-tests.yml: []
   stale.yml: []
   sync-cue-actions.yml: []
   team-freeze-guard.yml: []
   test-apps-schedule.yml: []
   test-apps.yml: []
-  update-supported-versions-doc.yml: []
   update-system-tests.yml: []
 
 # Workflows allowed to filter with a native `on.pull_request.paths:` block
@@ -131,8 +296,10 @@ native-path-filters:
   - build-metrics.yml
   - config-audit.yml
   - dynamic-checks.yml
+  - errtrack-audit.yml
   - ecosystems-label-pr.yml
   - govulncheck.yml
+  - required-module-tags.yml
   - sync-cue-actions.yml
 
 # Ordered. First match wins, so narrow entries precede broad ones.
@@ -199,13 +366,14 @@ components:
       The reference-bump script executed only by the scheduled
       update-system-tests.yml workflow. It feeds no PR gate; static-actions
       keeps the ciselect invariants that validate its own registration.
+      static-lint runs shellcheck on the script.
     paths: [ .github/scripts/update_reference.sh ]
-    gates: [ static-actions ]
+    gates: [ static-actions, static-lint ]
 
   - id: github-meta
     paths:
-      - .github/ISSUE_TEMPLATE/**
-      - .github/DISCUSSION_TEMPLATE/**
+      - .github/ISSUE_TEMPLATE/*.yml
+      - .github/DISCUSSION_TEMPLATE/*.yml
       - .github/pull_request_template.md
       - .github/dependabot.yml
       - .github/release.yml
@@ -238,9 +406,12 @@ components:
   - id: gitlab
     why: >-
       A separate pipeline; .gitlab/ is its own Go module, not imported here. It
-      still needs static-actions, because gitlab_test.go checks that the
-      microbenchmark path filter covers every package declaring a benchmark
-      named in BENCHMARKS -- exactly the file being edited.
+      still needs static-actions, because the scripts/ciselect tests read the
+      benchmark pipeline files. In the microbenchmark files, every BENCHMARKS
+      entry must resolve to one benchmark, and the jobs must use the benchmark
+      selection. In the macrobenchmark file, jobs on the shared same-CPU pool
+      must hold a resource_group lock, and check-slo-breaches must wait for
+      every go-* job.
     paths:
       - .gitlab/**
       - .gitlab-ci.yml
@@ -283,14 +454,30 @@ components:
 
   - id: orchestrion-suite
     why: >-
-      The orchestrion integration module and its CI generators. Distinct from
-      internal/orchestrion/*.go (context.go, gls.go, orchestrion.go), which is
-      imported by 78 workspace modules and is therefore matched by `core`.
+      The orchestrion integration module. Distinct from internal/orchestrion/*.go
+      (context.go, gls.go, orchestrion.go), which is imported by 78 workspace
+      modules and is therefore matched by `core`. Every otelc test suite also
+      lives under internal/orchestrion/_integration, which this component
+      claims, so it owns the otelc gate for those suites.
     paths:
       - internal/orchestrion/_integration/**
-      - internal/orchestrion/generator/**
+    gates: [ "@go-hygiene", orchestrion, otelc ]
+
+  - id: orchestrion-matrix
+    why: >-
+      Computes the Go-version matrix for both the orchestrion and otelc lanes
+      (go run ./internal/orchestrion/matrix). Lives in the root module with
+      unit tests, so pull-request-tests stays on alongside both lanes.
+    paths:
       - internal/orchestrion/matrix/**
-    gates: [ "@go-hygiene", orchestrion ]
+    gates: [ "@go-hygiene", orchestrion, otelc, pull-request-tests ]
+
+  - id: orchestrion-generators
+    why: >-
+      Generates orchestrion's aspect aggregate. Nothing otelc consumes it, so
+      it keeps the orchestrion gate only.
+    paths: [internal/orchestrion/generator/**]
+    gates: ["@go-hygiene", orchestrion]
 
   - id: orchestrion-public
     why: >-
@@ -306,6 +493,18 @@ components:
     paths: [ otelc/** ]
     dependent-modules: []
     gates: [ "@go-hygiene", otelc, pull-request-tests ]
+
+  - id: otelc-integrations
+    why: >-
+      The otelc lane tests the hook module and the parent module it uses.
+      For each contrib/**/otelc/go.mod, CI claims the parent subtree when the
+      parent has its own go.mod, or only the hook submodule (contrib/<x>/otelc/**)
+      when the parent is root-module code without a go.mod so root-module paths
+      such as contrib/os/** stay claimed by core.
+    discover-otelc-integrations: true
+    module-scoped: true
+    dependent-modules: []
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests, otelc ]
 
   # --------------------------------------------------- leaf root-module packages
   # No contrib imports these. `dependent-modules` is the measured set of
@@ -332,16 +531,19 @@ components:
     why: >-
       Root-module package blank-imported by orchestrion/all/v2's tool file. The
       benchmark apps must resolve it from a published tag, not from a local
-      replace directive.
+      replace directive. Its otelc.yaml holds otelc rules, which the otelc lane
+      checks.
     paths: [ crashtracker/** ]
     dependent-modules: [ internal/apps ]
-    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, otelc ]
 
   - id: civisibility
-    why: Public wrapper. internal/civisibility is core and matched by `core`.
+    why: >-
+      Public wrapper, and the otelc rules for the testing package.
+      internal/civisibility is core and matched by `core`.
     paths: [ civisibility/** ]
     dependent-modules: []
-    gates: [ "@go-hygiene", pull-request-tests ]
+    gates: [ "@go-hygiene", pull-request-tests, otelc ]
 
   - id: civisibility-fixtures
     why: >-
@@ -358,12 +560,12 @@ components:
 
   - id: profiler
     why: >-
-      profiler/orchestrion.yml is an injected aspect, so orchestrion runs.
-      The profiler package is also blank-imported by orchestrion/all/v2's
-      tool file, hence the benchmark-apps build check.
+      profiler/orchestrion.yml and profiler/otelc.yaml are injected rules, so
+      orchestrion and otelc run. The profiler package is also blank-imported
+      by orchestrion/all/v2's tool file, hence the benchmark-apps build check.
     paths: [ profiler/** ]
     dependent-modules: [ internal/apps, internal/setup-smoke-test ]
-    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, otelc ]
 
   - id: llmobs
     paths: [ llmobs/** ]
@@ -379,6 +581,15 @@ components:
   # scripts/ciselect/rules_test.go enforces the structural rule: no directory
   # with its own go.mod may classify as `core`. A new submodule is a test
   # failure until it is listed here.
+
+  - id: otelc-external-app
+    why: >-
+      The application the otelc lane's external-app job builds, through
+      scripts/build_otelc_external_app.sh. Only that job builds it, so it needs
+      no gate beyond hygiene and otelc; claimed here before the broad apps
+      entry.
+    paths: [ internal/apps/otelc-external-app/** ]
+    gates: ["@go-hygiene", otelc]
 
   - id: apps
     why: >-
@@ -423,10 +634,12 @@ components:
   - id: testcontainers
     why: >-
       Also a matrix member, but orchestrion.yml pre-pulls the pinned images from
-      its docker-compose.yaml, so it keeps the orchestrion gate.
+      its docker-compose.yaml, so it keeps the orchestrion gate. The otelc
+      suites redigo, mongo, mongo.v2 and aws.v1 import it, so it keeps the
+      otelc gate too.
     paths: [ instrumentation/testutils/containers/** ]
     module-scoped: true
-    gates: [ "@go-hygiene", pull-request-tests, orchestrion ]
+    gates: ["@go-hygiene", pull-request-tests, orchestrion, otelc]
 
   # -------------------------------------------------------------------- core
   # Reachable from ~90-100 packages in every contrib module. Measured fan-out:
@@ -443,6 +656,18 @@ components:
     gates: [ "@everything" ]
 
   # ----------------------------------------------------------------- contrib
+  - id: connecttrace
+    why: >-
+      Root-module code shared by the connectrpc.com/connect and connect.v2
+      contribs only. Under `contrib` below it would find no go.mod and test
+      every contrib module, so its dependent-modules seed the matrix instead.
+      Suite selection doesn't follow dependent-modules, so it gates otelc
+      itself: the connect/otelc and connect.v2/otelc rules inject interceptors
+      built on it.
+    paths: [ contrib/connectrpc.com/connecttrace/** ]
+    dependent-modules: [ contrib/connectrpc.com/connect, contrib/connectrpc.com/connect/otelc, contrib/connectrpc.com/connect.v2, contrib/connectrpc.com/connect.v2/otelc, internal/orchestrion/_integration ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests, otelc ]
+
   # Module-scoped: ci_contrib_matrix.go narrows the test matrix to the changed
   # modules and their intra-repo reverse dependencies.
   - id: contrib
@@ -462,8 +687,15 @@ components:
     # published tag breaks those builds, so it must break this check first.
 
   # ------------------------------------------------------------------- tools
+  - id: otelc-external-app-script
+    why: >-
+      The build script the otelc external-app job runs; claimed here before the
+      broad scripts entry.
+    paths: [ scripts/build_otelc_external_app.sh ]
+    gates: [ otelc, static-format, static-lint ]
+
   - id: release-tooling
-    why: Not imported by shipped code; own tests run under test-core.
+    why: Not imported by shipped code; root-module scripts test under test-core, and the scripts/errtrackaudit nested module tests under static-checks' check-modules job.
     paths:
       - scripts/**
       - tools/**

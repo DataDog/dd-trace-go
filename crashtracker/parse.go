@@ -6,13 +6,15 @@
 package crashtracker
 
 import (
-	"bufio"
 	"bytes"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/DataDog/gostackparse"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/osinfo"
@@ -25,12 +27,15 @@ const stackFormat = "Datadog Crashtracker 1.0"
 const ddSource = "crashtracker"
 
 var (
-	// goroutineHeaderRe matches a goroutine block header in both standard and
-	// GOTRACEBACK=system format:
+	// goroutineHeaderRe matches a goroutine block header in every format the
+	// runtime prints. It only finds where the preamble ends: gostackparse
+	// parses the blocks. Label values are quoted and can contain "]", so the
+	// bracket and label parts match greedily.
 	//   standard: "goroutine 1 [running]:"
 	//   system:   "goroutine 1 gp=0xc000... m=0 [running]:"
-	// The [^[]* skips any extra runtime fields between the id and the state bracket.
-	goroutineHeaderRe = regexp.MustCompile(`^goroutine (\d+)[^[]*\[([^\]]+)\]:$`)
+	//   go1.26 labels: `goroutine 1 [running labels:{"k": "v"}]:`
+	//   go1.27 labels: "goroutine 1 [running] {k: v}:"
+	goroutineHeaderRe = regexp.MustCompile(`^goroutine \d+ [^\[]*\[.*\](?: \{.*\})?:$`)
 
 	// The following expressions extract fields from the runtime signal line,
 	// e.g. "[signal SIGSEGV: segmentation violation code=0x2 addr=0x0 pc=0x1000a79b4]".
@@ -53,13 +58,24 @@ var (
 	// classified without populating SigInfo, which is inherently POSIX-shaped.
 	windowsExceptionRe = regexp.MustCompile(`^Exception (0x[0-9a-fA-F]+)`)
 
-	// framesElidedRe matches the Go runtime's frame-elision marker for a very
-	// deep stack, e.g. "...16777082 frames elided..." — the runtime prints
-	// the innermost and outermost 50 logical frames of a goroutine's stack
-	// and elides the middle (runtime/traceback.go). It is not a frame itself:
-	// it has no source location line following it.
-	framesElidedRe = regexp.MustCompile(`^\.\.\.\d+ frames elided\.\.\.$`)
+	// registerRe matches the pc, sp and fp values that the runtime prints in
+	// signal lines. They change with every build and run.
+	registerRe = regexp.MustCompile(` (?:pc|sp|fp)=0x[0-9a-fA-F]+`)
+
+	// addressedValueRe matches the runtime's print of a panic value that has no
+	// text form, e.g. "(main.point) 0x407238". The address changes with every build.
+	addressedValueRe = regexp.MustCompile(`^(\(.+\)) 0x[0-9a-fA-F]+$`)
+
+	// recoveredSuffixRe matches the marker that the runtime appends to a panic
+	// that a deferred call recovered, e.g. " [recovered]".
+	recoveredSuffixRe = regexp.MustCompile(` \[recovered[^\]]*\]$`)
+
+	// stackLimitRe matches the runtime's stderr line that names the stack limit.
+	stackLimitRe = regexp.MustCompile(`^runtime: goroutine stack exceeds (\d+)-byte limit$`)
 )
+
+// stackOverflowMessage is the message of a fatal error from stack exhaustion.
+const stackOverflowMessage = "stack overflow"
 
 // maxReportThreads bounds how many goroutines a single report includes. A
 // crash dump can contain thousands of goroutines; including all of them
@@ -78,15 +94,23 @@ const maxFramesPerThread = 1000
 // parseCrashDump parses a raw Go crash dump into a Report.
 // The input is the full text written by the Go runtime to the crash output fd.
 func parseCrashDump(dump []byte) *Report {
+	return parseCrashDumpWithStderr(dump, stderrCrashLines{})
+}
+
+// parseCrashDumpWithStderr uses stderr for fatal error text that the runtime
+// omits from the crash output file (https://github.com/golang/go/issues/76859).
+func parseCrashDumpWithStderr(dump []byte, stderr stderrCrashLines) *Report {
 	preamble, threads := splitDump(dump)
 
 	sigInfo := parseSignal(preamble)
-	errType := errorType(preamble, sigInfo)
-	message := errorMessage(preamble, sigInfo)
-
-	// crashingThread must run before the cap below: it marks the crashed
-	// goroutine and we need that goroutine to survive truncation.
-	crashed := crashingThread(threads)
+	var crashed *Thread
+	for i := range threads {
+		if threads[i].Crashed {
+			crashed = &threads[i]
+			break
+		}
+	}
+	errType, message := classifyError(preamble, threads, crashed, sigInfo, stderr)
 	var stack *StackTrace
 	var threadName string
 	if crashed != nil {
@@ -100,11 +124,11 @@ func parseCrashDump(dump []byte) *Report {
 		stack = &s
 		threadName = crashed.Name
 	}
-	threads = capThreads(threads)
 
 	return &Report{
 		Timestamp: time.Now().UnixMilli(),
 		DDSource:  ddSource,
+		Status:    "emergency",
 		Error: Error{
 			Type:       errType,
 			Message:    message,
@@ -120,183 +144,121 @@ func parseCrashDump(dump []byte) *Report {
 }
 
 // splitDump separates the leading message lines (preamble) from the goroutine
-// stack blocks. The split point is the first goroutine header line.
+// stack blocks. The split point is the first goroutine header line. It returns
+// at most maxReportThreads threads, always including the crashed one, and
+// builds frames only for those.
+//
+// Note this also discards the frames of a leading "runtime stack:" block
+// (emitted for stack overflow and for faults during runtime execution), since
+// those precede any goroutine header. That is deliberate: the user goroutine
+// below is the actionable stack for grouping and display.
 func splitDump(dump []byte) (preamble []string, threads []Thread) {
-	sc := bufio.NewScanner(bytes.NewReader(dump))
-	// Raise the per-token limit to the dump cap so an oversized panic message
-	// does not prevent the scanner from reaching the goroutine stacks below it.
-	sc.Buffer(make([]byte, 0, 64*1024), maxCrashDumpSize)
-
-	// Preallocate: rough estimate of 80 bytes per line for typical Go stack frames.
-	lines := make([]string, 0, len(dump)/80)
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-	}
-	if err := sc.Err(); err != nil {
-		// Scanner errors mean the dump was truncated mid-stream. Mark the output
-		// incomplete so callers know the parse is partial rather than silently
-		// returning what looks like a complete result.
-		preamble = lines
-		threads = []Thread{{
-			Crashed: true,
-			Name:    "goroutine unknown",
-			State:   "unknown",
-			Stack:   StackTrace{Format: stackFormat, Incomplete: true},
-		}}
-		return preamble, threads
-	}
-
-	// Find the first goroutine header; everything before it is the preamble.
-	// Note this also discards the frames of a leading "runtime stack:" block
-	// (emitted for stack overflow and for faults during runtime execution),
-	// since those precede any goroutine header. That is deliberate: the user
-	// goroutine below is the actionable stack for grouping and display.
-	start := len(lines)
-	for i, line := range lines {
-		if goroutineHeaderRe.MatchString(line) {
-			start = i
+	off := 0
+	for off < len(dump) {
+		end := len(dump)
+		if i := bytes.IndexByte(dump[off:], '\n'); i >= 0 {
+			end = off + i
+		}
+		raw := dump[off:end]
+		if len(raw) >= maxCrashDumpSize {
+			// A line this long cannot be a message line of a real dump. Mark the
+			// output incomplete so callers know the parse is partial rather than
+			// silently returning what looks like a complete result.
+			return preamble, []Thread{{
+				Crashed: true,
+				Name:    "goroutine unknown",
+				State:   "unknown",
+				Stack:   StackTrace{Format: stackFormat, Incomplete: true},
+			}}
+		}
+		line := bytes.TrimSuffix(raw, []byte("\r"))
+		if goroutineHeaderRe.Match(line) {
 			break
 		}
+		preamble = append(preamble, string(line))
+		off = end + 1
+	}
+	if off >= len(dump) {
+		return preamble, nil
 	}
 
-	preamble = lines[:start]
-	threads = parseThreads(lines[start:])
-	return preamble, threads
+	// MaxLineSize keeps lines up to the dump cap parseable.
+	// Known gap: on 32-bit builds, a goroutine ID above 2^31-1 also makes the
+	// header invalid, because gostackparse parses the ID as an int. This needs
+	// more than 2^31 goroutines in one process.
+	goroutines, errs := gostackparse.ParseWithOptions(bytes.NewReader(dump[off:]), gostackparse.ParseOptions{
+		KeepIncomplete: true,
+		MaxLineSize:    maxCrashDumpSize,
+	})
+	if len(errs) > 0 {
+		incomplete := 0
+		for _, g := range goroutines {
+			if g.Incomplete {
+				incomplete++
+			}
+		}
+		if unkept := len(errs) - incomplete; unkept > 0 {
+			log.Warn("crashtracker: gostackparse returned %d unkept parse errors", unkept)
+		}
+	}
+	return preamble, reportThreads(goroutines)
 }
 
-// parseThreads parses goroutine blocks from the stack portion of the dump.
-func parseThreads(lines []string) []Thread {
-	var threads []Thread
-	i := 0
-	for i < len(lines) {
-		m := goroutineHeaderRe.FindStringSubmatch(lines[i])
-		if m == nil {
-			i++
-			continue
+// reportThreads converts the goroutines to report threads and marks the
+// crashed one. A dump can hold thousands of goroutines, so the cap applies
+// before the conversion and frames are built only for the kept ones.
+func reportThreads(goroutines []*gostackparse.Goroutine) []Thread {
+	crashed := crashingThread(goroutines)
+	kept := goroutines
+	if len(goroutines) > maxReportThreads {
+		kept = make([]*gostackparse.Goroutine, 0, maxReportThreads)
+		kept = append(kept, crashed)
+		for _, g := range goroutines {
+			if len(kept) >= maxReportThreads {
+				break
+			}
+			if g != crashed {
+				kept = append(kept, g)
+			}
 		}
-
-		thread := Thread{
-			Name:  "goroutine " + m[1],
-			State: m[2],
-			Stack: StackTrace{Format: stackFormat},
-		}
-		i++
-
-		frames, incomplete, consumed := parseFrames(lines[i:])
-		thread.Stack.Frames = frames
-		thread.Stack.Incomplete = incomplete
-		i += consumed
-
-		threads = append(threads, thread)
+		log.Warn("crashtracker: report truncated from %d to %d goroutines", len(goroutines), len(kept)) //errtrack:ignore expected payload capacity limit
+	}
+	threads := make([]Thread, len(kept))
+	for i, g := range kept {
+		threads[i] = newThread(g)
+		threads[i].Crashed = g == crashed
 	}
 	return threads
 }
 
-// parseFrames parses the function/location line pairs of a single goroutine
-// block. It stops at the next goroutine header or the end of the stack input,
-// returning the frames, whether the stack was incomplete, and how many lines
-// it consumed.
-func parseFrames(lines []string) (frames []Frame, incomplete bool, consumed int) {
-	for consumed < len(lines) {
-		line := lines[consumed]
-
-		// A blank line or the "exit status" trailer ends this block.
-		if strings.TrimSpace(line) == "" || strings.HasPrefix(line, "exit status") {
-			consumed++
-			break
-		}
-		// The next goroutine header ends this block; do not consume it.
-		if goroutineHeaderRe.MatchString(line) {
-			break
-		}
-
-		// "created by <fn> in goroutine N" is a two-line pseudo-frame that
-		// records where the goroutine was spawned. It is not part of the
-		// goroutine's own stack, so skip both lines.
-		if strings.HasPrefix(line, "created by ") {
-			consumed++
-			if consumed < len(lines) && isLocationLine(lines[consumed]) {
-				consumed++
-			}
-			continue
-		}
-
-		// The elision marker has no location line of its own, so treating it
-		// as a function line would see the following line as malformed and
-		// break out of the whole stack, discarding every frame the runtime
-		// resumed printing after it — commonly main and the original call
-		// site. Note the gap and continue instead.
-		if framesElidedRe.MatchString(line) {
-			incomplete = true
-			consumed++
-			continue
-		}
-
-		// Once the cap is hit, skip the function/location line pair without
-		// extracting or allocating a Frame — only advancing consumed is still
-		// needed so the caller finds the next goroutine header correctly.
-		if len(frames) >= maxFramesPerThread {
-			incomplete = true
-			consumed++
-			if consumed < len(lines) && isLocationLine(lines[consumed]) {
-				consumed++
-			}
-			continue
-		}
-
-		// Otherwise this is a function line; the following line is its
-		// source location.
-		fn := funcName(line)
-		consumed++
-		if consumed >= len(lines) || !isLocationLine(lines[consumed]) {
-			// Missing or malformed location: the stack is truncated.
-			incomplete = true
-			break
-		}
-		file, lineNo := parseLocation(lines[consumed])
-		consumed++
-
-		frames = append(frames, Frame{Function: fn, File: file, Line: lineNo})
+// newThread converts a parsed goroutine into a Thread. The state keeps the
+// runtime's wire format, e.g. "chan receive, 3 minutes, locked to thread".
+// The created-by frame and the ancestors are not part of the thread's stack.
+func newThread(g *gostackparse.Goroutine) Thread {
+	state := g.State
+	if g.Wait > 0 {
+		state += ", " + strconv.Itoa(int(g.Wait/time.Minute)) + " minutes"
 	}
-
-	if len(frames) == 0 {
-		incomplete = true
+	if g.LockedToThread {
+		state += ", locked to thread"
 	}
-	return frames, incomplete, consumed
-}
-
-// isLocationLine reports whether a line is an indented source location line,
-// e.g. "\t/path/to/file.go:20 +0x58".
-func isLocationLine(line string) bool {
-	return len(line) > 0 && (line[0] == '\t' || line[0] == ' ')
-}
-
-// funcName extracts the function name from a stack function line by stripping
-// the argument list. Uses the LAST '(' to correctly handle pointer-receiver
-// methods, e.g. "main.(*Server).Serve(0x...)" -> "main.(*Server).Serve".
-func funcName(line string) string {
-	line = strings.TrimSpace(line)
-	if i := strings.LastIndexByte(line, '('); i > 0 {
-		return line[:i]
+	t := Thread{
+		Name:  "goroutine " + strconv.Itoa(g.ID),
+		State: state,
+		Stack: StackTrace{
+			Format: stackFormat,
+			// An elided stack, a stack over the frame cap and a goroutine
+			// without frames are all partial.
+			Incomplete: g.Incomplete || g.FramesElided || len(g.Stack) == 0 || len(g.Stack) > maxFramesPerThread,
+		},
 	}
-	return line
-}
-
-// parseLocation extracts the file path and line number from a location line,
-// e.g. "\t/tmp/main.go:20 +0x58" -> ("/tmp/main.go", 20).
-func parseLocation(line string) (file string, lineNo int) {
-	s := strings.TrimSpace(line)
-	// Strip the trailing program-counter offset, e.g. " +0x58".
-	if i := strings.Index(s, " +0x"); i >= 0 {
-		s = s[:i]
+	if n := min(len(g.Stack), maxFramesPerThread); n > 0 {
+		t.Stack.Frames = make([]Frame, n)
+		for i, f := range g.Stack[:n] {
+			t.Stack.Frames[i] = Frame{Function: f.Func, File: f.File, Line: f.Line}
+		}
 	}
-	// The line number follows the last colon.
-	if i := strings.LastIndexByte(s, ':'); i >= 0 {
-		file = s[:i]
-		lineNo, _ = strconv.Atoi(s[i+1:])
-		return file, lineNo
-	}
-	return s, 0
+	return t
 }
 
 // crashingThread returns the goroutine that crashed: the first goroutine in
@@ -313,47 +275,20 @@ func parseLocation(line string) (file string, lineNo int) {
 // an approximate crash location is more actionable than none — but it means
 // error.stack should not be read as proof that goroutine actually caused the
 // crash for a SIGQUIT-shaped report specifically.
-func crashingThread(threads []Thread) *Thread {
-	if len(threads) == 0 {
+func crashingThread(goroutines []*gostackparse.Goroutine) *gostackparse.Goroutine {
+	if len(goroutines) == 0 {
 		return nil
 	}
-	idx := 0
-	for i := range threads {
-		if threads[i].State == "running" {
-			idx = i
-			break
+	for _, g := range goroutines {
+		if g.State == "running" {
+			return g
 		}
 	}
-	threads[idx].Crashed = true
-	return &threads[idx]
+	return goroutines[0]
 }
 
-// capThreads bounds the number of goroutines included in a report to
-// maxReportThreads, always keeping the crashed goroutine. On the truncating
-// path the crashed goroutine is hoisted to the front and the remainder keep
-// dump order; under the cap the input order is preserved as-is. The
-// errorsintake schema has no field for "N goroutines omitted"; truncation is
-// instead observable via the monitor's diagnostic log (see runMonitor).
-func capThreads(threads []Thread) []Thread {
-	if len(threads) <= maxReportThreads {
-		return threads
-	}
-	kept := make([]Thread, 0, maxReportThreads)
-	for _, t := range threads {
-		if t.Crashed {
-			kept = append(kept, t)
-		}
-	}
-	for _, t := range threads {
-		if len(kept) >= maxReportThreads {
-			break
-		}
-		if !t.Crashed {
-			kept = append(kept, t)
-		}
-	}
-	log.Warn("crashtracker: report truncated from %d to %d goroutines", len(threads), len(kept)) //errtrack:ignore expected payload capacity limit
-	return kept
+func isRunningState(state string) bool {
+	return state == "running" || strings.HasPrefix(state, "running,")
 }
 
 // parseSignal extracts UNIX signal details from the preamble, or returns nil
@@ -402,11 +337,39 @@ func parseSignal(preamble []string) *SigInfo {
 	return nil
 }
 
-// errorType classifies the crash into an error.type value following the
-// Crashtracking model. Anything that is not a signal or a recognised
-// "fatal error:" kind is reported as a panic — this includes both
-// explicit "panic:"/"panic(" preamble lines and the default case, since a
-// panic is the only remaining crash kind Go's runtime produces.
+const runtimePlainErrorType = "runtime.plainError"
+
+func classifyError(preamble []string, threads []Thread, crashed *Thread, sigInfo *SigInfo, stderr stderrCrashLines) (errType, message string) {
+	if errType = errorType(preamble, sigInfo); errType != "" {
+		return errType, scrubVolatile(errorMessage(preamble, sigInfo))
+	}
+	// The runtime writes a header for each panic. Without a known header,
+	// classify the dump as a fatal error even when the frames give no cause.
+	message = stderrFatalMessage(stderr)
+	if message == "" {
+		message = runtimeFatalMessage(preamble, threads, crashed)
+	}
+	return runtimePlainErrorType, scrubVolatile(message)
+}
+
+// scrubVolatile removes the values that change with each build or run from a
+// message, so that equal crashes have equal messages. Windows exception
+// messages keep their exception line unchanged.
+func scrubVolatile(message string) string {
+	return addressedValueRe.ReplaceAllString(message, "$1")
+}
+
+func stderrFatalMessage(stderr stderrCrashLines) string {
+	message := strings.TrimSpace(strings.TrimPrefix(stderr.fatal, stderrFatalPrefix))
+	if message == stackOverflowMessage {
+		if m := stackLimitRe.FindStringSubmatch(stderr.stackLimit); m != nil {
+			message += " (goroutine stack exceeds " + m[1] + "-byte limit)"
+		}
+	}
+	return message
+}
+
+// errorType returns the type if the preamble identifies the crash.
 func errorType(preamble []string, sigInfo *SigInfo) string {
 	// A signal-triggered crash reports the specific signal name (e.g.
 	// "SIGSEGV"), not the generic "UnixSignal" kind label, so Error Tracking
@@ -415,37 +378,136 @@ func errorType(preamble []string, sigInfo *SigInfo) string {
 		return sigInfo.SiSignoHuman
 	}
 	for _, line := range preamble {
-		if rest, ok := strings.CutPrefix(line, "fatal error:"); ok {
-			return fatalErrorType(strings.TrimSpace(rest))
+		if strings.HasPrefix(line, "fatal error:") {
+			return runtimePlainErrorType
 		}
 		if windowsExceptionRe.MatchString(line) {
 			// A native Windows exception (access violation, breakpoint, ...)
 			// matches neither the Unix signal parser nor "fatal error:"; without
-			// this it would reach the panic default below and misclassify
-			// every native crash on Windows as a Go-level panic.
+			// this it would fall through to the fatal-error default below and
+			// misclassify every native crash on Windows as a fatal error.
 			return "WindowsException"
 		}
+		if strings.HasPrefix(line, "panic: ") {
+			return "panic"
+		}
 	}
-	return "panic"
+	return ""
 }
 
-// fatalErrorType maps a "fatal error: <msg>" message to its Go runtime error
-// kind. Most fatal errors raised via throw surface as runtime.plainError.
-func fatalErrorType(msg string) string {
-	if msg == "" {
-		return "runtime.Error"
+// runtimeFatalMessage returns a fallback when stderr has no fatal error text.
+func runtimeFatalMessage(preamble []string, threads []Thread, crashed *Thread) string {
+	var runtimeFrames []Frame
+	hasPreamble := false
+	for i, line := range preamble {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		hasPreamble = true
+		if line != "runtime stack:" {
+			return errorMessage(preamble, nil)
+		}
+		// Stack overflow can put the fatal frames on the runtime stack,
+		// separate from the user goroutine that exhausted its stack.
+		runtimeFrames = runtimeStackFrames(preamble[i+1:])
+		break
 	}
-	return "runtime.plainError"
+
+	const missingMessage = " (message not in crash output, golang/go#76859)"
+	// The runtime stack of a stack overflow ends in runtime.throw called from
+	// runtime.newstack.
+	if hasFatalFrame(runtimeFrames) && slices.ContainsFunc(runtimeFrames, func(f Frame) bool {
+		return f.Function == "runtime.newstack"
+	}) {
+		return stackOverflowMessage
+	}
+	// Parked goroutines alone do not prove a deadlock. Use a tentative message.
+	if !hasPreamble && len(threads) > 0 && !slices.ContainsFunc(threads, func(thread Thread) bool {
+		return isRunningState(thread.State) || hasFatalFrame(thread.Stack.Frames)
+	}) {
+		return "possible deadlock" + missingMessage
+	}
+	if crashed != nil {
+		for _, frame := range crashed.Stack.Frames {
+			if isFatalCallerFrame(frame.Function) {
+				return "fatal error in " + frame.Function + missingMessage
+			}
+		}
+	}
+	return "fatal error" + missingMessage
+}
+
+// runtimeStackFrames parses the frames of a "runtime stack:" block. The block
+// has the frame format of a goroutine block, so gostackparse parses it under
+// a synthetic goroutine header.
+func runtimeStackFrames(lines []string) []Frame {
+	const header = "goroutine 0 [running]:\n"
+	n := len(header)
+	end := len(lines)
+	for i, line := range lines {
+		if line == "" {
+			end = i
+			break
+		}
+		n += len(line) + 1
+	}
+	if end == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.Grow(n)
+	b.WriteString(header)
+	for _, line := range lines[:end] {
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	goroutines, _ := gostackparse.ParseWithOptions(strings.NewReader(b.String()), gostackparse.ParseOptions{
+		KeepIncomplete: true,
+		MaxLineSize:    maxCrashDumpSize,
+	})
+	if len(goroutines) == 0 {
+		return nil
+	}
+	return newThread(goroutines[0]).Stack.Frames
+}
+
+func isFatalCallerFrame(name string) bool {
+	return !isRuntimeFunction(name) && !strings.HasPrefix(name, "sync.") && !strings.HasPrefix(name, "internal/sync.")
+}
+
+func hasFatalFrame(frames []Frame) bool {
+	for _, frame := range frames {
+		if !isRuntimeFunction(frame.Function) {
+			return false
+		}
+		_, name, _ := strings.Cut(frame.Function, ".")
+		switch name {
+		case "throw", "fatal", "fatalthrow", "fatalpanic":
+			return true
+		}
+	}
+	return false
+}
+
+func isRuntimeFunction(name string) bool {
+	return strings.HasPrefix(name, "runtime.") || strings.HasPrefix(name, "internal/runtime/")
 }
 
 // errorMessage derives the human-readable error message from the preamble.
 func errorMessage(preamble []string, sigInfo *SigInfo) string {
-	// For signal crashes, prefer the "[signal SIG...]" line. Anchored the same
+	// A panic that a signal started keeps the panic value as its message. The
+	// signal name, code and address stay in the report's signal fields.
+	// Without a panic line, prefer the "[signal SIG...]" line. Anchored the same
 	// way as parseSignal, for the same reason.
 	if sigInfo != nil {
+		for i, line := range preamble {
+			if strings.HasPrefix(line, "panic:") {
+				return collectPanicMessage(preamble, i)
+			}
+		}
 		for _, line := range preamble {
 			if strings.HasPrefix(strings.TrimSpace(line), "[signal ") {
-				return strings.Trim(strings.TrimSpace(line), "[]")
+				return registerRe.ReplaceAllString(strings.Trim(strings.TrimSpace(line), "[]"), "")
 			}
 		}
 	}
@@ -473,25 +535,28 @@ func errorMessage(preamble []string, sigInfo *SigInfo) string {
 	return ""
 }
 
-// collectPanicMessage returns a "panic:" line's message extended with any
-// subsequent preamble lines up to the next blank line. A single "panic:" line
-// is not always the whole message: a panic value containing an embedded
-// newline prints as multiple physical lines, and a panic recovered and
-// re-raised during deferred cleanup prints as an indented
-// "panic: ... [recovered]" line followed by the final panic on its own line.
-// Returning only the first line loses that continuation — including, in the
-// recovered case, the panic that actually terminated the process.
+// collectPanicMessage returns the message of the last panic that a "panic:"
+// line starts, extended with any subsequent preamble lines up to the next blank
+// line or signal line. A single "panic:" line is not always the whole message:
+// a panic value containing an embedded newline prints as multiple physical
+// lines. A panic recovered and then followed by another panic prints each panic
+// on its own line, the earlier ones first and the later ones indented with a
+// tab, e.g. "panic: first [recovered]" then "\tpanic: second". Only the last
+// panic ended the process, so only its value is the message.
 func collectPanicMessage(preamble []string, start int) string {
-	var b strings.Builder
-	b.WriteString(strings.TrimSpace(strings.TrimPrefix(preamble[start], "panic:")))
-	for _, line := range preamble[start+1:] {
-		if strings.TrimSpace(line) == "" {
+	var lines []string
+	for _, line := range preamble[start:] {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "[signal ") {
 			break
 		}
-		b.WriteByte('\n')
-		b.WriteString(strings.TrimSpace(line))
+		if strings.HasPrefix(line, "\tpanic:") {
+			lines = lines[:0]
+		}
+		lines = append(lines, trimmed)
 	}
-	return b.String()
+	lines[0] = strings.TrimSpace(strings.TrimPrefix(lines[0], "panic:"))
+	return recoveredSuffixRe.ReplaceAllString(strings.Join(lines, "\n"), "")
 }
 
 // panicValue extracts a simple string argument from a "panic(...)" frame line,

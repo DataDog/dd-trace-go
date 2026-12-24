@@ -132,6 +132,10 @@ type Config struct {
 	// partialFlushEnabled specifices whether the tracer should enable partial flushing. Value
 	// from DD_TRACE_PARTIAL_FLUSH_ENABLED, default false.
 	partialFlushEnabled bool
+	// payloadQueueSize is the buffer size of the channel that queues finished trace chunks
+	// waiting to be encoded and sent. When the queue is full, new traces are dropped.
+	// Value from DD_TRACE_PAYLOAD_QUEUE_SIZE, default DefaultPayloadQueueSize.
+	payloadQueueSize int
 	// internalMetricsEnabled enables the tracer's internal metrics (statsd) client.
 	// Value from DD_TRACE_INTERNAL_METRICS_ENABLED, default true.
 	internalMetricsEnabled bool
@@ -166,6 +170,13 @@ type Config struct {
 	// dataStreamsIntakeBufferSize is the number of slots in the Data Streams
 	// Monitoring processor's input ring buffer.
 	dataStreamsIntakeBufferSize int
+	// injectKinesis, injectEventBridge, injectSQS, injectSNS and injectSFN control whether the AWS SDK
+	// integration writes the Datadog trace context into requests for that service.
+	injectKinesis     bool
+	injectEventBridge bool
+	injectSQS         bool
+	injectSNS         bool
+	injectSFN         bool
 	// dynamicInstrumentationEnabled controls whether the target application can
 	// be modified by Dynamic Instrumentation / Live Debugger. If the value is
 	// explicitly set to false (as opposed to starting as false by default), then
@@ -215,6 +226,13 @@ type Config struct {
 	otlpLogsEndpoint string
 	otlpLogsHeaders  map[string]string
 	otlpLogsTimeout  time.Duration
+	// otlpLogsCompression is "none" or "gzip". Only the http/json exporter reads it;
+	// the upstream protobuf exporters read the environment themselves.
+	otlpLogsCompression string
+	// otlpLogsTLS and otlpLogsGenericTLS hold the logs-specific and the shared OTLP TLS
+	// file paths. Only the http/json exporter reads them; the upstream protobuf exporters
+	// read the environment themselves.
+	otlpLogsTLS, otlpLogsGenericTLS OTLPTLSFiles
 	// Resolved HTTP URL; empty when the exporter should use its agent fallback.
 	otlpLogsHTTPURL string
 	// traceProtocol is the Datadog trace protocol version the user requested
@@ -225,6 +243,8 @@ type Config struct {
 	// traceProtocolOverridesOTLP reports whether DD_TRACE_AGENT_PROTOCOL_VERSION
 	// explicitly disabled OTLP export during configuration loading.
 	traceProtocolOverridesOTLP bool
+	// traceProtocolOrigin is where traceProtocol came from.
+	traceProtocolOrigin telemetry.Origin
 	// effectiveTraceProtocolBits is the last value reported via
 	// ReportEffectiveTraceProtocol, stored as float64 bits so repeated reports
 	// of the same value can be deduplicated without inflating config-telemetry
@@ -249,6 +269,8 @@ type Config struct {
 	// otelSemanticsEnabled enables OpenTelemetry semantic conventions and
 	// their required global configuration overrides. Set via DD_TRACE_OTEL_SEMANTICS_ENABLED.
 	otelSemanticsEnabled bool
+	// traceOTelEnabled enables the OpenTelemetry API bridge in Orchestrion builds. Set via DD_TRACE_OTEL_ENABLED.
+	traceOTelEnabled bool
 	// otlpTraceURL is the OTLP collector endpoint for traces.
 	otlpTraceURL string
 	// otlpTraceURLDerivedFromAgent reports whether otlpTraceURL should follow
@@ -258,7 +280,7 @@ type Config struct {
 	// OTEL_EXPORTER_OTLP_TRACES_HEADERS, or OTEL_EXPORTER_OTLP_HEADERS when the former is empty,
 	// plus Content-Type: application/x-protobuf.
 	otlpTraceHeaders map[string]string
-	// otlpSpanMetricsEnabled controls OTLP span metrics export; nil auto-enables when otlpExportMode && runtimeMetricsOtel.
+	// otlpSpanMetricsEnabled controls OTLP span metrics export; nil disables it.
 	otlpSpanMetricsEnabled *bool
 	// otlpMetricsURL is the resolved OTLP metrics endpoint (e.g. http://host:4318/v1/metrics).
 	otlpMetricsURL string
@@ -270,15 +292,21 @@ type Config struct {
 	otlpMetricsProtocol string
 
 	// OTel runtime metrics exporter and reader settings, resolved from the environment only.
-	runtimeMetricsProtocol       string
-	runtimeMetricsHTTPEndpoint   string
-	runtimeMetricsHTTPPath       string
-	runtimeMetricsGRPCEndpoint   string
-	runtimeMetricsInsecure       bool
-	runtimeMetricsHeaders        map[string]string
-	runtimeMetricsExportInterval time.Duration
-	runtimeMetricsExportTimeout  time.Duration
-	runtimeMetricsTemporality    string
+	runtimeMetricsProtocol             string
+	runtimeMetricsCompression          string
+	runtimeMetricsHTTPEndpoint         string
+	runtimeMetricsHTTPPath             string
+	runtimeMetricsGRPCEndpoint         string
+	runtimeMetricsInsecure             bool
+	runtimeMetricsHeaders              map[string]string
+	runtimeMetricsExportInterval       time.Duration
+	runtimeMetricsExportTimeout        time.Duration
+	runtimeMetricsTemporality          string
+	runtimeMetricsHistogramAggregation string
+
+	// runtimeMetricsTLS and runtimeMetricsGenericTLS are the metrics-specific and the shared
+	// OTLP TLS file paths. Only the http/json exporter reads them.
+	runtimeMetricsTLS, runtimeMetricsGenericTLS OTLPTLSFiles
 
 	// traceID128BitEnabled controls if trace IDs are generated as 128-bits or 64-bits.
 	traceID128BitEnabled bool
@@ -443,6 +471,7 @@ func loadConfig() *Config {
 	cfg.spanTimeout = p.GetDuration("DD_TRACE_ABANDONED_SPAN_TIMEOUT", 10*time.Minute)
 	cfg.partialFlushMinSpans = p.GetIntWithValidator("DD_TRACE_PARTIAL_FLUSH_MIN_SPANS", 1000, validatePartialFlushMinSpans)
 	cfg.partialFlushEnabled = p.GetBool("DD_TRACE_PARTIAL_FLUSH_ENABLED", false)
+	cfg.payloadQueueSize = p.GetIntWithValidator("DD_TRACE_PAYLOAD_QUEUE_SIZE", DefaultPayloadQueueSize, validatePayloadQueueSize)
 	cfg.statsComputationEnabled = p.GetBool("DD_TRACE_STATS_COMPUTATION_ENABLED", true)
 	cfg.traceAnalyticsEnabled = p.GetBool("DD_TRACE_ANALYTICS_ENABLED", false)
 	cfg.experimentalFeaturesEnabled = p.GetBool("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", false)
@@ -487,6 +516,11 @@ func loadConfig() *Config {
 	}
 	cfg.dataStreamsMonitoringEnabled = p.GetBool("DD_DATA_STREAMS_ENABLED", false)
 	cfg.dataStreamsIntakeBufferSize = p.GetIntWithValidator("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", defaultDataStreamsIntakeBufferSize, validateDataStreamsIntakeBufferSize)
+	cfg.injectKinesis = p.GetBool("DD_TRACE_KINESIS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
+	cfg.injectEventBridge = p.GetBool("DD_TRACE_EVENTBRIDGE_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
+	cfg.injectSQS = p.GetBool("DD_TRACE_SQS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
+	cfg.injectSNS = p.GetBool("DD_TRACE_SNS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
+	cfg.injectSFN = p.GetBool("DD_TRACE_SFN_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
 	cfg.ciVisibilityEnabled = p.GetBool(constants.CIVisibilityEnabledEnvironmentVariable, false)
 	cfg.ciVisibilityAgentless = p.GetBool(constants.CIVisibilityAgentlessEnabledEnvironmentVariable, false)
 	cfg.ciVisibilityNoopTracer = p.GetBool(constants.CIVisibilityUseNoopTracer, false)
@@ -501,11 +535,14 @@ func loadConfig() *Config {
 	cfg.blrpExportTimeout = time.Duration(p.GetInt64WithValidator("OTEL_BLRP_EXPORT_TIMEOUT", defaultBLRPExportTimeout.Milliseconds(), func(v int64) bool { return v > 0 })) * time.Millisecond
 	cfg.blrpMaxExportBatchSize = p.GetIntWithValidator("OTEL_BLRP_MAX_EXPORT_BATCH_SIZE", defaultBLRPMaxExportBatchSize, func(v int) bool { return v > 0 })
 	cfg.otelSemanticsEnabled = p.GetBool("DD_TRACE_OTEL_SEMANTICS_ENABLED", false)
+	cfg.traceOTelEnabled = p.GetBool("DD_TRACE_OTEL_ENABLED", false)
 	if v := p.GetString("OTEL_LOGS_EXPORTER", ""); v != "" {
 		log.Warn("OTEL_LOGS_EXPORTER is not supported") //errtrack:ignore unsupported user configuration
 	}
 	cfg.otlpExportMetricsMode = p.GetString("OTEL_METRICS_EXPORTER", "otlp") == "otlp"
-	cfg.traceProtocol = resolveTraceProtocol(p.GetStringWithValidator("DD_TRACE_AGENT_PROTOCOL_VERSION", TraceProtocolVersionStringV1, validateTraceProtocolVersion))
+	traceProtocolStr, traceProtocolOrigin := p.GetStringWithValidatorOrigin("DD_TRACE_AGENT_PROTOCOL_VERSION", TraceProtocolVersionStringV1, validateTraceProtocolVersion)
+	cfg.traceProtocol = resolveTraceProtocol(traceProtocolStr)
+	cfg.traceProtocolOrigin = traceProtocolOrigin
 	cfg.otlpExportMode = p.GetString("OTEL_TRACES_EXPORTER", "") == "otlp"
 	// DD_TRACE_AGENT_PROTOCOL_VERSION overrides OTEL_TRACES_EXPORTER
 	if p.IsSet("DD_TRACE_AGENT_PROTOCOL_VERSION") {
@@ -547,7 +584,17 @@ func loadConfig() *Config {
 	cfg.otlpMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpMetricsProtocols), warnOTLPMetrics))
 	cfg.otlpMetricsFlushInterval = resolveOTLPMetricsFlushInterval(env.Get("_DD_TRACE_STATS_INTERVAL"))
 	envP := provider.NewEnvironment()
-	cfg.runtimeMetricsProtocol = strings.ToLower(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", envP.GetString("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"))))
+	cfg.runtimeMetricsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpRuntimeMetricsProtocols), cfg.runtimeMetricsOtel))
+	otlpGenericCompressions := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_COMPRESSION")
+	cfg.runtimeMetricsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.runtimeMetricsOtel))
+	// An empty value means unset, so it is not warned about.
+	notEmpty := func(v string) bool { return v != "" }
+	otlpGenericCertificates := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CERTIFICATE")
+	otlpGenericClientCertificates := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE")
+	otlpGenericClientKeys := getOTLPGenericValues(p, "OTEL_EXPORTER_OTLP_CLIENT_KEY")
+	cfg.runtimeMetricsTLS.Certificate, cfg.runtimeMetricsGenericTLS.Certificate = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "OTEL_EXPORTER_OTLP_CERTIFICATE", otlpGenericCertificates, notEmpty, false)
+	cfg.runtimeMetricsTLS.ClientCertificate, cfg.runtimeMetricsGenericTLS.ClientCertificate = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", otlpGenericClientCertificates, notEmpty, false)
+	cfg.runtimeMetricsTLS.ClientKey, cfg.runtimeMetricsGenericTLS.ClientKey = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY", "OTEL_EXPORTER_OTLP_CLIENT_KEY", otlpGenericClientKeys, notEmpty, false)
 	cfg.runtimeMetricsHTTPEndpoint, cfg.runtimeMetricsHTTPPath, cfg.runtimeMetricsGRPCEndpoint, cfg.runtimeMetricsInsecure = resolveRuntimeMetricsEndpoint(
 		envP.GetString("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
 		envP.GetString("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", ""),
@@ -560,6 +607,7 @@ func loadConfig() *Config {
 	cfg.runtimeMetricsTemporality = strings.ToLower(strings.TrimSpace(envP.GetStringWithValidator("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta", func(v string) bool {
 		return validateRuntimeMetricsTemporality(v, cfg.runtimeMetricsOtel)
 	})))
+	cfg.runtimeMetricsHistogramAggregation = strings.ToLower(strings.TrimSpace(envP.GetString("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "explicit_bucket_histogram")))
 	logsEndpoint, genericEndpoint := resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "OTEL_EXPORTER_OTLP_ENDPOINT", otlpGenericEndpoints, isURL, cfg.logsOTelEnabled)
 	cfg.otlpLogsEndpoint = cmp.Or(logsEndpoint, genericEndpoint)
 	if cfg.otlpLogsEndpoint != "" {
@@ -567,6 +615,10 @@ func loadConfig() *Config {
 	}
 	cfg.otlpLogsHeaders = resolveOTLPHeaders(otlpGenericHeaders, p.GetMap("OTEL_EXPORTER_OTLP_LOGS_HEADERS", nil, parseOTLPHeaders))
 	cfg.otlpLogsProtocol = resolveOTLPProtocol(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL", "OTEL_EXPORTER_OTLP_PROTOCOL", otlpGenericProtocols, supportsOTLPProtocol(otlpLogsProtocols), cfg.logsOTelEnabled))
+	cfg.otlpLogsCompression = resolveOTLPCompression(resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_COMPRESSION", "OTEL_EXPORTER_OTLP_COMPRESSION", otlpGenericCompressions, supportsOTLPCompression, cfg.logsOTelEnabled))
+	cfg.otlpLogsTLS.Certificate, cfg.otlpLogsGenericTLS.Certificate = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "OTEL_EXPORTER_OTLP_CERTIFICATE", otlpGenericCertificates, notEmpty, false)
+	cfg.otlpLogsTLS.ClientCertificate, cfg.otlpLogsGenericTLS.ClientCertificate = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", otlpGenericClientCertificates, notEmpty, false)
+	cfg.otlpLogsTLS.ClientKey, cfg.otlpLogsGenericTLS.ClientKey = resolveOTLPSetting(p, "OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY", "OTEL_EXPORTER_OTLP_CLIENT_KEY", otlpGenericClientKeys, notEmpty, false)
 	logsTimeout := p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_TIMEOUT", defaultOTLPTimeout.Milliseconds(), func(v int64) bool { return v >= 0 })
 	cfg.otlpLogsTimeout = time.Duration(p.GetInt64WithValidator("OTEL_EXPORTER_OTLP_LOGS_TIMEOUT", logsTimeout, func(v int64) bool { return v >= 0 })) * time.Millisecond
 	cfg.traceID128BitEnabled = p.GetBool("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", true)
@@ -617,8 +669,8 @@ func loadConfig() *Config {
 	headerTags, headerTagsOrigin := parseHeaderAsTagsFromEnv(p)
 	cfg.headerAsTags = newDynamicConfig("trace_header_tags", headerTags, headerTagsOrigin, equalSlice[string], propagateHeaderAsTagsToGlobalConfig)
 
-	rawTags, globalTagsOrigin := p.GetStringWithOrigin("DD_TAGS", "")
-	cfg.globalTags = newDynamicConfig("trace_tags", parseGlobalTags(rawTags), globalTagsOrigin, equalMap[string], nil)
+	tags, globalTagsOrigin := p.GetTagsWithOrigin("DD_TAGS")
+	cfg.globalTags = newDynamicConfig("trace_tags", cleanGlobalTags(tags), globalTagsOrigin, equalMap[string], nil)
 	for k, v := range cfg.globalTags.Get() {
 		reportGlobalTagTelemetry(k, v, globalTagsOrigin)
 	}
@@ -930,6 +982,46 @@ func (c *Config) SetRuntimeMetricsOtelEnabled(enabled bool, origin telemetry.Ori
 	configtelemetry.Report("DD_METRICS_OTEL_ENABLED", enabled, origin)
 }
 
+// KinesisInjectDatadogAttributeEnabled reports whether the Datadog trace context may be written
+// into Kinesis records.
+func (c *Config) KinesisInjectDatadogAttributeEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.injectKinesis
+}
+
+// EventBridgeInjectDatadogAttributeEnabled reports whether the Datadog trace context may be
+// written into EventBridge event details.
+func (c *Config) EventBridgeInjectDatadogAttributeEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.injectEventBridge
+}
+
+// SQSInjectDatadogAttributeEnabled reports whether the Datadog trace context may be written into
+// SQS message attributes.
+func (c *Config) SQSInjectDatadogAttributeEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.injectSQS
+}
+
+// SNSInjectDatadogAttributeEnabled reports whether the Datadog trace context may be written into
+// SNS message attributes.
+func (c *Config) SNSInjectDatadogAttributeEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.injectSNS
+}
+
+// SFNInjectDatadogAttributeEnabled reports whether the Datadog trace context may be written into
+// the input of Step Functions executions.
+func (c *Config) SFNInjectDatadogAttributeEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.injectSFN
+}
+
 func (c *Config) DataStreamsMonitoringEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1150,6 +1242,36 @@ func (c *Config) PartialFlushEnabled() (enabled bool, minSpans int) {
 	minSpans = c.partialFlushMinSpans
 	c.mu.RUnlock()
 	return enabled, minSpans
+}
+
+// PayloadQueueSize returns the buffer size of the trace payload queue.
+func (c *Config) PayloadQueueSize() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.payloadQueueSize
+}
+
+// SetPayloadQueueSize sets the buffer size of the trace payload queue. Values
+// outside the range 1..MaxPayloadQueueSize are rejected with the default kept
+// instead: a value below 1 would leave the queue unbuffered and drop almost
+// every trace, and a value above MaxPayloadQueueSize can panic with
+// "makechan: size out of range" or exhaust memory when the queue is allocated.
+func (c *Config) SetPayloadQueueSize(size int, origin telemetry.Origin, product ...Product) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if size < 1 {
+		log.Warn("ignoring DD_TRACE_PAYLOAD_QUEUE_SIZE: value %d is less than 1, using default %d. A value below 1 would leave the queue unbuffered and drop almost every trace.", size, DefaultPayloadQueueSize)
+		size = DefaultPayloadQueueSize
+	}
+	if size > MaxPayloadQueueSize {
+		log.Warn("ignoring DD_TRACE_PAYLOAD_QUEUE_SIZE: value %d is above the maximum %d, using default %d. A value above the maximum can panic with \"makechan: size out of range\" or exhaust memory when the queue is allocated.", size, MaxPayloadQueueSize, DefaultPayloadQueueSize)
+		size = DefaultPayloadQueueSize
+	}
+	if c.checkProductConflict("DD_TRACE_PAYLOAD_QUEUE_SIZE", origin, size, product...) {
+		return
+	}
+	c.payloadQueueSize = size
+	configtelemetry.Report("DD_TRACE_PAYLOAD_QUEUE_SIZE", size, origin)
 }
 
 func (c *Config) SetPartialFlushEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
@@ -1496,7 +1618,11 @@ func (c *Config) SetFeatureFlags(features []string, origin telemetry.Origin, pro
 		c.featureFlags = make(map[string]struct{})
 	}
 	for _, feat := range features {
-		c.featureFlags[strings.TrimSpace(feat)] = struct{}{}
+		feat = strings.TrimSpace(feat)
+		if feat == "" {
+			continue
+		}
+		c.featureFlags[feat] = struct{}{}
 	}
 	all := make([]string, 0, len(c.featureFlags))
 	for feat := range c.featureFlags {
@@ -1776,7 +1902,7 @@ func (c *Config) BLRPMaxExportBatchSize() int {
 	return c.blrpMaxExportBatchSize
 }
 
-// OTLPLogsProtocol returns "http/protobuf" (default), "http" or "grpc".
+// OTLPLogsProtocol returns "http/protobuf" (default), "http", "http/json" or "grpc".
 func (c *Config) OTLPLogsProtocol() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1850,6 +1976,13 @@ func (c *Config) OTelSemanticsEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.otelSemanticsEnabled
+}
+
+// TraceOTelEnabled reports whether DD_TRACE_OTEL_ENABLED enables the OpenTelemetry API bridge.
+func (c *Config) TraceOTelEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.traceOTelEnabled
 }
 
 // SetOTelSemanticsEnabled sets whether OTLP-exported spans should match the pure
@@ -1933,6 +2066,13 @@ func (c *Config) RequestedTraceProtocol() float64 {
 	return c.traceProtocol
 }
 
+// TraceProtocolOrigin reports where the requested trace protocol came from.
+func (c *Config) TraceProtocolOrigin() telemetry.Origin {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.traceProtocolOrigin
+}
+
 // SetTraceProtocol sets the requested trace protocol version. It never
 // expresses an agent-capability downgrade: callers that need to report the
 // wire protocol actually in use should call ReportEffectiveTraceProtocol
@@ -1944,6 +2084,7 @@ func (c *Config) SetTraceProtocol(v float64, origin telemetry.Origin, product ..
 		return
 	}
 	c.traceProtocol = v
+	c.traceProtocolOrigin = origin
 	// Report the wire-version string, not the float64. The env-var load path
 	// reports this key through the provider as the raw string ("1.0"), so
 	// reporting a float64 here made the same telemetry key arrive with two
@@ -2053,14 +2194,14 @@ func (c *Config) OTLPTraceHeaders() map[string]string {
 	return maps.Clone(c.otlpTraceHeaders)
 }
 
-// OTLPSpanMetricsEnabled reports whether span metrics export is active; auto-enables when OTEL_TRACES_EXPORTER=otlp and DD_METRICS_OTEL_ENABLED=true.
+// OTLPSpanMetricsEnabled reports whether OTLP span metrics export is explicitly enabled.
 func (c *Config) OTLPSpanMetricsEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.otlpSpanMetricsEnabled != nil {
 		return *c.otlpSpanMetricsEnabled
 	}
-	return c.otlpExportMode && c.runtimeMetricsOtel
+	return false
 }
 
 func (c *Config) SetOTLPSpanMetricsEnabled(enabled bool, origin telemetry.Origin, product ...Product) {
@@ -2100,6 +2241,46 @@ func (c *Config) OTLPMetricsProtocol() string {
 	return c.otlpMetricsProtocol
 }
 
+// OTLPLogsCompression returns "none" (default) or "gzip".
+func (c *Config) OTLPLogsCompression() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.otlpLogsCompression
+}
+
+// RuntimeMetricsCompression returns "none" (default) or "gzip".
+func (c *Config) RuntimeMetricsCompression() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.runtimeMetricsCompression
+}
+
+// OTLPTLSFiles holds the paths of the OTLP TLS files of one configuration level
+// (signal-specific or shared). A path is empty when its key is unset.
+type OTLPTLSFiles struct {
+	// Certificate is the CA file used to verify the server.
+	Certificate string
+	// ClientCertificate and ClientKey are the client certificate and key files for mTLS.
+	ClientCertificate, ClientKey string
+}
+
+// OTLPLogsTLSFiles returns the OTLP TLS file paths set for logs only, and the ones
+// shared by every OTLP signal.
+func (c *Config) OTLPLogsTLSFiles() (signal, generic OTLPTLSFiles) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.otlpLogsTLS, c.otlpLogsGenericTLS
+}
+
+// RuntimeMetricsTLSFiles returns the OTLP TLS file paths set for metrics only, and the ones
+// shared by every OTLP signal.
+func (c *Config) RuntimeMetricsTLSFiles() (signal, generic OTLPTLSFiles) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.runtimeMetricsTLS, c.runtimeMetricsGenericTLS
+}
+
+// RuntimeMetricsProtocol returns "http/protobuf" (default), "http", "http/json" or "grpc".
 func (c *Config) RuntimeMetricsProtocol() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -2161,6 +2342,14 @@ func (c *Config) RuntimeMetricsTemporalityPreference() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.runtimeMetricsTemporality
+}
+
+// RuntimeMetricsHistogramAggregation returns the lowercased, unvalidated value of
+// OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION, "explicit_bucket_histogram" by default.
+func (c *Config) RuntimeMetricsHistogramAggregation() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.runtimeMetricsHistogramAggregation
 }
 
 func (c *Config) TraceID128BitEnabled() bool {
