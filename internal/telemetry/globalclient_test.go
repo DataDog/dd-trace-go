@@ -6,6 +6,8 @@
 package telemetry
 
 import (
+	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -348,6 +350,89 @@ func TestCloseBoundsWaitOnAppStartedFlush(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond, "the app-started flush goroutine did not exit after the cancel")
 }
 
+func TestStopAppCancelsStalledFlush(t *testing.T) {
+	for _, stalledRequest := range []int32{1, 2} {
+		name := "startup"
+		if stalledRequest == 2 {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			telemetryEnabledOnce = sync.Once{}
+			t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "1")
+			t.Cleanup(func() { telemetryEnabledOnce = sync.Once{} })
+			SwapClient(nil)
+			t.Cleanup(func() { SwapClient(nil) })
+
+			var stall atomic.Bool
+			stall.Store(stalledRequest == 1)
+			requested := make(chan struct{})
+			canceled := make(chan struct{})
+			release := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				isClosing := r.Header.Get("DD-Telemetry-Request-Type") == "app-closing" || bytes.Contains(body, []byte(`"app-closing"`))
+				if !stall.Load() || (stalledRequest == 2 && !isClosing) {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				close(requested)
+				select {
+				case <-r.Context().Done():
+					close(canceled)
+				case <-release:
+				}
+			}))
+			t.Cleanup(srv.Close)
+			t.Cleanup(func() { close(release) })
+
+			httpClient := &http.Client{}
+			config := defaultConfig(ClientConfig{AgentURL: srv.URL, HTTPClient: httpClient})
+			config.FlushInterval = internal.Range[time.Duration]{Min: time.Hour, Max: time.Hour}
+			c, err := newClient(internal.TracerConfig{Service: "test"}, config)
+			require.NoError(t, err)
+			require.True(t, StartApp(c))
+			if stalledRequest == 1 {
+				select {
+				case <-requested:
+				case <-time.After(5 * time.Second):
+					t.Fatal("the startup request did not reach the server")
+				}
+			} else {
+				WaitForStartAppFlush()
+				stall.Store(true)
+			}
+
+			stopped := make(chan struct{})
+			go func() {
+				StopApp()
+				close(stopped)
+			}()
+			select {
+			case <-requested:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the request did not reach the server")
+			}
+			select {
+			case <-stopped:
+			case <-time.After(4500 * time.Millisecond):
+				t.Fatal("StopApp did not return after canceling the request")
+			}
+			select {
+			case <-canceled:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the stalled request was not canceled")
+			}
+			httpClient.CloseIdleConnections()
+			require.Nil(t, GlobalClient())
+			require.Eventually(t, func() bool {
+				c.startFlushMu.Lock()
+				defer c.startFlushMu.Unlock()
+				return c.startFlushDone == nil
+			}, 5*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
 // TestCloseFromFlushTickerCallbackReturns verifies that Close called from a
 // flush ticker callback returns instead of waiting for the ticker worker:
 // that worker runs the callback, so a joining stop would wait for itself and
@@ -650,6 +735,11 @@ func TestStopAppWaitsForEveryPreparedStart(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool { return GlobalClient() == nil },
 		5*time.Second, 10*time.Millisecond, "StopApp did not remove the winner")
+	select {
+	case <-winner.flushTicker.Done():
+	case <-time.After(time.Second):
+		t.Fatal("StopApp did not stop the ticker while a start was pending")
+	}
 	select {
 	case <-stopped:
 		t.Error("StopApp returned before the delayed prepared start released its registration")

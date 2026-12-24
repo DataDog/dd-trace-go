@@ -1421,7 +1421,9 @@ func (t *tracer) Stop() {
 	}
 	appsec.Stop()
 	remoteconfig.Stop()
-	// Flush telemetry before closing the log file so StopApp diagnostics still land.
+	// Flush telemetry before closing the log file. A late flush may still log
+	// after the file closes.
+	var telemetryDone <-chan struct{}
 	// Interim tracer/profiler ownership handshake for the global telemetry client;
 	// to be superseded by shared client control (see TODO at newTracer, APMAPI-1771).
 	t.telemetryStopOnce.Do(func() {
@@ -1445,15 +1447,34 @@ func (t *tracer) Stop() {
 			// ticker goroutine lives until process exit. Follow-up: profiler.Stop()
 			// should send ProductStopped(NamespaceProfilers) and StopApp() when it
 			// owns the global client.
-			client.Flush()
+			done := make(chan struct{})
+			telemetryDone = done
+			go func() {
+				defer close(done)
+				defer t.config.httpClient.CloseIdleConnections()
+				telemetry.WaitForStartAppFlush()
+				client.Flush()
+			}()
 			return
 		}
 		telemetry.StopApp()
 	})
-	// StartApp sends the app-started payload from a background goroutine. An
-	// in-flight flush can park its keep-alive connection in the idle pool after
-	// CloseIdleConnections runs, so wait for the flush first.
-	telemetry.WaitForStartAppFlush()
+	if telemetryDone == nil {
+		done := make(chan struct{})
+		telemetryDone = done
+		go func() {
+			defer close(done)
+			defer t.config.httpClient.CloseIdleConnections()
+			telemetry.WaitForStartAppFlush()
+		}()
+	}
+	// A shared client must keep running for the profiler. If its flush takes
+	// too long, its goroutine closes idle connections when the flush returns.
+	select {
+	case <-telemetryDone:
+	case <-time.After(2 * time.Second):
+		log.Debug("telemetry: shared flush did not finish before tracer shutdown")
+	}
 	// Close log file last to account for any logs from the above calls
 	if t.logFile != nil {
 		t.logFile.Close()

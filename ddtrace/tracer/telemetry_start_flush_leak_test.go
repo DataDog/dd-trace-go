@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
 )
 
 // connCountListener counts the open TCP connections of a test server. Every
@@ -48,6 +49,84 @@ type connCountConn struct {
 func (c *connCountConn) Close() error {
 	c.once.Do(func() { c.listener.open.Add(-1) })
 	return c.Conn.Close()
+}
+
+func TestTracerStopSharedTelemetryStalledFlush(t *testing.T) {
+	requested := make(chan struct{})
+	finalRequest := make(chan struct{})
+	release := make(chan struct{})
+	var finalRequestOnce sync.Once
+	var requestOnce sync.Once
+	var releaseOnce sync.Once
+	var canceled atomic.Bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/info" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"version":"7.99.0","endpoints":["/v1.0/traces","/telemetry/proxy/"],"client_drop_p0s":true}`))
+			return
+		}
+		if strings.Contains(r.URL.Path, "/apmtelemetry") {
+			first := false
+			requestOnce.Do(func() {
+				first = true
+				close(requested)
+			})
+			if first {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					canceled.Store(true)
+					return
+				}
+			} else {
+				finalRequestOnce.Do(func() { close(finalRequest) })
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	counting := &connCountListener{Listener: listener}
+	srv.Listener = counting
+	srv.Start()
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	telemetry.SwapClient(nil)
+	t.Cleanup(func() { telemetry.StopApp() })
+	wasEnabled := traceprof.SetProfilerEnabled(true)
+	t.Cleanup(func() { traceprof.SetProfilerEnabled(wasEnabled) })
+
+	Start(WithAgentAddr(listener.Addr().String()), withNoopStats())
+	select {
+	case <-requested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the startup request did not reach the server")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(6 * time.Second):
+		t.Fatal("tracer.Stop waited without a deadline for shared telemetry")
+	}
+	assert.False(t, canceled.Load(), "tracer.Stop canceled the shared client")
+	assert.NotNil(t, telemetry.GlobalClient())
+
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case <-finalRequest:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the shared client did not flush after startup")
+	}
+	require.Eventually(t, func() bool { return counting.open.Load() == 0 },
+		5*time.Second, 10*time.Millisecond, "the late flush left an idle connection open")
 }
 
 // TestTracerStopQuiescesAppStartedTelemetryFlush verifies that tracer.Stop

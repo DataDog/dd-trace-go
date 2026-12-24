@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 
@@ -270,7 +271,10 @@ func MockClient(client Client) func() {
 	}
 }
 
-// StopApp creates the app-stopped telemetry, adding to the queue and Flush all the queue before stopping the (*client).
+// StopApp queues app-stopped telemetry and flushes the client before closing it.
+// If the default client's shutdown takes more than two seconds, StopApp
+// cancels its requests. It then waits up to two more seconds for shutdown.
+// Canceling can discard pending telemetry, including the app-stopped event.
 func StopApp() {
 	globalClientLifecycle.Lock()
 	flushes := advanceGlobalClientLifecycle()
@@ -278,23 +282,48 @@ func StopApp() {
 	globalClient.Store(nil)
 	globalClientLifecycle.Unlock()
 
-	if client != nil {
-		client.AppStop()
+	if client == nil {
+		return
+	}
+
+	client.AppStop()
+	c := asClient(client)
+	if c != nil {
+		// Stop the ticker even if a prepared start never returns.
+		c.flushTicker.Stop()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
 		flushes.Wait()
 		client.Flush()
 		client.Close()
+	}()
+	if c != nil {
+		// Cancel the writer if a startup or final flush exceeds the grace period.
+		// This also prevents a late startup from opening a new connection.
+		c.joinBounded(done, "telemetry shutdown")
+		return
+	}
+	// Other Client implementations are test doubles. They have no writer to cancel.
+	select {
+	case <-done:
+	case <-time.After(2 * flushDeliveryGrace):
+		log.Debug("telemetry: shutdown did not finish within the grace period")
 	}
 }
 
-// WaitForStartAppFlush waits until every app-started flush goroutine launched
-// by StartApp returns. An in-flight flush can park its keep-alive connection in
-// the idle pool after a caller has closed idle connections, so callers such as
-// tracer.Stop must wait first to prevent that connection from leaking.
-//
-// It waits only for the attempts admitted to the current lifecycle generation.
-// StopApp already joins the attempts of the generation it ends.
+// WaitForStartAppFlush waits for start attempts in the current generation.
+// If no client is installed, it returns without waiting.
+// A flush can return a connection to the idle pool after the caller closes it.
+// Callers must wait or close idle connections again after this function returns.
+// StopApp waits for attempts in the generation it ends.
 func WaitForStartAppFlush() {
 	globalClientLifecycle.Lock()
+	if GlobalClient() == nil {
+		globalClientLifecycle.Unlock()
+		return
+	}
 	flushes := globalClientLifecycle.startAppFlushes
 	globalClientLifecycle.Unlock()
 	flushes.Wait()
