@@ -7,6 +7,7 @@ package datastreams
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -78,6 +79,36 @@ func TestPathwayFromContext(t *testing.T) {
 				got, ok = PathwayFromContext(ctx)
 			})
 			assert.Zero(t, allocs)
+			assert.True(t, ok)
+			assert.Equal(t, p, got)
+		})
+	}
+}
+
+type privateParentContext struct {
+	context.Context
+	private string
+}
+
+func TestPathwayContextString(t *testing.T) {
+	const marker = "private-parent-marker"
+	parent := privateParentContext{Context: context.Background(), private: marker}
+	p := testPathway()
+	for name, parent := range map[string]context.Context{
+		"background": context.Background(),
+		"struct":     parent,
+		"pointer":    &parent,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, ctx, err := DecodeBase64(parent, p.EncodeBase64())
+			assert.NoError(t, err)
+			previous := context.WithValue(parent, activePathwayKey, p)
+			for _, format := range []string{"%v", "%+v", "%s"} {
+				got := fmt.Sprintf(format, ctx)
+				assert.Equal(t, fmt.Sprintf(format, previous), got)
+				assert.NotContains(t, got, marker)
+			}
+			got, ok := PathwayFromContext(ctx)
 			assert.True(t, ok)
 			assert.Equal(t, p, got)
 		})

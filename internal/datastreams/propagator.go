@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"time"
 	"unsafe"
 
@@ -92,6 +93,10 @@ func DecodeBase64(ctx context.Context, str string) (p Pathway, outCtx context.Co
 type pathwayContext struct {
 	context.Context
 	pathway Pathway
+}
+
+func (c *pathwayContext) String() string {
+	return fmt.Sprint(context.WithValue(c.Context, activePathwayKey, c.pathway))
 }
 
 func (c *pathwayContext) Value(key any) any {
