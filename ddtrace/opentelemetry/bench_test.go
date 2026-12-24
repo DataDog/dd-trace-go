@@ -47,12 +47,23 @@ func BenchmarkOTelChildSpan(b *testing.B) {
 	tr := otel.Tracer("")
 
 	parentCtx, parent := tr.Start(context.Background(), "parent_op")
-	defer parent.End()
+	defer func() { parent.End() }()
 
+	// Rotate the parent before its trace reaches the span buffer limit.
+	const childrenPerTrace = 1000
+	children := 0
 	b.ResetTimer()
 	for b.Loop() {
+		if children == childrenPerTrace {
+			b.StopTimer()
+			parent.End()
+			parentCtx, parent = tr.Start(context.Background(), "parent_op")
+			children = 0
+			b.StartTimer()
+		}
 		_, sp := tr.Start(parentCtx, "child_op")
 		sp.End()
+		children++
 	}
 }
 

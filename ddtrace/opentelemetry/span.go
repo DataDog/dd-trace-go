@@ -68,6 +68,11 @@ type span struct {
 	opName     string
 	finishOpts []tracer.FinishOption
 	events     []spanEvent
+	// attributes holds the tags that End writes to DD, keyed by tag name, so only the
+	// final value of each key reaches DD. DD cannot delete a tag, so a write that
+	// replaces a slice, or that a slice replaces, must not reach DD before End.
+	// It is allocated on first use. See setTag.
+	attributes map[string]any
 	statusInfo
 	spanKind oteltrace.SpanKind
 	finished bool
@@ -92,11 +97,28 @@ func (s *span) SetName(name string) {
 		// OTel semantics: the span name maps to the Datadog resource (the OTLP span-name
 		// field), not the DD-only operation name. Changing the default would shift RED
 		// metrics, so it is gated behind the flag.
-		s.DD.SetTag(ext.ResourceName, name)
+		// End writes the resource: writing it now can change the pprof labels of
+		// the calling goroutine.
+		s.setTag(ext.ResourceName, name)
 		return
 	}
+	s.setOpName(name)
+}
+
+// setOpName sets the operation name that End gives the span. It drops a buffered
+// non-string span.name, so that value cannot replace the name at End.
+func (s *span) setOpName(name string) {
 	s.opName = strings.ToLower(name)
 	s.flags &^= flagOpNameNonString
+	delete(s.attributes, ext.SpanName)
+}
+
+// setOpNameNonString records a span.name attribute that is not a string. End then
+// does not compute an operation name, and writes v as the span.name tag.
+func (s *span) setOpNameNonString(v any) {
+	s.opName = ""
+	s.flags |= flagOpNameNonString
+	s.setTag(ext.SpanName, v)
 }
 
 // spanEvent holds information about span events
@@ -122,6 +144,9 @@ func (s *span) End(options ...oteltrace.SpanEndOption) {
 		} else if s.flags&flagOpNameNonString == 0 {
 			s.DD.SetOperationName(s.createOperationName())
 		}
+	}
+	for k, v := range s.attributes {
+		s.DD.SetTag(k, v)
 	}
 	for _, evt := range s.events {
 		s.DD.AddEvent(evt.name, evt.options...)
@@ -214,36 +239,22 @@ const (
 	flagBits    = 8
 )
 
-// traceDataCarrier captures only the W3C traceparent and tracestate headers
-// during tracer.Inject, avoiding a map allocation for all other propagated headers.
-type traceDataCarrier struct {
-	traceparent string
-	tracestate  string
-}
-
-func (c *traceDataCarrier) Set(key, val string) {
-	switch key {
-	case "traceparent":
-		c.traceparent = val
-	case "tracestate":
-		c.tracestate = val
-	}
-}
-
 func extractTraceData(ctx *tracer.SpanContext, c *oteltrace.SpanContextConfig) {
-	var headers traceDataCarrier
-	if err := tracer.Inject(ctx, &headers); err != nil {
+	// Keep tracer.TextMapCarrier: a propagator set with tracer.WithPropagator can
+	// require this carrier type.
+	headers := tracer.TextMapCarrier{}
+	if err := tracer.Inject(ctx, headers); err != nil {
 		return
 	}
-	if headers.tracestate != "" {
-		state, err := oteltrace.ParseTraceState(headers.tracestate)
+	if tracestate := headers["tracestate"]; tracestate != "" {
+		state, err := oteltrace.ParseTraceState(tracestate)
 		if err != nil {
 			log.Debug("Couldn't parse tracestate: %s", err.Error())
 			return
 		}
 		c.TraceState = state
 	}
-	parent := strings.Trim(headers.traceparent, " \t-")
+	parent := strings.Trim(headers["traceparent"], " \t-")
 	if len(parent) > traceparentMinLen {
 		// checking the length to avoid panic when parsing
 		// The format of the traceparent is `-` separated string,
@@ -405,151 +416,153 @@ func (s *span) SetAttributes(kv ...attribute.KeyValue) {
 		}
 		if !otelSemantics && k == ext.SpanName {
 			if name, ok := v.(string); ok {
-				s.opName = strings.ToLower(name)
-				s.flags &^= flagOpNameNonString
-				continue
+				s.setOpName(name)
+			} else {
+				s.setOpNameNonString(v)
 			}
-			s.opName = ""
-			s.flags |= flagOpNameNonString
+			continue
 		}
 		s.recordAttrMeta(k, attr.Value)
-		s.DD.SetTag(k, v)
+		s.setTag(k, v)
 	}
 }
 
-// recordAttrMeta records the small set of attribute flags/values inspected at End
-// so we do not need to buffer all attributes in a map.
-func (s *span) recordAttrMeta(k string, v attribute.Value) {
-	switch k {
-	case ext.ErrorMsg:
-		s.flags |= flagHasErrorMsg
-		return
-	case ext.ErrorType:
-		s.flags |= flagHasErrorType
-		return
-	case ext.ErrorStack:
-		s.flags |= flagHasErrorStack
+// applyStartAttribute applies an attribute passed to Start with WithAttributes.
+// Unlike SetAttributes, it does not remap reserved keys. The caller must hold s.mu,
+// or the span must not be shared yet.
+func (s *span) applyStartAttribute(k string, v attribute.Value) {
+	if s.flags&flagOTelSemantics == 0 {
+		switch {
+		case k == ext.SpanName && v.Type() == attribute.STRING:
+			s.setOpName(v.AsString())
+			return
+		case k == ext.SpanName:
+			s.setOpNameNonString(v.AsInterface())
+			return
+		case k == "operation.name" && v.Type() == attribute.STRING:
+			// Fall through: Start also keeps the operation.name tag.
+			s.setOpName(v.AsString())
+		}
+	}
+	s.recordAttrMeta(k, v)
+	s.setTag(k, v.AsInterface())
+}
+
+// bufferStartOptionTag records a tag from ContextWithStartOptions. Start passes the
+// tag to the Datadog tracer, which then applies its global tags over it. End writes
+// the tag again, so the per-span value wins, unless SetAttributes replaces it.
+// The caller must hold s.mu, or the span must not be shared yet.
+func (s *span) bufferStartOptionTag(k string, v any) {
+	s.recordAnyAttrMeta(k, v)
+	if s.flags&flagOTelSemantics == 0 && (k == "operation.name" || k == ext.SpanName) {
+		// End sets the operation name from s.opName.
 		return
 	}
-	if s.flags&flagOTelSemantics != 0 {
+	s.setTag(k, v)
+}
+
+// setTag stores a tag that End writes to DD. The caller must hold s.mu, or the span
+// must not be shared yet.
+func (s *span) setTag(k string, v any) {
+	if s.attributes == nil {
+		s.attributes = make(map[string]any)
+	}
+	s.attributes[k] = v
+}
+
+// recordAttrMeta records the attribute flags and values that End reads to name the
+// span, so End does not search the attributes for them.
+func (s *span) recordAttrMeta(k string, v attribute.Value) {
+	if s.recordErrorMeta(k) {
 		return
 	}
 	switch k {
 	case "http.request.method":
 		s.flags |= flagHasHTTPMethod
-	case "graphql.operation.type":
-		if v.Type() == attribute.STRING && v.AsString() != "" {
-			s.flags |= flagHasGraphQLOp
-		}
-	case "db.system":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().dbSystem = str
-		}
-	case "messaging.system":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().messagingSystem = str
-		}
-	case "messaging.operation":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().messagingOperation = str
-		}
-	case "rpc.system":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().rpcSystem = str
-		}
-	case "rpc.service":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().rpcService = str
-		}
-	case "faas.invoked_provider":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().faasInvokedProvider = str
-		}
-	case "faas.invoked_name":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().faasInvokedName = str
-		}
-	case "faas.trigger":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().faasTrigger = str
-		}
-	case "network.protocol.name":
-		if str := attrLowerString(v); str != "" {
-			s.ensureOpAttrs().networkProtocolName = str
-		}
+	case "graphql.operation.type", "db.system", "messaging.system", "messaging.operation",
+		"rpc.system", "rpc.service", "faas.invoked_provider", "faas.invoked_name",
+		"faas.trigger", "network.protocol.name":
+		s.recordNamingAttr(k, attrLowerString(v))
 	}
 }
 
 // recordAnyAttrMeta records metadata for tags coming from ContextWithStartOptions
 // (where values are untyped any rather than attribute.Value).
 func (s *span) recordAnyAttrMeta(k string, v any) {
+	if s.recordErrorMeta(k) {
+		return
+	}
 	switch k {
-	case ext.ErrorMsg:
-		s.flags |= flagHasErrorMsg
-		return
-	case ext.ErrorType:
-		s.flags |= flagHasErrorType
-		return
-	case ext.ErrorStack:
-		s.flags |= flagHasErrorStack
-		return
-	}
-	if s.flags&flagOTelSemantics != 0 {
-		return
-	}
-	if k == "operation.name" || k == ext.SpanName {
+	case "operation.name", ext.SpanName:
+		// The Datadog tracer applies the tag at start, so it is not buffered.
 		if name, ok := v.(string); ok {
-			s.opName = strings.ToLower(name)
-			s.flags &^= flagOpNameNonString
+			s.setOpName(name)
 		} else if k == ext.SpanName {
 			s.opName = ""
 			s.flags |= flagOpNameNonString
 		}
-		return
-	}
-	switch k {
 	case "http.request.method":
 		s.flags |= flagHasHTTPMethod
-	case "graphql.operation.type":
-		if str := anyLowerString(v); str != "" {
+	case "graphql.operation.type", "db.system", "messaging.system", "messaging.operation",
+		"rpc.system", "rpc.service", "faas.invoked_provider", "faas.invoked_name",
+		"faas.trigger", "network.protocol.name":
+		s.recordNamingAttr(k, anyLowerString(v))
+	}
+}
+
+// recordErrorMeta records the error attributes that End reads. It returns true for
+// error attributes and spans that use OTel semantics. These spans do not compute
+// an operation name, so the caller does not need other naming metadata.
+func (s *span) recordErrorMeta(k string) bool {
+	switch k {
+	case ext.ErrorMsg:
+		s.flags |= flagHasErrorMsg
+		return true
+	case ext.ErrorType:
+		s.flags |= flagHasErrorType
+		return true
+	case ext.ErrorStack:
+		s.flags |= flagHasErrorStack
+		return true
+	}
+	return s.flags&flagOTelSemantics != 0
+}
+
+// recordNamingAttr saves the latest value of an attribute that createOperationName
+// reads. An empty str means that the latest value is empty or not a string, so it
+// clears the saved value.
+func (s *span) recordNamingAttr(k, str string) {
+	if k == "graphql.operation.type" {
+		if str != "" {
 			s.flags |= flagHasGraphQLOp
+		} else {
+			s.flags &^= flagHasGraphQLOp
 		}
+		return
+	}
+	if str == "" && s.opAttrs == nil {
+		return
+	}
+	a := s.ensureOpAttrs()
+	switch k {
 	case "db.system":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().dbSystem = str
-		}
+		a.dbSystem = str
 	case "messaging.system":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().messagingSystem = str
-		}
+		a.messagingSystem = str
 	case "messaging.operation":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().messagingOperation = str
-		}
+		a.messagingOperation = str
 	case "rpc.system":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().rpcSystem = str
-		}
+		a.rpcSystem = str
 	case "rpc.service":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().rpcService = str
-		}
+		a.rpcService = str
 	case "faas.invoked_provider":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().faasInvokedProvider = str
-		}
+		a.faasInvokedProvider = str
 	case "faas.invoked_name":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().faasInvokedName = str
-		}
+		a.faasInvokedName = str
 	case "faas.trigger":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().faasTrigger = str
-		}
+		a.faasTrigger = str
 	case "network.protocol.name":
-		if str := anyLowerString(v); str != "" {
-			s.ensureOpAttrs().networkProtocolName = str
-		}
+		a.networkProtocolName = str
 	}
 }
 
@@ -778,6 +791,7 @@ func (s *span) createOperationName() string {
 		return s.spanKind.String()
 	}
 	// no span kind was set/detected, so span kind will be set to Internal explicitly.
+	delete(s.attributes, ext.SpanKind)
 	s.DD.SetTag(ext.SpanKind, spanKindTagValues[oteltrace.SpanKindInternal])
 	return oteltrace.SpanKindInternal.String()
 }

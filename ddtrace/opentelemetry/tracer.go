@@ -10,7 +10,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"log/slog"
-	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/baggage"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -18,7 +17,6 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
 
-	"go.opentelemetry.io/otel/attribute"
 	otelbaggage "go.opentelemetry.io/otel/baggage"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
@@ -29,9 +27,8 @@ var _ oteltrace.Tracer = (*oteltracer)(nil)
 var (
 	telemetryTags = []string{"integration_name:otel"}
 
-	// spanKindTagValues caches pre-boxed any values for each standard OTel SpanKind
-	// so Start sets ext.SpanKind directly on the span without forcing tracer.StartSpan
-	// to allocate an opts.Tags map or boxing the string on every span.
+	// spanKindTagValues caches pre-boxed any values for each standard OTel SpanKind,
+	// so Start does not box the span kind string on every span.
 	spanKindTagValues = [...]any{
 		oteltrace.SpanKindInternal: oteltrace.SpanKindInternal.String(),
 		oteltrace.SpanKindServer:   oteltrace.SpanKindServer.String(),
@@ -40,6 +37,14 @@ var (
 		oteltrace.SpanKindConsumer: oteltrace.SpanKindConsumer.String(),
 	}
 )
+
+// spanKindTagValue returns the ext.SpanKind tag value for k.
+func spanKindTagValue(k oteltrace.SpanKind) any {
+	if k > 0 && int(k) < len(spanKindTagValues) {
+		return spanKindTagValues[k]
+	}
+	return k.String()
+}
 
 type oteltracer struct {
 	noop.Tracer // https://pkg.go.dev/go.opentelemetry.io/otel/trace#hdr-API_Implementations
@@ -70,8 +75,13 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 		spanKind = ssConfig.SpanKind()
 	}
 
-	var ddoptsBuf [4]tracer.StartSpanOption
+	var ddoptsBuf [5]tracer.StartSpanOption
 	ddopts := ddoptsBuf[:0]
+	if spanKind != 0 {
+		// The sampler runs while the span starts, so it must already see span.kind.
+		// ContextWithStartOptions comes later in ddopts and can override this tag.
+		ddopts = append(ddopts, tracer.Tag(ext.SpanKind, spanKindTagValue(spanKind)))
+	}
 
 	startOpts, hasStartOpts := spanOptionsFromContext(ctx)
 	ddParent, hasDD := tracer.SpanFromContext(ctx)
@@ -160,17 +170,11 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 		spanKind:   spanKind,
 		flags:      flags,
 	}
+	// The Datadog tracer applies global tags after the start options. Buffer the
+	// explicit start option tags so End writes them again and they win over global
+	// tags. A later SetAttributes call on the same key replaces the buffered value.
 	for k, v := range startOptTags {
-		sp.recordAnyAttrMeta(k, v)
-	}
-	if spanKind != 0 {
-		if _, ok := startOptTags[ext.SpanKind]; !ok {
-			if int(spanKind) > 0 && int(spanKind) < len(spanKindTagValues) {
-				s.SetTag(ext.SpanKind, spanKindTagValues[spanKind])
-			} else {
-				s.SetTag(ext.SpanKind, spanKind.String())
-			}
-		}
+		sp.bufferStartOptionTag(k, v)
 	}
 	if len(opts) > 0 {
 		for _, attr := range ssConfig.Attributes() {
@@ -178,17 +182,7 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 			if _, ok := startOptTags[k]; ok {
 				continue
 			}
-			if !t.otelSemanticsEnabled && (k == "operation.name" || k == ext.SpanName) {
-				if attr.Value.Type() == attribute.STRING {
-					sp.opName = strings.ToLower(attr.Value.AsString())
-					sp.flags &^= flagOpNameNonString
-				} else if k == ext.SpanName {
-					sp.opName = ""
-					sp.flags |= flagOpNameNonString
-				}
-			}
-			sp.recordAttrMeta(k, attr.Value)
-			s.SetTag(k, attr.Value.AsInterface())
+			sp.applyStartAttribute(k, attr.Value)
 		}
 	}
 	os := oteltrace.Span(sp)
