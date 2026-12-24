@@ -2633,3 +2633,89 @@ func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
 		t.Fatal("static-checks.yml has no make -o targets to verify")
 	}
 }
+
+// TestCoverageJobsPrewarmCovdata checks that every CI workflow job and shared
+// test script that runs go test with -coverprofile warms the cached covdata
+// binary before the first coverage test runs (golang/go#78204).
+func TestCoverageJobsPrewarmCovdata(t *testing.T) {
+	root, paths := workflowPaths(t)
+	covdataRe := regexp.MustCompile(`(?:\$GO_CMD|"\$GO_CMD"|go)\s+tool\s+-n\s+covdata`)
+	coverTestRe := regexp.MustCompile(`-coverprofile=`)
+
+	var checkedJobs int
+	for _, p := range paths {
+		doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, p))
+		jobs, _ := doc["jobs"].(map[string]any)
+		for jobID, rawJob := range jobs {
+			job, _ := rawJob.(map[string]any)
+			steps, _ := job["steps"].([]any)
+			warmIdx := -1
+			coverIdx := -1
+			for i, rawStep := range steps {
+				step, _ := rawStep.(map[string]any)
+				run, _ := step["run"].(string)
+				if run == "" {
+					continue
+				}
+				wLoc := covdataRe.FindStringIndex(run)
+				cLoc := coverTestRe.FindStringIndex(run)
+				if wLoc != nil && warmIdx == -1 {
+					warmIdx = i
+				}
+				if cLoc != nil && coverIdx == -1 {
+					coverIdx = i
+					if warmIdx == i && wLoc[0] > cLoc[0] {
+						t.Errorf("%s job %s: go tool -n covdata must run before -coverprofile", filepath.Base(p), jobID)
+					}
+				}
+			}
+			if coverIdx == -1 {
+				continue
+			}
+			checkedJobs++
+			if warmIdx == -1 || warmIdx > coverIdx {
+				t.Errorf("%s job %s runs tests with -coverprofile without warming covdata first", filepath.Base(p), jobID)
+			}
+		}
+	}
+	if checkedJobs == 0 {
+		t.Fatal("found no workflow jobs running -coverprofile")
+	}
+
+	// Verify appsec.yml golang-linux-container warms both CGO settings inside the container.
+	appsecDoc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "appsec.yml"))
+	appsecJobs, _ := appsecDoc["jobs"].(map[string]any)
+	linuxJob, _ := appsecJobs["golang-linux-container"].(map[string]any)
+	linuxSteps, _ := linuxJob["steps"].([]any)
+	var warmedCGO0, warmedCGO1 bool
+	for _, rawStep := range linuxSteps {
+		step, _ := rawStep.(map[string]any)
+		run, _ := step["run"].(string)
+		if strings.Contains(run, "-e CGO_ENABLED=0 test.runner go tool -n covdata") {
+			warmedCGO0 = true
+		}
+		if strings.Contains(run, "-e CGO_ENABLED=1 test.runner go tool -n covdata") {
+			warmedCGO1 = true
+		}
+	}
+	if !warmedCGO0 || !warmedCGO1 {
+		t.Errorf("appsec.yml golang-linux-container must warm covdata inside test.runner for CGO_ENABLED=0 (%v) and CGO_ENABLED=1 (%v)", warmedCGO0, warmedCGO1)
+	}
+
+	// Verify shared CI test scripts warm covdata before -coverprofile.
+	for _, rel := range []string{"scripts/ci_test_core.sh", "scripts/ci_test_contrib.sh"} {
+		raw, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		src := string(raw)
+		wLoc := covdataRe.FindStringIndex(src)
+		cLoc := coverTestRe.FindStringIndex(src)
+		if cLoc == nil {
+			t.Fatalf("%s has no -coverprofile invocation", rel)
+		}
+		if wLoc == nil || wLoc[0] > cLoc[0] {
+			t.Errorf("%s must warm covdata with go tool -n covdata before -coverprofile", rel)
+		}
+	}
+}

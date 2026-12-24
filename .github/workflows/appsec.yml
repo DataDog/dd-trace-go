@@ -178,6 +178,19 @@ jobs:
           # Submodules to skip for specific experiments (experiment:submodule).
           skip_rules=("cgocheck2:./contrib/gin-gonic/gin")
 
+          # Build and cache covdata for each (CGO_ENABLED, GOEXPERIMENT) pair
+          # before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+          for cgo in "0" "1"; do
+            for goexp in "${goexperiments[@]}"; do
+              goexp_env=""
+              if [[ -n "$goexp" ]]; then
+                goexp_env="GOEXPERIMENT=$goexp"
+              fi
+              # shellcheck disable=SC2086
+              env CGO_ENABLED="$cgo" $goexp_env go tool -n covdata >/dev/null
+            done
+          done
+
           report_error=0
           for cgo in "0" "1"; do
             for appsec_enabled_env in "" "DD_APPSEC_ENABLED=true" "DD_APPSEC_ENABLED=false"; do
@@ -311,6 +324,8 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
+          # Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+          go tool -n covdata >/dev/null
           for appsec_enabled_env in "" "DD_APPSEC_ENABLED=true" "DD_APPSEC_ENABLED=false"; do
             for go_tags in "" "-tags datadog.no_waf"; do
               # shellcheck disable=SC2086
@@ -429,6 +444,13 @@ jobs:
           # above), so it can be sourced from inside via `docker exec` for the same corruption-retry
           # protection as the host-side install steps.
           sudo docker exec -i test.runner bash -c 'source ./.github/workflows/apps/go-retry.sh && retry_on_corruption go install gotest.tools/gotestsum@latest'
+
+      - name: Warm covdata cache
+        run: |
+          # Build and cache covdata inside the container for both CGO settings
+          # before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+          sudo docker exec -i -e CGO_ENABLED=0 test.runner go tool -n covdata >/dev/null
+          sudo docker exec -i -e CGO_ENABLED=1 test.runner go tool -n covdata >/dev/null
 
       - name: NOCGO, undefined appsec state
         run: |

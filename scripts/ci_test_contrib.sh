@@ -29,6 +29,9 @@ export DD_APPSEC_ENABLED=1
 export DD_APPSEC_WAF_TIMEOUT=1m
 export __DD_TRACE_SQL_TEST=true
 
+# Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+go tool -n covdata >/dev/null || exit 1
+
 report_error=0
 
 # Opt-in flaky-failure retry; see ci_test_core.sh for the coverprofile,

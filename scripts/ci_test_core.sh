@@ -55,6 +55,9 @@ case "$CORE_SHARD" in
     ;;
 esac
 
+# Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+"$GO_CMD" tool -n covdata >/dev/null
+
 # Set +e so that we run all test commands even if one fails
 set +e
 
