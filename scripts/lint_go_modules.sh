@@ -21,6 +21,12 @@ set -euo pipefail
 # That keeps the check in the CI lint job and in `make lint` without a second
 # workflow step.
 #
+# It also runs scripts/check_added_whitespace.sh, which fails on trailing
+# whitespace and a missing final newline that the change adds to non-Go text
+# files (shell, YAML, JSON). gofmt covers Go files only, and the pre-commit
+# hooks that cover the rest run only on a developer's machine. Like the
+# testifylint check, it runs even when no nested module changed.
+#
 # This script lints every module in go.work unless the list below names it.
 # An omitted entry fails loudly when the module has findings. A stale entry
 # silently stops the lint. Update the list when a module moves or changes
@@ -117,9 +123,14 @@ fi
 testify_rc=0
 LINT_TESTIFYLINT_SKIP_MODULES=" ${selected[*]-} " bash "$root/scripts/lint_testifylint_new.sh" "$rev" "$@" || testify_rc=1
 
+# New non-Go text files and lines must not add trailing whitespace or lack a
+# final newline. The script takes no golangci-lint flags.
+whitespace_rc=0
+bash "$root/scripts/check_added_whitespace.sh" "$rev" || whitespace_rc=1
+
 if [[ ${#selected[@]} -eq 0 && $lint_pr_triage_board == false ]]; then
   printf "> No Go changes in nested modules since %s\n" "$base"
-  exit "$testify_rc"
+  exit "$((testify_rc | whitespace_rc))"
 fi
 
 linters="$(golangci-lint linters --color never | awk '/^Enabled by your configuration linters:/ { on = 1; next } /^$/ { on = 0 } on { sub(/:.*/, ""); print }' | paste -sd, -)"
@@ -152,4 +163,4 @@ if [[ ${#failed[@]} -gt 0 ]]; then
   printf "  %s\n" "${failed[@]}"
   exit 1
 fi
-exit "$testify_rc"
+exit "$((testify_rc | whitespace_rc))"
