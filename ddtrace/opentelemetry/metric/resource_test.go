@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
 )
 
@@ -43,6 +44,33 @@ func TestBuildDatadogResource_DDService(t *testing.T) {
 	assert.Equal(t, "my-service", serviceName)
 	assert.Equal(t, "production", env)
 	assert.Equal(t, "v1.2.3", version)
+}
+
+// TestBuildDatadogResource_CallerSchemaURL verifies that a caller schema URL
+// different from the SDK's does not conflict with the telemetry SDK attributes.
+func TestBuildDatadogResource_CallerSchemaURL(t *testing.T) {
+	const schemaURL = "https://opentelemetry.io/schemas/1.43.0"
+
+	res, err := buildDatadogResource(context.Background(), resource.WithSchemaURL(schemaURL))
+	require.NoError(t, err)
+
+	assert.Equal(t, schemaURL, res.SchemaURL())
+	v, ok := res.Set().Value(semconv.TelemetrySDKLanguageKey)
+	assert.True(t, ok)
+	assert.Equal(t, "go", v.AsString())
+}
+
+// TestBuildDatadogResource_DefaultSchemaURL verifies that the SDK schema URL
+// is used when the caller does not provide one.
+func TestBuildDatadogResource_DefaultSchemaURL(t *testing.T) {
+	sdkResource, err := resource.New(context.Background(), resource.WithTelemetrySDK())
+	require.NoError(t, err)
+	require.NotEmpty(t, sdkResource.SchemaURL())
+
+	res, err := buildDatadogResource(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, sdkResource.SchemaURL(), res.SchemaURL())
 }
 
 // TestBuildDatadogResource_DDTags verifies that DD_TAGS are parsed and mapped
