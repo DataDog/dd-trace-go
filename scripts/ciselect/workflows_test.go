@@ -2634,13 +2634,26 @@ func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
 	}
 }
 
-// TestCoverageJobsPrewarmCovdata checks that every CI workflow job and shared
+// TestCoverageJobsPrewarmCovdata checks that every CI workflow job and CI
 // test script that runs go test with -coverprofile warms the cached covdata
-// binary before the first coverage test runs (golang/go#78204).
+// binary before the first coverage test runs (golang/go#78204). Remove the
+// warm-ups and this test once every supported CI Go release includes upstream
+// commit 4bbe2752.
 func TestCoverageJobsPrewarmCovdata(t *testing.T) {
 	root, paths := workflowPaths(t)
-	covdataRe := regexp.MustCompile(`(?:\$GO_CMD|"\$GO_CMD"|go)\s+tool\s+-n\s+covdata`)
+	covdataRe := regexp.MustCompile(`(?:\bgo|"\$GO_CMD"|\$GO_CMD)\s+tool\s+-n\s+covdata\b`)
 	coverTestRe := regexp.MustCompile(`-coverprofile=`)
+	stripComments := func(s string) string {
+		var b strings.Builder
+		for line := range strings.SplitSeq(s, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
 
 	var checkedJobs int
 	for _, p := range paths {
@@ -2657,8 +2670,9 @@ func TestCoverageJobsPrewarmCovdata(t *testing.T) {
 				if run == "" {
 					continue
 				}
-				wLoc := covdataRe.FindStringIndex(run)
-				cLoc := coverTestRe.FindStringIndex(run)
+				code := stripComments(run)
+				wLoc := covdataRe.FindStringIndex(code)
+				cLoc := coverTestRe.FindStringIndex(code)
 				if wLoc != nil && warmIdx == -1 {
 					warmIdx = i
 				}
@@ -2682,7 +2696,8 @@ func TestCoverageJobsPrewarmCovdata(t *testing.T) {
 		t.Fatal("found no workflow jobs running -coverprofile")
 	}
 
-	// Verify appsec.yml golang-linux-container warms both CGO settings inside the container.
+	// Verify appsec.yml golang-linux-container warms both CGO settings inside the container,
+	// and macos warms every CGO_ENABLED x GOEXPERIMENT combination.
 	appsecDoc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "appsec.yml"))
 	appsecJobs, _ := appsecDoc["jobs"].(map[string]any)
 	linuxJob, _ := appsecJobs["golang-linux-container"].(map[string]any)
@@ -2691,10 +2706,11 @@ func TestCoverageJobsPrewarmCovdata(t *testing.T) {
 	for _, rawStep := range linuxSteps {
 		step, _ := rawStep.(map[string]any)
 		run, _ := step["run"].(string)
-		if strings.Contains(run, "-e CGO_ENABLED=0 test.runner go tool -n covdata") {
+		code := stripComments(run)
+		if strings.Contains(code, "-e CGO_ENABLED=0 test.runner go tool -n covdata") {
 			warmedCGO0 = true
 		}
-		if strings.Contains(run, "-e CGO_ENABLED=1 test.runner go tool -n covdata") {
+		if strings.Contains(code, "-e CGO_ENABLED=1 test.runner go tool -n covdata") {
 			warmedCGO1 = true
 		}
 	}
@@ -2702,15 +2718,37 @@ func TestCoverageJobsPrewarmCovdata(t *testing.T) {
 		t.Errorf("appsec.yml golang-linux-container must warm covdata inside test.runner for CGO_ENABLED=0 (%v) and CGO_ENABLED=1 (%v)", warmedCGO0, warmedCGO1)
 	}
 
-	// Verify shared CI test scripts warm covdata before -coverprofile.
+	macosJob, _ := appsecJobs["macos"].(map[string]any)
+	macosSteps, _ := macosJob["steps"].([]any)
+	var warmedMacosMatrix bool
+	for _, rawStep := range macosSteps {
+		step, _ := rawStep.(map[string]any)
+		run, _ := step["run"].(string)
+		code := stripComments(run)
+		wLoc := covdataRe.FindStringIndex(code)
+		cLoc := coverTestRe.FindStringIndex(code)
+		if wLoc != nil && cLoc != nil && wLoc[0] < cLoc[0] {
+			prefix := code[:cLoc[0]]
+			if strings.Contains(prefix, `for cgo in "0" "1"`) &&
+				strings.Contains(prefix, `for goexp in "${goexperiments[@]}"`) &&
+				strings.Contains(prefix, "GOEXPERIMENT=") {
+				warmedMacosMatrix = true
+			}
+		}
+	}
+	if !warmedMacosMatrix {
+		t.Error("appsec.yml macos must warm covdata across both cgo and goexperiments before running tests")
+	}
+
+	// Verify CI test scripts warm covdata before -coverprofile.
 	for _, rel := range []string{"scripts/ci_test_core.sh", "scripts/ci_test_contrib.sh"} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
-		src := string(raw)
-		wLoc := covdataRe.FindStringIndex(src)
-		cLoc := coverTestRe.FindStringIndex(src)
+		code := stripComments(string(raw))
+		wLoc := covdataRe.FindStringIndex(code)
+		cLoc := coverTestRe.FindStringIndex(code)
 		if cLoc == nil {
 			t.Fatalf("%s has no -coverprofile invocation", rel)
 		}

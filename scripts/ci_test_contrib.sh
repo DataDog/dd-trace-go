@@ -29,10 +29,14 @@ export DD_APPSEC_ENABLED=1
 export DD_APPSEC_WAF_TIMEOUT=1m
 export __DD_TRACE_SQL_TEST=true
 
-# Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
-go tool -n covdata >/dev/null || exit 1
-
 report_error=0
+
+run_gotestsum_with_covdata() {
+  # Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+  # Runs inside retry_on_corruption so a cache wipe on retry still warms covdata.
+  go tool -n covdata > /dev/null || return 1
+  gotestsum "$@"
+}
 
 # Opt-in flaky-failure retry; see ci_test_core.sh for the coverprofile,
 # off-switch and bash 3.2 caveats. Packages move to --packages below because --rerun-fails
@@ -89,7 +93,7 @@ for contrib in $CONTRIBS; do
     retry_on_corruption go get github.com/quic-go/qpack@v0.5.1 || report_error=1
   fi
   retry_on_corruption go mod tidy || report_error=1
-  retry_on_corruption gotestsum ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$contrib_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$contrib_id.txt" -covermode=atomic
+  retry_on_corruption run_gotestsum_with_covdata ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$contrib_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$contrib_id.txt" -covermode=atomic
   test_exit=$?
   [[ $test_exit -ne 0 ]] && report_error=1
   cd - > /dev/null || exit 1
@@ -102,7 +106,7 @@ for mod in $INSTRUMENTATION_SUBMODULES; do
   if [[ "$1" = "smoke" ]]; then
     smoke_upgrade
   fi
-  retry_on_corruption gotestsum ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$mod_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$mod_id.txt" -covermode=atomic
+  retry_on_corruption run_gotestsum_with_covdata ${RERUN_ARGS[@]+"${RERUN_ARGS[@]}"} --junitfile "${TEST_RESULTS}/gotestsum-report-$mod_id.xml" --packages=./... -- -v -race "$TAGS_ARG" -coverprofile="coverage-$mod_id.txt" -covermode=atomic
   test_exit=$?
   [[ $test_exit -ne 0 ]] && report_error=1
   cd - > /dev/null || exit 1

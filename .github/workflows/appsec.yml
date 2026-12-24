@@ -182,12 +182,7 @@ jobs:
           # before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
           for cgo in "0" "1"; do
             for goexp in "${goexperiments[@]}"; do
-              goexp_env=""
-              if [[ -n "$goexp" ]]; then
-                goexp_env="GOEXPERIMENT=$goexp"
-              fi
-              # shellcheck disable=SC2086
-              env CGO_ENABLED="$cgo" $goexp_env go tool -n covdata >/dev/null
+              env CGO_ENABLED="$cgo" ${goexp:+"GOEXPERIMENT=$goexp"} go tool -n covdata >/dev/null
             done
           done
 
