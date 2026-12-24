@@ -11,6 +11,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
 
@@ -57,6 +58,7 @@ func startTelemetry(c *config) telemetry.Client {
 		{Name: "profiling_hotspots_enabled", Value: c.internalConfig.ProfilerHotspotsEnabled()},
 		{Name: "trace_peer_service_defaults_enabled", Value: c.internalConfig.PeerServiceDefaultsEnabled()},
 		{Name: "orchestrion_enabled", Value: orchestrion.Enabled(), Origin: telemetry.OriginCode},
+		{Name: "otelc_enabled", Value: otelc.Enabled(), Origin: telemetry.OriginCode},
 		{Name: "trace_log_directory", Value: c.internalConfig.LogDirectory()},
 	}
 	var peerServiceMapping []string

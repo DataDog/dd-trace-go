@@ -16,6 +16,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
@@ -200,6 +201,19 @@ func TestTelemetryEnabled(t *testing.T) {
 				}
 			}
 		}
+	})
+	t.Run("otelc telemetry", func(t *testing.T) {
+		// Like orchestrion.Enabled(), otelc.Enabled() is set at build time. The
+		// enabled=true case is in internal/orchestrion/_integration/otelc.
+		telemetryClient := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(telemetryClient)()
+
+		Start()
+		defer Stop()
+
+		assert.Contains(t, telemetryClient.Configuration, telemetry.Configuration{
+			Name: "otelc_enabled", Value: otelc.Enabled(), Origin: telemetry.OriginCode,
+		})
 	})
 }
 
