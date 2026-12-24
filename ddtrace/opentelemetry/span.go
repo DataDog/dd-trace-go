@@ -454,8 +454,8 @@ func (s *span) applyStartAttribute(k string, v attribute.Value) {
 // The caller must hold s.mu, or the span must not be shared yet.
 func (s *span) bufferStartOptionTag(k string, v any) {
 	s.recordAnyAttrMeta(k, v)
-	if s.flags&flagOTelSemantics == 0 && (k == "operation.name" || k == ext.SpanName) {
-		// End sets the operation name from s.opName.
+	if s.flags&flagOTelSemantics == 0 && k == ext.SpanName {
+		// End sets the span name from s.opName.
 		return
 	}
 	s.setTag(k, v)
@@ -494,7 +494,6 @@ func (s *span) recordAnyAttrMeta(k string, v any) {
 	}
 	switch k {
 	case "operation.name", ext.SpanName:
-		// The Datadog tracer applies the tag at start, so it is not buffered.
 		if name, ok := v.(string); ok {
 			s.setOpName(name)
 		} else if k == ext.SpanName {

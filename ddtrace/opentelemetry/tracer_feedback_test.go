@@ -131,6 +131,21 @@ func TestStartOptionTagWinsOverGlobalTag(t *testing.T) {
 	assert.Equal(t, "eu", p[0][0]["meta"].(map[string]any)["region"])
 }
 
+func TestStartOptionOperationNameWinsOverGlobalTag(t *testing.T) {
+	_, payloads, cleanup := mockTracerProvider(t, tracer.WithGlobalTag("operation.name", "global"))
+	defer cleanup()
+
+	ctx := ContextWithStartOptions(context.Background(), tracer.Tag("operation.name", "local"))
+	_, sp := otel.Tracer("").Start(ctx, "op")
+	sp.End()
+
+	tracer.Flush()
+	p, err := waitForPayload(payloads)
+	require.NoError(t, err)
+	assert.Equal(t, "local", p[0][0]["name"])
+	assert.Equal(t, "local", p[0][0]["meta"].(map[string]any)["operation.name"])
+}
+
 func TestSetAttributesWinsOverStartOptionTag(t *testing.T) {
 	_, payloads, cleanup := mockTracerProvider(t, tracer.WithGlobalTag("region", "us"))
 	defer cleanup()
