@@ -5,21 +5,21 @@ use (
 	./.github/workflows/apps
 	./contrib/99designs/gqlgen
 	./contrib/99designs/gqlgen/otelc
+	./contrib/aerospike/aerospike-client-go.v7
+	./contrib/aerospike/aerospike-client-go.v7/otelc
 	./contrib/ClickHouse/clickhouse-go.v2
 	./contrib/ClickHouse/clickhouse-go.v2/otelc
 	./contrib/IBM/sarama
 	./contrib/IBM/sarama/otelc
 	./contrib/Shopify/sarama
 	./contrib/Shopify/sarama/otelc
-	./contrib/aerospike/aerospike-client-go.v7
-	./contrib/aerospike/aerospike-client-go.v7/otelc
+	./contrib/azure/apim-callout
 	./contrib/aws/aws-sdk-go
+	./contrib/aws/aws-sdk-go/otelc
 	./contrib/aws/aws-sdk-go-v2
 	./contrib/aws/aws-sdk-go-v2/otelc
-	./contrib/aws/aws-sdk-go/otelc
 	./contrib/aws/datadog-lambda-go
 	./contrib/aws/datadog-lambda-go/otelc
-	./contrib/azure/apim-callout
 	./contrib/bradfitz/gomemcache
 	./contrib/cloud.google.com/go/pubsub.v1
 	./contrib/cloud.google.com/go/pubsub.v1/otelc
@@ -28,13 +28,13 @@ use (
 	./contrib/cloudevents/sdk-go.v2
 	./contrib/cloudevents/sdk-go.v2/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka
+	./contrib/confluentinc/confluent-kafka-go/kafka/otelc
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc
-	./contrib/confluentinc/confluent-kafka-go/kafka/otelc
 	./contrib/connectrpc.com/connect
+	./contrib/connectrpc.com/connect/otelc
 	./contrib/connectrpc.com/connect.v2
 	./contrib/connectrpc.com/connect.v2/otelc
-	./contrib/connectrpc.com/connect/otelc
 	./contrib/database/sql
 	./contrib/database/sql/otelc
 	./contrib/dimfeld/httptreemux.v5
@@ -46,20 +46,20 @@ use (
 	./contrib/gin-gonic/gin/otelc
 	./contrib/globalsign/mgo
 	./contrib/go-chi/chi
+	./contrib/go-chi/chi/otelc
 	./contrib/go-chi/chi.v5
 	./contrib/go-chi/chi.v5/otelc
-	./contrib/go-chi/chi/otelc
 	./contrib/go-pg/pg.v10
 	./contrib/go-redis/redis
+	./contrib/go-redis/redis/otelc
 	./contrib/go-redis/redis.v7
 	./contrib/go-redis/redis.v7/otelc
 	./contrib/go-redis/redis.v8
 	./contrib/go-redis/redis.v8/otelc
-	./contrib/go-redis/redis/otelc
 	./contrib/go.mongodb.org/mongo-driver
+	./contrib/go.mongodb.org/mongo-driver/otelc
 	./contrib/go.mongodb.org/mongo-driver.v2
 	./contrib/go.mongodb.org/mongo-driver.v2/otelc
-	./contrib/go.mongodb.org/mongo-driver/otelc
 	./contrib/go.uber.org/zap
 	./contrib/go.uber.org/zap/otelc
 	./contrib/gocql/gocql
@@ -103,12 +103,12 @@ use (
 	./contrib/modelcontextprotocol/go-sdk
 	./contrib/net/http
 	./contrib/net/http/otelc
-	./contrib/olivere/elastic.v5
-	./contrib/opensearch-project/opensearch-go.v4
-	./contrib/opensearch-project/opensearch-go.v4/otelc
 	./contrib/os/otelc
+	./contrib/olivere/elastic.v5
 	./contrib/redis/go-redis.v9
 	./contrib/redis/go-redis.v9/otelc
+	./contrib/opensearch-project/opensearch-go.v4
+	./contrib/opensearch-project/opensearch-go.v4/otelc
 	./contrib/redis/rueidis
 	./contrib/redis/rueidis/otelc
 	./contrib/rs/zerolog
@@ -119,10 +119,10 @@ use (
 	./contrib/sirupsen/logrus/otelc
 	./contrib/syndtr/goleveldb
 	./contrib/tidwall/buntdb
-	./contrib/twitchtv/twirp
-	./contrib/twitchtv/twirp/otelc
 	./contrib/twmb/franz-go
 	./contrib/twmb/franz-go/otelc
+	./contrib/twitchtv/twirp
+	./contrib/twitchtv/twirp/otelc
 	./contrib/uptrace/bun
 	./contrib/urfave/negroni
 	./contrib/valkey-io/valkey-go
