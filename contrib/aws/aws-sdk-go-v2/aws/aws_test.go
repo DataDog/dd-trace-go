@@ -1810,6 +1810,18 @@ func TestResourceTagsFromParams(t *testing.T) {
 			},
 		},
 		{
+			name:     "SFN DescribeExecution with a malformed ARN",
+			service:  "SFN",
+			input:    &sfn.DescribeExecutionInput{ExecutionArn: aws.String("my-execution")},
+			expected: map[string]string{},
+		},
+		{
+			name:     "SFN StopExecution with a malformed ARN",
+			service:  "SFN",
+			input:    &sfn.StopExecutionInput{ExecutionArn: aws.String("MyStateMachine:my-execution")},
+			expected: map[string]string{},
+		},
+		{
 			name:    "SFN CreateStateMachine",
 			service: "SFN",
 			input:   &sfn.CreateStateMachineInput{Name: aws.String("MyStateMachine")},
