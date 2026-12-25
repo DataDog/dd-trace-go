@@ -70,7 +70,8 @@ func init() {
 // stopped and restarted with the given options.
 //
 // It may return an error if an API key is not provided by means of the
-// WithAPIKey option, or if a hostname is not found.
+// WithAPIKey option, or if a hostname is not found. If Start returns an error,
+// a profiler that is already running keeps running with its current options.
 //
 // If DD_PROFILING_ENABLED=false is set in the process environment, it will
 // prevent the profiler from starting.
@@ -89,14 +90,14 @@ func Start(opts ...Option) error {
 	mu.Lock()
 	defer mu.Unlock()
 
+	p, err := newProfiler(opts...)
+	if err != nil {
+		return err
+	}
 	if activeProfiler != nil {
 		activeProfiler.stop()
 		activeProfiler = nil
 		traceprof.SetProfilerEnabled(false)
-	}
-	p, err := newProfiler(opts...)
-	if err != nil {
-		return err
 	}
 	if !p.cfg.enabled {
 		return nil
