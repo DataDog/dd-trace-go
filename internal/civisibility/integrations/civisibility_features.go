@@ -6,6 +6,7 @@
 package integrations
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -79,8 +80,11 @@ var (
 	// repositoryUploadHooksMu protects repository upload hooks that tests replace while settings upload work may still be running.
 	repositoryUploadHooksMu sync.RWMutex
 
-	// ciVisibilityRapidClient contains the http rapid client to do CI Visibility queries and upload to the rapid backend
-	ciVisibilityClient net.Client
+	// ciVisibilityClient contains the http rapid client to do CI Visibility queries and upload to the rapid backend.
+	// Stored via atomic.Pointer so shutdown (closeCIVisibilityIdleConnections) can read it concurrently with
+	// asynchronous initialization without acquiring additionalFeaturesInitializationMu (which would risk deadlock
+	// with closeActionsMutex).
+	ciVisibilityClient atomic.Pointer[net.Client]
 
 	// newCIVisibilityClientWithServiceNameFunc creates the CI Visibility client used during settings bootstrap.
 	newCIVisibilityClientWithServiceNameFunc = net.NewClientWithServiceName
@@ -123,6 +127,22 @@ var (
 	sendObjectsPackFileFunc = sendObjectsPackFile
 )
 
+func getCIVisibilityClient() net.Client {
+	client := ciVisibilityClient.Load()
+	if client == nil {
+		return nil
+	}
+	return *client
+}
+
+func setCIVisibilityClient(client net.Client) {
+	if client == nil {
+		ciVisibilityClient.Store(nil)
+		return
+	}
+	ciVisibilityClient.Store(&client)
+}
+
 // ensureSettingsInitialization performs the one-time settings bootstrap, including any git upload work required before a final settings read.
 func ensureSettingsInitialization(serviceName string) {
 	settingsInitializationOnce.Do(func() {
@@ -130,8 +150,9 @@ func ensureSettingsInitialization(serviceName string) {
 		defer log.Debug("civisibility: settings initialization complete")
 
 		// Create the CI Visibility client
-		ciVisibilityClient = newCIVisibilityClientWithServiceNameFunc(serviceName)
-		if ciVisibilityClient == nil {
+		client := newCIVisibilityClientWithServiceNameFunc(serviceName)
+		setCIVisibilityClient(client)
+		if client == nil {
 			log.Error("civisibility: error getting the ci visibility http client") //errtrack:ignore invalid user network configuration
 			return
 		}
@@ -184,7 +205,7 @@ func ensureSettingsInitialization(serviceName string) {
 		}
 
 		// Get the CI Visibility settings payload for this test session
-		ciSettings, err := ciVisibilityClient.GetSettings()
+		ciSettings, err := client.GetSettings()
 		if err != nil || ciSettings == nil {
 			logSettingsFetchError(err)
 			if uploadEnabled {
@@ -204,7 +225,7 @@ func ensureSettingsInitialization(serviceName string) {
 				log.Error("civisibility: error getting CI visibility settings due to timeout") //errtrack:ignore remote request timeout
 				return
 			}
-			ciSettings, err = ciVisibilityClient.GetSettings()
+			ciSettings, err = client.GetSettings()
 			if err != nil || ciSettings == nil {
 				logSettingsFetchError(err)
 				return
@@ -398,7 +419,8 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		currentSettings := *GetSettings()
 
 		// if there's no ciVisibilityClient then we don't need to do anything
-		if ciVisibilityClient == nil {
+		client := getCIVisibilityClient()
+		if client == nil {
 			return
 		}
 
@@ -448,7 +470,7 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		// if early flake detection is enabled then we run the known tests request
 		if currentSettings.KnownTestsEnabled {
 			wg.Go(func() {
-				ciEfdData, err := ciVisibilityClient.GetKnownTests()
+				ciEfdData, err := client.GetKnownTests()
 				if err != nil {
 					log.Error("civisibility: error getting CI visibility known tests data: %s", err.Error()) //errtrack:ignore remote service response
 				} else if ciEfdData != nil {
@@ -462,7 +484,7 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		if currentSettings.TestsSkipping {
 			wg.Go(func() {
 				// get the skippable tests
-				response, err := ciVisibilityClient.GetSkippableTests()
+				response, err := client.GetSkippableTests()
 				if err != nil {
 					log.Error("civisibility: error getting CI visibility skippable tests: %s", err.Error()) //errtrack:ignore remote service response
 				} else if response != nil {
@@ -477,7 +499,7 @@ func ensureAdditionalFeaturesInitialization(_ string) {
 		// if test management is enabled then we do the test management request
 		if currentSettings.TestManagement.Enabled {
 			wg.Go(func() {
-				testManagementTests, err := ciVisibilityClient.GetTestManagementTests()
+				testManagementTests, err := client.GetTestManagementTests()
 				if err != nil {
 					log.Error("civisibility: error getting CI visibility test management tests: %s", err.Error()) //errtrack:ignore remote service response
 				} else if testManagementTests != nil {
@@ -670,7 +692,11 @@ func getSearchCommits() (*searchCommitsResponse, error) {
 	}
 
 	log.Debug("civisibility: local commits found: %d", len(localCommits))
-	remoteCommits, err := ciVisibilityClient.GetCommits(localCommits)
+	client := getCIVisibilityClient()
+	if client == nil {
+		return newSearchCommitsResponse(localCommits, nil, false), errors.New("ci visibility client is not initialized")
+	}
+	remoteCommits, err := client.GetCommits(localCommits)
 	return newSearchCommitsResponse(localCommits, remoteCommits, true), err
 }
 
@@ -716,5 +742,9 @@ func sendObjectsPackFile(commitSha string, commitsToInclude []string, commitsToE
 	defer utils.RemovePackFiles(packFiles)
 
 	// send the pack files
-	return ciVisibilityClient.SendPackFiles(commitSha, packFiles)
+	client := getCIVisibilityClient()
+	if client == nil {
+		return 0, errors.New("ci visibility client is not initialized")
+	}
+	return client.SendPackFiles(commitSha, packFiles)
 }
