@@ -14,6 +14,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/sdk"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
 )
@@ -129,11 +130,27 @@ func buildDatadogResource(ctx context.Context, opts ...resource.Option) (*resour
 	// Merge with any user-provided resource options
 	opts = append(opts, resource.WithAttributes(attrs...))
 
-	// Always include telemetry SDK info to ensure attributes field is never empty
-	opts = append(opts, resource.WithTelemetrySDK())
+	// Always include telemetry SDK info to ensure attributes field is never empty.
+	// resource.WithTelemetrySDK carries the SDK's schema URL, which conflicts with
+	// any other schema URL set through WithResource.
+	opts = append(opts, resource.WithAttributes(
+		semconv.TelemetrySDKName("opentelemetry"),
+		semconv.TelemetrySDKLanguageGo,
+		semconv.TelemetrySDKVersion(sdk.Version()),
+	))
 
 	// Create the resource with defaults and our custom attributes
-	return resource.New(ctx, opts...)
+	res, err := resource.New(ctx, opts...)
+	if err != nil || res.SchemaURL() != "" {
+		return res, err
+	}
+
+	// Use the SDK schema as the default when the caller did not provide one.
+	sdkResource, err := resource.New(ctx, resource.WithTelemetrySDK())
+	if err != nil {
+		return res, err
+	}
+	return resource.Merge(sdkResource, res)
 }
 
 // serviceName returns the service name from environment variables with priority order
