@@ -85,7 +85,7 @@ func TestRemoteConfigMultiPathUpdateIsDeterministic(t *testing.T) {
 		require.Equal(t, rc.ApplyStateAcknowledged, st["E"].State)
 		require.Equal(t, rc.ApplyStateError, st["F"].State)
 		require.Equal(t, "fa=from-e", flagValues(p, "fa"))
-		p.Shutdown()
+		shutdownAndWait(t, p)
 	}
 }
 
@@ -116,7 +116,7 @@ func TestRemoteConfigMultiPathUpdateIsAtomic(t *testing.T) {
 			}
 		}
 		require.Equal(t, "fa=v2 fb=v2", flagValues(p, "fa", "fb"))
-		p.Shutdown()
+		shutdownAndWait(t, p)
 	}
 }
 
@@ -286,4 +286,33 @@ func TestRemoteConfigClientRestartForgetsPaths(t *testing.T) {
 			require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
 		})
 	}
+}
+
+func TestRemoteConfigWithdrawnRejectedPathKeepsPathInUse(t *testing.T) {
+	p := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, p)
+	invalid := []byte(`{"format":"CLIENT"}`)
+	p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+	p.rcCallback(remoteconfig.ProductUpdate{"B": invalid})
+	p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+	require.Equal(t, "fa=v1", flagValues(p, "fa"))
+	p.rcCallback(remoteconfig.ProductUpdate{"A": nil, "C": invalid})
+	require.Equal(t, "fa=v1", flagValues(p, "fa"))
+	require.Empty(t, p.EventChannel(), "an unchanged configuration emits nothing")
+	p.rcCallback(remoteconfig.ProductUpdate{"C": nil})
+	require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
+	require.Len(t, p.EventChannel(), 1)
+	require.Equal(t, of.ProviderStale, (<-p.EventChannel()).EventType)
+}
+
+func TestRemoteConfigKeepsUntilEveryRejectedPathIsRemoved(t *testing.T) {
+	p := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, p)
+	invalid := []byte(`{"format":"CLIENT"}`)
+	p.rcCallback(remoteconfig.ProductUpdate{"A": pathConfig("fa=v1")})
+	p.rcCallback(remoteconfig.ProductUpdate{"A": nil, "B": invalid, "C": invalid})
+	p.rcCallback(remoteconfig.ProductUpdate{"C": nil})
+	require.Equal(t, "fa=v1", flagValues(p, "fa"))
+	p.rcCallback(remoteconfig.ProductUpdate{"B": nil})
+	require.Equal(t, "fa=PROVIDER_NOT_READY", flagValues(p, "fa"))
 }

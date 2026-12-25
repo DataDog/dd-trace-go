@@ -832,6 +832,11 @@
 //     assigned path was rejected: the last valid flags then stay in use until a
 //     valid configuration arrives or no rejected path remains assigned. A provider
 //     created while several valid paths are assigned uses the last in sorted order.
+//     A provider created after a path was rejected does not know about that
+//     rejection, so it clears its flags when the path it uses is removed.
+//   - After a Remote Config client restart, for example a tracer restart, the
+//     provider keeps its last flags until the new client delivers a flag
+//     configuration. If the new client is assigned none, the last flags stay in use.
 //
 // # Additional Resources
 //

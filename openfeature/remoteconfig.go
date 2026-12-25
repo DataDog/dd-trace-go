@@ -67,8 +67,8 @@ func (p *DatadogProvider) rcCallback(update remoteconfig.ProductUpdate) map[stri
 
 	// A new client, for example after a tracer restart, delivers every path it
 	// is assigned and never reports the removal of the previous client's paths.
-	if id := remoteconfig.ClientID(); id != "" && id != p.rcClientID {
-		p.rcClientID = id
+	if generation := internalffe.Generation(); generation != p.rcGeneration {
+		p.rcGeneration = generation
 		p.rcPath = ""
 		clear(p.rcRejected)
 	}
