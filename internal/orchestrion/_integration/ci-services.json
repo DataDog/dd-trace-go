@@ -90,5 +90,15 @@
     },
     "ports": ["9213:9200"],
     "options": "--name \"opensearch2\""
+  },
+  "clickhouse": {
+    "image": "clickhouse/clickhouse-server:25.8",
+    "env": {
+      "CLICKHOUSE_USER": "default",
+      "CLICKHOUSE_PASSWORD": "default",
+      "CLICKHOUSE_DB": "clickhouse"
+    },
+    "ports": ["9000:9000", "8123:8123"],
+    "options": "--name \"clickhouse\""
   }
 }

@@ -1,0 +1,526 @@
+// Unless explicitly stated otherwise all files in this repository are licensed
+// under the Apache License Version 2.0.
+// This product includes software developed at Datadog (https://www.datadoghq.com/).
+// Copyright 2026 Datadog, Inc.
+
+package clickhouse
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
+)
+
+type mockConn struct {
+	clickhouse.Conn
+	err    error
+	batch  driver.Batch
+	called string
+	ctx    context.Context
+	query  string
+}
+
+func (m *mockConn) call(ctx context.Context, method, query string) error {
+	m.called, m.ctx, m.query = method, ctx, query
+	return m.err
+}
+
+func (m *mockConn) Select(ctx context.Context, _ any, query string, _ ...any) error {
+	return m.call(ctx, "Select", query)
+}
+
+func (m *mockConn) Query(ctx context.Context, query string, _ ...any) (driver.Rows, error) {
+	return nil, m.call(ctx, "Query", query)
+}
+
+func (m *mockConn) QueryRow(ctx context.Context, query string, _ ...any) driver.Row {
+	return &mockRow{err: m.call(ctx, "QueryRow", query)}
+}
+
+func (m *mockConn) Exec(ctx context.Context, query string, _ ...any) error {
+	return m.call(ctx, "Exec", query)
+}
+
+func (m *mockConn) AsyncInsert(ctx context.Context, query string, _ bool, _ ...any) error {
+	return m.call(ctx, "AsyncInsert", query)
+}
+
+func (m *mockConn) PrepareBatch(ctx context.Context, query string, _ ...driver.PrepareBatchOption) (driver.Batch, error) {
+	return m.batch, m.call(ctx, "PrepareBatch", query)
+}
+
+func (m *mockConn) QueryFormat(ctx context.Context, _ string, query string, _ ...any) (io.ReadCloser, error) {
+	return nil, m.call(ctx, "QueryFormat", query)
+}
+
+func (m *mockConn) InsertFormat(ctx context.Context, _ string, query string, _ io.Reader) error {
+	return m.call(ctx, "InsertFormat", query)
+}
+
+func (m *mockConn) Ping(ctx context.Context) error { return m.call(ctx, "Ping", "") }
+func (m *mockConn) Close() error {
+	m.called = "Close"
+	return m.err
+}
+
+type mockRow struct {
+	driver.Row
+	err error
+}
+
+func (r *mockRow) Err() error { return r.err }
+
+type mockBatch struct {
+	driver.Batch
+	err    error
+	called string
+}
+
+func (b *mockBatch) Send() error {
+	b.called = "Send"
+	return b.err
+}
+
+func (b *mockBatch) Flush() error {
+	b.called = "Flush"
+	return b.err
+}
+
+func (b *mockBatch) Abort() error {
+	b.called = "Abort"
+	return b.err
+}
+
+func TestSpanMetadata(t *testing.T) {
+	testutils.SetGlobalServiceName(t, "global-service")
+	tests := []struct {
+		name          string
+		opts          []Option
+		service       string
+		serviceSource any
+		tags          map[string]any
+	}{
+		{
+			name:    "defaults",
+			service: "global-service",
+			// The tracer omits the source when the service is the global one.
+			serviceSource: nil,
+			tags:          map[string]any{ext.PeerService: nil, ext.TargetHost: nil, ext.DBName: nil, ext.DBUser: nil},
+		},
+		{
+			name:    "empty service",
+			opts:    []Option{WithService("")},
+			service: "global-service",
+		},
+		{
+			name: "options",
+			opts: []Option{
+				WithService("custom-service"), WithPeerService("analytics-prod"),
+				WithHost("ch.example.com"), WithPort("9440"), WithDatabase("analytics"), WithUser("reader"),
+			},
+			service:       "custom-service",
+			serviceSource: instrumentation.ServiceSourceWithServiceOption,
+			tags: map[string]any{
+				ext.PeerService:           "analytics-prod",
+				"_dd.peer.service.source": ext.PeerService,
+				ext.TargetHost:            "ch.example.com",
+				ext.TargetPort:            "9440",
+				ext.DBName:                "analytics",
+				ext.DBUser:                "reader",
+			},
+		},
+		{
+			name: "custom tags",
+			opts: []Option{
+				WithDatabase("analytics"), WithCustomTag("custom.tag", "custom-value"),
+				WithCustomTag(ext.DBName, "override"),
+			},
+			service: "global-service",
+			tags:    map[string]any{"custom.tag": "custom-value", ext.DBName: "override"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			parent, ctx := tracer.StartSpanFromContext(t.Context(), "request", tracer.ServiceName("parent-service"))
+			defer parent.Finish()
+			require.NoError(t, Wrap(&mockConn{}, tt.opts...).Select(ctx, nil, "SELECT 1"))
+
+			spans := mt.FinishedSpans()
+			require.Equal(t, 1, len(spans))
+			s := spans[0]
+			assert.Equal(t, parent.Context().SpanID(), s.ParentID())
+			assert.Equal(t, "clickhouse.query", s.OperationName())
+			assert.Equal(t, tt.service, s.Tag(ext.ServiceName))
+			assert.Equal(t, tt.serviceSource, s.Tag(ext.KeyServiceSource))
+			for key, value := range map[string]string{
+				ext.SpanType:  ext.SpanTypeSQL,
+				ext.SpanKind:  ext.SpanKindClient,
+				ext.Component: "ClickHouse/clickhouse-go.v2",
+				ext.DBSystem:  "clickhouse",
+			} {
+				assert.Equal(t, value, s.Tag(key))
+			}
+			for key, value := range tt.tags {
+				assert.Equal(t, value, s.Tag(key), key)
+			}
+			assert.Equal(t, string(instrumentation.PackageClickHouseV2), s.Integration())
+			assert.Nil(t, s.Tag(ext.DBStatement))
+			assert.Nil(t, s.Tag(ext.DBType))
+		})
+	}
+}
+
+func TestOpen(t *testing.T) {
+	tests := []struct {
+		name string
+		opt  *clickhouse.Options
+		opts []Option
+		tags map[string]any
+	}{
+		{
+			name: "nil options",
+			tags: map[string]any{ext.TargetHost: nil, ext.TargetPort: nil, ext.DBName: nil, ext.DBUser: nil},
+		},
+		{
+			name: "single address",
+			opt: &clickhouse.Options{
+				Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"},
+			},
+			tags: map[string]any{
+				ext.TargetHost: "ch.example.com", ext.TargetPort: "9440",
+				ext.DBName: "analytics", ext.DBUser: "reader",
+			},
+		},
+		{
+			name: "address without port",
+			opt:  &clickhouse.Options{Addr: []string{"ch.example.com"}},
+			tags: map[string]any{ext.TargetHost: "ch.example.com", ext.TargetPort: nil},
+		},
+		{
+			name: "several addresses",
+			opt:  &clickhouse.Options{Addr: []string{"ch1.example.com:9000", "ch2.example.com:9000"}},
+			tags: map[string]any{ext.TargetHost: nil, ext.TargetPort: nil},
+		},
+		{
+			name: "options take precedence",
+			opt: &clickhouse.Options{
+				Addr: []string{"ch.example.com:9440"},
+				Auth: clickhouse.Auth{Database: "analytics", Username: "reader"},
+			},
+			opts: []Option{WithHost("proxy"), WithPort("9000"), WithDatabase("other"), WithUser("writer")},
+			tags: map[string]any{
+				ext.TargetHost: "proxy", ext.TargetPort: "9000",
+				ext.DBName: "other", ext.DBUser: "writer",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn, err := Open(tt.opt, tt.opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+			traced, ok := conn.(*tracedConn)
+			require.True(t, ok)
+			for key, value := range tt.tags {
+				if value == nil {
+					assert.NotContains(t, traced.cfg.spanConfig.Tags, key)
+				} else {
+					assert.Equal(t, value, traced.cfg.spanConfig.Tags[key], key)
+				}
+			}
+		})
+	}
+}
+
+func TestConnOperations(t *testing.T) {
+	const query = "SELECT 1"
+	operations := []struct {
+		name, queryType string
+		call            func(context.Context, clickhouse.Conn) error
+	}{
+		{"Select", "Query", func(ctx context.Context, c clickhouse.Conn) error { return c.Select(ctx, nil, query) }},
+		{"Query", "Query", func(ctx context.Context, c clickhouse.Conn) error {
+			_, err := c.Query(ctx, query)
+			return err
+		}},
+		{"QueryRow", "Query", func(ctx context.Context, c clickhouse.Conn) error { return c.QueryRow(ctx, query).Err() }},
+		{"Exec", "Exec", func(ctx context.Context, c clickhouse.Conn) error { return c.Exec(ctx, query) }},
+		{"AsyncInsert", "Exec", func(ctx context.Context, c clickhouse.Conn) error { return c.AsyncInsert(ctx, query, true) }},
+		{"PrepareBatch", "Prepare", func(ctx context.Context, c clickhouse.Conn) error {
+			_, err := c.PrepareBatch(ctx, query)
+			return err
+		}},
+		{"QueryFormat", "Query", func(ctx context.Context, c clickhouse.Conn) error {
+			_, err := c.QueryFormat(ctx, "CSV", query)
+			return err
+		}},
+		{"InsertFormat", "Exec", func(ctx context.Context, c clickhouse.Conn) error { return c.InsertFormat(ctx, "CSV", query, nil) }},
+		{"Ping", "Ping", func(ctx context.Context, c clickhouse.Conn) error { return c.Ping(ctx) }},
+	}
+	for _, op := range operations {
+		for _, driverErr := range []error{nil, errors.New("driver failure")} {
+			t.Run(fmt.Sprintf("%s/error=%v", op.name, driverErr), func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				mock := &mockConn{err: driverErr, batch: &mockBatch{}}
+				type ctxKey struct{}
+				ctx := context.WithValue(t.Context(), ctxKey{}, "preserved")
+				assertDriverError(t, driverErr, op.call(ctx, Wrap(mock)))
+				assert.Equal(t, op.name, mock.called)
+				require.NotNil(t, mock.ctx)
+				assert.Equal(t, "preserved", mock.ctx.Value(ctxKey{}))
+				resource := query
+				if op.name == "Ping" {
+					resource = "Ping"
+					assert.Equal(t, "", mock.query)
+				} else {
+					assert.Equal(t, query, mock.query)
+				}
+				// Query and QueryFormat finish without reading or closing results.
+				spans := mt.FinishedSpans()
+				require.Equal(t, 1, len(spans))
+				gotSpan, ok := tracer.SpanFromContext(mock.ctx)
+				require.True(t, ok)
+				assert.Equal(t, spans[0].SpanID(), gotSpan.Context().SpanID())
+				assert.Equal(t, "clickhouse.query", spans[0].OperationName())
+				assert.Equal(t, op.queryType, spans[0].Tag("sql.query_type"))
+				assert.Equal(t, resource, spans[0].Tag(ext.ResourceName))
+				assertSpanError(t, spans[0], driverErr)
+			})
+		}
+	}
+}
+
+func TestErrorCheckAndResourceOverride(t *testing.T) {
+	for _, driverErr := range []error{nil, errors.New("driver failure")} {
+		for _, report := range []bool{false, true} {
+			t.Run(fmt.Sprintf("error=%v/report=%t", driverErr, report), func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				checked := false
+				conn := Wrap(&mockConn{err: driverErr}, WithResourceName("fixed"), WithErrorCheck(func(err error) bool {
+					assertDriverError(t, driverErr, err)
+					checked = true
+					return report
+				}))
+				assertDriverError(t, driverErr, conn.Exec(t.Context(), "SELECT 1"))
+				assert.Equal(t, driverErr != nil, checked)
+				spans := mt.FinishedSpans()
+				require.Equal(t, 1, len(spans))
+				assert.Equal(t, "fixed", spans[0].Tag(ext.ResourceName))
+				if report {
+					assertSpanError(t, spans[0], driverErr)
+				} else {
+					assertSpanError(t, spans[0], nil)
+				}
+			})
+		}
+	}
+}
+
+func TestBatchOperations(t *testing.T) {
+	for _, method := range []string{"Send", "Flush", "Abort"} {
+		for _, driverErr := range []error{nil, errors.New("driver failure"), clickhouse.ErrBatchAlreadySent} {
+			t.Run(fmt.Sprintf("%s/error=%v", method, driverErr), func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				parent, ctx := tracer.StartSpanFromContext(t.Context(), "request")
+				defer parent.Finish()
+				mock := &mockBatch{err: driverErr}
+				conn := Wrap(&mockConn{batch: mock}, WithPeerService("analytics-prod"))
+				batch, err := conn.PrepareBatch(ctx, "INSERT INTO logs")
+				require.NoError(t, err)
+				call := map[string]func() error{"Send": batch.Send, "Flush": batch.Flush, "Abort": batch.Abort}[method]
+				assertDriverError(t, driverErr, call())
+				assert.Equal(t, method, mock.called)
+				spans := mt.FinishedSpans()
+				if method == "Abort" && errors.Is(driverErr, clickhouse.ErrBatchAlreadySent) {
+					require.Equal(t, 1, len(spans))
+					return
+				}
+				require.Equal(t, 2, len(spans))
+				assert.Equal(t, "clickhouse.query", spans[1].OperationName())
+				assert.Equal(t, "Batch"+method, spans[1].Tag("sql.query_type"))
+				assert.Equal(t, "INSERT INTO logs", spans[1].Tag(ext.ResourceName))
+				assert.Equal(t, "analytics-prod", spans[1].Tag(ext.PeerService))
+				assert.Equal(t, parent.Context().SpanID(), spans[1].ParentID())
+				assertSpanError(t, spans[1], driverErr)
+			})
+		}
+	}
+}
+
+func TestUntracedOperations(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	assert.Nil(t, Wrap(nil))
+	mock := &mockConn{err: errors.New("close failure")}
+	assertDriverError(t, mock.err, Wrap(mock).Close())
+	assert.Equal(t, "Close", mock.called)
+	assert.Equal(t, 0, len(mt.FinishedSpans()))
+}
+
+func TestWrapIdempotent(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	conn := Wrap(Wrap(&mockConn{}, WithService("inner")), WithService("outer"))
+	require.NoError(t, conn.Exec(t.Context(), "SELECT 1"))
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "outer", spans[0].Tag(ext.ServiceName))
+}
+
+func assertDriverError(t *testing.T, want, got error) {
+	t.Helper()
+	if want == nil {
+		require.NoError(t, got)
+	} else {
+		require.ErrorIs(t, got, want)
+	}
+}
+
+func assertSpanError(t *testing.T, span *mocktracer.Span, err error) {
+	t.Helper()
+	if err == nil {
+		assert.Nil(t, span.Tag(ext.Error))
+	} else {
+		assert.Equal(t, err.Error(), span.Tag(ext.ErrorMsg))
+	}
+}
+
+// Cached connection tags must remain immutable across concurrent operations.
+func TestConcurrentSpanMetadata(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	conn := Wrap(&mockConn{}, WithService("analytics"), WithHost("localhost")).(*tracedConn)
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			span, _ := startQuerySpan(t.Context(), conn.cfg, "Exec", fmt.Sprintf("SELECT %d", i))
+			finishSpan(span, conn.cfg, nil)
+		})
+	}
+	wg.Wait()
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 32)
+	resources := make(map[any]bool)
+	for _, span := range spans {
+		assert.Equal(t, "analytics", span.Tag(ext.ServiceName))
+		assert.Equal(t, "localhost", span.Tag(ext.TargetHost))
+		resources[span.Tag(ext.ResourceName)] = true
+	}
+	assert.Len(t, resources, 32)
+	assert.NotContains(t, conn.cfg.spanConfig.Tags, ext.ResourceName)
+	assert.NotContains(t, conn.cfg.spanConfig.Tags, "sql.query_type")
+}
+
+func TestErrorCheckExcludedFromDuration(t *testing.T) {
+	const callbackDelay = 20 * time.Millisecond
+	driverErr := errors.New("driver failure")
+
+	t.Run("exec", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		conn := Wrap(&mockConn{err: driverErr}, WithErrorCheck(func(error) bool {
+			time.Sleep(callbackDelay)
+			return false
+		}))
+		assertDriverError(t, driverErr, conn.Exec(t.Context(), "SELECT 1"))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Less(t, spans[0].FinishTime().Sub(spans[0].StartTime()), callbackDelay)
+	})
+
+	t.Run("batch_abort", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		conn := Wrap(&mockConn{batch: &mockBatch{err: driverErr}}, WithErrorCheck(func(error) bool {
+			time.Sleep(callbackDelay)
+			return true
+		}))
+		batch, err := conn.PrepareBatch(t.Context(), "INSERT INTO logs")
+		require.NoError(t, err)
+		assertDriverError(t, driverErr, batch.Abort())
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Less(t, spans[1].FinishTime().Sub(spans[1].StartTime()), callbackDelay)
+	})
+}
+
+type panickingConn struct {
+	clickhouse.Conn
+	batch driver.Batch
+}
+
+func (*panickingConn) Exec(context.Context, string, ...any) error          { panic("exec boom") }
+func (*panickingConn) QueryRow(context.Context, string, ...any) driver.Row { panic("queryrow boom") }
+
+func (p *panickingConn) PrepareBatch(context.Context, string, ...driver.PrepareBatchOption) (driver.Batch, error) {
+	return p.batch, nil
+}
+
+type panickingBatch struct{ driver.Batch }
+
+func (*panickingBatch) Abort() error { panic("abort boom") }
+
+func TestPanicFinishesSpan(t *testing.T) {
+	tests := []struct {
+		name      string
+		wantPanic string
+		wantOp    string
+		wantCount int
+		run       func(t *testing.T, conn clickhouse.Conn)
+	}{
+		{
+			name: "Exec", wantPanic: "exec boom", wantOp: "Exec", wantCount: 1,
+			run: func(t *testing.T, conn clickhouse.Conn) { _ = conn.Exec(t.Context(), "SELECT 1") },
+		},
+		{
+			name: "QueryRow", wantPanic: "queryrow boom", wantOp: "Query", wantCount: 1,
+			run: func(t *testing.T, conn clickhouse.Conn) { _ = conn.QueryRow(t.Context(), "SELECT 1") },
+		},
+		{
+			name: "Batch.Abort", wantPanic: "abort boom", wantOp: "BatchAbort", wantCount: 2,
+			run: func(t *testing.T, conn clickhouse.Conn) {
+				b, err := conn.PrepareBatch(t.Context(), "INSERT INTO t")
+				require.NoError(t, err)
+				_ = b.Abort()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			conn := Wrap(&panickingConn{batch: &panickingBatch{}})
+			assert.PanicsWithValue(t, tt.wantPanic, func() { tt.run(t, conn) })
+			assert.Empty(t, mt.OpenSpans())
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, tt.wantCount)
+			assert.Equal(t, tt.wantOp, spans[len(spans)-1].Tag("sql.query_type"))
+		})
+	}
+}

@@ -36,6 +36,9 @@ services:
   valkey:
     image: valkey/valkey:8-alpine@sha256:a038175878d66b9d274fbf8be73c0305e93798b83917647f167e18cef3c71eec
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8@sha256:0152dd511befe6a2c2ef53e930726179669b08116da78500b37c51c96ff5ee77
+
   # Intentionally kept in lockstep with the same-named entry in
   # .github/testservices/docker-compose.yaml (unlike the other entries here,
   # which pin different versions for different test purposes). Dependabot

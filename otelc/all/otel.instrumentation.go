@@ -30,6 +30,7 @@ import (
 
 	// Integrations.
 	_ "github.com/DataDog/dd-trace-go/contrib/99designs/gqlgen/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/ClickHouse/clickhouse-go.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/IBM/sarama/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/Shopify/sarama/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aerospike/aerospike-client-go.v7/otelc/v2"
