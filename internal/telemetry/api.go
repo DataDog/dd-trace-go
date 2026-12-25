@@ -163,6 +163,10 @@ type LogOption func(key *loggerKey, value *loggerValue)
 // This is an interface for easier testing but all functions will be mirrored at the package level to call
 // the global client.
 type Client interface {
+	// Close stops the ticker and waits for its flush and the startup flush.
+	// For each flush, it waits up to two seconds before canceling requests.
+	// It then waits up to two more seconds for the flush to return.
+	// Close can therefore wait up to eight seconds in total.
 	io.Closer
 
 	// Count obtains the metric handle for the given parameters, or creates a new one if none was created just yet.
