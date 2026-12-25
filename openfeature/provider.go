@@ -606,6 +606,11 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	// Checked before deliveryErr: once shut down, the provider can never
+	// become ready, so the error must be fatal whatever else went wrong.
+	if p.shutdownCalled {
+		return errInitAfterShutdown()
+	}
 	if p.deliveryErr != nil {
 		// Permanent: no delivery source could be started, so waiting out the
 		// timeout would only delay startup for configuration that can never arrive.
@@ -627,10 +632,7 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 			// initialReadyHandoffComplete unset: updateConfiguration returns
 			// early once shutdownCalled is true, so no later configuration can
 			// reach emitFirstOrChangeEvent and the flag would have no effect.
-			return &openfeature.ProviderInitError{
-				ErrorCode: openfeature.ProviderFatalCode,
-				Message:   "provider was shut down before configuration arrived",
-			}
+			return errInitAfterShutdown()
 		}
 		if err := p.waitForConfigurationUpdate(ctx); err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -657,6 +659,15 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 	return nil
 }
 
+// errInitAfterShutdown is returned by an Init that finds the provider shut
+// down: configuration can never arrive, so the error is fatal.
+func errInitAfterShutdown() error {
+	return &openfeature.ProviderInitError{
+		ErrorCode: openfeature.ProviderFatalCode,
+		Message:   "provider was shut down before configuration arrived",
+	}
+}
+
 // Shutdown shuts down the provider and stops Remote Config updates.
 func (p *DatadogProvider) Shutdown() {
 	// Use a background context with a reasonable timeout for backward compatibility
@@ -677,10 +688,18 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 	// would deadlock.
 	p.mu.Lock()
 	if p.shutdownCalled {
-		// Teardown below is idempotent today; returning early keeps that from
-		// depending on every future step guarding itself.
+		// Only the first call tears down; returning early keeps that from
+		// depending on every step being idempotent. A later or concurrent call
+		// waits for that teardown, as the first call does, so nil still means
+		// the teardown finished.
+		teardownDone := p.teardownDone
 		p.mu.Unlock()
-		return nil
+		select {
+		case <-teardownDone:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	p.shutdownCalled = true
 	teardownDone := make(chan struct{})
