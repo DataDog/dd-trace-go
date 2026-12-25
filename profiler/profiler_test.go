@@ -328,7 +328,7 @@ func TestFlushAndStopFullQueue(t *testing.T) {
 
 	// flush stops a profiler that has a full upload queue and one upload in
 	// progress. It returns how long this took and what was logged.
-	flush := func(t *testing.T, agent roundTripperFunc) (time.Duration, string) {
+	flush := func(t *testing.T, agent agentFunc) (time.Duration, string) {
 		t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
 		rl := &log.RecordLogger{}
 		defer log.UseLogger(rl)()
@@ -381,9 +381,9 @@ func TestFlushAndStopFullQueue(t *testing.T) {
 	})
 }
 
-type roundTripperFunc func(*http.Request) (*http.Response, error)
+type agentFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f agentFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetProfileFraction(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
