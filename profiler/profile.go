@@ -96,7 +96,10 @@ var profileTypes = map[ProfileType]profileType{
 			// Start the CPU profiler at the end of the profiling
 			// period so that we're sure to capture the CPU usage of
 			// this library, which mostly happens at the end
-			p.interruptibleSleep(p.cfg.period - p.cfg.cpuDuration)
+			if p.interruptibleSleep(p.cfg.period-p.cfg.cpuDuration) && !p.cfg.flushOnExit {
+				// The profile would be discarded, so don't collect it.
+				return nil, errProfilerStopped
+			}
 			if p.cfg.cpuProfileRate != 0 {
 				// The profile has to be set each time before
 				// profiling is started. Otherwise,
@@ -285,7 +288,10 @@ func (l *limitedTraceCollector) Write(p []byte) (n int, err error) {
 
 func collectGenericProfile(name string, pt ProfileType) func(p *profiler) ([]byte, error) {
 	return func(p *profiler) ([]byte, error) {
-		p.interruptibleSleep(p.cfg.period)
+		if p.interruptibleSleep(p.cfg.period) && !p.cfg.flushOnExit {
+			// The profile would be discarded, so don't collect it.
+			return nil, errProfilerStopped
+		}
 
 		var buf bytes.Buffer
 		dp, ok := p.deltas[pt]
