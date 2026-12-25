@@ -129,7 +129,7 @@ func TestTags(t *testing.T) {
 							if expectedKey == "_dd.ci.env_vars" {
 								expectedValue = sortJSONKeys(expectedValue.(string))
 							}
-							if providerName == "github" && expectedKey == constants.GitPrBaseBranch || expectedKey == constants.GitPrBaseCommit || expectedKey == constants.GitHeadCommit {
+							if providerName == "github" && (expectedKey == constants.GitPrBaseBranch || expectedKey == constants.GitPrBaseCommit || expectedKey == constants.GitHeadCommit) {
 								continue
 							}
 							if fmt.Sprintln(expectedValue) != actualValue {
@@ -324,4 +324,333 @@ func TestGithubActionsJobIDFromDiagnostics(t *testing.T) {
 			t.Fatalf("expected empty result, got %q (ok=%v)", jobID, ok)
 		}
 	})
+}
+
+func TestCIMergeCommitTag(t *testing.T) {
+	originalDiagEnabled := githubActionsDiagnosticsEnabled
+	githubActionsDiagnosticsEnabled = false
+	t.Cleanup(func() {
+		githubActionsDiagnosticsEnabled = originalDiagEnabled
+	})
+
+	clearProviderEnvs := func(t *testing.T) {
+		t.Helper()
+		for key := range providers {
+			t.Setenv(key, "")
+			_ = os.Unsetenv(key)
+		}
+	}
+
+	mergeSHA := "B9F0FB3FDBb94c9d24b2c75b49663122a529e123"
+	wantMergeSHA := strings.ToLower(mergeSHA)
+	headSHA := "724FACA55Efebf66fc15bfccc34577c64c5480bd"
+
+	tests := []struct {
+		name      string
+		env       map[string]string
+		wantMerge string
+	}{
+		{
+			name: "appveyor distinct PR merge",
+			env: map[string]string{
+				"APPVEYOR":                          "true",
+				"APPVEYOR_REPO_COMMIT":              mergeSHA,
+				"APPVEYOR_PULL_REQUEST_NUMBER":      "42",
+				"APPVEYOR_PULL_REQUEST_HEAD_COMMIT": headSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "appveyor equal SHAs ignoring case",
+			env: map[string]string{
+				"APPVEYOR":                          "true",
+				"APPVEYOR_REPO_COMMIT":              mergeSHA,
+				"APPVEYOR_PULL_REQUEST_NUMBER":      "42",
+				"APPVEYOR_PULL_REQUEST_HEAD_COMMIT": wantMergeSHA,
+			},
+		},
+		{
+			name: "appveyor non-numeric PR number",
+			env: map[string]string{
+				"APPVEYOR":                          "true",
+				"APPVEYOR_REPO_COMMIT":              mergeSHA,
+				"APPVEYOR_PULL_REQUEST_NUMBER":      "false",
+				"APPVEYOR_PULL_REQUEST_HEAD_COMMIT": headSHA,
+			},
+		},
+		{
+			name: "appveyor invalid head SHA",
+			env: map[string]string{
+				"APPVEYOR":                          "true",
+				"APPVEYOR_REPO_COMMIT":              mergeSHA,
+				"APPVEYOR_PULL_REQUEST_NUMBER":      "42",
+				"APPVEYOR_PULL_REQUEST_HEAD_COMMIT": "not-a-sha",
+			},
+		},
+		{
+			name: "appveyor invalid repo commit SHA",
+			env: map[string]string{
+				"APPVEYOR":                          "true",
+				"APPVEYOR_REPO_COMMIT":              "not-a-sha",
+				"APPVEYOR_PULL_REQUEST_NUMBER":      "42",
+				"APPVEYOR_PULL_REQUEST_HEAD_COMMIT": headSHA,
+			},
+		},
+		{
+			name: "azure pull request merge ref",
+			env: map[string]string{
+				"TF_BUILD":                          "True",
+				"BUILD_REASON":                      "PullRequest",
+				"BUILD_SOURCEBRANCH":                "refs/pull/42/merge",
+				"BUILD_SOURCEVERSION":               mergeSHA,
+				"SYSTEM_PULLREQUEST_SOURCECOMMITID": headSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "azure merge ref without pull request reason",
+			env: map[string]string{
+				"TF_BUILD":            "True",
+				"BUILD_REASON":        "IndividualCI",
+				"BUILD_SOURCEBRANCH":  "refs/pull/42/merge",
+				"BUILD_SOURCEVERSION": mergeSHA,
+			},
+		},
+		{
+			name: "azure pull request without merge ref",
+			env: map[string]string{
+				"TF_BUILD":            "True",
+				"BUILD_REASON":        "PullRequest",
+				"BUILD_SOURCEBRANCH":  "refs/heads/feature",
+				"BUILD_SOURCEVERSION": mergeSHA,
+			},
+		},
+		{
+			name: "azure merge ref with invalid SHA",
+			env: map[string]string{
+				"TF_BUILD":            "True",
+				"BUILD_REASON":        "PullRequest",
+				"BUILD_SOURCEBRANCH":  "refs/pull/42/merge",
+				"BUILD_SOURCEVERSION": "invalid",
+			},
+		},
+		{
+			name: "github pull request merge ref",
+			env: map[string]string{
+				"GITHUB_SHA": mergeSHA,
+				"GITHUB_REF": "refs/pull/42/merge",
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "github pull request merge ref preserved with DD_GIT_COMMIT_SHA override",
+			env: map[string]string{
+				"GITHUB_SHA":        mergeSHA,
+				"GITHUB_REF":        "refs/pull/42/merge",
+				"DD_GIT_COMMIT_SHA": headSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "github pull request head ref is not merge",
+			env: map[string]string{
+				"GITHUB_SHA": mergeSHA,
+				"GITHUB_REF": "refs/pull/42/head",
+			},
+		},
+		{
+			name: "github merge ref with invalid SHA",
+			env: map[string]string{
+				"GITHUB_SHA": "invalid",
+				"GITHUB_REF": "refs/pull/42/merge",
+			},
+		},
+		{
+			name: "gitlab merged_result",
+			env: map[string]string{
+				"GITLAB_CI":                   "true",
+				"CI_COMMIT_AUTHOR":            "John Doe <john@doe.com>",
+				"CI_MERGE_REQUEST_IID":        "42",
+				"CI_MERGE_REQUEST_EVENT_TYPE": "merged_result",
+				"CI_COMMIT_SHA":               mergeSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "gitlab merge_train",
+			env: map[string]string{
+				"GITLAB_CI":                   "true",
+				"CI_COMMIT_AUTHOR":            "John Doe <john@doe.com>",
+				"CI_MERGE_REQUEST_IID":        "42",
+				"CI_MERGE_REQUEST_EVENT_TYPE": "merge_train",
+				"CI_COMMIT_SHA":               mergeSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "gitlab detached merge request",
+			env: map[string]string{
+				"GITLAB_CI":                   "true",
+				"CI_COMMIT_AUTHOR":            "John Doe <john@doe.com>",
+				"CI_MERGE_REQUEST_IID":        "42",
+				"CI_MERGE_REQUEST_EVENT_TYPE": "detached",
+				"CI_COMMIT_SHA":               mergeSHA,
+			},
+		},
+		{
+			name: "gitlab merged_result without MR IID",
+			env: map[string]string{
+				"GITLAB_CI":                   "true",
+				"CI_COMMIT_AUTHOR":            "John Doe <john@doe.com>",
+				"CI_MERGE_REQUEST_EVENT_TYPE": "merged_result",
+				"CI_COMMIT_SHA":               mergeSHA,
+			},
+		},
+		{
+			name: "gitlab merged_result with invalid SHA",
+			env: map[string]string{
+				"GITLAB_CI":                   "true",
+				"CI_COMMIT_AUTHOR":            "John Doe <john@doe.com>",
+				"CI_MERGE_REQUEST_IID":        "42",
+				"CI_MERGE_REQUEST_EVENT_TYPE": "merged_result",
+				"CI_COMMIT_SHA":               "invalid",
+			},
+		},
+		{
+			name: "travis pull request",
+			env: map[string]string{
+				"TRAVIS":              "true",
+				"TRAVIS_EVENT_TYPE":   "pull_request",
+				"TRAVIS_PULL_REQUEST": "42",
+				"TRAVIS_COMMIT":       mergeSHA,
+			},
+			wantMerge: wantMergeSHA,
+		},
+		{
+			name: "travis push with PR number",
+			env: map[string]string{
+				"TRAVIS":              "true",
+				"TRAVIS_EVENT_TYPE":   "push",
+				"TRAVIS_PULL_REQUEST": "42",
+				"TRAVIS_COMMIT":       mergeSHA,
+			},
+		},
+		{
+			name: "travis pull request with non-numeric PR",
+			env: map[string]string{
+				"TRAVIS":              "true",
+				"TRAVIS_EVENT_TYPE":   "pull_request",
+				"TRAVIS_PULL_REQUEST": "false",
+				"TRAVIS_COMMIT":       mergeSHA,
+			},
+		},
+		{
+			name: "travis pull request with invalid SHA",
+			env: map[string]string{
+				"TRAVIS":              "true",
+				"TRAVIS_EVENT_TYPE":   "pull_request",
+				"TRAVIS_PULL_REQUEST": "42",
+				"TRAVIS_COMMIT":       "invalid",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderEnvs(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			got := getProviderTags()
+			if tc.wantMerge == "" {
+				if val, ok := got[constants.CIGitMergeCommitSHA]; ok {
+					t.Fatalf("expected %s to be absent, got %q", constants.CIGitMergeCommitSHA, val)
+				}
+				return
+			}
+			if got[constants.CIGitMergeCommitSHA] != tc.wantMerge {
+				t.Fatalf("%s = %q, want %q", constants.CIGitMergeCommitSHA, got[constants.CIGitMergeCommitSHA], tc.wantMerge)
+			}
+		})
+	}
+}
+
+func TestAzurePullRequestHeadSHA(t *testing.T) {
+	buildSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("B", 40)
+
+	for _, tc := range []struct {
+		name       string
+		sourceSHA  string
+		wantCommit string
+		wantHead   string
+	}{
+		{
+			name:       "pull request head SHA present",
+			sourceSHA:  headSHA,
+			wantCommit: strings.ToLower(headSHA),
+			wantHead:   strings.ToLower(headSHA),
+		},
+		{
+			name:       "no pull request head SHA",
+			sourceSHA:  "",
+			wantCommit: buildSHA,
+			wantHead:   "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUILD_SOURCEVERSION", buildSHA)
+			t.Setenv("SYSTEM_PULLREQUEST_SOURCECOMMITID", tc.sourceSHA)
+			tags := extractAzurePipelines()
+			normalizeTags(tags)
+			if tags[constants.GitCommitSHA] != tc.wantCommit {
+				t.Fatalf("%s = %q, want %q", constants.GitCommitSHA, tags[constants.GitCommitSHA], tc.wantCommit)
+			}
+			if tags[constants.GitHeadCommit] != tc.wantHead {
+				t.Fatalf("%s = %q, want %q", constants.GitHeadCommit, tags[constants.GitHeadCommit], tc.wantHead)
+			}
+		})
+	}
+}
+
+func TestNormalizeCommitSHAsAndUserHeadOverride(t *testing.T) {
+	for key := range providers {
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+
+	sha1 := "B9F0FB3FDBb94c9d24b2c75b49663122a529e123"
+	sha256 := strings.Repeat("Ab12", 16)
+	baseSHA := "1234567890ABCDEF1234567890abcdef12345678"
+
+	t.Setenv("DD_GIT_COMMIT_SHA", sha1)
+	t.Setenv("DD_GIT_COMMIT_HEAD_SHA", sha256)
+	t.Setenv("DD_GIT_PULL_REQUEST_BASE_BRANCH_SHA", baseSHA)
+
+	tags := getProviderTags()
+	if got, want := tags[constants.GitCommitSHA], strings.ToLower(sha1); got != want {
+		t.Fatalf("%s = %q, want %q", constants.GitCommitSHA, got, want)
+	}
+	if got, want := tags[constants.GitHeadCommit], strings.ToLower(sha256); got != want {
+		t.Fatalf("%s = %q, want %q", constants.GitHeadCommit, got, want)
+	}
+	if got, want := tags[constants.GitPrBaseCommit], strings.ToLower(baseSHA); got != want {
+		t.Fatalf("%s = %q, want %q", constants.GitPrBaseCommit, got, want)
+	}
+
+	invalidTags := map[string]string{
+		constants.GitCommitSHA:        "INVALID-SHORT",
+		constants.GitHeadCommit:       "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+		constants.GitPrBaseHeadCommit: "ABCDEF1234567890abcdef1234567890abcdef12",
+	}
+	normalizeCommitSHAs(invalidTags)
+	if invalidTags[constants.GitCommitSHA] != "INVALID-SHORT" {
+		t.Fatalf("invalid SHA was modified: %q", invalidTags[constants.GitCommitSHA])
+	}
+	if invalidTags[constants.GitHeadCommit] != "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" {
+		t.Fatalf("non-hex 40-char value was modified: %q", invalidTags[constants.GitHeadCommit])
+	}
+	if got, want := invalidTags[constants.GitPrBaseHeadCommit], "abcdef1234567890abcdef1234567890abcdef12"; got != want {
+		t.Fatalf("%s = %q, want %q", constants.GitPrBaseHeadCommit, got, want)
+	}
 }

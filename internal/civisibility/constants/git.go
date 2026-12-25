@@ -6,6 +6,9 @@
 package constants
 
 const (
+	// CIGitMergeCommitSHA indicates the merge commit SHA positively identified by the CI provider.
+	CIGitMergeCommitSHA = "ci.git.merge_commit_sha"
+
 	// GitBranch indicates the current git branch.
 	// This constant is used to tag traces with the branch name being used in the CI/CD process.
 	GitBranch = "git.branch"
