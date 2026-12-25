@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -318,6 +319,70 @@ func TestFlushAndStopTimeout(t *testing.T) {
 		t.Errorf("expected %d requests, got %d", maxRetries, requests.Load())
 	}
 }
+
+// TestFlushAndStopFullQueue verifies that flushing on exit uploads every batch
+// that is waiting when the profiler stops, even if the upload queue is full.
+func TestFlushAndStopFullQueue(t *testing.T) {
+	t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
+	t.Setenv("DD_PROFILING_EXECUTION_TRACE_ENABLED", "false")
+	synctest.Test(t, func(t *testing.T) {
+		const batches = 1 + outChannelSize + 1 // in flight + queued + final
+		backend := &fakeBackend{profiles: make(chan profileMeta, batches+1)}
+		unblock := make(chan struct{})
+		client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			<-unblock
+			rec := httptest.NewRecorder()
+			backend.ServeHTTP(rec, r)
+			return rec.Result(), nil
+		})}
+		p, err := newProfiler(
+			WithHTTPClient(client),
+			WithProfileTypes(),
+			WithPeriod(time.Second),
+			WithUploadTimeout(time.Hour),
+		)
+		require.NoError(t, err)
+
+		// Don't use p.run, it starts telemetry goroutines that outlive the test.
+		ticks := make(chan time.Time)
+		p.met.reset(now())
+		p.wg.Go(func() { p.collect(ticks) })
+		p.wg.Go(p.send)
+		for range batches - 1 {
+			ticks <- time.Time{}
+			synctest.Wait()
+		}
+		require.Len(t, p.out, outChannelSize)
+
+		// Let collect handle the final batch before any upload completes.
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			p.stop()
+		}()
+		synctest.Wait()
+		close(unblock)
+		<-stopped
+
+		want := make([]string, batches)
+		for seq := range want {
+			want[seq] = fmt.Sprintf("profile_seq:%d", seq)
+		}
+		var got []string
+		for len(backend.profiles) > 0 {
+			for _, tag := range backend.ReceiveProfile(t).tags {
+				if strings.HasPrefix(tag, "profile_seq:") {
+					got = append(got, tag)
+				}
+			}
+		}
+		assert.Equal(t, want, got)
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetProfileFraction(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
