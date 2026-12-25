@@ -297,14 +297,16 @@ func TestProcessRetryChildManualAPIsAreNoop(t *testing.T) {
 		clientCalls.Add(1)
 		return nil
 	}
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		uploadCalls.Add(1)
-		return 0, nil
-	}
-	getSearchCommitsFunc = func() (*searchCommitsResponse, error) {
-		searchCalls.Add(1)
-		return newSearchCommitsResponse(nil, nil, false), nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			uploadCalls.Add(1)
+			return 0, nil
+		},
+		getSearchCommits: func() (*searchCommitsResponse, error) {
+			searchCalls.Add(1)
+			return newSearchCommitsResponse(nil, nil, false), nil
+		},
+	})
 
 	internalCiVisibilityInitialization(func([]tracer.StartOption) {
 		tracerInitializationCalls.Add(1)
