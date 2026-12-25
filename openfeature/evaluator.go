@@ -125,7 +125,6 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 			metadata := make(map[string]any, capacity)
 			metadata[metadataAllocationKey] = allocation.Key
 
-			// Get doLog value (defaults to true if not specified)
 			doLog := true
 			if allocation.DoLog != nil {
 				doLog = *allocation.DoLog
@@ -139,7 +138,7 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 
 			// Determine reason:
 			//   rules matched                         → TARGETING_MATCH
-			//   temporal allocation with one split   → DEFAULT
+			//   temporal allocation, no shards        → DEFAULT
 			//   no rules, shards used                 → SPLIT
 			//   no rules, no shards                   → STATIC
 			var reason of.Reason
@@ -147,7 +146,7 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 			case len(allocation.Rules) > 0:
 				reason = of.TargetingMatchReason
 			case (allocation.StartAt != nil || allocation.EndAt != nil) &&
-				len(allocation.Splits) == 1 && len(split.Shards) == 0:
+				len(split.Shards) == 0:
 				reason = of.DefaultReason
 			case len(split.Shards) > 0:
 				reason = of.SplitReason

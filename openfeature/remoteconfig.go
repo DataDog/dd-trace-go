@@ -163,6 +163,9 @@ func validateFlag(flagKey string, flag *flag) error {
 		if allocation == nil {
 			return fmt.Errorf("flag %q allocation %d is nil", flagKey, i)
 		}
+		if allocation.DoLog == nil {
+			return fmt.Errorf("flag %q allocation %d is missing a boolean doLog", flagKey, i)
+		}
 
 		for j, split := range allocation.Splits {
 			if split == nil {

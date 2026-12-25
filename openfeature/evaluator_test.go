@@ -419,6 +419,67 @@ func TestEvaluateFlag_VariantTypeMismatchReturnsParseError(t *testing.T) {
 	}
 }
 
+func TestEvaluateFlag_ReasonWithZeroPercentSplit(t *testing.T) {
+	now := time.Now()
+	start := now.Add(-time.Hour)
+	end := now.Add(time.Hour)
+	fullRange := []*shard{{Salt: "test", TotalShards: 100, Ranges: []*shardRange{{Start: 0, End: 100}}}}
+	coveringRanges := []*shard{{Salt: "test", TotalShards: 100, Ranges: []*shardRange{{Start: 0, End: 50}, {Start: 50, End: 100}}}}
+	tests := []struct {
+		name   string
+		start  *time.Time
+		end    *time.Time
+		shards []*shard
+		rules  []*rule
+		reason of.Reason
+	}{
+		{name: "unbounded", reason: of.StaticReason},
+		{name: "start bounded", start: &start, reason: of.DefaultReason},
+		{name: "end bounded", end: &end, reason: of.DefaultReason},
+		{name: "both bounds", start: &start, end: &end, reason: of.DefaultReason},
+		{name: "full range shard", start: &start, end: &end, shards: fullRange, reason: of.SplitReason},
+		{name: "covering shard ranges", start: &start, end: &end, shards: coveringRanges, reason: of.SplitReason},
+		{
+			name: "targeting precedes bounds", start: &start, end: &end,
+			rules:  []*rule{{Conditions: []*condition{{Attribute: "country", Operator: operatorOneOf, Value: []string{"US"}}}}},
+			reason: of.TargetingMatchReason,
+		},
+	}
+	for _, tt := range tests {
+		for _, zeroFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/zeroFirst=%t", tt.name, zeroFirst), func(t *testing.T) {
+				selected := &split{VariationKey: "on", Shards: tt.shards}
+				zero := &split{
+					VariationKey: "off",
+					Shards:       []*shard{{Salt: "test", TotalShards: 100, Ranges: []*shardRange{{Start: 0, End: 0}}}},
+				}
+				splits := []*split{selected, zero}
+				if zeroFirst {
+					splits = []*split{zero, selected}
+				}
+				flag := &flag{
+					Key:           "test",
+					Enabled:       true,
+					VariationType: valueTypeBoolean,
+					Variations: map[string]*variant{
+						"on":  {Key: "on", Value: true},
+						"off": {Key: "off", Value: false},
+					},
+					Allocations: []*allocation{{
+						Key: "allocation", DoLog: new(true),
+						StartAt: tt.start, EndAt: tt.end, Rules: tt.rules, Splits: splits,
+					}},
+				}
+				result := evaluateFlag(flag, false, map[string]any{of.TargetingKey: "alice", "country": "US"}, now, experimentationExclusion{})
+				require.NoError(t, result.Error)
+				require.Equal(t, true, result.Value)
+				require.Equal(t, "on", result.VariantKey)
+				require.Equal(t, tt.reason, result.Reason)
+			})
+		}
+	}
+}
+
 type fixtureEvaluationResult struct {
 	Value     any                       `json:"value"`
 	Reason    string                    `json:"reason"`
