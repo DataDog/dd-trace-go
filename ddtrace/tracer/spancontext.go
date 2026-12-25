@@ -393,9 +393,12 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 			context.trace = newTrace()
 		}
 	}
-	if context.trace.root == nil {
-		// first span in the trace can safely be assumed to be the root
-		context.trace.root = span
+	// The first span in the trace is the root. Spans that start concurrently
+	// from the same extracted context race here, so elect a single root with a
+	// compare-and-swap. Only the winner gets the flag, so only one span can own
+	// the root release.
+	if context.trace.root.Load() == nil && context.trace.root.CompareAndSwap(nil, span) {
+		span.isTraceRoot = true
 	}
 	// put span in context's trace
 	context.trace.push(span)
@@ -727,14 +730,30 @@ type trace struct {
 	// root specifies the root of the trace, if known; it is nil when a span
 	// context is extracted from a carrier, at which point there are no spans in
 	// the trace yet.
-	// Write-once during initialization in newSpanContext, read-only afterward.
-	root *Span
+	// newSpanContext sets it once with a compare-and-swap. Spans can start
+	// concurrently from the same extracted context, so only one of them may
+	// win and become the root.
+	root atomic.Pointer[Span]
 
 	// rootFlushed is set when partial flushing sends the local root before the
 	// trace completes. The root must stay out of the pool while unfinished spans
 	// still refer to it through trace.root.
 	// +checklocks:mu
 	rootFlushed bool
+	// rootPendingChunks counts the partial chunk and the full chunk that share
+	// a partial-flushed root. Both chunks carry deferredRoot = t; the second
+	// chunk processed by the worker publishes the root snapshot and releases
+	// t.root. Dropped chunks skip the decrement so the root stays unpooled.
+	rootPendingChunks atomic.Int32
+
+	// flushed is set by the worker, right before it releases the root for reuse.
+	// Late writers must stop before they touch the root.
+	// +checklocks:mu
+	flushed bool
+	// rootCopy holds the root values that late readers use after flushed is set.
+	// It is written with flushed under mu.
+	// +checklocks:mu
+	rootCopy rootSnapshot
 
 	// filterReject is set when the local root finishes and is consumed when a
 	// chunk containing that root is assembled.
@@ -1055,6 +1074,16 @@ func (t *trace) setLocked(locked bool) {
 	t.locked = locked
 }
 
+// isFlushed reports whether the trace was fully flushed. A nil trace is never flushed.
+func (t *trace) isFlushed() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.flushed
+}
+
 // push pushes a new span into the trace. If the buffer is full, it returns
 // a errBufferFull error.
 // +checklocksignore — Reads sp.metrics during initialization; span not yet shared.
@@ -1181,7 +1210,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 		s.setMetaLocked(keyBaseService, tc.ServiceTag)
 	}
 	priority := t.priority.Load()
-	if s == t.root && priority != nil {
+	if s.isTraceRoot && priority != nil {
 		// after the root has finished we lock down the priority;
 		// we won't be able to make changes to a span after finishing
 		// without causing a race condition.
@@ -1212,9 +1241,16 @@ func (t *trace) finishedOneLocked(s *Span) {
 	if len(t.spans) == t.finished {
 		spans := t.spans
 		spansToRelease := spans
+		// When partial flushing already sent the root, both chunks share
+		// ownership through deferredRoot so the root is released only after
+		// both chunks finish processing. Otherwise, this chunk publishes and
+		// releases the root when it contains the trace root.
+		var publishRoot, deferredRoot *trace
 		if t.rootFlushed {
-			spansToRelease = append(append([]*Span(nil), spans...), t.root)
 			t.rootFlushed = false
+			deferredRoot = t
+		} else if hasTraceRoot(spans) {
+			publishRoot = t
 		}
 		willSend := decisionKeep == samplingDecision(atomic.LoadUint32((*uint32)(&t.samplingDecision)))
 		// t.filterReject is guarded by t.mu, so capture it before unlocking below.
@@ -1228,10 +1264,10 @@ func (t *trace) finishedOneLocked(s *Span) {
 		var ch *chunk
 		if !t.finalChunkUsed {
 			t.finalChunkUsed = true
-			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			t.finalChunk = chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, publishRoot: publishRoot, deferredRoot: deferredRoot}
 			ch = &t.finalChunk
 		} else {
-			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected}
+			ch = &chunk{spans: spans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, publishRoot: publishRoot, deferredRoot: deferredRoot}
 		}
 		t.mu.Unlock()
 		submitChunkWithTracer(tr, ch)
@@ -1275,11 +1311,19 @@ func (t *trace) finishedOneLocked(s *Span) {
 	needsFirstSpanTags := s != originalFirst
 	willSend := decisionKeep == samplingDecision(atomic.LoadUint32((*uint32)(&t.samplingDecision)))
 	spansToRelease := finishedSpans
-	if t.root != nil {
+	var deferredRoot *trace
+	if t.root.Load() != nil {
 		for i, s2 := range finishedSpans {
-			if s2 == t.root {
+			if s2.isTraceRoot {
 				t.rootFlushed = true
-				spansToRelease = append(append([]*Span(nil), finishedSpans[:i]...), finishedSpans[i+1:]...)
+				t.rootPendingChunks.Store(2)
+				deferredRoot = t
+				// Allocate a non-nil slice even when len(finishedSpans) == 1 so
+				// chunk.releasableSpans() does not fall back to c.spans and
+				// release the root early.
+				spansToRelease = make([]*Span, 0, len(finishedSpans)-1)
+				spansToRelease = append(spansToRelease, finishedSpans[:i]...)
+				spansToRelease = append(spansToRelease, finishedSpans[i+1:]...)
 				break
 			}
 		}
@@ -1333,7 +1377,7 @@ func (t *trace) finishedOneLocked(s *Span) {
 		s.mu.Lock()
 	}
 
-	submitChunkWithTracer(tr, &chunk{spans: finishedSpans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected})
+	submitChunkWithTracer(tr, &chunk{spans: finishedSpans, willSend: willSend, spansToRelease: spansToRelease, filterRejected: filterRejected, deferredRoot: deferredRoot})
 }
 
 // submitChunkWithTracer submits a finished chunk when tr is backed by the real tracer.

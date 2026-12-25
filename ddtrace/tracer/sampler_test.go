@@ -1666,7 +1666,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert := assert.New(t)
 		now := time.Now()
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 0.0, samplernames.RuleRate, nil, now)
+		span.applyTraceRuleSampling(spanTrace(span), nil, 0.0, samplernames.RuleRate, nil, now)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		assert.Equal(float64(0), rate)
 		_, ok := getMetric(span, keyRulesSamplerLimiterRate)
@@ -1685,7 +1685,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 1
 
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(spanTrace(span), nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		limiterRate, _ := getMetric(span, keyRulesSamplerLimiterRate)
 		assert.Equal(1.0, rate)
@@ -1705,7 +1705,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 2
 		// first span kept, second dropped
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(spanTrace(span), nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		priority, _ := getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserKeep, priority)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
@@ -1713,7 +1713,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert.Equal(1.0, rate)
 		assert.Equal(1.0, limiterRate)
 		span = makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(spanTrace(span), nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
 		priority, _ = getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserReject, priority)
 		rate, _ = getMetric(span, keyRulesSamplerAppliedRate)

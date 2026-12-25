@@ -1175,3 +1175,88 @@ func TestSpanPoolEndToEndCorrectness(t *testing.T) {
 		require.True(t, ok, "missing iter value %d", i)
 	}
 }
+
+// TestSpanPoolRootFlagClearedOnClear checks that a span loses its root flag when it is
+// cleared for reuse, so a reused struct never looks like the root of its new trace.
+func TestSpanPoolRootFlagClearedOnClear(t *testing.T) {
+	_, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	span := newBasicSpan("root")
+	span.isTraceRoot = true
+	span.clear()
+	assert.False(t, span.isTraceRoot)
+}
+
+// TestSpanPoolRootFlagOnlyOnRoot checks that only the first span of a trace has the root flag.
+func TestSpanPoolRootFlagOnlyOnRoot(t *testing.T) {
+	_, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := StartSpan("root")
+	defer root.Finish()
+	ctx := ContextWithSpan(context.Background(), root)
+	child, _ := StartSpanFromContext(ctx, "child")
+	defer child.Finish()
+
+	assert.True(t, root.isTraceRoot)
+	assert.False(t, child.isTraceRoot)
+	assert.Same(t, root, root.context.trace.root.Load())
+}
+
+// TestSpanPoolLateWritesAfterFlushAreNoOps checks that late calls on a context whose trace
+// is flushed do not write to the root. The root is released and can be reused after a flush.
+func TestSpanPoolLateWritesAfterFlushAreNoOps(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"name":"root","sample_rate":1.0}]`)
+	tr, transport, flush, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := tr.StartSpan("root")
+	trc := root.context.trace
+	rootCtx := root.Context()
+	root.Finish()
+	flush(1)
+	transport.Traces() // drain
+
+	require.True(t, trc.isFlushed())
+
+	// Start a new trace so the pooled root can be reused by a live span.
+	reused := tr.StartSpan("other-root")
+	defer reused.Finish()
+
+	// Start a live late child on the flushed trace's context.
+	lateChild := tr.StartSpan("late-child", ChildOf(rootCtx))
+	defer lateChild.Finish()
+
+	// SetUser on the late child must not write to the released root
+	// allocation, whichever live span now reuses it. Check root itself, since
+	// the pool does not always hand the allocation to reused.
+	lateChild.SetUser("late-user")
+	root.mu.RLock()
+	_, hasUser := root.meta.Get(keyUserID)
+	root.mu.RUnlock()
+	assert.False(t, hasUser)
+
+	// Rule sampling after the flush must not write to the released root
+	// allocation either.
+	assert.False(t, tr.rulesSampling.sampleTraceOf(root, trc))
+	root.mu.RLock()
+	_, hasRate := root.metrics[keyRulesSamplerAppliedRate]
+	root.mu.RUnlock()
+	assert.False(t, hasRate)
+}
+
+// TestSpanPoolRuleSamplingBeforeFlush checks that rule sampling still applies before a flush.
+func TestSpanPoolRuleSamplingBeforeFlush(t *testing.T) {
+	t.Setenv("DD_TRACE_SAMPLING_RULES", `[{"sample_rate":1.0}]`)
+	tr, _, _, stop, err := startTestTracer(t, WithSpanPool(true))
+	require.NoError(t, err)
+	defer stop()
+
+	root := tr.StartSpan("root")
+	defer root.Finish()
+	assert.True(t, tr.rulesSampling.sampleTraceOf(root, root.context.trace))
+}
