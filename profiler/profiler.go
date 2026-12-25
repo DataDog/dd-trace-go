@@ -6,6 +6,7 @@
 package profiler
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"go/version"
@@ -111,6 +112,10 @@ func Start(opts ...Option) error {
 
 // Stop cancels any ongoing profiling or upload operations and returns after
 // everything has been stopped.
+//
+// If DD_PROFILING_FLUSH_ON_EXIT=true is set in the process environment, Stop
+// uploads all pending profiles before it returns. Profiles that are not uploaded
+// within two times the upload timeout (see WithUploadTimeout) are dropped.
 func Stop() {
 	mu.Lock()
 	if activeProfiler != nil {
@@ -145,6 +150,11 @@ type profiler struct {
 
 	// lastTrace is the last time an execution trace was collected
 	lastTrace time.Time
+
+	// uploadCtx is the parent context of all upload requests. It is canceled
+	// by calling stopUploads.
+	uploadCtx   context.Context
+	stopUploads context.CancelFunc
 }
 
 func (p *profiler) lookupProfile(name string, w io.Writer, debug int) error {
@@ -266,10 +276,13 @@ func newProfiler(opts ...Option) (*profiler, error) {
 	}
 	cfg.tags = immutable.NewStringSlice(tags)
 
+	uploadCtx, stopUploads := context.WithCancel(context.Background())
 	p := profiler{
 		cfg:         cfg,
 		out:         make(chan batch, outChannelSize),
 		exit:        make(chan struct{}),
+		uploadCtx:   uploadCtx,
+		stopUploads: stopUploads,
 		met:         newMetrics(),
 		deltas:      make(map[ProfileType]*fastDeltaProfiler),
 		compressors: make(map[ProfileType]compressor),
@@ -523,6 +536,12 @@ func (p *profiler) enqueueUpload(bat batch) {
 
 // send takes profiles from the output queue and uploads them.
 func (p *profiler) send() {
+	var dropped int
+	defer func() {
+		if dropped > 0 {
+			log.Warn("Flushing profiles on exit timed out, dropped %d profile batches.", dropped)
+		}
+	}()
 	for {
 		select {
 		case <-p.exit:
@@ -536,7 +555,9 @@ func (p *profiler) send() {
 			if err := p.outputDir(bat); err != nil {
 				log.Error("Failed to output profile to dir: %s", err.Error())
 			}
-			if err := p.upload(bat); err != nil {
+			if err := p.upload(bat); err == errFlushTimeout {
+				dropped++
+			} else if err != nil {
 				log.Error("Failed to upload profile: %s", err.Error())
 			}
 		}
@@ -577,12 +598,18 @@ func (p *profiler) interruptibleSleep(d time.Duration) bool {
 	}
 }
 
-// stop stops the profiler.
+// stop stops the profiler. If flushOnExit is set, pending batches are uploaded
+// first, for as long as it can take to upload a single batch.
 func (p *profiler) stop() {
 	p.stopOnce.Do(func() {
 		close(p.exit)
+		if p.cfg.flushOnExit {
+			defer time.AfterFunc(maxRetries*p.cfg.uploadTimeout, p.stopUploads).Stop()
+		} else {
+			p.stopUploads()
+		}
+		p.wg.Wait()
 	})
-	p.wg.Wait()
 	if p.cfg.logStartup {
 		log.Info("Profiling stopped")
 	}

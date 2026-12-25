@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -318,6 +319,71 @@ func TestFlushAndStopTimeout(t *testing.T) {
 		t.Errorf("expected %d requests, got %d", maxRetries, requests.Load())
 	}
 }
+
+// TestFlushAndStopFullQueue verifies that flushing a full upload queue uploads
+// every batch if the agent responds, and that the time limit applies to the
+// whole flush, rather than to each batch, if the agent hangs.
+func TestFlushAndStopFullQueue(t *testing.T) {
+	const uploadTimeout = 10 * time.Second
+
+	// flush stops a profiler that has a full upload queue and one upload in
+	// progress. It returns how long this took and what was logged.
+	flush := func(t *testing.T, agent agentFunc) (time.Duration, string) {
+		t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
+		rl := &log.RecordLogger{}
+		defer log.UseLogger(rl)()
+		defer log.Flush()
+
+		p, err := newProfiler(
+			WithHTTPClient(&http.Client{Transport: agent}),
+			WithProfileTypes(),
+			WithUploadTimeout(uploadTimeout),
+		)
+		require.NoError(t, err)
+		p.enqueueUpload(testBatch)
+		p.wg.Go(p.send)
+		synctest.Wait()
+		for range outChannelSize {
+			p.enqueueUpload(testBatch)
+		}
+		close(p.out)
+
+		time.Sleep(uploadTimeout / 2)
+		start := time.Now()
+		p.stop()
+		return time.Since(start), strings.Join(rl.Logs(), "\n")
+	}
+
+	t.Run("responsive agent", func(t *testing.T) {
+		var uploads atomic.Int32
+		synctest.Test(t, func(t *testing.T) {
+			_, logs := flush(t, func(*http.Request) (*http.Response, error) {
+				time.Sleep(uploadTimeout / 10)
+				uploads.Add(1)
+				return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+			})
+			assert.EqualValues(t, 1+outChannelSize, uploads.Load())
+			assert.NotContains(t, logs, "dropped")
+		})
+	})
+
+	t.Run("hanging agent", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			elapsed, logs := flush(t, func(r *http.Request) (*http.Response, error) {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})
+			assert.Equal(t, maxRetries*uploadTimeout, elapsed)
+			// The upload that was in progress fails on its own, the
+			// queued ones are dropped.
+			assert.Contains(t, logs, fmt.Sprintf("dropped %d profile batches", outChannelSize))
+		})
+	})
+}
+
+type agentFunc func(*http.Request) (*http.Response, error)
+
+func (f agentFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetProfileFraction(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
