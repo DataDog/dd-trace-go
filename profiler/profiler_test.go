@@ -320,16 +320,16 @@ func TestFlushAndStopTimeout(t *testing.T) {
 	}
 }
 
-// TestFlushAndStopFullQueue verifies that flushing on exit uploads every batch
+// TestFlushAndStopNoEviction verifies that flushing on exit uploads every batch
 // that is waiting when the profiler stops, even if the upload queue is full.
-func TestFlushAndStopFullQueue(t *testing.T) {
+func TestFlushAndStopNoEviction(t *testing.T) {
 	t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
 	t.Setenv("DD_PROFILING_EXECUTION_TRACE_ENABLED", "false")
 	synctest.Test(t, func(t *testing.T) {
 		const batches = 1 + outChannelSize + 1 // in flight + queued + final
 		backend := &fakeBackend{profiles: make(chan profileMeta, batches+1)}
 		unblock := make(chan struct{})
-		client := &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		client := &http.Client{Transport: backendFunc(func(r *http.Request) (*http.Response, error) {
 			<-unblock
 			rec := httptest.NewRecorder()
 			backend.ServeHTTP(rec, r)
@@ -380,9 +380,9 @@ func TestFlushAndStopFullQueue(t *testing.T) {
 	})
 }
 
-type roundTripperFunc func(*http.Request) (*http.Response, error)
+type backendFunc func(*http.Request) (*http.Response, error)
 
-func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+func (f backendFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSetProfileFraction(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
