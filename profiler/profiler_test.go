@@ -278,6 +278,7 @@ func TestStopSkipsCollection(t *testing.T) {
 				WithProfileTypes(pt),
 				WithPeriod(time.Hour),
 				CPUDuration(time.Minute),
+				WithDeltaProfiles(false),
 			)
 			require.NoError(t, err)
 			p.stop()
