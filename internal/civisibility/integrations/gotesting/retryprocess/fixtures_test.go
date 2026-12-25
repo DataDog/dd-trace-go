@@ -1279,31 +1279,58 @@ func runProcessRetryFixtureSubprocess(t *testing.T, name string, args []string, 
 	return output
 }
 
+// processRetryTimeoutFixtureAttemptTimeouts lists the child timeouts that the
+// timeout fixtures try in order. The process retry timeout also covers child
+// startup. Busy Windows runners with atomic coverage can need more than 4s to
+// reach the child body, so the ladder goes up to 16s. The loop stops at the
+// first attempt whose child body was ready, so a capture regression still
+// fails fast.
+var processRetryTimeoutFixtureAttemptTimeouts = []time.Duration{
+	time.Second,
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+}
+
 func runProcessRetryTimeoutFixtureSubprocess(t *testing.T, name string, args []string, environment ...string) []byte {
 	t.Helper()
 	readyDir := t.TempDir()
 	var output []byte
 	var err error
-	for attempt, timeout := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+	attempts := make([]string, 0, len(processRetryTimeoutFixtureAttemptTimeouts))
+	for attempt, timeout := range processRetryTimeoutFixtureAttemptTimeouts {
 		readyPath := filepath.Join(readyDir, fmt.Sprintf("child-ready-%d", attempt))
 		attemptEnvironment := append([]string(nil), environment...)
 		attemptEnvironment = append(attemptEnvironment,
 			processRetryTimeoutReadyPathEnv+"="+readyPath,
 			constants.CIVisibilityRetryProcessTimeoutEnvironmentVariable+"="+timeout.String(),
 		)
+		start := time.Now()
 		output, err = executeProcessRetryFixtureSubprocess(args, attemptEnvironment...)
 		if err == nil {
 			return output
 		}
+		elapsed := time.Since(start).Round(time.Millisecond)
 		// Once the child body is ready, a missing sentinel is a capture regression,
 		// not a slow-start condition that a longer timeout should hide.
-		if _, statErr := os.Stat(readyPath); statErr == nil {
-			break
-		} else if !os.IsNotExist(statErr) {
+		_, statErr := os.Stat(readyPath)
+		if statErr != nil && !os.IsNotExist(statErr) {
 			t.Fatalf("%s process retry fixture could not inspect child readiness: %v", name, statErr)
 		}
+		childReady := statErr == nil
+		attempts = append(attempts, fmt.Sprintf(
+			"attempt=%d timeout=%s elapsed=%s child_ready=%t err=%v",
+			attempt, timeout, elapsed, childReady, err,
+		))
+		if childReady {
+			break
+		}
 	}
-	t.Fatalf("%s process retry fixture failed: %v\n%s", name, err, output)
+	// child_ready=false on every attempt means the child never reached its body
+	// in time. child_ready=true means the child body ran and capture failed.
+	t.Fatalf("%s process retry fixture failed: %v\nattempts:\n  %s\n%s",
+		name, err, strings.Join(attempts, "\n  "), output)
 	return nil
 }
 
