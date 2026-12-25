@@ -634,8 +634,8 @@ func (c *SpanContext) baggageItem(key string) string {
 
 // finish marks this span as finished in the trace.
 // The span must be locked by the caller.
-func (c *SpanContext) finish(s *Span) {
-	c.trace.finishedOneLocked(s)
+func (c *SpanContext) finish(s *Span, snapTracer *tracer, snap *internalconfig.SpanFinishSnapshot, agentInfo *agentFeatures) {
+	c.trace.finishedOneLocked(s, snapTracer, snap, agentInfo)
 }
 
 // safeDebugString returns a safe string representation of the SpanContext for debug logging.
@@ -1143,7 +1143,7 @@ func updateTracerGitMetadataTags(s *Span) {
 // Lock ordering: span.mu -> trace.mu. The caller holds s.mu. This function acquires t.mu.
 // Invariant: The caller MUST hold s.mu.
 // +checklocksignore — Caller holds s.mu (cross-struct lock; checklocks can't verify through SpanContext.finish indirection).
-func (t *trace) finishedOneLocked(s *Span) {
+func (t *trace) finishedOneLocked(s *Span, snapTracer *tracer, snap *internalconfig.SpanFinishSnapshot, agentInfo *agentFeatures) {
 	assert.RWMutexLocked(&s.mu)
 
 	t.mu.Lock()
@@ -1155,7 +1155,13 @@ func (t *trace) finishedOneLocked(s *Span) {
 		//
 		// TODO(partialFlush): should we do a partial flush in this scenario?
 		if tr, ok := concreteTracerForLockedTrace(getGlobalTracer(), t, s.spanType).(*tracer); ok {
-			tr.computeOversizedSpanStats(s)
+			if tr != snapTracer {
+				freshSnap := tr.config.internalConfig.SpanFinishSnapshot()
+				freshAgent := tr.config.agent.load()
+				snap = &freshSnap
+				agentInfo = &freshAgent
+			}
+			tr.computeOversizedSpanStatsWithSnapshot(s, *agentInfo, snap)
 		}
 		t.mu.Unlock()
 		return
@@ -1172,7 +1178,29 @@ func (t *trace) finishedOneLocked(s *Span) {
 		t.mu.Unlock()
 		return
 	}
-	tc := tr.TracerConf()
+	var (
+		tc         TracerConf
+		realTracer *tracer
+		isReal     bool
+	)
+	if realTracer, isReal = tr.(*tracer); isReal {
+		if realTracer != snapTracer {
+			freshSnap := realTracer.config.internalConfig.SpanFinishSnapshot()
+			freshAgent := realTracer.config.agent.load()
+			snap = &freshSnap
+			agentInfo = &freshAgent
+		}
+		tc = TracerConf{
+			PartialFlush:         snap.PartialFlush,
+			PartialFlushMinSpans: snap.PartialFlushMinSpans,
+			PeerServiceDefaults:  snap.PeerServiceDefaults,
+			PeerServiceMappings:  snap.PeerServiceMappings,
+			ServiceTag:           snap.ServiceName,
+			isLambdaFunction:     snap.IsLambdaFunction,
+		}
+	} else {
+		tc = tr.TracerConf()
+	}
 	setPeerService(s, tc)
 
 	// attach the _dd.base_service tag only when the globally configured service name is different from the
@@ -1196,8 +1224,8 @@ func (t *trace) finishedOneLocked(s *Span) {
 		// in the chunk there.
 		t.setTraceTagsLocked(s)
 	}
-	if realTracer, ok := tr.(*tracer); ok {
-		realTracer.computeSpanStats(t, s)
+	if isReal {
+		realTracer.computeSpanStatsWithSnapshot(t, s, *agentInfo, snap)
 	} else {
 		s.statSpan = nil
 	}
@@ -1324,8 +1352,8 @@ func (t *trace) finishedOneLocked(s *Span) {
 		t.setTraceTagsLocked(fSpan)
 		t.mu.RUnlock()
 		// recompute stats after trace tags propagation
-		if realTracer, ok := tr.(*tracer); ok && fSpan.statSpan != nil {
-			fSpan.statSpan, _ = realTracer.stats.newTracerStatSpan(fSpan, realTracer.obfuscator)
+		if isReal && fSpan.statSpan != nil {
+			fSpan.statSpan, _ = realTracer.stats.newTracerStatSpanWithSnapshot(fSpan, realTracer.obfuscator, *agentInfo, snap.StatsAdditionalTags)
 		}
 	}
 	if !finishingSpanIsFirstInChunk {
