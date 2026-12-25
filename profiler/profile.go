@@ -285,31 +285,60 @@ func (l *limitedTraceCollector) Write(p []byte) (n int, err error) {
 
 func collectGenericProfile(name string, pt ProfileType) func(p *profiler) ([]byte, error) {
 	return func(p *profiler) ([]byte, error) {
+		dp, ok := p.deltas[pt]
+		if ok && p.cfg.deltaProfiles {
+			return p.collectDeltaProfile(name, dp)
+		}
+
 		p.interruptibleSleep(p.cfg.period)
 
 		var buf bytes.Buffer
-		dp, ok := p.deltas[pt]
-		if !ok || !p.cfg.deltaProfiles {
-			c := p.compressors[pt]
-			c.Reset(&buf)
-			err := p.lookupProfile(name, c, 0)
-			err = cmp.Or(err, c.Close())
-			return buf.Bytes(), err
-		}
-
-		if err := p.lookupProfile(name, &buf, 0); err != nil {
-			return nil, err
-		}
-
-		start := time.Now()
-		delta, err := dp.Delta(buf.Bytes())
-		tags := append(p.cfg.tags.Slice(), "profile_type:"+name)
-		p.cfg.statsd.Timing("datadog.profiling.go.delta_time", time.Since(start), tags, 1)
-		if err != nil {
-			return nil, fmt.Errorf("delta profile error: %s", err.Error())
-		}
-		return delta, err
+		c := p.compressors[pt]
+		c.Reset(&buf)
+		err := p.lookupProfile(name, c, 0)
+		err = cmp.Or(err, c.Close())
+		return buf.Bytes(), err
 	}
+}
+
+// collectDeltaProfile returns the difference between the profiles at the start
+// and at the end of the profiling period.
+func (p *profiler) collectDeltaProfile(name string, dp *fastDeltaProfiler) ([]byte, error) {
+	// The runtime profiles are cumulative since process start. Take a baseline
+	// in the first period, so that its delta doesn't include older values.
+	// Later periods use the profile from the end of the previous period.
+	var baselineErr error
+	if !dp.baselineTaken {
+		dp.baselineTaken = true
+		var buf bytes.Buffer
+		if baselineErr = p.lookupProfile(name, &buf, 0); baselineErr == nil {
+			baselineErr = dp.SetBaseline(buf.Bytes())
+		}
+	}
+
+	if p.interruptibleSleep(p.cfg.period) && !p.cfg.flushOnExit {
+		// The profile would be dropped, so don't delay Stop by collecting it.
+		return nil, errProfilerStopped
+	}
+
+	var buf bytes.Buffer
+	if err := p.lookupProfile(name, &buf, 0); err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	delta, err := dp.Delta(buf.Bytes())
+	tags := append(p.cfg.tags.Slice(), "profile_type:"+name)
+	p.cfg.statsd.Timing("datadog.profiling.go.delta_time", time.Since(start), tags, 1)
+	if baselineErr != nil {
+		// Without a baseline this is not a delta. Drop it, but it has set the
+		// baseline for the next period.
+		return nil, fmt.Errorf("delta profile baseline error: %s", baselineErr.Error())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("delta profile error: %s", err.Error())
+	}
+	return delta, err
 }
 
 // lookup returns t's profileType implementation.
@@ -417,6 +446,8 @@ type fastDeltaProfiler struct {
 	buf        bytes.Buffer
 	gzr        gzip.Reader
 	compressor compressor
+	// baselineTaken is true once we tried to take the baseline profile.
+	baselineTaken bool
 }
 
 func newFastDeltaProfiler(compressor compressor, v ...pprofutils.ValueType) *fastDeltaProfiler {
@@ -431,15 +462,21 @@ func isGzipData(data []byte) bool {
 	return bytes.HasPrefix(data, []byte{0x1f, 0x8b})
 }
 
+// SetBaseline makes data the profile that the next call to Delta is compared to.
+// It doesn't use the compressor, because that can be shared and in use by another
+// profile type for the whole profiling period.
+func (fdp *fastDeltaProfiler) SetBaseline(data []byte) error {
+	data, err := fdp.decompress(data)
+	if err != nil {
+		return err
+	}
+	return fdp.dc.Delta(data, io.Discard)
+}
+
 func (fdp *fastDeltaProfiler) Delta(data []byte) (b []byte, err error) {
-	if isGzipData(data) {
-		if err := fdp.gzr.Reset(bytes.NewReader(data)); err != nil {
-			return nil, err
-		}
-		data, err = io.ReadAll(&fdp.gzr)
-		if err != nil {
-			return nil, fmt.Errorf("decompressing profile: %s", err.Error())
-		}
+	data, err = fdp.decompress(data)
+	if err != nil {
+		return nil, err
 	}
 
 	fdp.buf.Reset()
@@ -459,6 +496,21 @@ func (fdp *fastDeltaProfiler) Delta(data []byte) (b []byte, err error) {
 	b = make([]byte, len(fdp.buf.Bytes()))
 	copy(b, fdp.buf.Bytes())
 	return b, nil
+}
+
+// decompress returns data without gzip compression, if it has any.
+func (fdp *fastDeltaProfiler) decompress(data []byte) ([]byte, error) {
+	if !isGzipData(data) {
+		return data, nil
+	}
+	if err := fdp.gzr.Reset(bytes.NewReader(data)); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(&fdp.gzr)
+	if err != nil {
+		return nil, fmt.Errorf("decompressing profile: %s", err.Error())
+	}
+	return data, nil
 }
 
 // now returns current time in UTC.
