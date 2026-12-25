@@ -243,6 +243,8 @@ var commonMetrics = []Declaration{
 	{Namespace: "tracers", Type: "count", Name: "context_header_style.extracted"},
 	{Namespace: "tracers", Type: "count", Name: "context_header_style.injected"},
 	{Namespace: "tracers", Type: "count", Name: "context_header_style.malformed"},
+	{Namespace: "tracers", Type: "count", Name: "context_header_style.mismatch"},
+	{Namespace: "tracers", Type: "count", Name: "context_header_style.missing"},
 	{Namespace: "tracers", Type: "count", Name: "context_header_style.truncated"},
 	{Namespace: "tracers", Type: "count", Name: "docker_lib_injection.failure"},
 	{Namespace: "tracers", Type: "count", Name: "docker_lib_injection.success"},
