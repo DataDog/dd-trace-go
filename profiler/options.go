@@ -283,7 +283,8 @@ func WithURL(url string) Option {
 	}
 }
 
-// WithPeriod specifies the interval at which to collect profiles.
+// WithPeriod specifies the interval at which to collect profiles. Using a
+// negative value or 0 will cause an error when starting the profiler.
 func WithPeriod(d time.Duration) Option {
 	return func(cfg *config) {
 		cfg.period = d
