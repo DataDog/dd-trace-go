@@ -319,6 +319,35 @@ func TestFlushAndStopTimeout(t *testing.T) {
 	}
 }
 
+// TestStopNoExtraCycle verifies that the profiler doesn't start another
+// profiling cycle if a tick is already pending when it is stopped.
+func TestStopNoExtraCycle(t *testing.T) {
+	for _, flush := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flush=%v", flush), func(t *testing.T) {
+			t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", strconv.FormatBool(flush))
+			t.Setenv("DD_PROFILING_EXECUTION_TRACE_ENABLED", "false")
+
+			ticker := make(chan time.Time)
+			close(ticker) // a tick is always pending
+
+			wantBatches := 0
+			if flush {
+				wantBatches = 1
+			}
+			// select picks randomly between a pending tick and the exit signal,
+			// so try often enough to reliably hit both cases.
+			for range 50 {
+				p, err := newProfiler(WithProfileTypes())
+				require.NoError(t, err)
+				close(p.exit)
+				p.collect(ticker)
+				require.Equal(t, uint64(1), p.seq, "number of profiling cycles")
+				require.Len(t, p.out, wantBatches, "number of enqueued batches")
+			}
+		})
+	}
+}
+
 func TestSetProfileFraction(t *testing.T) {
 	t.Run("on", func(t *testing.T) {
 		start := runtime.SetMutexProfileFraction(0)
