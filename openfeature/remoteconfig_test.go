@@ -35,6 +35,7 @@ func TestValidateConfiguration(t *testing.T) {
 					},
 					Allocations: []*allocation{
 						{
+							DoLog: new(true),
 							Key:   "allocation1",
 							Rules: []*rule{},
 							Splits: []*split{
@@ -161,6 +162,7 @@ func TestValidateConfiguration(t *testing.T) {
 					},
 					Allocations: []*allocation{
 						{
+							DoLog: new(true),
 							Key:   "allocation1",
 							Rules: []*rule{},
 							Splits: []*split{
@@ -338,6 +340,7 @@ func TestValidateFlag(t *testing.T) {
 			},
 			Allocations: []*allocation{
 				{
+					DoLog:  new(true),
 					Key:    "allocation1",
 					Rules:  []*rule{},
 					Splits: []*split{nil},
@@ -360,6 +363,7 @@ func TestValidateFlag(t *testing.T) {
 			},
 			Allocations: []*allocation{
 				{
+					DoLog: new(true),
 					Key:   "allocation1",
 					Rules: []*rule{},
 					Splits: []*split{
@@ -422,6 +426,7 @@ func TestValidateFlagConditionOperands(t *testing.T) {
 			},
 			Allocations: []*allocation{
 				{
+					DoLog: new(true),
 					Rules: []*rule{
 						{Conditions: []*condition{{Operator: operator, Attribute: "attribute", Value: value}}},
 					},
@@ -467,6 +472,7 @@ func TestValidateFlagSemverConditions(t *testing.T) {
 			},
 			Allocations: []*allocation{
 				{
+					DoLog: new(true),
 					Rules: []*rule{
 						{
 							Conditions: []*condition{
@@ -523,6 +529,7 @@ func TestInvalidSemverComparandReturnsParseError(t *testing.T) {
 				"variationType": "BOOLEAN",
 				"variations": {"on": {"key": "on", "value": true}},
 				"allocations": [{
+					"doLog": true,
 					"key": "targeted",
 					"rules": [{"conditions": [{
 						"attribute": "version",
@@ -545,6 +552,69 @@ func TestInvalidSemverComparandReturnsParseError(t *testing.T) {
 	require.Equal(t, "ERROR", string(result.Reason))
 	require.ErrorIs(t, result.Error, errParseError)
 	require.ErrorIs(t, result.Error, errInvalidSemverComparand)
+}
+
+func TestConfigurationDoLogRequired(t *testing.T) {
+	tests := []struct {
+		name  string
+		field string
+		valid bool
+		doLog bool
+	}{
+		{name: "true", field: `,"doLog":true`, valid: true, doLog: true},
+		{name: "false", field: `,"doLog":false`, valid: true},
+		{name: "missing"},
+		{name: "null", field: `,"doLog":null`},
+		{name: "string true", field: `,"doLog":"true"`},
+		{name: "string false", field: `,"doLog":"false"`},
+		{name: "zero", field: `,"doLog":0`},
+		{name: "one", field: `,"doLog":1`},
+		{name: "array", field: `,"doLog":[]`},
+		{name: "object", field: `,"doLog":{}`},
+	}
+	const validAllocation = `{"key":"valid","doLog":true,"rules":[],"splits":[{"variationKey":"on","shards":[]}]}`
+	for _, tt := range tests {
+		allocation := `{"key":"candidate","rules":[],"splits":[{"variationKey":"on","shards":[]}]` + tt.field + `}`
+		for _, placement := range []struct {
+			name        string
+			allocations string
+		}{
+			{name: "only allocation", allocations: allocation},
+			{name: "before fallback", allocations: allocation + "," + validAllocation},
+			{name: "after match", allocations: validAllocation + "," + allocation},
+		} {
+			t.Run(tt.name+"/"+placement.name, func(t *testing.T) {
+				data := fmt.Sprintf(`{"format":"SERVER","flags":{
+					"candidate":{"key":"candidate","enabled":true,"variationType":"BOOLEAN",
+						"variations":{"on":{"key":"on","value":true}},"allocations":[%s]},
+					"neighbor":{"key":"neighbor","enabled":true,"variationType":"BOOLEAN",
+						"variations":{"on":{"key":"on","value":true}},"allocations":[%s]}
+				}}`, placement.allocations, validAllocation)
+				var config universalFlagsConfiguration
+				require.NoError(t, json.Unmarshal([]byte(data), &config))
+				result := evaluateConfiguredFlag(&config, "candidate", false, nil, time.Now(), experimentationExclusion{})
+				if tt.valid {
+					require.Contains(t, config.Flags, "candidate")
+					require.NotContains(t, config.invalidFlags, "candidate")
+					require.NoError(t, result.Error)
+					require.Equal(t, true, result.Value)
+					wantDoLog := tt.doLog || placement.name == "after match"
+					require.Equal(t, wantDoLog, result.Metadata[metadataDoLogKey])
+				} else {
+					require.NotContains(t, config.Flags, "candidate")
+					require.Contains(t, config.invalidFlags, "candidate")
+					require.Equal(t, false, result.Value)
+					require.Equal(t, "ERROR", string(result.Reason))
+					require.ErrorIs(t, result.Error, errParseError)
+					require.ErrorContains(t, toResolutionError(result.Error), "PARSE_ERROR")
+					require.Empty(t, result.Metadata)
+				}
+				neighbor := evaluateConfiguredFlag(&config, "neighbor", false, nil, time.Now(), experimentationExclusion{})
+				require.NoError(t, neighbor.Error)
+				require.Equal(t, true, neighbor.Value)
+			})
+		}
+	}
 }
 
 func TestProcessConfigUpdate(t *testing.T) {
@@ -603,6 +673,7 @@ func TestProcessConfigUpdate(t *testing.T) {
 					"variationType": "BOOLEAN",
 					"variations": {"on": {"key": "on", "value": true}},
 					"allocations": [{
+						"doLog": true,
 						"key": "static",
 						"rules": [],
 						"splits": [{"shards": [], "variationKey": "on"}]
@@ -614,6 +685,7 @@ func TestProcessConfigUpdate(t *testing.T) {
 					"variationType": "BOOLEAN",
 					"variations": {"on": {"key": "on", "value": true}},
 					"allocations": [{
+						"doLog": true,
 						"key": "invalid",
 						"rules": [],
 						"splits": [{

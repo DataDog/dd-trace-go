@@ -24,7 +24,7 @@ func environmentIdentityConfig(t *testing.T, identity environment) *universalFla
 	require.NoError(t, json.Unmarshal([]byte(`{"format":"SERVER","createdAt":"2026-01-01T00:00:00Z",
 		"flags":{"f":{"key":"f","enabled":true,"variationType":"STRING",
 		"variations":{"on":{"key":"on","value":"value"}},
-		"allocations":[{"key":"a","rules":[],"splits":[{"variationKey":"on","shards":[]}]}]}}}`), &config))
+		"allocations":[{"key":"a","doLog":true,"rules":[],"splits":[{"variationKey":"on","shards":[]}]}]}}}`), &config))
 	config.Environment = identity
 	return &config
 }

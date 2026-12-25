@@ -344,7 +344,7 @@ func TestMalformedSplitFeatureDecode_ContainsLoggerPanics(t *testing.T) {
 		"flags": {
 			"split-flag": {"key": "split-flag", "enabled": true, "variationType": "BOOLEAN",
 				"variations": {"on": {"key": "on", "value": true}},
-				"allocations": [{"key": "alloc-1", "splits": [{"variationKey": "on", "shards": [],
+				"allocations": [{"key": "alloc-1", "doLog": true, "splits": [{"variationKey": "on", "shards": [],
 					"features": [
 						{"key": "kept", "value": true, "destinations": ["HOOK_EXPOSURE"]},
 						{"key": "dropped", "value": {"nested": true}, "destinations": ["HOOK_EXPOSURE"]}

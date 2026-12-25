@@ -174,7 +174,7 @@ type allocation struct {
 	invalidActivation bool
 	// Splits define how to distribute traffic among variants
 	Splits []*split `json:"splits"`
-	// DoLog indicates whether to log events for this allocation (defaults to true)
+	// DoLog is required on the wire and indicates whether to log events for this allocation.
 	DoLog *bool `json:"doLog,omitempty"`
 }
 
