@@ -621,6 +621,90 @@ func TestStatsByKind(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// TestNewTracerStatSpanParityGuards covers the cases where newTracerStatSpan
+// must not take its fast paths: the legacy top-level metric, and runtime-id
+// requested as an additional stats tag or as a peer tag. Each subtest fails
+// if its guard is removed.
+func TestNewTracerStatSpanParityGuards(t *testing.T) {
+	const rid = "stats-parity-runtime-id"
+
+	// flushOne sends ss through the concentrator and returns the only
+	// grouped stats entry.
+	flushOne := func(t *testing.T, c *concentrator, transport *dummyTransport, ss *tracerStatSpan) *pb.ClientGroupedStats {
+		t.Helper()
+		c.Start()
+		c.In <- []*tracerStatSpan{ss}
+		c.Stop()
+		actualStats := transport.Stats()
+		require.NotEmpty(t, actualStats)
+		require.Len(t, actualStats[0].Stats, 1)
+		require.Len(t, actualStats[0].Stats[0].Stats, 1)
+		return actualStats[0].Stats[0].Stats[0]
+	}
+
+	t.Run("legacy top-level metric", func(t *testing.T) {
+		c := newConcentrator(newTestConfigWithTransport(t, newDummyTransport()), 100, &statsd.NoOpClientDirect{})
+		// No meta, and only the legacy top-level metric. The Agent counts this
+		// span as top-level, so the tracer must compute stats for it.
+		_, ok := c.newTracerStatSpan(&Span{
+			name:     "http.request",
+			start:    time.Now().UnixNano(),
+			duration: 1,
+			metrics:  map[string]float64{keyTopLevelLegacy: 1},
+		}, nil)
+		assert.True(t, ok)
+	})
+
+	t.Run("runtime-id as additional stats tag", func(t *testing.T) {
+		t.Setenv("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true")
+		t.Setenv("DD_TRACE_STATS_ADDITIONAL_TAGS", ext.RuntimeID)
+
+		transport := newDummyTransport()
+		c := newConcentrator(newTestConfigWithTransport(t, transport), defaultStatsBucketSize, &statsd.NoOpClientDirect{})
+		require.Contains(t, c.cfg.internalConfig.StatsAdditionalTags(), ext.RuntimeID)
+
+		s := Span{
+			name:     "http.request",
+			start:    time.Now().UnixNano(),
+			duration: int64(time.Millisecond),
+			metrics:  map[string]float64{keyMeasured: 1},
+		}
+		s.meta.Set(ext.RuntimeID, rid)
+		// runtime-id is promoted, so it is not in the flat map.
+		require.NotContains(t, s.meta.Map(false), ext.RuntimeID)
+
+		ss, ok := c.newTracerStatSpan(&s, nil)
+		require.True(t, ok)
+		group := flushOne(t, c, transport, ss)
+		assert.Contains(t, group.GetAdditionalMetricTags(), ext.RuntimeID+":"+rid)
+	})
+
+	t.Run("runtime-id as peer tag", func(t *testing.T) {
+		transport := newDummyTransport()
+		cfg := newTestConfigWithTransport(t, transport)
+		af := cfg.agent.load()
+		af.peerTags = []string{ext.RuntimeID}
+		cfg.agent.store(af)
+		c := newConcentrator(cfg, defaultStatsBucketSize, &statsd.NoOpClientDirect{})
+
+		s := Span{
+			name:     "db.query",
+			start:    time.Now().UnixNano(),
+			duration: int64(time.Millisecond),
+			metrics:  map[string]float64{keyMeasured: 1},
+		}
+		s.meta.Set(ext.SpanKind, ext.SpanKindClient)
+		s.meta.Set(ext.RuntimeID, rid)
+		// runtime-id is promoted, so it is not in the flat map.
+		require.NotContains(t, s.meta.Map(false), ext.RuntimeID)
+
+		ss, ok := c.newTracerStatSpan(&s, nil)
+		require.True(t, ok)
+		group := flushOne(t, c, transport, ss)
+		assert.Contains(t, group.GetPeerTags(), ext.RuntimeID+":"+rid)
+	})
+}
+
 func TestConcentratorDefaultEnv(t *testing.T) {
 	assert := assert.New(t)
 
