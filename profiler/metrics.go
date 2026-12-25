@@ -27,15 +27,6 @@ func (p point) MarshalJSON() ([]byte, error) {
 	})
 }
 
-type collectionTooFrequent struct {
-	min      time.Duration
-	observed time.Duration
-}
-
-func (e collectionTooFrequent) Error() string {
-	return fmt.Sprintf("period between metrics collection is too small min=%d observed=%d", e.min, e.observed)
-}
-
 type metrics struct {
 	collectedAt time.Time
 	snapshot    metricsSnapshot
