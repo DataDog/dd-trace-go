@@ -396,16 +396,6 @@ func TestLoadAgentFeatures(t *testing.T) {
 			assert.Zero(t, cfg.agent.load())
 		})
 
-		t.Run("StatusNotFound", func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(http.StatusNotFound)
-			}))
-			defer srv.Close()
-			cfg, err := newTestConfig(WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")), WithAgentTimeout(2))
-			require.NoError(t, err)
-			assert.Zero(t, cfg.agent.load())
-		})
-
 		t.Run("error", func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Write([]byte("Not JSON"))
@@ -415,6 +405,16 @@ func TestLoadAgentFeatures(t *testing.T) {
 			require.NoError(t, err)
 			assert.Zero(t, cfg.agent.load())
 		})
+	})
+
+	t.Run("StatusNotFound", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+		cfg, err := newTestConfig(WithAgentAddr(strings.TrimPrefix(srv.URL, "http://")), WithAgentTimeout(2))
+		require.NoError(t, err)
+		assert.Equal(t, agentFeatures{infoUnsupported: true}, cfg.agent.load())
 	})
 
 	t.Run("OK", func(t *testing.T) {

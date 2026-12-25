@@ -379,9 +379,13 @@ func buildLLMObsConfig(c *config) (llmobsconfig.Config, error) {
 		resolvedAgentless = false
 	} else {
 		var err error
+		// An agent that did not answer at startup may still come up, so keep
+		// agent mode as the tracer and telemetry do. A disabled agent, or one
+		// that answered 404 on /info, is known to lack the EVP proxy.
 		resolvedAgentless, err = llmobs.ResolveAgentlessEnabled(
 			c.internalConfig.LLMObsAgentlessEnabled(),
 			af.evpProxyV2,
+			c.agentEnabled() && !af.reachable && !af.infoUnsupported,
 		)
 		if err != nil {
 			return llmobsconfig.Config{}, err
@@ -845,6 +849,7 @@ func (t *tracer) refreshAgentFeatures() {
 			f.peerTags = slices.Clone(newFeatures.peerTags)   // defensive copy of slice
 			f.defaultEnv = current.defaultEnv
 			f.reachable = current.reachable
+			f.infoUnsupported = current.infoUnsupported
 			f.hasTelemetryProxy = current.hasTelemetryProxy
 			return f
 		})
