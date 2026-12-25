@@ -189,7 +189,7 @@ func defaultConfig() (*config, error) {
 	if url.Scheme == "unix" {
 		WithUDS(url.Path)(&c)
 	} else {
-		c.agentURL = url.String() + "/profiling/v1/input"
+		c.agentURL = url.JoinPath("profiling/v1/input").String()
 	}
 	// If DD_PROFILING_ENABLED is set to "auto", the profiler's activation will be determined by
 	// the Datadog admission controller, so we set it to true.

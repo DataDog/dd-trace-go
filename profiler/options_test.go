@@ -46,6 +46,25 @@ func TestOptions(t *testing.T) {
 		assert.Equal(t, expectedURL, cfg.agentURL)
 	})
 
+	t.Run("AgentURL/path", func(t *testing.T) {
+		for _, tc := range []struct{ in, want string }{
+			{"http://agent:8126", "http://agent:8126/profiling/v1/input"},
+			{"http://agent:8126/", "http://agent:8126/profiling/v1/input"},
+			{"http://agent:8126//", "http://agent:8126/profiling/v1/input"},
+			{"http://agent:8126/prefix", "http://agent:8126/prefix/profiling/v1/input"},
+			{"http://agent:8126/prefix/", "http://agent:8126/prefix/profiling/v1/input"},
+			{"http://agent:8126/a%2Fb", "http://agent:8126/a%2Fb/profiling/v1/input"},
+			{"http://[::1]:8126/", "http://[::1]:8126/profiling/v1/input"},
+		} {
+			t.Run(tc.in, func(t *testing.T) {
+				t.Setenv("DD_TRACE_AGENT_URL", tc.in)
+				cfg, err := defaultConfig()
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, cfg.agentURL)
+			})
+		}
+	})
+
 	t.Run("AgentURL/override-env", func(t *testing.T) {
 		t.Setenv("DD_AGENT_HOST", "testhost")
 		t.Setenv("DD_TRACE_AGENT_PORT", "3333")
