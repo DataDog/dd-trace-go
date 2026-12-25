@@ -449,11 +449,18 @@ func (p *profiler) collect(ticker <-chan time.Time) {
 			// is less than the configured profiling period, the ticker will block
 			// until the end of the profiling period.
 		case <-p.exit:
+		}
+
+		// Check for exit separately: If a tick was pending as well, the select
+		// above may have picked it, and we must not start another cycle.
+		select {
+		case <-p.exit:
 			if !p.cfg.flushOnExit {
 				return
 			}
 			// If we're flushing, we enqueue the batch before exiting the loop.
 			exit = true
+		default:
 		}
 
 		// Include endpoint hits from tracer in profile `event.json`.
