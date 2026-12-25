@@ -263,6 +263,32 @@ func TestStopLatency(t *testing.T) {
 	}
 }
 
+// TestStopSkipsCollection verifies that profiles which would be discarded are
+// not collected when the profiler is stopped in the middle of a period.
+func TestStopSkipsCollection(t *testing.T) {
+	for _, pt := range []ProfileType{CPUProfile, HeapProfile, GoroutineProfile} {
+		t.Run(pt.String(), func(t *testing.T) {
+			testLookupProfile = func(name string, _ io.Writer, _ int) error {
+				t.Errorf("unexpected collection of %s profile", name)
+				return nil
+			}
+			t.Cleanup(func() { testLookupProfile = nil })
+
+			p, err := newProfiler(
+				WithProfileTypes(pt),
+				WithPeriod(time.Hour),
+				CPUDuration(time.Minute),
+				WithDeltaProfiles(false),
+			)
+			require.NoError(t, err)
+			p.stop()
+
+			_, err = p.runProfile(pt)
+			require.ErrorIs(t, err, errProfilerStopped)
+		})
+	}
+}
+
 func TestFlushAndStop(t *testing.T) {
 	t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
 	backend := startTestProfiler(t, 1,
