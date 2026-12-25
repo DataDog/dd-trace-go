@@ -7,10 +7,13 @@ package profiler
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"go/version"
 	"io"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,16 +139,15 @@ main;bar 0 0 8 16
 				t.Run("enabled", func(t *testing.T) {
 					prof1 := test.Prof1.Protobuf()
 					prof2 := test.Prof2.Protobuf()
-					out1, out2 := deltaProfiler(t, prof1, prof2, profType, true)
-					// First profile is the same since there is no basis for delta
-					requirePprofEqual(t, prof1, out1)
+					// prof1 is the baseline, so the first upload is the delta.
+					out, _ := deltaProfiler(t, prof1, prof2, profType, true)
 
 					// Compare the text rather than protobuf for the delta,
 					// and we'll separately check the timestamp below
-					require.Equal(t, test.WantDelta.String(), protobufToText(out2))
+					require.Equal(t, test.WantDelta.String(), protobufToText(out))
 
 					// check delta prof details like timestamps and duration
-					deltaProf, err := pprofile.ParseData(out2)
+					deltaProf, err := pprofile.ParseData(out)
 					require.NoError(t, err)
 					require.Equal(t, test.Prof2.Time.UnixNano(), deltaProf.TimeNanos)
 					require.Equal(t, deltaPeriod.Nanoseconds(), deltaProf.DurationNanos)
@@ -161,6 +163,115 @@ main;bar 0 0 8 16
 			})
 		}
 	}
+}
+
+// TestDeltaProfileBaseline checks that the first delta profile after every
+// start only covers its own profiling period.
+func TestDeltaProfileBaseline(t *testing.T) {
+	for _, pt := range []ProfileType{HeapProfile, MutexProfile, BlockProfile} {
+		t.Run(pt.String(), func(t *testing.T) {
+			// Pretend that a lot happened before the profiler was started.
+			fakeCumulativeProfile(t, pt, 100, nil)
+			for _, run := range []string{"start", "restart"} {
+				backend := startTestProfiler(t, 1, WithProfileTypes(pt), WithPeriod(10*time.Millisecond))
+				data := backend.ReceiveProfile(t).attachments["delta-"+pt.Filename()]
+				Stop()
+				requireOnePeriod(t, data, run)
+			}
+		})
+	}
+}
+
+// TestDeltaProfileBaselineError checks that a failed baseline only costs us the
+// first delta profile.
+func TestDeltaProfileBaselineError(t *testing.T) {
+	tests := map[string]func(w io.Writer) error{
+		"lookup": func(io.Writer) error { return errors.New("lookup failed") },
+		"parse": func(w io.Writer) error {
+			_, err := w.Write([]byte("not a profile"))
+			return err
+		},
+	}
+	for name, failBaseline := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeCumulativeProfile(t, HeapProfile, 100, failBaseline)
+			backend := startTestProfiler(t, 2, WithProfileTypes(HeapProfile), WithPeriod(10*time.Millisecond))
+			require.NotContains(t, backend.ReceiveProfile(t).attachments, "delta-heap.pprof")
+			requireOnePeriod(t, backend.ReceiveProfile(t).attachments["delta-heap.pprof"], "second profile")
+		})
+	}
+}
+
+// TestDeltaProfileBaselineStop checks that Start does not wait for the
+// baseline, and that Stop does not collect another profile after it.
+func TestDeltaProfileBaselineStop(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	calls := fakeCumulativeProfile(t, HeapProfile, 0, func(io.Writer) error {
+		close(started)
+		<-release
+		return nil
+	})
+	startTestProfiler(t, 1, WithProfileTypes(HeapProfile), WithPeriod(time.Hour))
+	select {
+	case <-started:
+	case <-time.After(4 * time.Second):
+		close(release)
+		t.Fatal("no baseline was collected")
+	}
+
+	exit := activeProfiler.exit
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		Stop()
+	}()
+	<-exit
+	close(release)
+	<-stopped
+	require.EqualValues(t, 1, calls.Load())
+}
+
+// fakeCumulativeProfile replaces the profile collection until the test is done.
+// Every collected profile adds 1 to all values, which start at offset, and is
+// one second older than the next one. If first is not nil, it replaces the first
+// collection. The returned counter holds the number of collections.
+func fakeCumulativeProfile(t *testing.T, pt ProfileType, offset int64, first func(w io.Writer) error) *atomic.Int64 {
+	// The pprof parser can't read the default compression.
+	t.Setenv("DD_PROFILING_DEBUG_COMPRESSION_SETTINGS", "legacy")
+	header, values := "contentions/count delay/nanoseconds", 2
+	if pt == HeapProfile {
+		header, values = "alloc_objects/count alloc_space/bytes inuse_objects/count inuse_space/bytes", 4
+	}
+	start := time.Now()
+	calls := new(atomic.Int64)
+	testLookupProfile = func(_ string, w io.Writer, _ int) error {
+		n := calls.Add(1)
+		if n == 1 && first != nil {
+			return first(w)
+		}
+		_, err := w.Write(textProfile{
+			Time: start.Add(time.Duration(n) * time.Second),
+			Text: header + "\nmain" + strings.Repeat(fmt.Sprintf(" %d", offset+n), values),
+		}.Protobuf())
+		return err
+	}
+	// Stop first, so that this is safe even if the test fails early.
+	t.Cleanup(func() {
+		Stop()
+		testLookupProfile = nil
+	})
+	return calls
+}
+
+// requireOnePeriod checks that data is a delta between two successive profiles
+// from fakeCumulativeProfile.
+func requireOnePeriod(t *testing.T, data []byte, msg string) {
+	t.Helper()
+	prof, err := pprofile.ParseData(data)
+	require.NoError(t, err, msg)
+	require.Len(t, prof.Sample, 1, msg)
+	require.Equal(t, []int64{1, 1}, prof.Sample[0].Value[:2], msg)
+	require.Equal(t, time.Second, time.Duration(prof.DurationNanos), msg)
 }
 
 // textProfile is a test helper for converting folded text to pprof protobuf

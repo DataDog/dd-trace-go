@@ -270,6 +270,10 @@ func WithAgentAddr(hostport string) Option {
 // is true. This option takes precedence over the DD_PROFILING_DELTA
 // environment variable that can be set to "true" or "false" as well. See
 // https://dtdg.co/go-delta-profile-docs for more information.
+//
+// Delta profiles report the heap allocations and the mutex and block contention
+// of one profiling period. The first period begins when the profiler starts, not
+// when the process starts.
 func WithDeltaProfiles(enabled bool) Option {
 	return func(cfg *config) {
 		cfg.deltaProfiles = enabled
