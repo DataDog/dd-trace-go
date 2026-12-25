@@ -175,6 +175,14 @@ func TestStart(t *testing.T) {
 		assert.ErrorIs(t, err, errProfilingNotSupportedInAWSLambda)
 	})
 
+	for _, period := range []time.Duration{0, -time.Second} {
+		t.Run("invalid-period/"+period.String(), func(t *testing.T) {
+			err := Start(WithPeriod(period))
+			defer Stop()
+			require.ErrorContains(t, err, "invalid period, must be > 0: "+period.String())
+		})
+	}
+
 	t.Run("restart-disabled-clears-enabled-flag", func(t *testing.T) {
 		require.NoError(t, Start())
 		require.True(t, traceprof.ProfilerEnabled())
