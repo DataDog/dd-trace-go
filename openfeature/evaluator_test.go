@@ -6,13 +6,18 @@
 package openfeature
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +25,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/dd-trace-go/v2/internal"
 	internalffe "github.com/DataDog/dd-trace-go/v2/internal/openfeature"
 )
 
@@ -351,6 +357,66 @@ func TestValidateVariantType(t *testing.T) {
 	}
 }
 
+func TestVariantValuesKeepJSONNumberPrecision(t *testing.T) {
+	data := []byte(`{"format":"SERVER","flags":{
+		"json":{"key":"json","enabled":true,"variationType":"JSON",
+			"variations":{"v":{"key":"v","value":{
+				"small":5,"aboveMaxSafeInteger":9007199254740993,
+				"int64Max":9223372036854775807,"int64Min":-9223372036854775808,
+				"aboveInt64":18446744073709551616,"float":5.0,"fraction":0.25,"exponent":1e2,"negativeZero":-0,
+				"nested":{"ids":[9007199254740993,-3]}}}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
+		"integer":{"key":"integer","enabled":true,"variationType":"INTEGER",
+			"variations":{"v":{"key":"v","value":9007199254740993}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
+		"numeric":{"key":"numeric","enabled":true,"variationType":"NUMERIC",
+			"variations":{"v":{"key":"v","value":3}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
+		"out-of-range":{"key":"out-of-range","enabled":true,"variationType":"NUMERIC",
+			"variations":{"v":{"key":"v","value":1e400}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]},
+		"out-of-range-duplicate-key":{"key":"out-of-range-duplicate-key","enabled":true,"variationType":"JSON",
+			"variations":{"v":{"key":"v","value":{"x":1e400,"x":1}}},
+			"allocations":[{"key":"a","splits":[{"variationKey":"v","shards":[]}],"doLog":true}]}}}`)
+	var cfg universalFlagsConfiguration
+	require.NoError(t, json.Unmarshal(data, &cfg))
+	require.Contains(t, cfg.invalidFlags, "out-of-range", "a number no float64 can hold rejects its flag")
+	require.Contains(t, cfg.invalidFlags, "out-of-range-duplicate-key",
+		"a number no float64 can hold rejects its flag even when a later duplicate key replaces it")
+
+	provider := newDatadogProvider(ProviderConfig{})
+	cleanupProvider(t, provider)
+	provider.configuration = &cfg
+	ctx := context.Background()
+	evalCtx := map[string]any{"targetingKey": "subject"}
+
+	object := provider.ObjectEvaluation(ctx, "json", nil, evalCtx)
+	require.Empty(t, object.ResolutionDetail().ErrorCode)
+	assert.Equal(t, map[string]any{
+		"small":               int64(5),
+		"aboveMaxSafeInteger": int64(9007199254740993),
+		"int64Max":            int64(math.MaxInt64),
+		"int64Min":            int64(math.MinInt64),
+		"aboveInt64":          float64(18446744073709551616),
+		"float":               float64(5),
+		"fraction":            0.25,
+		"exponent":            float64(100),
+		"negativeZero":        math.Copysign(0, -1),
+		"nested":              map[string]any{"ids": []any{int64(9007199254740993), int64(-3)}},
+	}, object.Value)
+	negativeZero, ok := object.Value.(map[string]any)["negativeZero"].(float64)
+	require.True(t, ok, "-0 decodes to a float64")
+	assert.True(t, math.Signbit(negativeZero), "-0 keeps its sign")
+
+	integer := provider.IntEvaluation(ctx, "integer", 0, evalCtx)
+	require.Empty(t, integer.ResolutionDetail().ErrorCode)
+	assert.Equal(t, int64(9007199254740993), integer.Value)
+
+	numeric := provider.FloatEvaluation(ctx, "numeric", 0, evalCtx)
+	require.Empty(t, numeric.ResolutionDetail().ErrorCode)
+	assert.Equal(t, float64(3), numeric.Value)
+}
+
 func TestEvaluateFlag_VariantTypeMismatchReturnsParseError(t *testing.T) {
 	// When the configuration declares a flag type (e.g., INTEGER) but the variant
 	// value doesn't match (e.g., a string), we should return errParseError so that
@@ -420,12 +486,110 @@ func TestEvaluateFlag_VariantTypeMismatchReturnsParseError(t *testing.T) {
 }
 
 type fixtureEvaluationResult struct {
-	Value     any                       `json:"value"`
+	Value any `json:"value"`
+	// RawValue keeps the expected value's JSON text so numbers compare exactly.
+	RawValue  json.RawMessage           `json:"-"`
 	Reason    string                    `json:"reason"`
 	ErrorCode string                    `json:"errorCode"`
 	SerialID  json.RawMessage           `json:"serialId"`
 	DoLog     *bool                     `json:"doLog"`
 	Features  map[string]map[string]any `json:"features"`
+}
+
+func (r *fixtureEvaluationResult) UnmarshalJSON(data []byte) error {
+	type plain fixtureEvaluationResult
+	var raw struct {
+		*plain
+		Value json.RawMessage `json:"value"`
+	}
+	raw.plain = (*plain)(r)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.RawValue = raw.Value
+	r.Value = nil
+	if len(raw.Value) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw.Value, &r.Value)
+}
+
+func isJSONIntegerLiteral(n json.Number) bool {
+	return !strings.ContainsAny(n.String(), ".eE")
+}
+
+// assertFixtureValue compares got with the expected JSON text without
+// coercion. A number matches when it has the same value: an integer result must
+// equal the literal exactly, and a float64 result must equal the literal's
+// nearest float64 (or, for an integer literal, hold it exactly). This allows native integer and float representations of a
+// JSON number, as the fixtures specify, but catches integers above 2^53 that
+// lost precision.
+func assertFixtureValue(t *testing.T, want json.RawMessage, got any, msg string) {
+	t.Helper()
+	decoder := json.NewDecoder(bytes.NewReader(want))
+	decoder.UseNumber()
+	var expected any
+	require.NoError(t, decoder.Decode(&expected))
+	if !fixtureValueEqual(expected, got) {
+		t.Errorf("%s: got %#v, want %s", msg, got, want)
+	}
+}
+
+func fixtureValueEqual(want, got any) bool {
+	switch w := want.(type) {
+	case json.Number:
+		return fixtureNumberEqual(w, got)
+	case map[string]any:
+		g, ok := got.(map[string]any)
+		if !ok || len(g) != len(w) {
+			return false
+		}
+		for key, item := range w {
+			gotItem, present := g[key]
+			if !present || !fixtureValueEqual(item, gotItem) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		g, ok := got.([]any)
+		if !ok || len(g) != len(w) {
+			return false
+		}
+		for i := range w {
+			if !fixtureValueEqual(w[i], g[i]) {
+				return false
+			}
+		}
+		return true
+	default:
+		return want == got
+	}
+}
+
+func fixtureNumberEqual(want json.Number, got any) bool {
+	var exact big.Rat
+	if _, ok := exact.SetString(want.String()); !ok {
+		return false
+	}
+	switch g := got.(type) {
+	case float64:
+		if isJSONIntegerLiteral(want) {
+			// A float result must hold an integer literal exactly.
+			gotExact, ok := new(big.Rat).SetString(strconv.FormatFloat(g, 'f', -1, 64))
+			return ok && exact.Cmp(gotExact) == 0
+		}
+		f, err := strconv.ParseFloat(want.String(), 64)
+		return err == nil && f == g
+	case int, int8, int16, int32, int64:
+		i, err := internal.ToInt64(g)
+		return err == nil && exact.Cmp(new(big.Rat).SetInt64(i)) == 0
+	case uint, uint8, uint16, uint32, uint64:
+		u, err := internal.ToUint64(g)
+		return err == nil && exact.Cmp(new(big.Rat).SetInt(new(big.Int).SetUint64(u))) == 0
+	default:
+		return false
+	}
 }
 
 type fixtureEvaluationCase struct {
@@ -527,9 +691,7 @@ func TestEvaluateFlag_JSONFixtures(t *testing.T) {
 
 					result := evaluateConfiguredFlag(&cfg, tc.Flag, tc.DefaultValue, ctx, time.Now(), experimentationExclusion{})
 
-					if fmt.Sprintf("%v", result.Value) != fmt.Sprintf("%v", tc.Result.Value) {
-						t.Errorf("value: got %v, want %v", result.Value, tc.Result.Value)
-					}
+					assertFixtureValue(t, tc.Result.RawValue, result.Value, "value")
 					if tc.Result.Reason != "" && result.Reason != of.Reason(tc.Result.Reason) {
 						t.Errorf("reason: got %q, want %q", result.Reason, tc.Result.Reason)
 					}
@@ -569,7 +731,7 @@ func TestEvaluateFlag_JSONFixtures(t *testing.T) {
 						}
 						t.Run(capability, func(t *testing.T) {
 							result := p.ObjectEvaluation(context.Background(), tc.Flag, tc.DefaultValue, ctx)
-							assert.Equal(t, expected.Value, result.Value, "capability result value")
+							assertFixtureValue(t, expected.RawValue, result.Value, "capability result value")
 							if result.Reason != of.Reason(expected.Reason) {
 								t.Errorf("reason: got %q, want %q", result.Reason, expected.Reason)
 							}
