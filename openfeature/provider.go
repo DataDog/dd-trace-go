@@ -174,6 +174,18 @@ type DatadogProvider struct {
 	agentless *agentlessSource
 	// rcDetach detaches this provider from Remote Config; nil unless attached. // +checklocks:mu
 	rcDetach func()
+	// rcMu serializes Remote Config callbacks. It is never taken while mu is held.
+	rcMu sync.Mutex
+	// rcPath is the Remote Config path whose configuration is in use, or ""
+	// when Remote Config no longer assigns it. // +checklocks:rcMu
+	rcPath string
+	// rcRejected holds the paths Remote Config assigns whose latest content was
+	// rejected. While there is one, removing rcPath keeps the last valid
+	// configuration. // +checklocks:rcMu
+	rcRejected map[string]struct{}
+	// rcGeneration is the Remote Config subscription that delivered rcPath and
+	// rcRejected. // +checklocks:rcMu
+	rcGeneration uint64
 	// shutdownCalled reports whether ShutdownWithContext has already run. // +checklocks:mu
 	shutdownCalled bool
 	// teardownDone is closed when the teardown goroutine started by

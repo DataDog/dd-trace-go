@@ -826,7 +826,17 @@
 //
 //   - Configuration updates replace the entire flag set (no incremental updates)
 //   - Provider shutdown doesn't fully unsubscribe from Remote Config yet (remote_config source only)
-//   - Multi-config tracking (multiple Remote Config paths) not yet supported
+//   - With Remote Config, each configuration path delivers a complete flag set and
+//     the provider uses one at a time: the most recently applied path, never a
+//     merge of several. Removing the path in use clears the flags, unless another
+//     assigned path was rejected: the last valid flags then stay in use until a
+//     valid configuration arrives or no rejected path remains assigned. A provider
+//     created while several valid paths are assigned uses the last in sorted order.
+//     A provider created after a path was rejected does not know about that
+//     rejection, so it clears its flags when the path it uses is removed.
+//   - After a Remote Config client restart, for example a tracer restart, the
+//     provider keeps its last flags until the new client delivers a flag
+//     configuration. If the new client is assigned none, the last flags stay in use.
 //
 // # Additional Resources
 //
