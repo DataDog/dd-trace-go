@@ -361,14 +361,35 @@ func TestInvalidInputs(t *testing.T) {
 		require.NotNil(t, res)
 	})
 
-	t.Run("malformed OTEL_RESOURCE_ATTRIBUTES handled gracefully", func(t *testing.T) {
-		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "invalid-no-equals,valid=value")
+	t.Run("malformed OTEL_RESOURCE_ATTRIBUTES discards the entire value", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=svc,invalid")
 
 		res, err := buildResource(context.Background())
 		require.NoError(t, err)
 
-		// Valid attribute should be present
-		assertResourceAttributeString(t, res, "valid", "value")
+		assertResourceAttributeAbsent(t, res, "service.name")
+		assertResourceAttributeAbsent(t, res, "invalid")
+		assertResourceAttributeAbsent(t, exportedResource(t, res), "invalid")
+	})
+
+	t.Run("invalid percent-encoding in OTEL_RESOURCE_ATTRIBUTES discards the entire value", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=50%,b=c")
+		t.Setenv("DD_TAGS", "")
+
+		res, err := buildResource(context.Background())
+		require.NoError(t, err)
+
+		assertResourceAttributeAbsent(t, res, "b")
+	})
+
+	t.Run("percent-encoded OTEL_RESOURCE_ATTRIBUTES values are decoded", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+
+		res, err := buildResource(context.Background())
+		require.NoError(t, err)
+
+		assertResourceAttributeString(t, res, "resource.test", "comma,equals=value")
+		assertResourceAttributeString(t, exportedResource(t, res), "resource.test", "comma,equals=value")
 	})
 
 	t.Run("special characters in values preserved", func(t *testing.T) {
@@ -443,40 +464,6 @@ func TestComplexScenarios(t *testing.T) {
 	})
 }
 
-func TestParseOtelResourceAttributes(t *testing.T) {
-	t.Run("empty string returns empty map", func(t *testing.T) {
-		result := parseOtelResourceAttributes("")
-		assert.Empty(t, result)
-	})
-
-	t.Run("single attribute", func(t *testing.T) {
-		result := parseOtelResourceAttributes("key=value")
-		assert.Equal(t, map[string]string{"key": "value"}, result)
-	})
-
-	t.Run("multiple attributes", func(t *testing.T) {
-		result := parseOtelResourceAttributes("key1=value1,key2=value2,key3=value3")
-		assert.Equal(t, map[string]string{
-			"key1": "value1",
-			"key2": "value2",
-			"key3": "value3",
-		}, result)
-	})
-
-	t.Run("attributes with dots and underscores", func(t *testing.T) {
-		result := parseOtelResourceAttributes("service.name=my-service,host_name=my-host")
-		assert.Equal(t, map[string]string{
-			"service.name": "my-service",
-			"host_name":    "my-host",
-		}, result)
-	})
-
-	t.Run("values with special characters", func(t *testing.T) {
-		result := parseOtelResourceAttributes("key=value-with-dash_and_underscore.and.dot")
-		assert.Equal(t, map[string]string{"key": "value-with-dash_and_underscore.and.dot"}, result)
-	})
-}
-
 // Helper functions
 
 func exportedResource(t *testing.T, res *resource.Resource) *resource.Resource {
@@ -519,4 +506,11 @@ func assertResourceAttributeString(t *testing.T, res *resource.Resource, key str
 		}
 	}
 	t.Errorf("attribute %s not found in resource", key)
+}
+
+func assertResourceAttributeAbsent(t *testing.T, res *resource.Resource, key string) {
+	t.Helper()
+	for _, attr := range res.Attributes() {
+		assert.NotEqual(t, key, string(attr.Key), "attribute %s should be absent", key)
+	}
 }
