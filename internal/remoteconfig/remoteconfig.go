@@ -163,6 +163,12 @@ type Client struct {
 	// pollNow requests an out-of-cycle poll. Buffered(1): coalesced, non-blocking.
 	pollNow chan struct{}
 
+	// lastAnsweredProducts holds the products listed in the previous request
+	// the agent answered. If a current product is missing from it, the next
+	// request reports targets_version 0 so the agent sends the configs of
+	// that product. Only accessed under the client lock.
+	lastAnsweredProducts map[string]struct{}
+
 	// When acquiring several locks and using defer to release them, make sure to acquire the locks in the following order:
 	callbacks       []Callback
 	_callbacksMu    sync.RWMutex
@@ -359,7 +365,7 @@ func ClientID() string {
 }
 
 func (c *Client) updateState() {
-	data, err := c.newUpdateRequest()
+	data, requestedProducts, err := c.newUpdateRequest()
 	if err != nil {
 		telemetrylog.LogAndReportError("remoteconfig: unexpected error while creating a new update request payload", err)
 		return
@@ -410,6 +416,7 @@ func (c *Client) updateState() {
 	}
 
 	if body := string(respBody); body == `{}` || body == `null` {
+		c.setLastAnsweredProducts(requestedProducts)
 		return
 	}
 
@@ -424,10 +431,24 @@ func (c *Client) updateState() {
 	// empty targets must not cause the targets version to reset.
 	if len(update.Targets) == 0 {
 		log.Debug("remoteconfig: skipping update with no TUF metadata (empty targets)")
+		c.setLastAnsweredProducts(requestedProducts)
 		return
 	}
 
 	c.lastError = c.applyUpdate(&update)
+	if c.lastError == nil {
+		c.setLastAnsweredProducts(requestedProducts)
+	}
+}
+
+// setLastAnsweredProducts records that the agent answered a request listing
+// products.
+func (c *Client) setLastAnsweredProducts(products []string) {
+	answered := make(map[string]struct{}, len(products))
+	for _, p := range products {
+		answered[p] = struct{}{}
+	}
+	c.lastAnsweredProducts = answered
 }
 
 // requestPoll asks the loop to poll now. Non-blocking, no locks (safe under the client's locks).
@@ -820,10 +841,12 @@ func (c *Client) applyUpdate(pbUpdate *clientGetConfigsResponse) error {
 	return nil
 }
 
-func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
+// newUpdateRequest builds the payload of the next request to the agent. It
+// also returns the products listed in that request.
+func (c *Client) newUpdateRequest() (bytes.Buffer, []string, error) {
 	state, err := c.repository.CurrentState()
 	if err != nil {
-		return bytes.Buffer{}, err
+		return bytes.Buffer{}, nil, err
 	}
 	// Temporary check while using untrusted repo, for which no initial root file is provided
 	if state.RootsVersion < 1 {
@@ -874,6 +897,20 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 		c.lastConfigStates = pbConfigState
 	}
 
+	// The agent sends nothing while targets_version is the latest one, even if
+	// the request lists a product that was not in the earlier requests. A
+	// product subscribed after a poll was answered would then get no configs
+	// until the targets change for another reason, so ask for all the targets
+	// again in that case, as on the first poll.
+	products := c.allProducts()
+	targetsVersion := uint64(state.TargetsVersion)
+	for _, p := range products {
+		if _, ok := c.lastAnsweredProducts[p]; !ok {
+			targetsVersion = 0
+			break
+		}
+	}
+
 	capa := c.allCapabilities()
 	var tags []string
 	for k, v := range internal.GetGitMetadataTags() {
@@ -883,13 +920,13 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 		Client: &clientData{
 			State: &clientState{
 				RootVersion:    uint64(state.RootsVersion),
-				TargetsVersion: uint64(state.TargetsVersion),
+				TargetsVersion: targetsVersion,
 				ConfigStates:   pbConfigState,
 				HasError:       hasError,
 				Error:          errMsg,
 			},
 			ID:       c.clientID,
-			Products: c.allProducts(),
+			Products: products,
 			IsTracer: true,
 			ClientTracer: &clientTracer{
 				RuntimeID:     c.RuntimeID,
@@ -910,10 +947,10 @@ func (c *Client) newUpdateRequest() (bytes.Buffer, error) {
 
 	err = json.NewEncoder(&b).Encode(&req)
 	if err != nil {
-		return bytes.Buffer{}, err
+		return bytes.Buffer{}, nil, err
 	}
 
-	return b, nil
+	return b, products, nil
 }
 
 var (
