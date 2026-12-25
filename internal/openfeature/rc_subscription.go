@@ -83,7 +83,6 @@ func forwardFrom(generation uint64, update remoteconfig.ProductUpdate) map[strin
 	rcState.Lock()
 	defer rcState.Unlock()
 	if generation != rcGeneration.Load() {
-		log.Debug("openfeature: ignoring an update from a replaced RC client")
 		return nil
 	}
 	return forwardLocked(update)
