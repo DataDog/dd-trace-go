@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"runtime/pprof"
 	"runtime/trace"
 	"slices"
 	"strconv"
@@ -286,6 +287,43 @@ func TestFlushAndStop(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("profiler did not flush")
 	}
+}
+
+// TestFlushOnExitNoBusyLoop checks that send blocks, instead of spinning on the
+// closed exit channel, while it waits for the last batch.
+func TestFlushOnExitNoBusyLoop(t *testing.T) {
+	t.Setenv("DD_PROFILING_FLUSH_ON_EXIT", "1")
+	p, err := newProfiler(WithProfileTypes())
+	require.NoError(t, err)
+
+	// Simulate a stopped profiler whose last collection is still running, i.e.
+	// exit is closed and out is still open.
+	close(p.exit)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.send()
+	}()
+	defer func() {
+		close(p.out)
+		<-done
+	}()
+
+	// A goroutine that spins is never in a blocked state, so this can't pass by
+	// accident, and the timeout only matters when the test fails.
+	require.Eventually(t, func() bool {
+		var buf bytes.Buffer
+		if err := pprof.Lookup("goroutine").WriteTo(&buf, 2); err != nil {
+			return false
+		}
+		for g := range strings.SplitSeq(buf.String(), "\n\n") {
+			if strings.Contains(g, "(*profiler).send(") && strings.Contains(g, t.Name()) {
+				header, _, _ := strings.Cut(g, "\n")
+				return strings.Contains(header, "[select") || strings.Contains(header, "[chan receive")
+			}
+		}
+		return false
+	}, 3*time.Second, 10*time.Millisecond, "send is busy looping")
 }
 
 func TestFlushAndStopTimeout(t *testing.T) {
