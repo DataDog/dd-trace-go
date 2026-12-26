@@ -121,14 +121,25 @@ func RequireOtelc(t *testing.T) {
 // such as -tags, are passed to go build.
 func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string {
 	t.Helper()
+	return BuildIn(t, moduleDir(t), pkg, withOtelc, buildArgs...)
+}
+
+// moduleDir returns the root directory of this module. The test runs in its
+// package directory, inside this module.
+func moduleDir(t *testing.T) string {
+	t.Helper()
+	gomod, err := exec.Command("go", "env", "GOMOD").Output()
+	require.NoError(t, err)
+	return filepath.Dir(strings.TrimSpace(string(gomod)))
+}
+
+// BuildIn is Build for pkg, a path relative to the root of the module in
+// moduleDir.
+func BuildIn(t *testing.T, moduleDir, pkg string, withOtelc bool, buildArgs ...string) string {
+	t.Helper()
 	if withOtelc {
 		RequireOtelc(t)
 	}
-
-	// The test runs in its package directory, inside this module.
-	gomod, err := exec.Command("go", "env", "GOMOD").Output()
-	require.NoError(t, err)
-	moduleDir := filepath.Dir(strings.TrimSpace(string(gomod)))
 
 	bin := filepath.Join(t.TempDir(), "app")
 	if runtime.GOOS == "windows" {
@@ -164,10 +175,14 @@ func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string
 // passed to go build.
 func BuildWithOrchestrion(t *testing.T, pkg string, buildArgs ...string) string {
 	t.Helper()
-	gomod, err := exec.Command("go", "env", "GOMOD").Output()
-	require.NoError(t, err)
-	moduleDir := filepath.Dir(strings.TrimSpace(string(gomod)))
+	return BuildWithOrchestrionIn(t, moduleDir(t), pkg, buildArgs...)
+}
 
+// BuildWithOrchestrionIn is BuildWithOrchestrion for pkg, a path relative to
+// the root of the module in moduleDir. The integrations woven in are the ones
+// that module's orchestrion.tool.go enables.
+func BuildWithOrchestrionIn(t *testing.T, moduleDir, pkg string, buildArgs ...string) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "app")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
