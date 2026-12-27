@@ -6,6 +6,7 @@
 package kinesis
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -122,7 +123,7 @@ func injectTraceContext(carrier tracer.TextMapCarrier, data []byte, partitionKey
 	}
 
 	var newData []byte
-	if len(data) > 2 {
+	if len(bytes.TrimSpace(data[:len(data)-1])) > 1 {
 		newData = []byte(fmt.Sprintf(`%s,"%s":%s}`, data[:len(data)-1], datadogKey, traceContextJSON))
 	} else {
 		newData = []byte(fmt.Sprintf(`{"%s":%s}`, datadogKey, traceContextJSON))

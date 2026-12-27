@@ -98,6 +98,13 @@ func TestInjectTraceContextSkipsMalformedData(t *testing.T) {
 	assert.Equal(t, []byte("not-json"), params.Data)
 }
 
+func TestInjectTraceContextEmptyObject(t *testing.T) {
+	carrier := tracer.TextMapCarrier{"x-datadog-trace-id": "12345"}
+	for _, data := range []string{`{}`, `{ }`} {
+		assert.JSONEq(t, `{"_datadog":{"x-datadog-trace-id":"12345"}}`, string(injectTraceContext(carrier, []byte(data), nil)))
+	}
+}
+
 func TestInjectTraceContextSizeLimit(t *testing.T) {
 	carrier := tracer.TextMapCarrier{
 		"x-datadog-trace-id":  "12345",

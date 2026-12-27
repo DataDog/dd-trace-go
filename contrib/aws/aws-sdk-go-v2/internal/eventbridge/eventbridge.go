@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/v2/internal"
@@ -172,7 +173,7 @@ func injectTraceContext(carrier tracer.TextMapCarrier, entryPtr *types.PutEvents
 
 	// Create new detail string
 	var newDetail string
-	if len(detail) > 2 {
+	if strings.TrimSpace(detail[:len(detail)-1]) != "{" {
 		// Case where detail is not empty
 		newDetail = fmt.Sprintf(`%s,"%s":%s}`, detail[:len(detail)-1], datadogKey, traceContextJSON)
 	} else {

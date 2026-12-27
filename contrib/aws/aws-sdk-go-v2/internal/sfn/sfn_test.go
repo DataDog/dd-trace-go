@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
 	"github.com/aws/smithy-go/middleware"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -69,6 +70,24 @@ func TestEnrichOperation_StartSyncExecution(t *testing.T) {
 	assert.Contains(t, inputParsed, "_datadog")
 	assert.Contains(t, inputParsed["_datadog"], "x-datadog-trace-id")
 	assert.Contains(t, inputParsed["_datadog"], "x-datadog-parent-id")
+}
+
+func TestEnrichOperation_EmptyObject(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	span := tracer.StartSpan("test")
+	defer span.Finish()
+
+	for _, input := range []string{`{}`, `{ }`, "{\n}"} {
+		t.Run(input, func(t *testing.T) {
+			params := &sfn.StartExecutionInput{Input: aws.String(input)}
+			NewEnricher(true).EnrichOperation(context.Background(), span, middleware.InitializeInput{Parameters: params}, "StartExecution")
+
+			var parsed map[string]map[string]string
+			require.NoError(t, json.Unmarshal([]byte(*params.Input), &parsed), "input: %s", *params.Input)
+			assert.Contains(t, parsed["_datadog"], "x-datadog-trace-id")
+		})
+	}
 }
 
 func TestEnrichOperation_InjectionDisabled(t *testing.T) {
