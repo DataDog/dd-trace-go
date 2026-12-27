@@ -191,7 +191,46 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 				finishInferredHTTPSpan(inferredSpan, err, cfg, 0)
 			}
 		}()
-		return handler(spanCtx, req)
+		if tr.Kind() != transport.KindHTTP {
+			return handler(spanCtx, req)
+		}
+
+		// Record the panic while its stack is still available. The deferred
+		// finish above can then use the actual response status, if any.
+		recordPanic := func(v any) {
+			for _, s := range []*tracer.Span{span, inferredSpan} {
+				if s == nil || v == http.ErrAbortHandler {
+					continue
+				}
+				httptrace.RecordPanic(s, v)
+				if cfg.noDebugStack {
+					s.SetTag(ext.ErrorStack, "")
+					s.SetTag(ext.ErrorHandlingStack, "")
+				}
+			}
+		}
+		completed := false
+		var recovered any
+		func() {
+			defer func() {
+				if !completed {
+					recovered = recover()
+					if recovered != nil {
+						recordPanic(recovered)
+						panic(recovered)
+					}
+				}
+			}()
+			reply, err = handler(spanCtx, req)
+			completed = true
+		}()
+		// With GODEBUG=panicnil=1, recovering panic(nil) returns nil.
+		// Unlike runtime.Goexit, it returns control to this point.
+		if !completed {
+			recordPanic(recovered)
+			panic(recovered)
+		}
+		return reply, err
 	}
 }
 

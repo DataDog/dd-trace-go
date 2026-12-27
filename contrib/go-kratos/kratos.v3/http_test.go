@@ -327,6 +327,65 @@ func TestHTTPResponseFilterWriter(t *testing.T) {
 	}
 }
 
+func TestHTTPServerPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		filter, noStack bool
+		value           any
+	}{
+		{"filtered", true, false, errors.New("private handler error")},
+		{"unfiltered", false, false, "private handler string"},
+		{"no stack", true, true, "private handler string"},
+		{"abort", true, false, http.ErrAbortHandler},
+		{"legacy nil", true, false, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.value == nil {
+				t.Setenv("GODEBUG", "panicnil=1")
+			}
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			var opts []Option
+			if tc.noStack {
+				opts = append(opts, NoDebugStack())
+			}
+			srvOpts := []kratoshttp.ServerOption{kratoshttp.Middleware(Server(opts...))}
+			if tc.filter {
+				srvOpts = append(srvOpts, kratoshttp.Filter(HTTPServerFilter))
+			}
+			srv := kratoshttp.NewServer(srvOpts...)
+			srv.Route("/").GET("/panic", func(ctx kratoshttp.Context) error {
+				_, err := ctx.Middleware(func(context.Context, any) (any, error) {
+					panic(tc.value)
+				})(ctx, nil)
+				return err
+			})
+			require.PanicsWithValue(t, tc.value, func() {
+				srv.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/panic", nil))
+			})
+			require.Len(t, mt.FinishedSpans(), 1)
+			span := findSpan(t, mt, "kratos.server.request", ext.SpanKindServer)
+			assert.Nil(t, span.Tag(ext.HTTPCode))
+			if tc.value == http.ErrAbortHandler {
+				assert.Nil(t, span.Tag(ext.ErrorMsg))
+				return
+			}
+			if tc.value == nil {
+				assert.Equal(t, "*runtime.PanicNilError", span.Tag(ext.ErrorType))
+				return
+			}
+			assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
+			assert.Equal(t, fmt.Sprintf("%T", tc.value), span.Tag(ext.ErrorType))
+			if tc.noStack {
+				assert.Empty(t, span.Tag(ext.ErrorStack))
+				assert.Empty(t, span.Tag(ext.ErrorHandlingStack))
+			} else {
+				assert.Contains(t, span.Tag(ext.ErrorStack), "TestHTTPServerPanic")
+			}
+		})
+	}
+}
+
 func TestHTTPResponseFilterPanic(t *testing.T) {
 	got := -1
 	h := HTTPServerFilter(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
