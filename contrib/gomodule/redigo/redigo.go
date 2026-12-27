@@ -179,7 +179,7 @@ func DialURLContext(ctx context.Context, rawurl string, options ...interface{}) 
 	instr.Logger().Debug("contrib/gomodule/redigo: Dialing %s, %#v", rawurl, cfg)
 	u, err := url.Parse(rawurl)
 	if err != nil {
-		return Conn{}, err
+		return nil, err
 	}
 	host, port, err := net.SplitHostPort(u.Host)
 	if err != nil {
@@ -193,10 +193,13 @@ func DialURLContext(ctx context.Context, rawurl string, options ...interface{}) 
 	// Marked so the otelc hook on redis.DialContext, which DialURLContext
 	// calls, leaves this dial alone; see TraceMark. No effect without otelc.
 	c, err := redis.DialURLContext(TraceMark(ctx), rawurl, dialOpts...)
+	if err != nil {
+		return nil, err
+	}
 	p := &params{config: cfg, network: network, host: host, port: port}
 	p.spanCfg = newSpanConfig(cfg, network, host, port)
 	tc := wrapConn(c, p)
-	return tc, err
+	return tc, nil
 }
 
 // newChildSpan creates a span inheriting from the given context. Every tag it
