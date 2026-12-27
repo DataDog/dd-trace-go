@@ -221,6 +221,8 @@ func (mw *traceMiddleware) startTraceMiddleware(stack *middleware.Stack) error {
 			mw.eventBridge.EnrichOperation(spanctx, span, in, operation)
 		case "SFN":
 			mw.sfn.EnrichOperation(spanctx, span, in, operation)
+		case "S3":
+			spanctx = spanpointers.SetS3ParamsOnContext(spanctx, in.Parameters)
 		case "DynamoDB":
 			spanctx = spanpointers.SetDynamoDbParamsOnContext(spanctx, in.Parameters)
 		}
@@ -647,7 +649,7 @@ func (mw *traceMiddleware) deserializeTraceMiddleware(stack *middleware.Stack) e
 		}
 
 		// Create span pointers
-		spanpointers.AddSpanPointers(ctx, in, out, span)
+		spanpointers.AddSpanPointers(ctx, out, span)
 
 		return out, metadata, err
 	})}, middleware.Before)

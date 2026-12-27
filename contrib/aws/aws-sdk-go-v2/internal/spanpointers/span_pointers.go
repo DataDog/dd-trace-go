@@ -12,11 +12,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/middleware"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/v2/internal"
 
@@ -41,12 +42,18 @@ type DynamoDbTableName struct{}
 // DynamoDbKeyMap is a context key for storing DynamoDB key map
 type DynamoDbKeyMap struct{}
 
-func AddSpanPointers(context context.Context, in middleware.DeserializeInput, out middleware.DeserializeOutput, span *tracer.Span) {
-	// TODO(@nhulston) after refactoring S3, in/out can be removed
+// s3ObjectKey is a context key for storing the s3Object an operation writes
+type s3ObjectKey struct{}
+
+type s3Object struct {
+	bucket, key string
+}
+
+func AddSpanPointers(context context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
 	serviceID := awsmiddleware.GetServiceID(context)
 	switch serviceID {
 	case "S3":
-		handleS3Operation(in, out, span)
+		handleS3Operation(context, out, span)
 	case "DynamoDB":
 		handleDynamoDbOperation(context, span)
 	}
@@ -65,21 +72,43 @@ func SetDynamoDbParamsOnContext(spanctx context.Context, params interface{}) con
 	return spanctx
 }
 
-func handleS3Operation(in middleware.DeserializeInput, out middleware.DeserializeOutput, span *tracer.Span) {
-	req, ok := in.Request.(*smithyhttp.Request)
-	if !ok {
-		return
+// SetS3ParamsOnContext stores the bucket and key of the operations that write an S3 object.
+func SetS3ParamsOnContext(spanctx context.Context, params interface{}) context.Context {
+	var object s3Object
+	switch params := params.(type) {
+	case *s3.PutObjectInput:
+		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
+	case *s3.CopyObjectInput:
+		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
+	case *s3.CompleteMultipartUploadInput:
+		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
+	default:
+		return spanctx
 	}
-	res, ok := out.RawResponse.(*smithyhttp.Response)
+	return context.WithValue(spanctx, s3ObjectKey{}, object)
+}
+
+func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
+	object, ok := ctx.Value(s3ObjectKey{}).(s3Object)
 	if !ok {
+		// Only the operations that write an object have a span pointer.
 		return
 	}
 
-	// URL format: https://BUCKETNAME.s3.REGION.amazonaws.com/KEYNAME?x-id=OPERATIONNAME
-	key := strings.TrimPrefix(req.URL.Path, "/")
-	bucket := strings.Split(req.URL.Host, ".")[0]
-	// the AWS SDK sometimes wraps the eTag in quotes
-	etag := strings.Trim(res.Header.Get("ETag"), "\"")
+	var etag string
+	switch result := out.Result.(type) {
+	case *s3.PutObjectOutput:
+		etag = aws.ToString(result.ETag)
+	case *s3.CopyObjectOutput:
+		if result.CopyObjectResult != nil {
+			etag = aws.ToString(result.CopyObjectResult.ETag)
+		}
+	case *s3.CompleteMultipartUploadOutput:
+		etag = aws.ToString(result.ETag)
+	}
+	// S3 wraps the ETag in quotes.
+	etag = strings.Trim(etag, "\"")
+	bucket, key := object.bucket, object.key
 	if key == "" || bucket == "" || etag == "" {
 		internal.Instr.Logger().Debug("Unable to create S3 span pointer because required fields could not be found.")
 		return
