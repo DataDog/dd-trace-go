@@ -7,6 +7,7 @@
 package gorm
 
 import (
+	"context"
 	"math"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -26,6 +27,7 @@ type key string
 
 const (
 	gormSpanStartTimeKey = key("dd-trace-go:span")
+	gormParentContextKey = "dd-trace-go:parent_context"
 )
 
 type tracePlugin struct {
@@ -150,6 +152,7 @@ func before(db *gorm.DB, operationName string, cfg *config) {
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 	}
+	db.InstanceSet(gormParentContextKey, db.Statement.Context)
 	_, ctx := tracer.StartSpanFromContext(db.Statement.Context, operationName, opts...)
 	db.Statement.Context = ctx
 }
@@ -178,5 +181,9 @@ func after(db *gorm.DB, cfg *config) {
 		}
 
 		span.Finish(tracer.WithError(dbErr))
+	}
+	// A statement can be reused, so the finished span must not stay in its context.
+	if parent, ok := db.InstanceGet(gormParentContextKey); ok {
+		db.Statement.Context = parent.(context.Context)
 	}
 }
