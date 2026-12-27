@@ -9,6 +9,8 @@ meta:
   description: Redigo is a Go client for the Redis database.
 
 aspects:
+  # The closure takes the call's arguments as written, so they are resolved and
+  # evaluated where the caller wrote them, also when the options are spread.
   ##############################################################################
   # Dial
   - id: Dial
@@ -20,22 +22,13 @@ aspects:
             redigo: github.com/gomodule/redigo/redis
             redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
           template: |-
-            func() (redigo.Conn, error) {
-              {{ if .AST.Ellipsis }}
-                opts := {{ index .AST.Args 2 }}
-                anyOpts := make([]interface{}, len(opts))
-                for i, v := range opts {
-                  anyOpts[i] = v
-                }
-                return redigotrace.Dial({{ index .AST.Args 0 }}, {{ index .AST.Args 1 }}, anyOpts...)
-              {{ else }}
-                return redigotrace.Dial(
-                  {{- range .AST.Args -}}
-                    {{ . }},
-                  {{- end -}}
-                )
-              {{ end }}
-            }()
+            func(network, address string, options ...redigo.DialOption) (redigo.Conn, error) {
+              var anyOptions []interface{}
+              for _, option := range options {
+                anyOptions = append(anyOptions, option)
+              }
+              return redigotrace.Dial(network, address, anyOptions...)
+            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
 
   ##############################################################################
   # DialContext
@@ -45,25 +38,17 @@ aspects:
     advice:
       - wrap-expression:
           imports:
+            context: context
             redigo: github.com/gomodule/redigo/redis
             redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
           template: |-
-            func() (redigo.Conn, error) {
-              {{ if .AST.Ellipsis }}
-                opts := {{ index .AST.Args 3 }}
-                anyOpts := make([]interface{}, len(opts))
-                for i, v := range opts {
-                  anyOpts[i] = v
-                }
-                return redigotrace.DialContext({{ index .AST.Args 0 }}, {{ index .AST.Args 1 }}, {{ index .AST.Args 2 }}, anyOpts...)
-              {{ else }}
-                return redigotrace.DialContext(
-                  {{- range .AST.Args -}}
-                    {{ . }},
-                  {{- end -}}
-                )
-              {{ end }}
-            }()
+            func(ctx context.Context, network, address string, options ...redigo.DialOption) (redigo.Conn, error) {
+              var anyOptions []interface{}
+              for _, option := range options {
+                anyOptions = append(anyOptions, option)
+              }
+              return redigotrace.DialContext(ctx, network, address, anyOptions...)
+            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
 
   ##############################################################################
   # DialURL
@@ -76,19 +61,10 @@ aspects:
             redigo: github.com/gomodule/redigo/redis
             redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
           template: |-
-            func() (redigo.Conn, error) {
-              {{ if .AST.Ellipsis }}
-                opts := {{ index .AST.Args 1 }}
-                anyOpts := make([]interface{}, len(opts))
-                for i, v := range opts {
-                  anyOpts[i] = v
-                }
-                return redigotrace.DialURL({{ index .AST.Args 0 }}, anyOpts...)
-              {{ else }}
-                return redigotrace.DialURL(
-                  {{- range .AST.Args -}}
-                    {{ . }},
-                  {{- end -}}
-                )
-              {{ end }}
-            }()
+            func(rawurl string, options ...redigo.DialOption) (redigo.Conn, error) {
+              var anyOptions []interface{}
+              for _, option := range options {
+                anyOptions = append(anyOptions, option)
+              }
+              return redigotrace.DialURL(rawurl, anyOptions...)
+            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
