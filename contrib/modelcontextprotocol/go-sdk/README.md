@@ -39,5 +39,5 @@ A `_dd_telemetry` argument is removed even when enrichment or LLM Observability 
 
 Tools with an output schema also get the conversation ID in `structuredContent`. go-sdk has no public way to look up registered tools, so each server process learns these tools when it serves `tools/list`. With several server processes behind a load balancer, a process that did not serve the client's `tools/list` leaves the ID out of `structuredContent`. A new ID is still in the text content.
 
-Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or use `WithIntentCapturePredicate` to turn it off per request.
+Set `DD_MCP_ENRICHMENT_ENABLED=false` to turn off enrichment, or use `WithIntentCapturePredicate` to turn it off per request. The environment variable controls only the `_dd_telemetry` parameter and the changes to tool results: with it set to `false`, tool spans still get a session from the client's own conversation ID or the transport session of stateful servers, since reading them changes nothing the client receives. A predicate that returns `false` leaves the request untouched, and the tool span gets no session.
 

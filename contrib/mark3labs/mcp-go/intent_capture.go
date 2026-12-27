@@ -6,6 +6,7 @@
 package mcpgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"maps"
@@ -381,10 +382,10 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 				}
 			}
 		}
-		if !e.on || !instrmcp.LLMObsEnabled() {
+		if !instrmcp.LLMObsEnabled() {
 			return next(ctx, request)
 		}
-		if telemetryMap, ok := telemetry.(map[string]any); ok {
+		if telemetryMap, ok := telemetry.(map[string]any); ok && e.on {
 			if intent := extractIntent(telemetryMap); intent != "" {
 				ctx = ContextWithIntent(ctx, intent)
 			}
@@ -406,7 +407,9 @@ func (e *enrichment) toolMiddleware(next server.ToolHandlerFunc) server.ToolHand
 		if session != nil && instrmcp.IsTransportSessionID(session.SessionID()) {
 			return next(contextWithConversation(ctx, conversation{id: session.SessionID(), source: instrmcp.SessionSourceTransport}), request)
 		}
-		if row != nil && row.SendsOnEveryCall {
+		// Reading the client and transport IDs above changes nothing the client receives, so it also
+		// runs with enrichment off. Only enrichment gives the agent a conversation ID.
+		if !e.on || (row != nil && row.SendsOnEveryCall) {
 			return next(ctx, request)
 		}
 		id, source, isNew := instrmcp.ResolveConversationID(telemetry)
@@ -434,11 +437,17 @@ func withConversationID(result *mcp.CallToolResult, id string, isNew, structured
 	}
 	withID := *result
 	changed := false
-	if structured && result.StructuredContent != nil {
-		if content, ok := instrmcp.JSONObject(result.StructuredContent); ok && content != nil {
+	if structured {
+		value := result.StructuredContent
+		// Forwarded results keep the original JSON. Use it to preserve large numbers.
+		if raw := bytes.TrimSpace(result.RawStructuredContent); len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
+			value = json.RawMessage(raw)
+		}
+		if content, ok := instrmcp.JSONObject(value); ok && content != nil {
 			if _, own := content[instrmcp.TelemetryKey]; !own {
 				content[instrmcp.TelemetryKey] = instrmcp.ConversationIDData(id)[instrmcp.TelemetryKey]
 				withID.StructuredContent = content
+				withID.RawStructuredContent = nil
 				changed = true
 			}
 		}

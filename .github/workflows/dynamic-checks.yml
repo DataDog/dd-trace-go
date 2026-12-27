@@ -131,6 +131,8 @@ jobs:
           if [[ -n "$BUILD_TAGS" ]]; then
             TAGS_ARG="-tags=$BUILD_TAGS"
           fi
+          # Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+          go tool -n covdata >/dev/null
           # Retries for the same reason as the two jobs above, and with no
           # coverage caveat: this job writes a coverprofile but never uploads
           # one, so a rerun overwriting it costs nothing. Packages move to

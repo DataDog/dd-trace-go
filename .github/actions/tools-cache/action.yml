@@ -38,12 +38,18 @@ inputs:
       binaries built by one patch serve the next. Keying on the patch
       would invalidate every tools cache on each patch release. A tool that ever
       needs the stdlib importer must be re-checked against this rule.
+  repo-root:
+    required: false
+    default: ""
+    description: Repository checkout path relative to the workspace.
   tools-bin:
     required: false
     default: ""
     description: >-
       Directory for the tool binaries. Defaults to bin/ under the
-      workspace; a relative value is resolved against the workspace.
+      workspace; a relative value is resolved against the workspace and
+      passed as a workspace-relative path to actions/cache on Windows so
+      runners on different drives share one cache entry.
   cache-metrics:
     required: false
     default: ""
@@ -67,24 +73,38 @@ runs:
       shell: bash
       env:
         BIN_DIR: ${{ inputs.tools-bin }}
+        RUNNER_OS: ${{ runner.os }}
       run: |
         set -euo pipefail
 
-        tools_bin="${BIN_DIR:-bin}"
+        raw_bin="${BIN_DIR:-bin}"
+        tools_bin="$raw_bin"
+        is_relative=0
         case "$tools_bin" in
           /* | [A-Za-z]:[\\/]*) ;;
-          *) tools_bin="${GITHUB_WORKSPACE}/${tools_bin}" ;;
+          *)
+            is_relative=1
+            tools_bin="${GITHUB_WORKSPACE}/${tools_bin}"
+            ;;
         esac
         if command -v cygpath > /dev/null; then
           tools_bin="$(cygpath -m "$tools_bin")"
         fi
+        # Pass a workspace-relative path to actions/cache on Windows so
+        # runners on different drives (C:\a vs D:\a) share one cache
+        # version and extract into their own workspace under tar -P -C.
+        cache_path="$tools_bin"
+        if [[ "${RUNNER_OS:-}" == "Windows" && "$is_relative" == "1" ]]; then
+          cache_path="${raw_bin//\\//}"
+        fi
         echo "tools-bin=${tools_bin}" >> "$GITHUB_OUTPUT"
+        echo "cache-path=${cache_path}" >> "$GITHUB_OUTPUT"
 
     - name: Restore tools cache
       id: cache-tools-restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.tools-dir.outputs.tools-bin }}
+        path: ${{ steps.tools-dir.outputs.cache-path }}
         # Key on the resolved Go MINOR (setup-go's go-version-key output):
         # `stable` silently changes meaning when a new Go minor ships, and
         # the exact patch would invalidate every tools cache on each patch
@@ -96,19 +116,27 @@ runs:
         # change must also change a hashed file or be added to the key.
         # The tools directory is not in the key either: actions/cache mixes
         # the cache paths into the entry version.
-        key: ${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.go-version-key }}-tools-${{ hashFiles('_tools/go.mod', '_tools/go.sum', '_tools/tools.go', 'scripts/install_tools.sh') }}
+        key: >-
+          ${{ runner.os }}-${{ runner.arch }}-go-${{
+          inputs.go-version-key }}-tools-${{
+          inputs.repo-root == '' && hashFiles('_tools/go.mod', '_tools/go.sum',
+          '_tools/tools.go', 'scripts/install_tools.sh') ||
+          hashFiles(format('{0}/_tools/go.mod', inputs.repo-root),
+          format('{0}/_tools/go.sum', inputs.repo-root),
+          format('{0}/_tools/tools.go', inputs.repo-root),
+          format('{0}/scripts/install_tools.sh', inputs.repo-root)) }}
 
     - name: Install development tools
       if: steps.cache-tools-restore.outputs.cache-hit != 'true'
       shell: bash
       env:
         TOOLS_BIN: ${{ steps.tools-dir.outputs.tools-bin }}
+        REPO_ROOT: ${{ inputs.repo-root }}
       run: |-
-        # bash's $(pwd) is a POSIX path on every runner, sidestepping the
-        # Windows backslash mangling that callers previously normalized
-        # around.
-        ./scripts/install_tools.sh \
-          --tools-dir "$(pwd)/_tools" \
+        # Use a POSIX path so Windows backslashes do not reach the shell.
+        repo_root="$(pwd)${REPO_ROOT:+/${REPO_ROOT}}"
+        "${repo_root}/scripts/install_tools.sh" \
+          --tools-dir "${repo_root}/_tools" \
           --bin-dir "$TOOLS_BIN"
 
     # Save after a successful install instead of waiting for the calling
@@ -118,7 +146,7 @@ runs:
       if: success() && steps.cache-tools-restore.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ steps.tools-dir.outputs.tools-bin }}
+        path: ${{ steps.tools-dir.outputs.cache-path }}
         key: ${{ steps.cache-tools-restore.outputs.cache-primary-key }}
 
     # Additive convenience: later steps find the binaries on PATH. Jobs

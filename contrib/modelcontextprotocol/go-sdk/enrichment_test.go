@@ -433,3 +433,57 @@ func TestEnrichmentKeepsInheritedSession(t *testing.T) {
 		assert.NotContains(t, tag, "mcp_session_source")
 	}
 }
+
+func TestEnrichmentDisabledKeepsClientAndTransportSessions(t *testing.T) {
+	// Reading these IDs changes nothing the client receives, so it also runs with enrichment off.
+	t.Setenv("DD_MCP_ENRICHMENT_ENABLED", "false")
+	newServer := func() *mcp.Server {
+		server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
+		AddTracing(server)
+		server.AddTool(&mcp.Tool{Name: "echo", InputSchema: &jsonschema.Schema{Type: "object"}}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+		})
+		return server
+	}
+	ctx := context.Background()
+
+	t.Run("client_metadata", func(t *testing.T) {
+		tt := testTracer(t)
+		clientTransport, serverTransport := mcp.NewInMemoryTransports()
+		serverSession, err := newServer().Connect(ctx, serverTransport, nil)
+		require.NoError(t, err)
+		defer serverSession.Close()
+		session, err := mcp.NewClient(&mcp.Implementation{Name: "codex-mcp-client", Version: "0.161.0"}, nil).Connect(ctx, clientTransport, nil)
+		require.NoError(t, err)
+		defer session.Close()
+
+		assert.NotContains(t, fmt.Sprint(listedEchoSchema(t, session)), "_dd_telemetry", "the tool list is unchanged")
+		meta := mcp.Meta{"sessionId": "019abcde-1234-7abc-8def-0123456789ab"}
+		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{}, Meta: meta})
+		require.NoError(t, err)
+		assert.Len(t, res.Content, 1)
+
+		spans := echoSpans(tt)
+		require.Len(t, spans, 1)
+		assert.Equal(t, instrmcp.ClientConversationSessionID(instrmcp.RecognizeClient("", "codex-mcp-client"), meta), spans[0].SessionID)
+		assert.Contains(t, spans[0].Tags, "mcp_session_source:client_metadata")
+	})
+
+	t.Run("transport", func(t *testing.T) {
+		tt := testTracer(t)
+		server := newServer()
+		httpServer := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+		defer httpServer.Close()
+		session, err := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil).Connect(ctx, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, nil)
+		require.NoError(t, err)
+		defer session.Close()
+
+		assert.NotContains(t, fmt.Sprint(listedEchoSchema(t, session)), "_dd_telemetry", "the tool list is unchanged")
+		assert.Len(t, callEcho(t, session, map[string]any{}).Content, 1)
+
+		spans := echoSpans(tt)
+		require.Len(t, spans, 1)
+		assert.Equal(t, session.ID(), spans[0].SessionID)
+		assert.Contains(t, spans[0].Tags, "mcp_session_source:transport")
+	})
+}

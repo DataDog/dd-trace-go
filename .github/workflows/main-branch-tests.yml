@@ -24,9 +24,10 @@ on:
 # workflow's, and then one nightly cancels the other. A dispatch
 # re-seeds by hand; it gets its own group so
 # it cannot cancel the nightly run it overlaps with, and two dispatches
-# dedupe.
+# dedupe. Other runs on main each get their own group, so they never
+# cancel one another.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'reseed' || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && 'reseed' || (github.ref == 'refs/heads/main' && github.run_id) || github.ref }}
   cancel-in-progress: true
 
 jobs:

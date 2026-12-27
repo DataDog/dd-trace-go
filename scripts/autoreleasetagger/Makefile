@@ -23,7 +23,7 @@ deps:
 
 .PHONY: build
 build: deps
-	go build -o autoreleasetagger ./main.go
+	go build -o autoreleasetagger .
 
 tmp/help.txt: build
 	./autoreleasetagger -h > tmp/help.txt 2>&1

@@ -207,10 +207,14 @@ func main() {
 		excludeDirsInput    string
 		remote              string
 		disablePush         bool
+		checkTags           bool
+		baseRef             string
+		headRef             string
+		fork                bool
 	)
 
 	flag.StringVar(&root, "root", ".", "Path to the root directory (defaults to current directory)")
-	flag.StringVar(&version, "version", "", "Target release version (e.g. v2.9.0-rc.2)")
+	flag.StringVar(&version, "version", "", "Target release version (e.g. v2.9.0-rc.2); in -check-required-tags mode, overrides the base branch version.Tag")
 	flag.StringVar(&logLevel, "loglevel", "info", "Log level (debug, info, warn, error)")
 	flag.StringVar(&format, "format", "text", `Output format for errors: "text" (default) or "json"`)
 	flag.BoolVar(&dryRun, "dry-run", false, "Enable dry run mode (skip actual operations)")
@@ -219,26 +223,25 @@ func main() {
 	flag.StringVar(&excludeDirsInput, "exclude-dirs", "", "Comma-separated list of directories to exclude. Paths are relative to the root directory")
 	flag.StringVar(&remote, "remote", "origin", "Git remote name")
 	flag.BoolVar(&disablePush, "disable-push", false, "Disable pushing tags to remote")
+	flag.BoolVar(&checkTags, "check-required-tags", false, "Check that every module required by a public module at the base branch version has its tag on the remote")
+	flag.StringVar(&baseRef, "base", "", "Base git ref for -check-required-tags (e.g. origin/main)")
+	flag.StringVar(&headRef, "head", "HEAD", "Head git ref for -check-required-tags")
+	flag.BoolVar(&fork, "fork", false, "PR comes from a fork (adjusts instructions in -check-required-tags)")
 	flag.Parse()
 
-	if version == "" {
+	if !checkTags && version == "" {
 		fmt.Fprintln(os.Stderr, "ERROR: --version is required")
 		os.Exit(1)
 	}
 
-	_ = initLogger(logLevel, dryRun)
-
-	slog.Info("Starting autoreleasetagger")
-	if dryRun {
-		slog.Debug("Running in dry-run mode, skipping actual operations")
-	}
-
 	root, err := filepath.Abs(root)
 	if err != nil {
-		slog.Error("Failed to convert root path to absolute", "error", err)
+		fmt.Fprintf(os.Stderr, "ERROR: failed to convert root path to absolute: %v\n", err)
+		if checkTags {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
-	slog.Info("Using root directory", "root", root)
 
 	excludedModules := append([]string{}, defaultExcludedModules...)
 	if excludeModulesInput != "" {
@@ -268,6 +271,28 @@ func main() {
 			excludedDirs = append(excludedDirs, filepath.Join(root, strings.TrimSpace(d)))
 		}
 	}
+
+	if checkTags {
+		os.Exit(runCheckRequiredTags(checkOptions{
+			root:            root,
+			base:            baseRef,
+			head:            headRef,
+			remote:          remote,
+			version:         version,
+			fork:            fork,
+			excludedModules: excludedModules,
+			untaggedModules: untaggedModules,
+			excludedDirs:    excludedDirs,
+		}, os.Stdout, os.Stderr))
+	}
+
+	_ = initLogger(logLevel, dryRun)
+
+	slog.Info("Starting autoreleasetagger")
+	if dryRun {
+		slog.Debug("Running in dry-run mode, skipping actual operations")
+	}
+	slog.Info("Using root directory", "root", root)
 
 	if err := run(dryRun, remote, disablePush, root, version, excludedModules, untaggedModules, excludedDirs); err != nil {
 		renderError(os.Stderr, err, format)
@@ -594,33 +619,7 @@ func checkTagsExist(root, remote string, tags []string) error {
 	// Query the remote for all matching tags in one ls-remote call. Skip if the
 	// remote is empty (e.g. in tests that pass "test-remote" with no actual remote).
 	if remote != "" {
-		remoteRefs, err := runCommandWithOutput(root, "git", "ls-remote", "--tags", remote)
-		if err == nil && strings.TrimSpace(remoteRefs) != "" {
-			// Build a map of refname -> commit from the ls-remote output.
-			// Each line is: "<commit>\trefs/tags/<tag>" or "<commit>\trefs/tags/<tag>^{}"
-			// The "^{}" suffix is the peeled (dereferenced) commit for annotated tags;
-			// we prefer the peeled entry when present.
-			peeledCommit := make(map[string]string) // tag -> commit (peeled preferred)
-			for _, line := range strings.Split(remoteRefs, "\n") {
-				parts := strings.SplitN(line, "\t", 2)
-				if len(parts) != 2 {
-					continue
-				}
-				commit, ref := parts[0], parts[1]
-				const prefix = "refs/tags/"
-				if !strings.HasPrefix(ref, prefix) {
-					continue
-				}
-				tagName := strings.TrimPrefix(ref, prefix)
-				peeled := strings.HasSuffix(tagName, "^{}")
-				if peeled {
-					tagName = strings.TrimSuffix(tagName, "^{}")
-				}
-				// Prefer the peeled (dereferenced) commit; only set if not already set.
-				if peeled || peeledCommit[tagName] == "" {
-					peeledCommit[tagName] = commit
-				}
-			}
+		if peeledCommit, err := listRemoteTagCommits(root, remote, tags); err == nil {
 			for _, tag := range tags {
 				if seen[tag] {
 					continue // already reported from local

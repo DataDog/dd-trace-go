@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 )
@@ -597,4 +598,135 @@ func TestGetInt64WithValidator(t *testing.T) {
 			assert.Equal(t, tc.expected, p.GetInt64WithValidator("OTEL_BLRP_SCHEDULE_DELAY", defaultValue, isPositive))
 		})
 	}
+}
+
+// testTagsSource is a testConfigSource that hands over its tags directly.
+type testTagsSource struct {
+	*testConfigSource
+	tagMap map[string]string
+}
+
+func (s *testTagsSource) tags(string) map[string]string { return s.tagMap }
+
+func TestGetTagsWithOrigin(t *testing.T) {
+	t.Run("returns the tags of a tagsSource as is", func(t *testing.T) {
+		want := map[string]string{"a:b": "x,y=z", "k": "hello world"}
+		source := &testTagsSource{
+			testConfigSource: newTestConfigSource(map[string]string{"DD_TAGS": "ignored"}, telemetry.OriginEnvVar),
+			tagMap:           want,
+		}
+
+		tags, origin := newTestProvider(source).GetTagsWithOrigin("DD_TAGS")
+
+		assert.Equal(t, want, tags)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+	})
+
+	t.Run("parses the string of a plain source", func(t *testing.T) {
+		source := newTestConfigSource(map[string]string{"DD_TAGS": "a:b,c:d"}, telemetry.OriginEnvVar)
+
+		tags, _ := newTestProvider(source).GetTagsWithOrigin("DD_TAGS")
+
+		assert.Equal(t, map[string]string{"a": "b", "c": "d"}, tags)
+	})
+
+	t.Run("returns no tags and the default origin without a source value", func(t *testing.T) {
+		source := newTestConfigSource(nil, telemetry.OriginEnvVar)
+
+		tags, origin := newTestProvider(source).GetTagsWithOrigin("DD_TAGS")
+
+		assert.Nil(t, tags)
+		assert.Equal(t, telemetry.OriginDefault, origin)
+	})
+
+	t.Run("picks the same winner as GetStringWithOrigin", func(t *testing.T) {
+		managed := newTestConfigSource(map[string]string{"DD_TAGS": "from:managed"}, telemetry.OriginManagedStableConfig)
+		envVar := newTestConfigSource(map[string]string{"DD_TAGS": "from:env_var"}, telemetry.OriginEnvVar)
+		otel := &testTagsSource{
+			testConfigSource: newTestConfigSource(map[string]string{"DD_TAGS": "from:otel"}, telemetry.OriginEnvVar),
+			tagMap:           map[string]string{"from": "otel"},
+		}
+		local := newTestConfigSource(map[string]string{"DD_TAGS": "from:local"}, telemetry.OriginLocalStableConfig)
+		for name, sources := range map[string][]configSource{
+			"managed, env, otel, local": {managed, envVar, otel, local},
+			"env, otel":                 {envVar, otel},
+			"otel, local":               {otel, local},
+			"otel only":                 {otel},
+			"local only":                {local},
+			"none":                      {},
+		} {
+			p := newTestProvider(sources...)
+			wantRaw, wantOrigin := p.GetStringWithOrigin("DD_TAGS", "")
+
+			tags, origin := p.GetTagsWithOrigin("DD_TAGS")
+
+			assert.Equal(t, wantOrigin, origin, name)
+			if wantRaw == "" {
+				assert.Empty(t, tags, name)
+				continue
+			}
+			assert.Equal(t, wantRaw[len("from:"):], tags["from"], name)
+		}
+	})
+
+	t.Run("DD_TAGS set to a comma still wins over OTEL_RESOURCE_ATTRIBUTES", func(t *testing.T) {
+		t.Setenv("DD_TAGS", ",")
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "a=b")
+
+		tags, origin := New().GetTagsWithOrigin("DD_TAGS")
+
+		assert.Empty(t, tags)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+	})
+
+	t.Run("reports the same telemetry as GetStringWithOrigin", func(t *testing.T) {
+		newSources := func() []configSource {
+			return []configSource{
+				newTestConfigSource(map[string]string{"DD_TAGS": "a:b"}, telemetry.OriginEnvVar),
+				newTestConfigSource(map[string]string{"DD_TAGS": "c:d"}, telemetry.OriginLocalStableConfig),
+			}
+		}
+		record := func(lookup func(*Provider)) []telemetry.Configuration {
+			client := new(telemetrytest.RecordClient)
+			defer telemetry.MockClient(client)()
+			lookup(newTestProvider(newSources()...))
+			configs := make([]telemetry.Configuration, 0, len(client.Configuration))
+			for _, c := range client.Configuration {
+				c.SeqID = 0
+				configs = append(configs, c)
+			}
+			return configs
+		}
+
+		got := record(func(p *Provider) { p.GetTagsWithOrigin("DD_TAGS") })
+		want := record(func(p *Provider) { p.GetStringWithOrigin("DD_TAGS", "") })
+
+		assert.NotEmpty(t, want)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("returns the decoded OTEL_RESOURCE_ATTRIBUTES tags", func(t *testing.T) {
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "resource.test=comma%2Cequals%3Dvalue")
+
+		tags, origin := New().GetTagsWithOrigin("DD_TAGS")
+
+		assert.Equal(t, map[string]string{"resource.test": "comma,equals=value"}, tags)
+		assert.Equal(t, telemetry.OriginEnvVar, origin)
+	})
+
+	t.Run("fires the OTel side effects once per lookup", func(t *testing.T) {
+		rl := new(log.RecordLogger)
+		defer log.UseLogger(rl)()
+		client := new(telemetrytest.RecordClient)
+		defer telemetry.MockClient(client)()
+		t.Setenv("DD_TAGS", "k:v")
+		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "other=x")
+
+		tags, _ := New().GetTagsWithOrigin("DD_TAGS")
+
+		assert.Equal(t, map[string]string{"k": "v"}, tags)
+		assert.Len(t, rl.Logs(), 1)
+		hiding := client.Count(telemetry.NamespaceTracers, "otel.env.hiding", []string{"config_datadog:dd_tags", "config_opentelemetry:otel_resource_attributes"})
+		assert.EqualValues(t, 1, hiding.Get())
+	})
 }

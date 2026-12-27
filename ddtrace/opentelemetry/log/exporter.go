@@ -92,7 +92,7 @@ func newOTLPExporter(ctx context.Context, httpOpts []otlploghttp.Option, grpcOpt
 		exporter, err = newOTLPGRPCExporter(ctx, grpcOpts...)
 		protocolTag = protocolGRPC
 	case "http/json":
-		exporter = newJSONExporter()
+		exporter, err = newJSONExporter()
 		encodingTag = encodingJSON
 	default:
 		exporter, err = newOTLPHTTPExporter(ctx, httpOpts...)

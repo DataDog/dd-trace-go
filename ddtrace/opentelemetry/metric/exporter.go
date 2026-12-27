@@ -98,7 +98,7 @@ func newDatadogOTLPExporter(ctx context.Context, httpOpts []otlpmetrichttp.Optio
 				log.Warn("WithHTTPExporter options are ignored when OTEL_EXPORTER_OTLP_METRICS_PROTOCOL is http/json") //errtrack:ignore unsupported user configuration
 			})
 		}
-		exporter = newJSONExporter(temporality)
+		exporter, err = newJSONExporter(temporality)
 		protocolTag = protocolHTTP
 		encodingTag = encodingJSON
 	default:

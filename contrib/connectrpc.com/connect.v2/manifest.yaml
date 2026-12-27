@@ -1,0 +1,15 @@
+_v: 1
+name: connectrpc.com/connect/v2
+display_name: Connect v2
+description: Instruments Connect RPC v2 clients and servers through interceptors, tracing unary and streaming calls and
+  individual stream messages across Connect, gRPC, and gRPC-Web protocols and in-process transports, with trace-context
+  propagation.
+packages:
+- name: connectrpc.com/connect/v2
+category:
+- rpc.client
+- rpc.server
+systems:
+- connectrpc
+- grpc
+creation_date: '2026-10-30'

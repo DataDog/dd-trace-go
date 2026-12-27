@@ -6,7 +6,7 @@ module example.com/echodep
 go 1.26.0
 
 require (
-	github.com/labstack/echo/v4 v4.16.1
+	github.com/labstack/echo/v4 v4.16.3
 	github.com/labstack/echo/v5 v5.4.1
 )
 
