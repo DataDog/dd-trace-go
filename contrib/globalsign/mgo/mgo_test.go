@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -106,6 +107,27 @@ func TestIter_NoSpanKind(t *testing.T) {
 		}
 	}
 	assert.Equal(3, numSpanKindClient, "Iter() should not get span.kind tag")
+}
+
+// Queries share their collection's tags, so creating iterators must not write to them.
+func TestConcurrentIter(t *testing.T) {
+	session, err := Dial(mongodb3URL)
+	require.NoError(t, err)
+	defer session.Close()
+
+	collection := session.DB("my_db").C("MyCollection")
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				assert.NoError(t, collection.Find(nil).Iter().Close())
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestCollection_Insert(t *testing.T) {

@@ -10,6 +10,7 @@
 package mgo // import "github.com/DataDog/dd-trace-go/contrib/globalsign/mgo/v2"
 
 import (
+	"maps"
 	"math"
 	"net"
 	"strings"
@@ -96,6 +97,14 @@ func newChildSpanFromContext(cfg *mongoConfig, tags map[string]string) *tracer.S
 		span.SetTag(key, value)
 	}
 	return span
+}
+
+// newIterSpan starts the span for creating an iterator, which does not get a
+// span.kind tag. It copies tags because queries share their collection's map.
+func newIterSpan(cfg *mongoConfig, tags map[string]string) *tracer.Span {
+	t := maps.Clone(tags)
+	t["createChild"] = "true" // flag to tell newChildSpanFromContext not to set span.kind
+	return newChildSpanFromContext(cfg, t)
 }
 
 // Run invokes and traces Session.Run
