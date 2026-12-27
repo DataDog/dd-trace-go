@@ -357,6 +357,25 @@ func (h *hangingConnector) Driver() driver.Driver {
 	return h
 }
 
+type closingConnector struct {
+	hangingConnector
+	closed int
+	err    error
+}
+
+func (c *closingConnector) Close() error {
+	c.closed++
+	return c.err
+}
+
+func TestOpenDBClosesConnector(t *testing.T) {
+	connector := &closingConnector{err: errors.New("close failed")}
+	db := OpenDB(connector)
+
+	assert.ErrorIs(t, db.Close(), connector.err)
+	assert.Equal(t, 1, connector.closed)
+}
+
 func TestConnectCancelledCtx(t *testing.T) {
 	mockTracer := mocktracer.Start()
 	defer mockTracer.Stop()
