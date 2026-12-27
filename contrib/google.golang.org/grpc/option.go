@@ -204,10 +204,16 @@ func WithUntracedMethods(ms ...string) OptionFn {
 	}
 }
 
-// WithServiceInfo gives StreamServerInterceptor the services registered on
-// the server, usually through (*grpc.Server).GetServiceInfo. Only
-// StreamServerInterceptor uses it. The unary interceptor and the stats
-// handlers ignore it.
+// WithServiceInfo gives StreamServerInterceptor and NewServerStatsHandler the
+// services registered on the server, usually through
+// (*grpc.Server).GetServiceInfo. The unary interceptor and the client
+// interceptors ignore it.
+//
+// The stats handler never sees the handler gRPC picked, so it cannot use the
+// nil-server rule below. With this option it looks the requested method up in
+// the registered services instead, and a method that is not there gets the
+// "_OTHER" resource with the requested method in the rpc.method_original tag,
+// the same way the stream interceptor reports an unknown-service call (#5813).
 //
 // By default, StreamServerInterceptor treats a call as served by
 // grpc.UnknownServiceHandler when grpc passes it a nil server and a bidi
