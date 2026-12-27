@@ -399,6 +399,54 @@ func TestHTTPServerPanic(t *testing.T) {
 	}
 }
 
+func TestHTTPServerPanicTracerRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name                              string
+		proxyStack, requestStack, noStack bool
+	}{
+		{"disable after proxy", true, false, false},
+		{"enable after proxy", false, true, false},
+		{"middleware override", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start := func(enabled bool) {
+				t.Helper()
+				require.NoError(t, tracer.Start(tracer.WithAgentAddr("127.0.0.1:0"), tracer.WithDebugStack(enabled)))
+			}
+			start(tc.proxyStack)
+			defer tracer.Stop()
+			proxy := tracer.StartSpan("proxy")
+			defer proxy.Finish()
+			start(tc.requestStack)
+			request := tracer.StartSpan("request", tracer.ChildOf(proxy.Context()))
+			defer request.Finish()
+
+			cfg := config{noDebugStack: tc.noStack}
+			var record func(*tracer.Span)
+			func() {
+				defer func() { record = cfg.captureHTTPPanic(recover(), request, proxy) }()
+				panicInKratosHandler("boom")
+			}()
+			require.NotNil(t, record)
+			check := func(span *tracer.Span, wantStack bool) {
+				t.Helper()
+				record(span)
+				tags := span.AsMap()
+				assert.Equal(t, "handler panicked", tags[ext.ErrorMsg])
+				for _, key := range []string{ext.ErrorStack, ext.ErrorHandlingStack} {
+					if wantStack {
+						assert.Contains(t, tags[key], "panicInKratosHandler")
+					} else {
+						assert.NotContains(t, tags, key)
+					}
+				}
+			}
+			check(proxy, tc.proxyStack && !tc.noStack)
+			check(request, tc.requestStack && !tc.noStack)
+		})
+	}
+}
+
 func TestHTTPServerPanicStatus(t *testing.T) {
 	t.Cleanup(httptrace.ResetCfg)
 	t.Setenv("DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED", "true")

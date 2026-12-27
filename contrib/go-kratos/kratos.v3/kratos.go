@@ -197,7 +197,7 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 			defer func() {
 				if !completed {
 					recovered = recover()
-					pending = httptrace.CapturePanic(recovered, cfg.noDebugStack || !span.DebugStackEnabled())
+					pending = cfg.captureHTTPPanic(recovered, span, inferredSpan)
 					if recovered != nil {
 						recordPanic = pending
 						panic(recovered)
@@ -215,6 +215,13 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 		}
 		return reply, err
 	}
+}
+
+func (cfg *config) captureHTTPPanic(value any, span, inferredSpan *tracer.Span) func(*tracer.Span) {
+	// A tracer restart between span starts can give them different settings.
+	// Capture once if either needs the stack; each span applies its own policy.
+	noStack := cfg.noDebugStack || (!span.DebugStackEnabled() && !inferredSpan.DebugStackEnabled())
+	return httptrace.CapturePanic(value, noStack)
 }
 
 func (cfg *config) finishHTTPServer(span, inferredSpan *tracer.Span, tr transport.Transporter, err error, recordPanic func(*tracer.Span), code int) {
