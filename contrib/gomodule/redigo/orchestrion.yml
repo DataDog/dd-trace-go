@@ -9,26 +9,15 @@ meta:
   description: Redigo is a Go client for the Redis database.
 
 aspects:
-  # The closure takes the call's arguments as written, so they are resolved and
-  # evaluated where the caller wrote them, also when the options are spread.
+  # The calls are redirected to functions with the signatures of redigo's own, so
+  # no generated code shares a scope with the caller's arguments.
   ##############################################################################
   # Dial
   - id: Dial
     join-point:
       function-call: github.com/gomodule/redigo/redis.Dial
     advice:
-      - wrap-expression:
-          imports:
-            redigo: github.com/gomodule/redigo/redis
-            redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
-          template: |-
-            func(network, address string, options ...redigo.DialOption) (redigo.Conn, error) {
-              var anyOptions []interface{}
-              for _, option := range options {
-                anyOptions = append(anyOptions, option)
-              }
-              return redigotrace.Dial(network, address, anyOptions...)
-            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
+      - replace-function: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2.OrchestrionDial
 
   ##############################################################################
   # DialContext
@@ -36,19 +25,7 @@ aspects:
     join-point:
       function-call: github.com/gomodule/redigo/redis.DialContext
     advice:
-      - wrap-expression:
-          imports:
-            context: context
-            redigo: github.com/gomodule/redigo/redis
-            redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
-          template: |-
-            func(ctx context.Context, network, address string, options ...redigo.DialOption) (redigo.Conn, error) {
-              var anyOptions []interface{}
-              for _, option := range options {
-                anyOptions = append(anyOptions, option)
-              }
-              return redigotrace.DialContext(ctx, network, address, anyOptions...)
-            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
+      - replace-function: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2.OrchestrionDialContext
 
   ##############################################################################
   # DialURL
@@ -56,15 +33,4 @@ aspects:
     join-point:
       function-call: github.com/gomodule/redigo/redis.DialURL
     advice:
-      - wrap-expression:
-          imports:
-            redigo: github.com/gomodule/redigo/redis
-            redigotrace: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2
-          template: |-
-            func(rawurl string, options ...redigo.DialOption) (redigo.Conn, error) {
-              var anyOptions []interface{}
-              for _, option := range options {
-                anyOptions = append(anyOptions, option)
-              }
-              return redigotrace.DialURL(rawurl, anyOptions...)
-            }({{ range $i, $arg := .AST.Args }}{{ if $i }}, {{ end }}{{ $arg }}{{ end }}{{ if .AST.Ellipsis }}...{{ end }})
+      - replace-function: github.com/DataDog/dd-trace-go/contrib/gomodule/redigo/v2.OrchestrionDialURL

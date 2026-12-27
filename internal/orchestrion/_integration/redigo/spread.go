@@ -38,6 +38,12 @@ func dialWithConfig(opts dialConfig) (redis.Conn, error) {
 	return redis.Dial(opts.network, opts.addr, opts.options...)
 }
 
+// The parameters are named after predeclared identifiers and a package on
+// purpose, see dialWithConfig.
+func dialWithShadowedNames(append int, string bool, context []byte, addr dialConfig) (redis.Conn, error) {
+	return redis.Dial(addr.network, addr.addr)
+}
+
 // The parameter is named len on purpose, see dialWithConfig.
 func dialContextWithShadowedLen(ctx context.Context, len string, options []redis.DialOption) (redis.Conn, error) {
 	return redis.DialContext(ctx, "tcp", len, options...)
@@ -95,6 +101,7 @@ func (tc *TestCaseSpread) Run(ctx context.Context, t *testing.T) {
 
 	ping(dialWithConfig(dialConfig{network: "tcp", addr: tc.addr}))
 	ping(dialContextWithShadowedLen(ctx, tc.addr, nil))
+	ping(dialWithShadowedNames(0, false, nil, dialConfig{network: "tcp", addr: tc.addr}))
 
 	// Arguments are evaluated left to right, as in the call that was written.
 	ping(redis.Dial(arg("network", "tcp"), arg("address", tc.addr), options()...))
@@ -107,7 +114,7 @@ func (tc *TestCaseSpread) Run(ctx context.Context, t *testing.T) {
 
 func (*TestCaseSpread) ExpectedSpanCount() int {
 	// test.root and one PING per connection.
-	return 5
+	return 6
 }
 
 func (*TestCaseSpread) ExpectedTraces() trace.Traces {
@@ -120,7 +127,7 @@ func (*TestCaseSpread) ExpectedTraces() trace.Traces {
 	return trace.Traces{
 		{
 			Tags:     map[string]any{"name": "test.root"},
-			Children: trace.Traces{ping(), ping(), ping(), ping()},
+			Children: trace.Traces{ping(), ping(), ping(), ping(), ping()},
 		},
 	}
 }
