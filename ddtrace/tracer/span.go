@@ -248,6 +248,17 @@ func (s *Span) Context() *SpanContext {
 	return s.context
 }
 
+// DebugStackEnabled reports whether the tracer enabled error stack collection
+// when it created this span. Individual integrations may also opt out.
+func (s *Span) DebugStackEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.noDebugStack
+}
+
 type spanSnapshot struct {
 	env           string
 	version       string
@@ -1073,6 +1084,11 @@ func (s *Span) setTagPanicLocked(p sharedinternal.PanicError) {
 	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(p.Value))
 	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", p.Value))
 	if p.NoStack || s.noDebugStack {
+		// The handler may have already recorded a different error on this span.
+		for _, key := range []string{ext.ErrorStack, ext.ErrorHandlingStack} {
+			s.meta.Delete(key)
+			delete(s.metrics, key)
+		}
 		return
 	}
 	stack := p.Stack

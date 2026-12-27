@@ -359,7 +359,13 @@ func TestHTTPServerPanic(t *testing.T) {
 			}
 			srv := kratoshttp.NewServer(srvOpts...)
 			srv.Route("/").GET("/panic", func(ctx kratoshttp.Context) error {
-				_, err := ctx.Middleware(func(context.Context, any) (any, error) {
+				_, err := ctx.Middleware(func(ctx context.Context, _ any) (any, error) {
+					if tc.noStack {
+						span, ok := tracer.SpanFromContext(ctx)
+						require.True(t, ok)
+						span.SetTag(ext.ErrorStack, "previous error")
+						span.SetTag(ext.ErrorHandlingStack, "previous handler")
+					}
 					panicInKratosHandler(tc.value)
 					return nil, nil
 				})(ctx, nil)

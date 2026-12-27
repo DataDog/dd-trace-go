@@ -2226,6 +2226,24 @@ func BenchmarkHTTPServerMiddleware(b *testing.B) {
 	})
 }
 
+func BenchmarkHTTPServerPanicNoStack(b *testing.B) {
+	tracer.Start(tracer.WithLogger(discardLogger{}), tracer.WithDebugStack(false))
+	defer tracer.Stop()
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/panic", nil)
+	require.NoError(b, err)
+	ctx := transport.NewServerContext(context.Background(), &testTransport{
+		kind: transport.KindHTTP, header: testHeader{}, request: req, pathTemplate: "/panic",
+	})
+	handler := Server()(func(context.Context, any) (any, error) { panic("boom") })
+	b.ReportAllocs()
+	for b.Loop() {
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = handler(ctx, nil)
+		}()
+	}
+}
+
 type discardLogger struct{}
 
 func (discardLogger) Log(string) {}

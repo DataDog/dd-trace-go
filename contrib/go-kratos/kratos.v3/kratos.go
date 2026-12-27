@@ -180,33 +180,14 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 
 		var recordPanic func(*tracer.Span)
 		defer func() {
-			requestErr := err
-			finish := func(code int) {
-				if recordPanic != nil {
-					// A committed or recovered 5xx describes the response, not
-					// the cause of the failure. Keep the original panic error.
-					for _, s := range []*tracer.Span{span, inferredSpan} {
-						if s == nil {
-							continue
-						}
-						if code > 0 {
-							setHTTPStatus(s, code, cfg)
-						}
-						recordPanic(s)
-						s.Finish()
-					}
-					return
-				}
-				finishSpan(span, tr, requestErr, ext.SpanKindServer, cfg, code, nil)
-				if inferredSpan != nil {
-					finishInferredHTTPSpan(inferredSpan, requestErr, cfg, code)
-				}
-			}
 			if state, ok := ctx.Value(httpResponseKey{}).(*httpResponseState); ok {
-				state.register(finish)
-			} else {
-				finish(0)
+				requestErr, panicFn := err, recordPanic
+				state.register(func(code int) {
+					cfg.finishHTTPServer(span, inferredSpan, tr, requestErr, panicFn, code)
+				})
+				return
 			}
+			cfg.finishHTTPServer(span, inferredSpan, tr, err, recordPanic, 0)
 		}()
 
 		completed := false
@@ -216,7 +197,7 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 			defer func() {
 				if !completed {
 					recovered = recover()
-					pending = httptrace.CapturePanic(recovered, cfg.noDebugStack)
+					pending = httptrace.CapturePanic(recovered, cfg.noDebugStack || !span.DebugStackEnabled())
 					if recovered != nil {
 						recordPanic = pending
 						panic(recovered)
@@ -233,6 +214,28 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 			panic(recovered)
 		}
 		return reply, err
+	}
+}
+
+func (cfg *config) finishHTTPServer(span, inferredSpan *tracer.Span, tr transport.Transporter, err error, recordPanic func(*tracer.Span), code int) {
+	if recordPanic != nil {
+		// A committed or recovered 5xx describes the response, not
+		// the cause of the failure. Keep the original panic error.
+		for _, s := range []*tracer.Span{span, inferredSpan} {
+			if s == nil {
+				continue
+			}
+			if code > 0 {
+				setHTTPStatus(s, code, cfg)
+			}
+			recordPanic(s)
+			s.Finish()
+		}
+		return
+	}
+	finishSpan(span, tr, err, ext.SpanKindServer, cfg, code, nil)
+	if inferredSpan != nil {
+		finishInferredHTTPSpan(inferredSpan, err, cfg, code)
 	}
 }
 
