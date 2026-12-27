@@ -258,6 +258,39 @@ func hasNumericComponent(name, prefix string) bool {
 	return true
 }
 
+// CapturePanic returns the stack of the panicking goroutine, starting at the
+// function that raised the first panic, or at the caller of RecordPanic
+// outside of a panic.
+func CapturePanic() string {
+	// A capture keeps only the innermost and outermost frames of a stack
+	// deeper than its depth, so the first runtime.gopanic boundary is located
+	// before the reported stack is limited.
+	stack := SkipAndCaptureWithInternalFrames(1024, 1)
+	panicking := false
+	for i, f := range slices.Backward(stack) {
+		if f.Namespace == "runtime" && f.Function == "gopanic" {
+			stack, panicking = stack[i+1:], true
+			break
+		}
+	}
+	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
+		stack = stack[1:]
+	}
+	// Cap the reported stack at the default tracer error stack depth.
+	if len(stack) > 32 {
+		stack = stack[:32]
+	}
+	return Format(stack)
+}
+
+func isPanicMachinery(pkg string, panicking bool) bool {
+	if pkg == "runtime" || strings.HasPrefix(pkg, "internal/runtime/") {
+		return true
+	}
+	return !panicking && (pkg == "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer" ||
+		pkg == "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace")
+}
+
 // Capture create a new stack trace from the current call stack
 func Capture() StackTrace {
 	return SkipAndCaptureWithDepth(defaultMaxDepth, 1)

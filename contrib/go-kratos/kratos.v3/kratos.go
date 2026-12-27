@@ -173,50 +173,52 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 			call = &callState{grpcMethod: ext.SpanKindServer + ":" + tr.Operation(), grpcSpan: span}
 			spanCtx = context.WithValue(spanCtx, component, call)
 		}
-		defer func() {
-			if tr.Kind() == transport.KindHTTP {
-				if state, ok := ctx.Value(httpResponseKey{}).(*httpResponseState); ok {
-					requestErr, inferred := err, inferredSpan
-					state.register(func(code int) {
-						finishSpan(span, tr, requestErr, ext.SpanKindServer, cfg, code, nil)
-						if inferred != nil {
-							finishInferredHTTPSpan(inferred, requestErr, cfg, code)
-						}
-					})
-					return
-				}
-			}
-			finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0, call)
-			if inferredSpan != nil {
-				finishInferredHTTPSpan(inferredSpan, err, cfg, 0)
-			}
-		}()
 		if tr.Kind() != transport.KindHTTP {
+			defer func() { finishSpan(span, tr, err, ext.SpanKindServer, cfg, 0, call) }()
 			return handler(spanCtx, req)
 		}
 
-		// Record the panic while its stack is still available. The deferred
-		// finish above can then use the actual response status, if any.
-		recordPanic := func(v any) {
-			for _, s := range []*tracer.Span{span, inferredSpan} {
-				if s == nil || v == http.ErrAbortHandler {
-					continue
+		var recordPanic func(*tracer.Span)
+		defer func() {
+			requestErr := err
+			finish := func(code int) {
+				if recordPanic != nil {
+					// A committed or recovered 5xx describes the response, not
+					// the cause of the failure. Keep the original panic error.
+					for _, s := range []*tracer.Span{span, inferredSpan} {
+						if s == nil {
+							continue
+						}
+						if code > 0 {
+							setHTTPStatus(s, code, cfg)
+						}
+						recordPanic(s)
+						s.Finish()
+					}
+					return
 				}
-				httptrace.RecordPanic(s, v)
-				if cfg.noDebugStack {
-					s.SetTag(ext.ErrorStack, "")
-					s.SetTag(ext.ErrorHandlingStack, "")
+				finishSpan(span, tr, requestErr, ext.SpanKindServer, cfg, code, nil)
+				if inferredSpan != nil {
+					finishInferredHTTPSpan(inferredSpan, requestErr, cfg, code)
 				}
 			}
-		}
+			if state, ok := ctx.Value(httpResponseKey{}).(*httpResponseState); ok {
+				state.register(finish)
+			} else {
+				finish(0)
+			}
+		}()
+
 		completed := false
 		var recovered any
+		var pending func(*tracer.Span)
 		func() {
 			defer func() {
 				if !completed {
 					recovered = recover()
+					pending = httptrace.CapturePanic(recovered, cfg.noDebugStack)
 					if recovered != nil {
-						recordPanic(recovered)
+						recordPanic = pending
 						panic(recovered)
 					}
 				}
@@ -227,7 +229,7 @@ func (cfg *config) server(handler middleware.Handler) middleware.Handler {
 		// With GODEBUG=panicnil=1, recovering panic(nil) returns nil.
 		// Unlike runtime.Goexit, it returns control to this point.
 		if !completed {
-			recordPanic(recovered)
+			recordPanic = pending
 			panic(recovered)
 		}
 		return reply, err

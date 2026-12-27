@@ -14,6 +14,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/stacktrace"
 )
 
 // RecordPanic sets the recovered panic value v as the error of span, with a stack that starts where it panicked.
@@ -32,6 +33,24 @@ func recordPanic(span *tracer.Span, v any, noStack bool) {
 		v = new(runtime.PanicNilError)
 	}
 	span.SetTag(ext.Error, internal.PanicError{Value: v, NoStack: noStack})
+}
+
+// CapturePanic snapshots a recovered HTTP panic before the handler unwinds.
+// The returned function records it on a span later, once the caller has
+// distinguished a legacy panic(nil) from runtime.Goexit. It is nil for
+// http.ErrAbortHandler, which is not a handler failure.
+func CapturePanic(v any, noStack bool) func(*tracer.Span) {
+	if v == http.ErrAbortHandler {
+		return nil
+	}
+	if v == nil {
+		v = new(runtime.PanicNilError)
+	}
+	p := internal.PanicError{Value: v, NoStack: noStack}
+	if !noStack {
+		p.Stack = stacktrace.CapturePanic()
+	}
+	return func(span *tracer.Span) { span.SetTag(ext.Error, p) }
 }
 
 // noDebugStackFinishOpts reports whether any of the finish options sets

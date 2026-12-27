@@ -13,10 +13,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-kratos/kratos/v3/transport"
 	kratoshttp "github.com/go-kratos/kratos/v3/transport/http"
@@ -327,6 +329,8 @@ func TestHTTPResponseFilterWriter(t *testing.T) {
 	}
 }
 
+func panicInKratosHandler(v any) { panic(v) }
+
 func TestHTTPServerPanic(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -356,7 +360,8 @@ func TestHTTPServerPanic(t *testing.T) {
 			srv := kratoshttp.NewServer(srvOpts...)
 			srv.Route("/").GET("/panic", func(ctx kratoshttp.Context) error {
 				_, err := ctx.Middleware(func(context.Context, any) (any, error) {
-					panic(tc.value)
+					panicInKratosHandler(tc.value)
+					return nil, nil
 				})(ctx, nil)
 				return err
 			})
@@ -372,6 +377,8 @@ func TestHTTPServerPanic(t *testing.T) {
 			}
 			if tc.value == nil {
 				assert.Equal(t, "*runtime.PanicNilError", span.Tag(ext.ErrorType))
+				assert.Contains(t, span.Tag(ext.ErrorStack), "panicInKratosHandler")
+				assert.Contains(t, span.Tag(ext.ErrorHandlingStack), "panicInKratosHandler")
 				return
 			}
 			assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
@@ -380,10 +387,78 @@ func TestHTTPServerPanic(t *testing.T) {
 				assert.Empty(t, span.Tag(ext.ErrorStack))
 				assert.Empty(t, span.Tag(ext.ErrorHandlingStack))
 			} else {
-				assert.Contains(t, span.Tag(ext.ErrorStack), "TestHTTPServerPanic")
+				assert.Contains(t, span.Tag(ext.ErrorStack), "panicInKratosHandler")
 			}
 		})
 	}
+}
+
+func TestHTTPServerPanicStatus(t *testing.T) {
+	t.Cleanup(httptrace.ResetCfg)
+	t.Setenv("DD_TRACE_INFERRED_PROXY_SERVICES_ENABLED", "true")
+	httptrace.ResetCfg()
+	for _, committed := range []bool{false, true} {
+		t.Run("committed="+strconv.FormatBool(committed), func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+			h := HTTPServerFilter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer func() {
+					assert.Equal(t, "boom", recover())
+					if !committed {
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}()
+				tr := &testTransport{kind: transport.KindHTTP, header: testHeader{}, request: r}
+				ctx := transport.NewServerContext(r.Context(), tr)
+				_, _ = Server()(func(context.Context, any) (any, error) {
+					if committed {
+						w.WriteHeader(http.StatusServiceUnavailable)
+					}
+					panicInKratosHandler("boom")
+					return nil, nil
+				})(ctx, nil)
+			}))
+			req := httptest.NewRequest(http.MethodGet, "/panic", nil)
+			req.Header.Set(httptrace.ProxyHeaderSystem, "aws-apigateway")
+			req.Header.Set(httptrace.ProxyHeaderStartTimeMs, strconv.FormatInt(time.Now().Add(-time.Second).UnixMilli(), 10))
+			req.Header.Set(httptrace.ProxyHeaderPath, "/panic")
+			req.Header.Set(httptrace.ProxyHeaderHTTPMethod, http.MethodGet)
+			req.Header.Set(httptrace.ProxyHeaderDomain, "api.example.com")
+			req.Header.Set(httptrace.ProxyHeaderStage, "prod")
+			rw := httptest.NewRecorder()
+			h.ServeHTTP(rw, req)
+			if committed {
+				require.Equal(t, http.StatusServiceUnavailable, rw.Code)
+			} else {
+				require.Equal(t, http.StatusInternalServerError, rw.Code)
+			}
+			require.Len(t, mt.FinishedSpans(), 2)
+			for _, span := range mt.FinishedSpans() {
+				assert.Equal(t, strconv.Itoa(rw.Code), span.Tag(ext.HTTPCode))
+				assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
+				assert.Equal(t, "string", span.Tag(ext.ErrorType))
+				assert.Contains(t, span.Tag(ext.ErrorStack), "panicInKratosHandler")
+			}
+		})
+	}
+}
+
+func TestHTTPServerGoexit(t *testing.T) {
+	t.Setenv("GODEBUG", "panicnil=1")
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx := transport.NewServerContext(context.Background(), &testTransport{kind: transport.KindHTTP, header: testHeader{}})
+		_, _ = Server()(func(context.Context, any) (any, error) {
+			runtime.Goexit()
+			return nil, nil
+		})(ctx, nil)
+	}()
+	<-done
+	require.Len(t, mt.FinishedSpans(), 1)
+	assert.Nil(t, mt.FinishedSpans()[0].Tag(ext.ErrorMsg))
 }
 
 func TestHTTPResponseFilterPanic(t *testing.T) {

@@ -38,4 +38,5 @@ type StatusError struct {
 type PanicError struct {
 	Value   any
 	NoStack bool
+	Stack   string // Optional panic stack captured before the handler unwound.
 }
