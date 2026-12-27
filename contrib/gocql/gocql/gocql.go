@@ -223,7 +223,8 @@ func (tq *Query) ScanCAS(dest ...interface{}) (applied bool, err error) {
 // native gocql types instead of wrapped types.
 type Iter struct {
 	*gocql.Iter
-	span *tracer.Span
+	span   *tracer.Span
+	params params
 }
 
 // Iter starts a new span at query.Iter call.
@@ -237,7 +238,7 @@ func (tq *Query) Iter() *Iter {
 	if len(columns) > 0 {
 		span.SetTag(ext.CassandraKeyspace, columns[0].Keyspace)
 	}
-	tIter := &Iter{iter, span}
+	tIter := &Iter{iter, span, tq.params}
 	if tIter.Host() != nil {
 		tIter.span.SetTag(ext.TargetHost, tIter.Iter.Host().HostID())
 		tIter.span.SetTag(ext.TargetPort, strconv.Itoa(tIter.Iter.Host().Port()))
@@ -257,10 +258,7 @@ func (tq *Query) Iter() *Iter {
 // Close closes the Iter and finish the span created on Iter call.
 func (tIter *Iter) Close() error {
 	err := tIter.Iter.Close()
-	if err != nil {
-		tIter.span.SetTag(ext.Error, err)
-	}
-	tIter.span.Finish()
+	finishSpan(tIter.span, err, tIter.params)
 	return err
 }
 
@@ -270,7 +268,8 @@ func (tIter *Iter) Close() error {
 // native gocql types instead of wrapped types.
 type Scanner struct {
 	gocql.Scanner
-	span *tracer.Span
+	span   *tracer.Span
+	params params
 }
 
 // Scanner returns a row Scanner which provides an interface to scan rows in a
@@ -280,16 +279,14 @@ func (tIter *Iter) Scanner() gocql.Scanner {
 	return &Scanner{
 		Scanner: tIter.Iter.Scanner(),
 		span:    tIter.span,
+		params:  tIter.params,
 	}
 }
 
 // Err calls the wrapped Scanner.Err, releasing the Scanner resources and closing the span.
 func (s *Scanner) Err() error {
 	err := s.Scanner.Err()
-	if err != nil {
-		s.span.SetTag(ext.Error, err)
-	}
-	s.span.Finish()
+	finishSpan(s.span, err, s.params)
 	return err
 }
 

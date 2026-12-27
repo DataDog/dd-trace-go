@@ -270,6 +270,36 @@ func TestErrNotFound(t *testing.T) {
 	})
 }
 
+func TestIterErrorCheck(t *testing.T) {
+	// A closed session returns gocql.ErrSessionClosed for every query.
+	session := &gocql.Session{}
+	session.Close()
+
+	calls := map[string]func(*Query) error{
+		"Exec":    func(q *Query) error { return q.Exec() },
+		"Iter":    func(q *Query) error { return q.Iter().Close() },
+		"Scanner": func(q *Query) error { return q.Iter().Scanner().Err() },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			run := func(opts ...WrapOption) *mocktracer.Span {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+				q := WrapQuery(session.Query("SELECT name FROM trace.person"), opts...)
+				assert.Equal(t, gocql.ErrSessionClosed, call(q))
+				require.Len(t, mt.FinishedSpans(), 1)
+				return mt.FinishedSpans()[0]
+			}
+
+			span := run()
+			assert.Equal(t, gocql.ErrSessionClosed.Error(), span.Tag(ext.ErrorMsg))
+
+			span = run(WithErrorCheck(func(err error) bool { return err != gocql.ErrSessionClosed }))
+			assert.Zero(t, span.Tag(ext.ErrorMsg))
+		})
+	}
+}
+
 func TestAnalyticsSettings(t *testing.T) {
 	assertRate := func(t *testing.T, mt mocktracer.Tracer, rate any, opts ...WrapOption) {
 		cluster := newCassandraCluster()
