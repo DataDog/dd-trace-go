@@ -103,6 +103,7 @@ func newAgentTraceWriter(c *config, s *prioritySampler, statsdClient globalinter
 
 // pushTrace runs with h.mu held. Only retry a full batch if the trace
 // might fit in an empty payload.
+// +checklocks:h.mu
 func (h *agentTraceWriter) pushTrace(trace spanList) (payloadStats, error) {
 	if h.payload.size() >= int(payloadSizeLimit) {
 		return payloadStats{}, errPayloadFull
@@ -190,7 +191,7 @@ func (h *agentTraceWriter) add(trace []*Span) {
 
 	if pushErr == errTraceTooLarge {
 		if err := h.statsd.Count("datadog.tracer.traces_dropped", 1, []string{"reason:trace_too_large"}, 1); err != nil {
-			log.Debug("Failed to report oversized trace drop: %v", err)
+			log.Debug("Failed to report oversized trace drop: %s", err.Error())
 		}
 		return
 	}
