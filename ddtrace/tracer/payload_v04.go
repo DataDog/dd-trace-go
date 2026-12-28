@@ -112,7 +112,7 @@ const pushSizeHintPerSpan = 300
 
 // push pushes a new item into the stream.
 func (p *payloadV04) push(t spanList) (payloadStats, error) {
-	return p.pushWithLimit(t, defaultAgentRequestLimit)
+	return p.pushWithLimit(t, 0)
 }
 
 func (p *payloadV04) pushWithLimit(t spanList, limit int64) (stats payloadStats, err error) {
@@ -142,7 +142,7 @@ func (p *payloadV04) pushWithLimit(t spanList, limit int64) (stats payloadStats,
 	msgpWriterPool.Put(en)
 	var header [msgp.ArrayHeaderSize]byte
 	headerSize := len(msgp.AppendArrayHeader(header[:0], uint32(p.itemCount()+1)))
-	if err == nil && int64(p.buf.Len()+headerSize) > limit {
+	if err == nil && limit > 0 && int64(p.buf.Len()+headerSize) > limit {
 		err = errPayloadFull
 	}
 	if err != nil {

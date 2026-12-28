@@ -30,6 +30,7 @@ type payloadWriter interface {
 	io.Writer
 
 	push(t spanList) (stats payloadStats, err error)
+	// A zero limit leaves raw encoding unrestricted. The Agent writer supplies a positive limit.
 	pushWithLimit(t spanList, limit int64) (payloadStats, error)
 	grow(n int)
 	reset()
@@ -89,7 +90,7 @@ type safePayload struct {
 
 // push pushes a new item into the stream in a thread-safe manner.
 func (sp *safePayload) push(t spanList) (stats payloadStats, err error) {
-	return sp.pushWithLimit(t, defaultAgentRequestLimit)
+	return sp.pushWithLimit(t, 0)
 }
 
 func (sp *safePayload) pushWithLimit(t spanList, limit int64) (payloadStats, error) {

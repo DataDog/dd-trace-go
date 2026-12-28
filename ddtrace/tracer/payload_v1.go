@@ -179,7 +179,7 @@ func putPayloadV1(p *payloadV1) {
 
 // push pushes a new item (a traceChunk) into the payload.
 func (p *payloadV1) push(t spanList) (payloadStats, error) {
-	return p.pushWithLimit(t, defaultAgentRequestLimit)
+	return p.pushWithLimit(t, 0)
 }
 
 // +checklocksignore - The worker encodes finished spans before it recycles them.
@@ -291,7 +291,7 @@ func (p *payloadV1) pushWithLimit(t spanList, limit int64) (stats payloadStats, 
 	if p.bm.contains(11) {
 		before, stringsBefore := len(p.buf), len(p.st.strings)
 		p.encodeTraceChunk(tc, p.st)
-		if int64(p.size()) > limit {
+		if limit > 0 && int64(p.size()) > limit {
 			// Later chunks must not reference strings from the rejected chunk.
 			p.buf = p.buf[:before]
 			for _, s := range p.st.strings[stringsBefore:] {
