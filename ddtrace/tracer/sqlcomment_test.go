@@ -48,7 +48,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "",
 			peerDBHostname:     "",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-00'*/ SELECT * from FOO",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-00'*/ SELECT * from FOO",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -83,7 +83,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "",
 			peerDBHostname:     "",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-00'*/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-00'*/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -93,7 +93,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			mode:               DBMPropagationModeFull,
 			injectSpan:         true,
 			samplingPriority:   1,
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01'*/ SELECT * from FOO -- test query",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01'*/ SELECT * from FOO -- test query",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -116,7 +116,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "",
 			peerDBHostname:     "",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01'*/ /* c */ SELECT * from FOO /**/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01'*/ /* c */ SELECT * from FOO /**/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -129,7 +129,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "fake-database",
 			peerDBHostname:     "",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01',dddb='fake-database'*/ /* c */ SELECT * from FOO /**/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01',dddb='fake-database'*/ /* c */ SELECT * from FOO /**/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -142,7 +142,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "",
 			peerDBHostname:     "fake-hostname",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01',ddh='fake-hostname'*/ /* c */ SELECT * from FOO /**/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01',ddh='fake-hostname'*/ /* c */ SELECT * from FOO /**/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -155,7 +155,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "fake-database",
 			peerDBHostname:     "fake-hostname",
 			peerServiceName:    "",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01',ddh='fake-hostname',dddb='fake-database'*/ /* c */ SELECT * from FOO /**/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01',ddh='fake-hostname',dddb='fake-database'*/ /* c */ SELECT * from FOO /**/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -168,7 +168,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 			peerDBName:         "",
 			peerDBHostname:     "",
 			peerServiceName:    "test-peer-service",
-			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-0000000000000000000000000000000a-<span_id>-01',ddprs='test-peer-service'*/ /* c */ SELECT * from FOO /**/",
+			expectedQuery:      "/*dddbs='whiskey-db',dde='test-env',ddps='whiskey-service%20%21%23%24%25%26%27%28%29%2A%2B%2C%2F%3A%3B%3D%3F%40%5B%5D',ddpv='1.0.0',traceparent='00-<trace_id>-<span_id>-01',ddprs='test-peer-service'*/ /* c */ SELECT * from FOO /**/",
 			expectedSpanIDGen:  true,
 			expectedExtractErr: nil,
 		},
@@ -196,6 +196,9 @@ func TestSQLCommentCarrier(t *testing.T) {
 			err = carrier.Inject(spanCtx)
 			require.NoError(t, err)
 			expected := strings.ReplaceAll(tc.expectedQuery, "<span_id>", fmt.Sprintf("%016s", strconv.FormatUint(carrier.SpanID, 16)))
+			if spanCtx != nil {
+				expected = strings.ReplaceAll(expected, "<trace_id>", spanCtx.TraceID())
+			}
 			assert.Equal(t, expected, carrier.Query)
 			if !tc.injectSpan {
 				traceID = carrier.SpanID
@@ -245,6 +248,35 @@ func TestSQLCommentCarrierInjectNilSpan(t *testing.T) {
 	}
 	err = carrier.Inject(spanCtx)
 	require.NoError(t, err)
+}
+
+// https://github.com/DataDog/dd-trace-go/issues/6300
+func TestSQLCommentCarrier128BitTraceID(t *testing.T) {
+	tracer, err := newTracer()
+	require.NoError(t, err)
+	defer tracer.Stop()
+
+	parent, err := tracer.Extract(TextMapCarrier(map[string]string{
+		traceparentHeader: "00-1234567800000000abcdef0123456789-2222222222222222-01",
+	}))
+	require.NoError(t, err)
+
+	carrier := SQLCommentCarrier{
+		Query:         "SELECT * from FOO",
+		Mode:          DBMPropagationModeFull,
+		DBServiceName: "whiskey-db",
+	}
+	require.NoError(t, carrier.Inject(parent))
+	assert.Contains(t, carrier.Query, fmt.Sprintf("traceparent='00-1234567800000000abcdef0123456789-%016x-01'", carrier.SpanID))
+
+	// the SQL span is started with the injected span ID, as the integrations do
+	span := tracer.StartSpan("sql.query", ChildOf(parent), WithSpanID(carrier.SpanID))
+	defer span.Finish()
+
+	sctx, err := carrier.Extract()
+	require.NoError(t, err)
+	assert.Equal(t, span.Context().TraceID(), sctx.TraceID())
+	assert.Equal(t, span.Context().SpanID(), sctx.SpanID())
 }
 
 func TestExtractOpenTelemetryTraceInformation(t *testing.T) {
@@ -318,7 +350,7 @@ func FuzzSpanContextFromTraceComment(f *testing.F) {
 		}
 
 		tags := make(map[string]string)
-		comment := encodeTraceParent(traceID, spanID, int64(expectedSampled))
+		comment := encodeTraceParent(ts, spanID, int64(expectedSampled))
 		tags[sqlCommentTraceParent] = comment
 		q := commentQuery(query, tags)
 

@@ -86,14 +86,16 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 		return nil
 	case DBMPropagationModeFull:
 		var sampled int64
-		traceID := c.SpanID
+		var tid traceID
 		if ctx != nil {
 			if sp, ok := ctx.SamplingPriority(); ok && sp > 0 {
 				sampled = 1
 			}
-			traceID = ctx.traceID.Lower()
+			tid = ctx.traceID
+		} else {
+			tid.SetLower(c.SpanID)
 		}
-		tags[sqlCommentTraceParent] = encodeTraceParent(traceID, c.SpanID, sampled)
+		tags[sqlCommentTraceParent] = encodeTraceParent(tid.HexEncoded(), c.SpanID, sampled)
 		c.injectServiceTags(ctx, tags)
 	case DBMPropagationModeDynamicService:
 		if hash := computeBaseHash(); hash != "" {
@@ -175,18 +177,15 @@ func resetBaseHashCache() {
 }
 
 // encodeTraceParent encodes trace parent as per the w3c trace context spec (https://www.w3.org/TR/trace-context/#version).
-func encodeTraceParent(traceID uint64, spanID uint64, sampled int64) string {
+// traceID is the 32-character hex representation of the 128-bit trace ID.
+func encodeTraceParent(traceID string, spanID uint64, sampled int64) string {
 	var b strings.Builder
 	// traceparent has a fixed length of 55:
 	// 2 bytes for the version, 32 for the trace id, 16 for the span id, 2 for the sampled flag and 3 for separators
 	b.Grow(55)
 	b.WriteString(w3cContextVersion)
 	b.WriteRune('-')
-	tid := strconv.FormatUint(traceID, 16)
-	for i := 0; i < 32-len(tid); i++ {
-		b.WriteRune('0')
-	}
-	b.WriteString(tid)
+	b.WriteString(traceID)
 	b.WriteRune('-')
 	sid := strconv.FormatUint(spanID, 16)
 	for i := 0; i < 16-len(sid); i++ {
