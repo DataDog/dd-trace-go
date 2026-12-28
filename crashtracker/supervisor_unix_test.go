@@ -792,13 +792,29 @@ func TestSupervisorPreservesIgnoredSignals(t *testing.T) {
 func TestSupervisorForwardsReenabledSignals(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "ignored-reenabled")
 	waitForFile(t, filepath.Join(dir, "ready"))
-	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
-		t.Fatal(err)
+	want := strconv.Itoa(int(syscall.SIGHUP))
+	hasSIGHUP := func(data []byte) bool {
+		for _, field := range strings.Fields(string(data)) {
+			if field == want {
+				return true
+			}
+		}
+		return false
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	var nextSignal time.Time
 	for {
+		// The supervisor installs the handler for ignored signals only after
+		// it starts the application. An early signal can arrive while the
+		// supervisor still ignores it, so retry until one is delivered.
+		if !time.Now().Before(nextSignal) {
+			if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			nextSignal = time.Now().Add(100 * time.Millisecond)
+		}
 		data, _ := os.ReadFile(filepath.Join(dir, "signals"))
-		if string(data) == strconv.Itoa(int(syscall.SIGHUP)) {
+		if hasSIGHUP(data) {
 			break
 		}
 		if time.Now().After(deadline) {
