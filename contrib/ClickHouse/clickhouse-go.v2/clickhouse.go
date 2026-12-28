@@ -34,7 +34,7 @@ func Open(opt *clickhouse.Options, opts ...Option) (clickhouse.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return wrap(conn, isNativeOptions(opt), append(optionsFrom(opt), opts...)...), nil
+	return Wrap(conn, append(optionsFrom(opt), opts...)...), nil
 }
 
 // optionsFrom returns options for the connection tags available in opt.
@@ -67,19 +67,10 @@ func Wrap(conn clickhouse.Conn, opts ...Option) clickhouse.Conn {
 	if conn == nil {
 		return nil
 	}
-	var native bool
 	if tc, ok := conn.(*tracedConn); ok {
-		native = tc.cfg.nativePropagation
 		conn = tc.Conn
-	} else {
-		native = isNativeClickHouseConn(conn)
 	}
-	return wrap(conn, native, opts...)
-}
-
-func wrap(conn clickhouse.Conn, nativePropagation bool, opts ...Option) clickhouse.Conn {
 	cfg := newConfig(opts...)
-	cfg.nativePropagation = nativePropagation
 	spanOpts := []tracer.StartSpanOption{
 		tracer.SpanType(ext.SpanTypeSQL),
 		tracer.Tag(ext.Component, string(instrumentation.PackageClickHouseV2)),
@@ -134,17 +125,6 @@ func startSpan(ctx context.Context, cfg *config, queryType, query string, extraO
 	return tracer.StartSpanFromContext(ctx, "clickhouse.query", opts...)
 }
 
-// startQuerySpan begins a clickhouse.query span and attaches its span context
-// via clickhouse.WithSpan so native ClickHouse server spans link to it while
-// preserving any existing clickhouse.QueryOptions on ctx.
-func startQuerySpan(ctx context.Context, cfg *config, queryType, query string) (*tracer.Span, context.Context) {
-	span, spanCtx := startSpan(ctx, cfg, queryType, query)
-	if !cfg.nativePropagation {
-		return span, spanCtx
-	}
-	return span, withClickHouseSpan(spanCtx, span.Context())
-}
-
 // finishSpan finishes span at the current time before running cfg.errCheck.
 func finishSpan(span *tracer.Span, cfg *config, err error) {
 	finishSpanAt(span, cfg, err, time.Now())
@@ -161,14 +141,14 @@ func finishSpanAt(span *tracer.Span, cfg *config, err error, finishTime time.Tim
 
 // Select traces the full Select call, including its decoding into dest.
 func (c *tracedConn) Select(ctx context.Context, dest any, query string, args ...any) (err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Query", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.Select(spanCtx, dest, query, args...)
 }
 
 // Query traces the call that opens rows; later iteration and scans are untraced.
 func (c *tracedConn) Query(ctx context.Context, query string, args ...any) (_ driver.Rows, err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Query", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.Query(spanCtx, query, args...)
 }
@@ -176,7 +156,7 @@ func (c *tracedConn) Query(ctx context.Context, query string, args ...any) (_ dr
 // QueryRow reports an error already available from Row.Err when the call returns.
 // A later Scan call is outside the span.
 func (c *tracedConn) QueryRow(ctx context.Context, query string, args ...any) (row driver.Row) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Query", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Query", query)
 	defer func() {
 		var err error
 		if row != nil {
@@ -190,7 +170,7 @@ func (c *tracedConn) QueryRow(ctx context.Context, query string, args ...any) (r
 // PrepareBatch traces preparation and returns a batch whose Send, Flush, and
 // Abort calls are traced separately. The batch uses ctx for those later spans.
 func (c *tracedConn) PrepareBatch(ctx context.Context, query string, opts ...driver.PrepareBatchOption) (_ driver.Batch, err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Prepare", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Prepare", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	batch, err := c.Conn.PrepareBatch(spanCtx, query, opts...)
 	if err != nil {
@@ -201,7 +181,7 @@ func (c *tracedConn) PrepareBatch(ctx context.Context, query string, opts ...dri
 
 // Exec traces the driver call and returns its error unchanged.
 func (c *tracedConn) Exec(ctx context.Context, query string, args ...any) (err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Exec", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.Exec(spanCtx, query, args...)
 }
@@ -209,7 +189,7 @@ func (c *tracedConn) Exec(ctx context.Context, query string, args ...any) (err e
 // AsyncInsert traces the driver call as an Exec operation. The wait argument is
 // passed through unchanged; with wait false, the span does not await insertion.
 func (c *tracedConn) AsyncInsert(ctx context.Context, query string, wait bool, args ...any) (err error) {
-	span, spanCtx := startQuerySpan(ctx, c.cfg, "Exec", query)
+	span, spanCtx := startSpan(ctx, c.cfg, "Exec", query)
 	defer func() { finishSpan(span, c.cfg, err) }()
 	return c.Conn.AsyncInsert(spanCtx, query, wait, args...)
 }

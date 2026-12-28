@@ -12,18 +12,17 @@ import (
 
 // config holds metadata applied to every span from one wrapped connection.
 type config struct {
-	spanConfig        *tracer.StartSpanConfig
-	serviceName       string
-	serviceSource     string
-	peerService       string
-	resourceName      string
-	host              string
-	port              string
-	database          string
-	user              string
-	errCheck          func(error) bool
-	customTags        map[string]any
-	nativePropagation bool
+	spanConfig    *tracer.StartSpanConfig
+	serviceName   string
+	serviceSource string
+	peerService   string
+	resourceName  string
+	host          string
+	port          string
+	database      string
+	user          string
+	errCheck      func(error) bool
+	customTags    map[string]any
 }
 
 // Option configures spans from [Open] and [Wrap]. Options never change the

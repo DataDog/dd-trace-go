@@ -414,7 +414,7 @@ func TestConcurrentSpanMetadata(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range 32 {
 		wg.Go(func() {
-			span, _ := startQuerySpan(t.Context(), conn.cfg, "Exec", fmt.Sprintf("SELECT %d", i))
+			span, _ := startSpan(t.Context(), conn.cfg, "Exec", fmt.Sprintf("SELECT %d", i))
 			finishSpan(span, conn.cfg, nil)
 		})
 	}
