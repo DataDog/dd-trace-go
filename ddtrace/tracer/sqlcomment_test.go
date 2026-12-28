@@ -252,6 +252,7 @@ func TestSQLCommentCarrierInjectNilSpan(t *testing.T) {
 
 // https://github.com/DataDog/dd-trace-go/issues/6300
 func TestSQLCommentCarrier128BitTraceID(t *testing.T) {
+	t.Setenv(envPropagationStyleExtract, "tracecontext")
 	tracer, err := newTracer()
 	require.NoError(t, err)
 	defer tracer.Stop()
