@@ -40,13 +40,23 @@ type traceWriter interface {
 // asynchronously; wait() blocks until in-flight sends finish.
 type flushWaiter interface{ wait() }
 
-// flushBlocker is implemented by trace writers whose flush() never waits
-// for an outgoing connection slot and can therefore defer a send under a
-// saturated agent. flushBlocking() is the variant that does wait, for the
-// callers that must send what is buffered rather than defer it: shutdown,
-// where deferring would drop every trace still in the payload, and the
-// synchronous flushes of the inspectable test tracer.
-type flushBlocker interface{ flushBlocking() }
+// flushDeferrer is implemented by trace writers that can defer a flush while
+// every outgoing connection is in flight. flush() keeps its meaning for all
+// writers: it sends what is buffered, and it waits for a connection when it
+// must. The tracer uses this interface so that a slow agent cannot stall its
+// single worker goroutine (see #5135).
+type flushDeferrer interface {
+	// tryFlush is flush, except that it returns without sending when no
+	// connection is free. The buffered traces stay in place for a later
+	// flush. The scheduled tick calls it.
+	tryFlush()
+
+	// stopDeferring makes tryFlush behave like flush from now on. The tracer
+	// calls it when it starts to shut down: no later tick can send what a
+	// deferred flush leaves behind, so every flush must wait for a
+	// connection instead.
+	stopDeferring()
+}
 
 type agentTraceWriter struct {
 	// config holds the tracer configuration
@@ -72,7 +82,13 @@ type agentTraceWriter struct {
 	statsd globalinternal.StatsdClient
 
 	tracesQueued uint32 // +checkatomic
+
+	// noDefer is set by stopDeferring. Once set, tryFlush waits for a
+	// connection like flush does.
+	noDefer atomic.Bool
 }
+
+var _ flushDeferrer = (*agentTraceWriter)(nil)
 
 func newAgentTraceWriter(c *config, s *prioritySampler, statsdClient globalinternal.StatsdClient) *agentTraceWriter {
 	tw := &agentTraceWriter{
@@ -112,17 +128,18 @@ func (h *agentTraceWriter) add(trace []*Span) {
 	} else {
 		h.rotateStalePayload(protocol)
 	}
-	// The deferred flush (see flush()) can hold this payload for as long as
+	// A deferred flush (see tryFlush()) can hold this payload for as long as
 	// every connection is in flight, so this check is the only bound on its
 	// growth. A flush already fired for the bytes below: needsFlush triggers
 	// once a push crosses payloadSizeLimit, and under a stalled agent that
 	// flush defers. Retry that flush once before dropping the trace: a send
 	// may have freed a slot since the deferred flush returned. Only when
-	// every slot is still in flight does the trace drop. flush() takes h.mu
-	// itself, so it must run without the lock held here.
+	// every slot is still in flight does the trace drop. After stopDeferring,
+	// the retry waits for a slot, so the shutdown drain never drops here.
+	// tryFlush() takes h.mu itself, so it must run without the lock held here.
 	if h.payload.size() >= int(payloadSizeLimit) {
 		h.mu.Unlock()
-		h.flush()
+		h.tryFlush()
 		h.mu.Lock()
 		if size := h.payload.size(); size >= int(payloadSizeLimit) {
 			h.mu.Unlock()
@@ -158,16 +175,15 @@ func (h *agentTraceWriter) add(trace []*Span) {
 
 	if needsFlush {
 		h.statsd.Incr("datadog.tracer.flush_triggered", []string{"reason:size"}, 1)
-		h.flush()
+		// add() runs on the tracer's worker goroutine, so a size-triggered
+		// flush must not block it either.
+		h.tryFlush()
 	}
 }
 
 func (h *agentTraceWriter) stop() {
 	h.statsd.Incr("datadog.tracer.flush_triggered", []string{"reason:shutdown"}, 1)
-	// Blocking, unlike every other flush call site: shutdown must send the
-	// traces still buffered in the payload, not defer them to a next tick
-	// that will never come.
-	h.flushBlocking()
+	h.flush()
 	h.wg.Wait()
 }
 
@@ -236,17 +252,43 @@ func (h *agentTraceWriter) rotateStalePayload(protocol float64) {
 	}
 }
 
-// flush will push any currently buffered traces to the server. It never
-// waits for an outgoing connection slot: when all concurrentConnectionLimit
-// connections are in flight — a slow or stalled agent — it returns without
-// swapping h.payload, leaving the buffered traces in place for the next
-// scheduled tick to retry. Its caller is the tracer's single worker
-// goroutine, so blocking it here would also stop it draining t.out, and once
-// t.out fills, pushChunk starts dropping chunks with reason:queue_full
-// (see #5135). The deferral is bounded: once the payload holds
-// payloadSizeLimit bytes, add() drops further traces with
-// reason:payload_full instead of growing a payload that no flush can drain.
+// flush will push any currently buffered traces to the server. When every
+// outgoing connection is in flight, it waits for one. It returns at once
+// when the payload is empty.
 func (h *agentTraceWriter) flush() {
+	h.mu.Lock()
+	// Read under the lock, same reasoning as add(): a read taken before
+	// h.mu.Lock() could go stale relative to a concurrent add()/flush() that
+	// raced ahead and already updated h.payload for a newer protocol.
+	protocol := h.config.effectiveTraceProtocol()
+	oldp := h.payload
+	// Check after acquiring lock
+	if oldp.itemCount() == 0 {
+		h.rotateStalePayload(protocol)
+		h.mu.Unlock()
+		return
+	}
+	h.payload = h.newPayload(protocol, min(oldp.size(), int(payloadMaxLimit)))
+	h.mu.Unlock()
+
+	h.sendAsync(oldp)
+}
+
+// tryFlush is the flush that never waits for an outgoing connection slot:
+// when all concurrentConnectionLimit connections are in flight (a slow or
+// stalled agent), it returns without swapping h.payload, leaving the
+// buffered traces in place for the next scheduled tick to retry. Its callers
+// run on the tracer's single worker goroutine, so blocking here would also
+// stop it draining t.out, and once t.out fills, pushChunk starts dropping
+// chunks with reason:queue_full (see #5135). The deferral is bounded: once
+// the payload holds payloadSizeLimit bytes, add() drops further traces with
+// reason:payload_full instead of growing a payload that no flush can drain.
+// After stopDeferring, tryFlush is flush.
+func (h *agentTraceWriter) tryFlush() {
+	if h.noDefer.Load() {
+		h.flush()
+		return
+	}
 	select {
 	case h.climit <- struct{}{}:
 	default:
@@ -256,20 +298,8 @@ func (h *agentTraceWriter) flush() {
 	h.flushHoldingSlot()
 }
 
-// flushBlocking is the flush variant that waits for a connection slot; see
-// flushBlocker for who needs it. It returns at once when the payload is
-// empty: a connection slot can only carry a payload, so an empty payload
-// must not make its caller wait for a stalled send to finish.
-func (h *agentTraceWriter) flushBlocking() {
-	h.mu.Lock()
-	empty := h.payload.itemCount() == 0
-	h.mu.Unlock()
-	if empty {
-		return
-	}
-	h.climit <- struct{}{}
-	h.flushHoldingSlot()
-}
+// stopDeferring implements flushDeferrer.
+func (h *agentTraceWriter) stopDeferring() { h.noDefer.Store(true) }
 
 // flushHoldingSlot flushes the current payload using a connection slot the
 // caller already acquired; the send goroutine spawned by sendAsyncHolding
@@ -323,7 +353,7 @@ func (h *agentTraceWriter) sendAsync(p payload) {
 // sendAsyncHolding is sendAsync for a connection slot the caller has
 // already acquired; the goroutine it spawns releases that slot in its
 // deferred cleanup, so the caller must not. Splitting the acquisition out is
-// what lets flush() try a slot non-blockingly before committing to swap
+// what lets tryFlush() try a slot non-blockingly before committing to swap
 // h.payload, while keeping the climit token lifecycle at exactly one acquire
 // and one release per send.
 func (h *agentTraceWriter) sendAsyncHolding(p payload) {

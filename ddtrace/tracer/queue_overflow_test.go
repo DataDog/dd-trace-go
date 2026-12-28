@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,10 +47,10 @@ var _ ddTransport = (*blockingTransport)(nil)
 
 // TestQueueOverflowOnStalledAgent is the fixed behavior for the APMS-20060
 // root cause: a slow or unresponsive agent saturates every one of the
-// writer's concurrentConnectionLimit outgoing connections. traceWriter.flush()
-// tries its connection slot non-blockingly and returns without swapping the
-// payload when none is free, so the tracer's single worker goroutine — the
-// only flush() caller on the scheduled path — stays free to keep draining
+// writer's concurrentConnectionLimit outgoing connections. The scheduled
+// tick calls tryFlush(), which tries its connection slot non-blockingly and
+// returns without swapping the payload when none is free, so the tracer's
+// single worker goroutine stays free to keep draining
 // t.out. The traces instead accumulate in the payload buffer, nothing is
 // dropped with reason:queue_full, and once the stall clears the next tick
 // sends everything. (Before the fix, flush() blocked the worker on the
@@ -113,7 +114,7 @@ func TestQueueOverflowOnStalledAgent(t *testing.T) {
 		}
 		require.Zero(t, len(trc.out), "the worker must keep draining t.out while every connection is in flight")
 
-		// A tick with all connections saturated: flush() defers — it must not
+		// A tick with all connections saturated: tryFlush() defers — it must not
 		// swap the payload, block the worker, or lose anything.
 		flush(-1)
 		synctest.Wait()
@@ -123,8 +124,10 @@ func TestQueueOverflowOnStalledAgent(t *testing.T) {
 			if slices.Contains(c.Tags(), "reason:queue_full") {
 				queueFullDrops += c.IntVal()
 			}
+			// add() reports encoding errors with Incr, which records no
+			// value: count the calls.
 			if slices.Contains(c.Tags(), "reason:encoding_error") {
-				encodingDrops += c.IntVal()
+				encodingDrops++
 			}
 		}
 		assert.Zero(t, queueFullDrops, "no trace should be dropped for reason:queue_full while the agent is stalled")
@@ -161,7 +164,7 @@ func TestQueueOverflowOnStalledAgent(t *testing.T) {
 // flush defers under those conditions (see TestQueueOverflowOnStalledAgent),
 // but an explicit flush has no next tick to defer to — its caller (a Lambda
 // handler between invocations, an OTel ForceFlush at shutdown) may never run
-// again — so it waits for a connection slot instead.
+// again — so it calls flush(), which waits for a connection slot instead.
 func TestFlushSendsOnSaturatedAgent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var tg statsdtest.TestStatsdClient
@@ -197,9 +200,9 @@ func TestFlushSendsOnSaturatedAgent(t *testing.T) {
 		}
 		synctest.Wait()
 
-		// Flush() runs on its own goroutine: it parks the worker inside the
-		// blocking flush variant, waiting for a connection slot, so the stall
-		// can be cleared from here.
+		// Flush() runs on its own goroutine: it parks the worker inside
+		// flush(), waiting for a connection slot, so the stall can be cleared
+		// from here.
 		flushed := make(chan struct{})
 		go func() {
 			defer close(flushed)
@@ -378,10 +381,10 @@ func TestEmptyFlushOnSaturatedAgent(t *testing.T) {
 
 // TestStopFlushesOnSaturatedAgent pins the shutdown half of the fix: Stop()
 // must still send every queued trace when all concurrentConnectionLimit
-// outgoing connections are saturated. The scheduled flush() defers under
+// outgoing connections are saturated. The scheduled tryFlush() defers under
 // those conditions (see TestQueueOverflowOnStalledAgent), but shutdown has
-// no next tick to retry on, so it flushes through the blocking variant and
-// waits for a connection slot instead.
+// no next tick to retry on, so it calls flush(), which waits for a
+// connection slot instead.
 func TestStopFlushesOnSaturatedAgent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var tg statsdtest.TestStatsdClient
@@ -398,7 +401,7 @@ func TestStopFlushesOnSaturatedAgent(t *testing.T) {
 		var releaseOnce sync.Once
 		releaseStall := func() { releaseOnce.Do(func() { close(release) }) }
 		// If an assertion fails before the stall clears, stop() blocks
-		// forever inside flushBlocking, waiting for a connection slot.
+		// forever inside flush(), waiting for a connection slot.
 		// Registered after defer stop() so the LIFO order releases the
 		// stall before stop() runs.
 		defer stop()
@@ -444,4 +447,179 @@ func TestStopFlushesOnSaturatedAgent(t *testing.T) {
 			"Stop() must send every queued trace, including those buffered while all connections were in flight")
 		assert.Zero(t, dropped, "nothing should be dropped on shutdown")
 	})
+}
+
+// TestStopDrainsFullPayloadOnSaturatedAgent pins the shutdown drain: once
+// Stop() starts, a trace that reaches a full payload while every connection
+// is in flight must wait for a connection, not drop with
+// reason:payload_full. Stop() drains t.out through add(), and no tick
+// follows shutdown to send a deferred payload. TestStopFlushesOnSaturatedAgent
+// buffers too little to reach payloadSizeLimit, so it cannot catch this.
+//
+// The test calls stopDeferring itself, as the first step of Stop() does,
+// because the worker drains t.out as soon as it can: the traces must reach
+// add() after stopDeferring and while the agent is still stalled.
+// TestStopStopsDeferringBeforeDrain pins that Stop() makes this call before
+// the worker drains t.out.
+func TestStopDrainsFullPayloadOnSaturatedAgent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tg statsdtest.TestStatsdClient
+		release := make(chan struct{})
+		bt := &blockingTransport{release: release}
+
+		trc, _, flush, stop, err := startTestTracer(t,
+			withTransport(bt),
+			withNoopInfoHTTPClient(),
+			withStatsdClient(&tg),
+		)
+		require.NoError(t, err)
+
+		var releaseOnce sync.Once
+		releaseStall := func() { releaseOnce.Do(func() { close(release) }) }
+		// Registered after defer stop() so the LIFO order releases the stall
+		// before stop() runs.
+		defer stop()
+		defer releaseStall()
+
+		// Saturate every outgoing connection slot, same choreography as
+		// TestQueueOverflowOnStalledAgent.
+		for range concurrentConnectionLimit {
+			trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("stop-drain")}, willSend: true})
+			synctest.Wait()
+			flush(-1)
+			synctest.Wait()
+		}
+
+		// Fill the payload up to payloadSizeLimit with traces of roughly
+		// 1 MiB each, as in TestPayloadBoundWhileAgentStalled.
+		big := strings.Repeat("a", 1<<20)
+		bigTrace := func() *chunk {
+			s := newBasicSpan("stop-drain")
+			s.SetTag("payload", big)
+			return &chunk{spans: []*Span{s}, willSend: true}
+		}
+		aw := trc.traceWriter.(*agentTraceWriter)
+		accepted := 0
+		for {
+			aw.mu.Lock()
+			size := aw.payload.size()
+			aw.mu.Unlock()
+			if size >= int(payloadSizeLimit) {
+				break
+			}
+			trc.pushChunk(bigTrace())
+			accepted++
+			synctest.Wait()
+		}
+
+		// Shutdown starts. Every trace below reaches a full payload while
+		// every connection is still in flight. The first one parks the
+		// worker in flush(), waiting for a connection. The others wait in
+		// t.out.
+		aw.stopDeferring()
+		const late = 3
+		for range late {
+			trc.pushChunk(bigTrace())
+		}
+		synctest.Wait()
+
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			stop()
+		}()
+		synctest.Wait()
+		releaseStall()
+		synctest.Wait()
+		<-stopped
+
+		var flushTraces, dropped int64
+		for _, c := range tg.GetCallsByName("datadog.tracer.flush_traces") {
+			flushTraces += c.IntVal()
+		}
+		for _, c := range tg.GetCallsByName("datadog.tracer.traces_dropped") {
+			dropped += c.IntVal()
+		}
+		assert.Zero(t, dropped, "nothing should be dropped once shutdown starts")
+		assert.Equal(t, int64(concurrentConnectionLimit+accepted+late), flushTraces,
+			"Stop() must send every trace, including those drained into a full payload")
+	})
+}
+
+// deferringTraceWriter is a testTraceWriter that implements flushDeferrer and
+// records the order of the calls that matter on shutdown.
+type deferringTraceWriter struct {
+	*testTraceWriter
+
+	mu    sync.Mutex
+	calls []string
+}
+
+func (w *deferringTraceWriter) record(call string) {
+	w.mu.Lock()
+	w.calls = append(w.calls, call)
+	w.mu.Unlock()
+}
+
+func (w *deferringTraceWriter) add(spans []*Span) {
+	w.record("add")
+	w.testTraceWriter.add(spans)
+}
+
+func (w *deferringTraceWriter) flush() { w.record("flush") }
+
+func (w *deferringTraceWriter) tryFlush() { w.record("tryFlush") }
+
+func (w *deferringTraceWriter) stopDeferring() { w.record("stopDeferring") }
+
+func (w *deferringTraceWriter) Calls() []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.calls)
+}
+
+var _ flushDeferrer = (*deferringTraceWriter)(nil)
+
+// TestStopStopsDeferringBeforeDrain pins the order of the shutdown steps:
+// Stop() calls stopDeferring before the worker drains t.out, so that no trace
+// drained on shutdown meets a deferred flush.
+func TestStopStopsDeferringBeforeDrain(t *testing.T) {
+	trc, err := newUnstartedTracer(withNoopInfoHTTPClient())
+	require.NoError(t, err)
+	tw := &deferringTraceWriter{testTraceWriter: newTestTraceWriter()}
+	trc.traceWriter = tw
+
+	// Traces wait in t.out when Stop() starts. The worker drains them only
+	// once it runs, after Stop() closed t.stop.
+	const queued = 2
+	for range queued {
+		trc.pushChunk(&chunk{spans: []*Span{newBasicSpan("stop-order")}, willSend: true})
+	}
+	trc.wg.Go(func() {
+		<-trc.stop
+		trc.worker(nil)
+	})
+	trc.Stop()
+
+	assert.Equal(t, []string{"stopDeferring", "add", "add"}, tw.Calls(),
+		"Stop() must stop deferring before the worker drains t.out")
+}
+
+// TestTickTriesFlush pins the scheduled flush: when the writer implements
+// flushDeferrer, the tick calls tryFlush instead of flush.
+func TestTickTriesFlush(t *testing.T) {
+	trc, err := newUnstartedTracer(withNoopInfoHTTPClient())
+	require.NoError(t, err)
+	tw := &deferringTraceWriter{testTraceWriter: newTestTraceWriter()}
+	trc.traceWriter = tw
+
+	tick := make(chan time.Time)
+	trc.wg.Go(func() { trc.worker(tick) })
+	// The second send returns only once the worker is back in its select,
+	// so the first tick's flush has returned by then.
+	tick <- time.Now()
+	tick <- time.Now()
+	assert.Equal(t, "tryFlush", tw.Calls()[0], "the tick must call tryFlush, not flush")
+	trc.Stop()
+	assert.NotContains(t, tw.Calls(), "flush", "the tick must never call flush")
 }

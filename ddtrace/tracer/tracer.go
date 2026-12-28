@@ -925,7 +925,14 @@ func (t *tracer) worker(tick <-chan time.Time) {
 		case <-tick:
 			t.statsd.Incr("datadog.tracer.flush_triggered", []string{"reason:scheduled"}, 1)
 			t.statsd.Gauge("datadog.tracer.queue.length", float64(len(t.out)), nil, 1)
-			t.traceWriter.flush()
+			// A scheduled flush can wait for the next tick. Defer it when every
+			// connection to the agent is in flight, so that this goroutine keeps
+			// draining t.out (see #5135).
+			if fd, ok := t.traceWriter.(flushDeferrer); ok {
+				fd.tryFlush()
+			} else {
+				t.traceWriter.flush()
+			}
 
 		case done := <-t.flush:
 			t.flushHandler(done)
@@ -1409,6 +1416,11 @@ func (s *Span) getResourceWithPIISafe() (resource string, safe bool) {
 // Stop stops the tracer.
 func (t *tracer) Stop() {
 	t.stopOnce.Do(func() {
+		// No tick follows shutdown, so a deferred flush would lose its
+		// traces. Stop deferring before the worker drains t.out.
+		if fd, ok := t.traceWriter.(flushDeferrer); ok {
+			fd.stopDeferring()
+		}
 		close(t.stop)
 		t.statsd.Incr("datadog.tracer.stopped", nil, 1)
 	})
