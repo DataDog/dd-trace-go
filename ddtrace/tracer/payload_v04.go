@@ -111,7 +111,11 @@ func newPayloadV04() *payloadV04 {
 const pushSizeHintPerSpan = 300
 
 // push pushes a new item into the stream.
-func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
+func (p *payloadV04) push(t spanList) (payloadStats, error) {
+	return p.pushWithLimit(t, defaultAgentRequestLimit)
+}
+
+func (p *payloadV04) pushWithLimit(t spanList, limit int64) (stats payloadStats, err error) {
 	// sizeHint is only honored on the first push of a cycle; grow() defers the
 	// actual allocation until here so an idle payload never pins a buffer.
 	growTo := max(len(t)*pushSizeHintPerSpan, p.sizeHint)
@@ -136,8 +140,9 @@ func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
 	}
 	en.Reset(io.Discard)
 	msgpWriterPool.Put(en)
-	// Reserve five bytes for the largest MessagePack array header.
-	if err == nil && before > 0 && p.buf.Len()+msgp.ArrayHeaderSize > agentRequestLimit {
+	var header [msgp.ArrayHeaderSize]byte
+	headerSize := len(msgp.AppendArrayHeader(header[:0], uint32(p.itemCount()+1)))
+	if err == nil && int64(p.buf.Len()+headerSize) > limit {
 		err = errPayloadFull
 	}
 	if err != nil {

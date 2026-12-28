@@ -101,6 +101,28 @@ func newAgentTraceWriter(c *config, s *prioritySampler, statsdClient globalinter
 	return tw
 }
 
+// pushTrace runs with h.mu held. Only retry a full batch if the trace
+// might fit in an empty payload.
+func (h *agentTraceWriter) pushTrace(trace spanList) (payloadStats, error) {
+	if h.payload.size() >= int(payloadSizeLimit) {
+		return payloadStats{}, errPayloadFull
+	}
+	limit := h.config.agent.load().maxRequestBytes
+	if limit <= 0 {
+		limit = payloadMaxLimit
+		if h.payload.itemCount() == 0 {
+			limit = defaultAgentRequestLimit
+		}
+	}
+	stats, err := h.payload.pushWithLimit(trace, limit)
+	if err == errPayloadFull && h.payload.itemCount() == 0 {
+		// Release the oversized backing buffer instead of retaining it during a stall.
+		h.payload = h.newPayload(h.payload.protocol(), 0)
+		return payloadStats{}, errTraceTooLarge
+	}
+	return stats, err
+}
+
 func (h *agentTraceWriter) add(trace []*Span) {
 	h.mu.Lock()
 	// Read the effective protocol exactly once, under the lock, and thread it
@@ -130,20 +152,14 @@ func (h *agentTraceWriter) add(trace []*Span) {
 	}
 	// Retry once if a previous flush stalled or this trace needs its own
 	// request. During shutdown tryFlush waits for a connection.
-	push := func() (payloadStats, error) {
-		if h.payload.size() >= int(payloadSizeLimit) {
-			return payloadStats{}, errPayloadFull
-		}
-		return h.payload.push(trace)
-	}
-	stats, pushErr := push()
+	stats, pushErr := h.pushTrace(trace)
 	if pushErr == errPayloadFull {
 		previous := h.payload
 		h.mu.Unlock()
 		h.tryFlush()
 		h.mu.Lock()
 		if h.payload != previous {
-			stats, pushErr = push()
+			stats, pushErr = h.pushTrace(trace)
 		}
 		if pushErr == errPayloadFull {
 			size := h.payload.size()
@@ -171,6 +187,12 @@ func (h *agentTraceWriter) add(trace []*Span) {
 		h.sendAsync(sealed)
 	}
 
+	if pushErr == errTraceTooLarge {
+		if err := h.statsd.Count("datadog.tracer.traces_dropped", 1, []string{"reason:trace_too_large"}, 1); err != nil {
+			log.Debug("Failed to report oversized trace drop: %v", err)
+		}
+		return
+	}
 	if pushErr != nil {
 		h.statsd.Incr("datadog.tracer.traces_dropped", []string{"reason:encoding_error"}, 1)
 		log.Error("Error encoding msgpack: %s", pushErr.Error())

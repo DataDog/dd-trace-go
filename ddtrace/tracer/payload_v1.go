@@ -178,8 +178,12 @@ func putPayloadV1(p *payloadV1) {
 }
 
 // push pushes a new item (a traceChunk) into the payload.
-// +checklocksignore — Post-finish: reads finished span fields during payload encoding.
-func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
+func (p *payloadV1) push(t spanList) (payloadStats, error) {
+	return p.pushWithLimit(t, defaultAgentRequestLimit)
+}
+
+// +checklocksignore - The worker encodes finished spans before it recycles them.
+func (p *payloadV1) pushWithLimit(t spanList, limit int64) (stats payloadStats, err error) {
 	// We need to hydrate the payload with everything we get from the spans.
 	// Conceptually, our `t spanList` corresponds to one `traceChunk`.
 	if !p.bm.contains(11) && len(t) > 0 {
@@ -283,10 +287,11 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 	// valid: tracer.processOutChunk calls traceWriter.add (which reaches this
 	// push) before releaseSpans clears and recycles them. payloadV04.push
 	// honors the same contract via its single msgp.Encode call.
+	p.updateHeader()
 	if p.bm.contains(11) {
 		before, stringsBefore := len(p.buf), len(p.st.strings)
 		p.encodeTraceChunk(tc, p.st)
-		if p.size() > agentRequestLimit && p.itemCount() > 0 {
+		if int64(p.size()) > limit {
 			// Later chunks must not reference strings from the rejected chunk.
 			p.buf = p.buf[:before]
 			for _, s := range p.st.strings[stringsBefore:] {
@@ -309,7 +314,6 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 		binary.BigEndian.PutUint32(p.buf[p.chunksCountOff:], atomic.LoadUint32(&p.count))
 	}
 
-	p.update()
 	return p.stats(), err
 }
 

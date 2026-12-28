@@ -405,32 +405,83 @@ func TestAddAcceptsTraceAfterLargeFailedPush(t *testing.T) {
 
 func TestAddSplitsDeferredPayloadAtAgentLimit(t *testing.T) {
 	for _, protocol := range testTraceProtocols {
+		for _, tc := range []struct {
+			name       string
+			info       string
+			secondSize int
+		}{
+			{"fallback", "", 7 << 20},
+			{"large-standalone", "", 22 << 20},
+			{"advertised", `{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":6291456}}`, 3 << 20},
+		} {
+			t.Run(protocol.name+"/"+tc.name, func(t *testing.T) {
+				agent := startTestAgent(t)
+				if tc.info != "" {
+					agent.SetInfo(tc.info)
+				}
+				tr := newAgentTracerTest(t, agent, protocol)
+				defer stopTracerTest(tr)
+				w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
+				first, second := makeSpan(1), makeSpan(2)
+				first.SetTag("payload", strings.Repeat("a", 4<<20))
+				second.SetTag("payload", strings.Repeat("b", tc.secondSize))
+				w.add([]*Span{first})
+				before := w.payload.stats()
+
+				for range cap(w.climit) {
+					w.climit <- struct{}{}
+				}
+				w.tryFlush()
+				// While all slots are busy, reject only the incoming trace.
+				w.add([]*Span{second})
+				require.Equal(t, before, w.payload.stats())
+
+				// Once slots open, send the two traces in separate requests.
+				<-w.climit
+				<-w.climit
+				w.add([]*Span{second})
+				w.flush()
+				w.wg.Wait()
+
+				require.Equal(t, []string{protocol.path, protocol.path}, agent.Requests())
+			})
+		}
+	}
+}
+
+func TestAddRejectsOversizedStandaloneTraceDuringStall(t *testing.T) {
+	for _, protocol := range testTraceProtocols {
 		t.Run(protocol.name, func(t *testing.T) {
 			agent := startTestAgent(t)
 			tr := newAgentTracerTest(t, agent, protocol)
 			defer stopTracerTest(tr)
-			w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
-			first, second := makeSpan(1), makeSpan(2)
-			first.SetTag("payload", strings.Repeat("a", 4<<20))
-			second.SetTag("payload", strings.Repeat("b", 22<<20))
-			w.add([]*Span{first})
-			before := w.payload.stats()
-
+			var tg statsdtest.TestStatsdClient
+			w := newAgentTraceWriter(tr.config, newPrioritySampler(), &tg)
 			for range cap(w.climit) {
 				w.climit <- struct{}{}
 			}
-			w.tryFlush()
-			// While all slots are busy, reject only the incoming trace.
-			w.add([]*Span{second})
-			require.Equal(t, before, w.payload.stats())
+			large := makeSpan(1)
+			large.SetTag("payload", strings.Repeat("x", 26<<20))
+			w.add([]*Span{large})
+			require.Zero(t, w.payload.itemCount())
 
-			// Once slots open, send the two traces in separate requests.
+			agent.SetInfo(`{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":1048576}}`)
+			tr.refreshAgentFeatures()
+			large = makeSpan(2)
+			large.SetTag("payload", strings.Repeat("x", 2<<20))
+			w.add([]*Span{large})
+			require.Zero(t, w.payload.itemCount())
+			w.add([]*Span{makeSpan(3)})
+			require.Equal(t, 1, w.payload.itemCount())
 			<-w.climit
-			<-w.climit
-			w.add([]*Span{second})
+			w.flush()
 			w.wg.Wait()
-
-			require.Equal(t, []string{protocol.path, protocol.path}, agent.Requests())
+			require.Equal(t, []string{protocol.path}, agent.Requests())
+			drops := tg.GetCallsByName("datadog.tracer.traces_dropped")
+			require.Len(t, drops, 2)
+			for _, drop := range drops {
+				assert.Contains(t, drop.Tags(), "reason:trace_too_large")
+			}
 		})
 	}
 }
