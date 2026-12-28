@@ -16,9 +16,14 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("DD_FUZZ_EXAMPLE_MODE") == "" {
-		// A plain run does not start CI Visibility through RunM, so the CI
-		// settings of the job must not turn on the fuzz instrumentation.
-		testenv.ClearCI()
+		// A plain run must not start a CI Visibility session, so the CI
+		// settings of the job must not turn on the fuzz instrumentation. Not
+		// ClearCI: it keeps the settings in an instrumented binary.
+		for _, key := range testenv.CIKeys {
+			if err := os.Unsetenv(key); err != nil {
+				panic("fuzzexample: unset " + key + ": " + err.Error())
+			}
+		}
 		os.Exit(m.Run())
 	}
 	run := func() int { return gotesting.RunM(m) }
