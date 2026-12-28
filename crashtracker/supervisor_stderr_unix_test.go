@@ -65,13 +65,17 @@ func TestSupervisorTeeKeepsStderrBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := stderrPattern(size); !bytes.Equal(got, want) {
-		t.Fatalf("stderr has %d bytes that differ from the %d bytes that the application wrote", len(got), len(want))
+	// Other components may log to stderr during startup, so the application
+	// bytes must appear unchanged and in order, but need not be the only bytes.
+	if want := stderrPattern(size); !bytes.Contains(got, want) {
+		t.Fatalf("stderr of %d bytes does not contain the %d bytes that the application wrote", len(got), len(want))
 	}
 }
 
 func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
-	goFile := filepath.Join(t.TempDir(), "go")
+	dir := t.TempDir()
+	goFile := filepath.Join(dir, "go")
+	readyFile := filepath.Join(dir, "ready")
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +83,12 @@ func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	const size = 10 << 20
-	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", w, e2eGoFileEnv+"="+goFile, e2eStderrBytesEnv+"="+strconv.Itoa(size))
+	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", w,
+		e2eGoFileEnv+"="+goFile, e2eReadyFileEnv+"="+readyFile, e2eStderrBytesEnv+"="+strconv.Itoa(size))
+	// Wait until the application runs before breaking the stderr of the
+	// supervisor. Startup logging, if any, finishes before this point and
+	// cannot race the broken pipe.
+	waitForFile(t, readyFile)
 	// Break the stderr of the supervisor before the application writes.
 	_ = w.Close()
 	_ = r.Close()

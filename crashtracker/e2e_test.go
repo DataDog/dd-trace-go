@@ -109,7 +109,13 @@ func TestMain(m *testing.M) {
 			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
 			os.Exit(1)
 		}
-		// A test can hold the writes back until it has set up the stderr of the supervisor.
+		// A test can wait for the application to start and hold the writes
+		// back until it has set up the stderr of the supervisor.
+		if readyFile := os.Getenv(e2eReadyFileEnv); readyFile != "" {
+			if err := os.WriteFile(readyFile, []byte("ready"), 0o600); err != nil {
+				os.Exit(1)
+			}
+		}
 		if goFile := os.Getenv(e2eGoFileEnv); goFile != "" {
 			for {
 				if _, err := os.Stat(goFile); err == nil {
@@ -154,6 +160,9 @@ const (
 	// e2eGoFileEnv names a file. The stderr-pattern role waits for it to exist.
 	// The stderr-mode role writes its result to it.
 	e2eGoFileEnv = "_CRASHTRACKER_E2E_GO_FILE"
+	// e2eReadyFileEnv names a file. The stderr-pattern role writes it after
+	// Start returns.
+	e2eReadyFileEnv = "_CRASHTRACKER_E2E_READY_FILE"
 	// e2eStderrBytesEnv sets how many bytes the stderr-pattern role writes.
 	e2eStderrBytesEnv     = "_CRASHTRACKER_E2E_STDERR_BYTES"
 	stderrPatternExitCode = 7
