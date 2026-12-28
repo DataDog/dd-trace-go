@@ -82,6 +82,11 @@ func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
 	}
 	defer r.Close()
 	defer w.Close()
+	// Drain startup logs while the pipe is open. A full pipe would block the
+	// supervisor before it starts the application.
+	go func() {
+		_, _ = io.Copy(io.Discard, r)
+	}()
 	const size = 10 << 20
 	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", w,
 		e2eGoFileEnv+"="+goFile, e2eReadyFileEnv+"="+readyFile, e2eStderrBytesEnv+"="+strconv.Itoa(size))
