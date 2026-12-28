@@ -1,0 +1,119 @@
+name: Test Optimization Pilot
+
+# Pilot: dogfood native Datadog Test Optimization on the unit tests. The Test
+# Optimization action exports DD_CIVISIBILITY_* and DD_ENV for the later steps.
+# dd-trace-go reads them at runtime. That changes the behavior that some of its
+# own tests assert on (mocktracer type, env tag, CI Visibility transport), so
+# some tests fail here.
+#
+# The pilot sends Test Optimization data. It must not gate a pull request:
+# callers keep it out of their join jobs, all-green.yml ignores its check, and
+# the job continues on error. The step summary shows the outcome.
+
+on:
+  workflow_call:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-unit-instrumented:
+    runs-on: ubuntu-latest
+    # A setup failure, for example in checkout or the tools cache, must not
+    # fail the calling workflow.
+    continue-on-error: true
+    env:
+      DD_APPSEC_WAF_TIMEOUT: 1h
+    steps:
+      - name: Normalize github.workspace
+        shell: pwsh
+        run: |
+          "normalized_workspace=${{ github.workspace }}" >> $env:GITHUB_ENV
+      - name: Restore repo cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .git
+          key: gitdb-${{ github.repository_id }}-${{ github.sha }}
+      - name: Checkout
+        if: always()
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          clean: false
+          submodules: recursive
+      - name: Setup Go
+        id: setup-go
+        uses: ./.github/actions/setup-go
+        with:
+          go-version: stable
+          check-latest: "true"
+          # Test Optimization instruments the build, so its build archives
+          # must not reach the shared cache pool. The uninstrumented archives
+          # of the other test jobs must not be restored here either.
+          cache: "false"
+      - name: Restore and install development tools
+        id: tools
+        uses: ./.github/actions/tools-cache
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
+      # The gotesting fixture tests run this binary directly. Without it, they
+      # pay for `go run` module resolution inside their per-test timeouts.
+      - name: Install orchestrion binary
+        id: orchestrion
+        uses: ./.github/actions/install-orchestrion
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
+
+      - name: Get Datadog credentials
+        id: dd-wif
+        continue-on-error: true
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
+        with:
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
+          exchange_retries: 5
+      # Continues on error: the outcome summary reports a failed install.
+      - name: Configure Datadog Test Optimization
+        id: test-optimization
+        if: steps.dd-wif.outputs.api_key != ''
+        continue-on-error: true
+        uses: datadog/test-visibility-github-action@4e7afb05b464fd349275e41e65a7f4de83e7f46b # v2.10.0
+        with:
+          languages: go
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
+          site: datadoghq.com
+      # Without working instrumentation, this run sends no Test Optimization
+      # data. The regular test jobs already run the same suite.
+      - name: "Runner: Test Core and Contrib (No Integration Tests)"
+        id: tests
+        if: steps.test-optimization.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          # Links the test events to this job.
+          JOB_ID: ${{ job.check_run_id }}
+        run: |
+          export PATH="${{ github.workspace }}/bin:${PATH}"
+          go list ./... | grep -v -e google.golang.org/api -e sarama -e confluent-kafka-go -e cmemprof | sort >packages.txt
+          # Build and cache covdata before parallel coverage runs to avoid ETXTBSY (golang/go#78204).
+          go tool -n covdata >/dev/null
+          # shellcheck disable=SC2046
+          gotestsum -- $(cat packages.txt) -v -timeout 15m
+      - name: Report the pilot outcome
+        if: always()
+        shell: bash
+        env:
+          CREDENTIALS: ${{ steps.dd-wif.outcome }}
+          INSTRUMENTATION: ${{ steps.test-optimization.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+        run: |
+          {
+            echo "### Test Optimization pilot"
+            echo "- Datadog credentials: ${CREDENTIALS}"
+            echo "- Test Optimization setup: ${INSTRUMENTATION}"
+            echo "- Tests: ${TESTS}"
+          } >> "$GITHUB_STEP_SUMMARY"
