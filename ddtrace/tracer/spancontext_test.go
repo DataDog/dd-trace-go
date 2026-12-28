@@ -1506,6 +1506,79 @@ func TestTraceIDHexEncoded(t *testing.T) {
 	assert.Equal(t, "00000000000000000000000000000005", tid.HexEncoded())
 }
 
+// TestTraceIDHexConcurrentReads is a regression test for IR-53951. Before the
+// fix in #4726, HexEncoded wrote its cache on the read path. Concurrent
+// readers of a shared traceID can then see a torn string header. That read
+// panics in isValidPropagatableTag with a nil pointer dereference.
+//
+// The test shares one traceID across goroutines. It reads the trace ID through
+// each hex method that Inject uses, and compares each result with the expected
+// value. Run it with -race to catch writes on the read path:
+//
+//	go test -race -run TestTraceIDHexConcurrentReads -count=5 ./ddtrace/tracer/
+func TestTraceIDHexConcurrentReads(t *testing.T) {
+	const (
+		goroutines = 64
+		iterations = 500
+	)
+
+	// localUpper has the layout of a locally generated 128-bit trace ID:
+	// <32-bit unix seconds><32 bits of zero>. UpperHex takes its fast path
+	// for this layout.
+	localUpper := uint64(uint32(time.Now().Unix())) << 32
+
+	tests := []struct {
+		name     string
+		upper    uint64
+		lower    uint64
+		cacheHex bool
+	}{
+		{name: "empty cache, local layout", upper: localUpper, lower: 0x1122334455667788},
+		{name: "empty cache, any layout", upper: 0xdeadbeefcafebabe, lower: 0x1122334455667788},
+		{name: "filled cache", upper: 0xdeadbeefcafebabe, lower: 0x1122334455667788, cacheHex: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &SpanContext{}
+			ctx.traceID.SetUpper(tc.upper)
+			ctx.traceID.SetLower(tc.lower)
+			if tc.cacheHex {
+				ctx.traceID.cacheHex()
+			}
+			wantHex := fmt.Sprintf("%016x%016x", tc.upper, tc.lower)
+			wantUpper := wantHex[:16]
+			wantCache := ctx.traceID.hexEncoded
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for range goroutines {
+				wg.Go(func() {
+					<-start
+					for range iterations {
+						if got := ctx.traceID.HexEncoded(); got != wantHex {
+							t.Errorf("HexEncoded() = %q, want %q", got, wantHex)
+							return
+						}
+						if got := ctx.traceID.UpperHex(); got != wantUpper {
+							t.Errorf("UpperHex() = %q, want %q", got, wantUpper)
+							return
+						}
+						if got := ctx.TraceID(); got != wantHex {
+							t.Errorf("TraceID() = %q, want %q", got, wantHex)
+							return
+						}
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			// The read path must never write the cache.
+			assert.Equal(t, wantCache, ctx.traceID.hexEncoded)
+		})
+	}
+}
+
 func TestTraceIDEmpty(t *testing.T) {
 	t.Run("empty", func(t *testing.T) {
 		var tid traceID

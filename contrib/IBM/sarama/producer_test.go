@@ -7,6 +7,7 @@ package sarama
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -1200,6 +1201,123 @@ func TestMessageErrors(t *testing.T) {
 				tc.want = []error{tc.err, tc.err, tc.err}
 			}
 			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestSyncProducerConcurrentInject is a regression test for IR-53951.
+// Concurrent Inject calls raced on a shared trace ID during Kafka writes.
+// Before #4726, a torn read of its hex cache caused a nil pointer panic.
+//
+// The test shares one parent span across goroutines. Each goroutine injects
+// the parent into a message and sends the message with
+// the wrapped producer. The producer starts a child span from the message
+// headers and injects it again. Each message must then carry the trace ID of
+// the parent.
+//
+// Run it with -race:
+//
+//	go test -race -run TestSyncProducerConcurrentInject ./contrib/IBM/sarama/
+func TestSyncProducerConcurrentInject(t *testing.T) {
+	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog")
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog")
+	// Starting the tracer refreshes the trace ID generation setting used by mocktracer.
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithAppSecEnabled(false)))
+	tracer.Stop()
+
+	const (
+		goroutines = 32
+		iterations = 50
+	)
+
+	tests := []struct {
+		name   string
+		parent func(t *testing.T) *tracer.Span
+	}{
+		{
+			// A span started locally has an empty hex cache.
+			name: "local parent",
+			parent: func(*testing.T) *tracer.Span {
+				return tracer.StartSpan("parent")
+			},
+		},
+		{
+			// A child of an extracted context starts with the hex cache
+			// filled.
+			name: "extracted parent",
+			parent: func(t *testing.T) *tracer.Span {
+				src := tracer.StartSpan("upstream")
+				defer src.Finish()
+				carrier := tracer.TextMapCarrier{}
+				require.NoError(t, tracer.Inject(src.Context(), carrier))
+				sctx, err := tracer.Extract(carrier)
+				require.NoError(t, err)
+				return tracer.StartSpan("parent", tracer.ChildOf(sctx))
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			parent := tc.parent(t)
+			defer parent.Finish()
+			parentCtx := parent.Context()
+			// Build the expected value from the raw bytes. TraceID can read
+			// the hex cache, which is what the test checks.
+			tid := parentCtx.TraceIDBytes()
+			want := hex.EncodeToString(tid[:])
+			require.NotEqual(t, "0000000000000000", want[:16], "test requires a 128-bit trace ID so Inject reads the upper half")
+
+			cfg := sarama.NewConfig()
+			cfg.Version = sarama.V0_11_0_0 // the first version with message headers
+			mp := mocks.NewSyncProducer(t, cfg)
+			for range goroutines * iterations {
+				mp.ExpectSendMessageAndSucceed()
+			}
+			p := WrapSyncProducer(cfg, mp)
+			defer func() { require.NoError(t, p.Close()) }()
+
+			var wg sync.WaitGroup
+			start := make(chan struct{})
+			for range goroutines {
+				wg.Go(func() {
+					<-start
+					for range iterations {
+						msg := &sarama.ProducerMessage{Topic: "orders", Value: sarama.StringEncoder("test")}
+						if err := tracer.Inject(parentCtx, NewProducerMessageCarrier(msg)); err != nil {
+							t.Errorf("Inject failed: %v", err)
+							return
+						}
+						if _, _, err := p.SendMessage(msg); err != nil {
+							t.Errorf("SendMessage failed: %v", err)
+							return
+						}
+
+						got, err := tracer.Extract(NewProducerMessageCarrier(msg))
+						if err != nil {
+							t.Errorf("Extract failed: %v", err)
+							return
+						}
+						if got.TraceID() != want {
+							t.Errorf("trace ID = %q, want %q", got.TraceID(), want)
+							return
+						}
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+
+			var produced int
+			for _, s := range mt.FinishedSpans() {
+				if s.Tag(ext.SpanKind) == ext.SpanKindProducer {
+					produced++
+				}
+			}
+			assert.Equal(t, goroutines*iterations, produced)
 		})
 	}
 }
