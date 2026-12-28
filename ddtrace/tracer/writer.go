@@ -128,27 +128,31 @@ func (h *agentTraceWriter) add(trace []*Span) {
 	} else {
 		h.rotateStalePayload(protocol)
 	}
-	// A deferred flush (see tryFlush()) can hold this payload for as long as
-	// every connection is in flight, so this check is the only bound on its
-	// growth. A flush already fired for the bytes below: needsFlush triggers
-	// once a push crosses payloadSizeLimit, and under a stalled agent that
-	// flush defers. Retry that flush once before dropping the trace: a send
-	// may have freed a slot since the deferred flush returned. Only when
-	// every slot is still in flight does the trace drop. After stopDeferring,
-	// the retry waits for a slot, so the shutdown drain never drops here.
-	// tryFlush() takes h.mu itself, so it must run without the lock held here.
-	if h.payload.size() >= int(payloadSizeLimit) {
+	// Retry once if a previous flush stalled or this trace needs its own
+	// request. During shutdown tryFlush waits for a connection.
+	push := func() (payloadStats, error) {
+		if h.payload.size() >= int(payloadSizeLimit) {
+			return payloadStats{}, errPayloadFull
+		}
+		return h.payload.push(trace)
+	}
+	stats, pushErr := push()
+	if pushErr == errPayloadFull {
+		previous := h.payload
 		h.mu.Unlock()
 		h.tryFlush()
 		h.mu.Lock()
-		if size := h.payload.size(); size >= int(payloadSizeLimit) {
+		if h.payload != previous {
+			stats, pushErr = push()
+		}
+		if pushErr == errPayloadFull {
+			size := h.payload.size()
 			h.mu.Unlock()
 			h.statsd.Count("datadog.tracer.traces_dropped", 1, []string{"reason:payload_full"}, 1)
 			log.Error("payload buffer holds %d bytes; dropping a trace of %d spans", size, len(trace))
 			return
 		}
 	}
-	stats, pushErr := h.payload.push(trace)
 	needsFlush := pushErr == nil && stats.size > payloadSizeLimit
 	if pushErr == nil {
 		// TODO: This does not differentiate between complete traces and partial chunks

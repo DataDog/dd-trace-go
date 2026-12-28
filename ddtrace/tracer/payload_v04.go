@@ -136,6 +136,10 @@ func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
 	}
 	en.Reset(io.Discard)
 	msgpWriterPool.Put(en)
+	// Reserve five bytes for the largest MessagePack array header.
+	if err == nil && before > 0 && p.buf.Len()+msgp.ArrayHeaderSize > agentRequestLimit {
+		err = errPayloadFull
+	}
 	if err != nil {
 		p.buf.Truncate(before)
 		return payloadStats{}, err

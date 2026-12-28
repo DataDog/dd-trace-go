@@ -6,12 +6,18 @@
 package tracer
 
 import (
+	"errors"
 	"io"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 )
 
-// payloadStats contains the statistics of a payload.
+// The Agent accepts requests up to 25 MiB by default. A single trace can
+// exceed the normal flush threshold, so check the encoded batch size too.
+const agentRequestLimit = 25 << 20
+
+var errPayloadFull = errors.New("trace does not fit in the current payload")
+
 type payloadStats struct {
 	size      int // size in bytes
 	itemCount int // number of items (traces)

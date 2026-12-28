@@ -284,7 +284,19 @@ func (p *payloadV1) push(t spanList) (stats payloadStats, err error) {
 	// push) before releaseSpans clears and recycles them. payloadV04.push
 	// honors the same contract via its single msgp.Encode call.
 	if p.bm.contains(11) {
+		before, stringsBefore := len(p.buf), len(p.st.strings)
 		p.encodeTraceChunk(tc, p.st)
+		if p.size() > agentRequestLimit && p.itemCount() > 0 {
+			// Later chunks must not reference strings from the rejected chunk.
+			p.buf = p.buf[:before]
+			for _, s := range p.st.strings[stringsBefore:] {
+				delete(p.st.indices, string(s))
+			}
+			clear(p.st.strings[stringsBefore:])
+			p.st.strings = p.st.strings[:stringsBefore]
+			p.st.nextIndex = index(stringsBefore)
+			return payloadStats{}, errPayloadFull
+		}
 	}
 
 	// Clear the spans from the trace chunk to allow the spans to be garbage collected.

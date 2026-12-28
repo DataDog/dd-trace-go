@@ -402,3 +402,35 @@ func TestAddAcceptsTraceAfterLargeFailedPush(t *testing.T) {
 	w.mu.Unlock()
 	assert.Equal(t, 1, buffered, "the valid trace must be buffered")
 }
+
+func TestAddSplitsDeferredPayloadAtAgentLimit(t *testing.T) {
+	for _, protocol := range testTraceProtocols {
+		t.Run(protocol.name, func(t *testing.T) {
+			agent := startTestAgent(t)
+			tr := newAgentTracerTest(t, agent, protocol)
+			defer stopTracerTest(tr)
+			w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
+			first, second := makeSpan(1), makeSpan(2)
+			first.SetTag("payload", strings.Repeat("a", 4<<20))
+			second.SetTag("payload", strings.Repeat("b", 22<<20))
+			w.add([]*Span{first})
+			before := w.payload.stats()
+
+			for range cap(w.climit) {
+				w.climit <- struct{}{}
+			}
+			w.tryFlush()
+			// While all slots are busy, reject only the incoming trace.
+			w.add([]*Span{second})
+			require.Equal(t, before, w.payload.stats())
+
+			// Once slots open, send the two traces in separate requests.
+			<-w.climit
+			<-w.climit
+			w.add([]*Span{second})
+			w.wg.Wait()
+
+			require.Equal(t, []string{protocol.path, protocol.path}, agent.Requests())
+		})
+	}
+}
