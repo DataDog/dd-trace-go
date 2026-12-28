@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -794,12 +795,7 @@ func TestSupervisorForwardsReenabledSignals(t *testing.T) {
 	waitForFile(t, filepath.Join(dir, "ready"))
 	want := strconv.Itoa(int(syscall.SIGHUP))
 	hasSIGHUP := func(data []byte) bool {
-		for _, field := range strings.Fields(string(data)) {
-			if field == want {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(strings.Fields(string(data)), want)
 	}
 	deadline := time.Now().Add(10 * time.Second)
 	var nextSignal time.Time
