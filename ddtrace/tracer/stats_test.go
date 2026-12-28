@@ -284,14 +284,6 @@ func TestStatsMultipleSpansPerChunkAggregated(t *testing.T) {
 	assert.True(t, statsContainName(stats, "child2"))
 }
 
-// oldestBucketSpanStart (1970-01-01T01:00:00Z) is a span start time before the
-// oldest stats bucket of any concentrator. AddSpan puts such spans into that
-// bucket, which only moves on flush, so every span a test adds counts against
-// the same per-bucket cardinality limits. Starts based on time.Now() split the
-// spans across two buckets when the wall clock crosses a bucket boundary while
-// they are added, and then no limit is reached.
-const oldestBucketSpanStart = int64(time.Hour)
-
 func TestNewConcentratorAdditionalMetricTagsCardinalityLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -325,12 +317,16 @@ func TestNewConcentratorAdditionalMetricTagsCardinalityLimit(t *testing.T) {
 			testStats := &statsdtest.TestStatsdClient{}
 			c := newConcentrator(newTestConfigWithTransport(t, transport), defaultStatsBucketSize, testStats)
 
+			// Cardinality limits are per stats bucket. Spans that end in the
+			// current bucket stay in it even if the clock reaches the next
+			// bucket while they are added.
+			bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 			for i := range tc.sendCount {
 				s := Span{
 					name:     "test.op",
 					service:  "svc",
 					resource: "res",
-					start:    oldestBucketSpanStart + int64(i),
+					start:    bucketStart,
 					duration: int64(time.Millisecond),
 					metrics:  map[string]float64{keyMeasured: 1},
 					meta:     tinternal.NewSpanMetaFromMap(map[string]string{"customer_id": fmt.Sprintf("val%d", i)}),
@@ -360,12 +356,13 @@ func TestFlushAndSendCollapsedSpansMetric(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	spans := []Span{
 		{
 			name:     "checkout.process",
 			service:  "checkout",
 			resource: "POST /checkout",
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta: tinternal.NewSpanMetaFromMap(map[string]string{
@@ -377,7 +374,7 @@ func TestFlushAndSendCollapsedSpansMetric(t *testing.T) {
 			name:     "checkout.process",
 			service:  "checkout",
 			resource: "POST /checkout",
-			start:    oldestBucketSpanStart + 1,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta: tinternal.NewSpanMetaFromMap(map[string]string{
@@ -409,12 +406,13 @@ func TestFlushAndSendCollapsedSpansMetricResourceLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, resource := range []string{"GET /a", "GET /b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: resource,
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 		}, nil)
@@ -434,12 +432,13 @@ func TestFlushAndSendCollapsedSpansMetricHTTPEndpointLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, endpoint := range []string{"GET /endpoint-a", "GET /endpoint-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: "GET /endpoint",
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{ext.HTTPEndpoint: endpoint}),
@@ -464,12 +463,13 @@ func TestFlushAndSendCollapsedSpansMetricPeerTagsLimit(t *testing.T) {
 	af.peerTags = []string{"peer.service"}
 	cfg.agent.store(af)
 	c := newConcentrator(cfg, defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, peerSvc := range []string{"svc-a", "svc-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "db.query",
 			service:  "web",
 			resource: "SELECT 1",
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{"peer.service": peerSvc, "span.kind": "client"}),
@@ -490,12 +490,13 @@ func TestFlushAndSendCollapsedSpansMetricOriginLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, origin := range []string{"synthetics-user", "origin-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: "GET /test",
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{keyOrigin: origin}),
@@ -516,12 +517,13 @@ func TestFlushAndSendCollapsedSpansMetricWholeKeyLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, resource := range []string{"GET /a", "GET /b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: resource,
-			start:    oldestBucketSpanStart,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 		}, nil)
