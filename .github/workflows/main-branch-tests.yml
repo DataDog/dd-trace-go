@@ -79,18 +79,6 @@ jobs:
       go-version: ${{ matrix.go-version }}
       runs-on: ${{ matrix.runs-on }}
     secrets: inherit
-  # Nightly and manual runs only. The merge queue and release pushes skip the
-  # pilot, because it gates nothing.
-  test-optimization-pilot:
-    name: Test Optimization pilot
-    if: github.event_name != 'push'
-    needs:
-      - warm-repo-cache
-    uses: ./.github/workflows/test-optimization-pilot.yml
-    permissions:
-      contents: read
-      id-token: write
-    secrets: inherit
   # Re-derives the reverse-dependency facts recorded in .github/ci-components.yml
   # against `go list -deps`. Those facts decide which tests a change to a leaf
   # package can skip, and they go stale the moment someone adds an import. Too

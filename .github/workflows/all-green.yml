@@ -40,7 +40,6 @@ jobs:
             dd-gitlab/.*
             DDCI Status
             errtrack-audit
-            Test Optimization pilot.*
 
 # Reason for ignored-name-patterns:
 #
@@ -57,6 +56,3 @@ jobs:
 #   graph) must not block the PR; the PR comment reports the findings. The
 #   tool's own tests run in the gated check-modules job in static-checks, so
 #   a regression in the tool still blocks.
-# * Test Optimization pilot.*: the pilot runs the unit tests with native
-#   Test Optimization. Its setup or tests can fail when the regular lanes
-#   pass, and it must not block the PR (see test-optimization-pilot.yml).

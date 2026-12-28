@@ -219,11 +219,10 @@ func TestCacheSeedAndDisableLiterals(t *testing.T) {
 		}
 	}
 	cacheFalse := map[string]int{
-		"static-checks.yml":           5,
-		"orchestrion.yml":             1,
-		"otelc.yml":                   1, // Matrix computation; both instrumented workloads keep caches on.
-		"main-branch-tests.yml":       1, // ci-components-depgraph bootstrap; no caches for a go list walk.
-		"test-optimization-pilot.yml": 1, // Its instrumented build must not share caches.
+		"static-checks.yml":     5,
+		"orchestrion.yml":       1,
+		"otelc.yml":             1, // Matrix computation; both instrumented workloads keep caches on.
+		"main-branch-tests.yml": 1, // ci-components-depgraph bootstrap; no caches for a go list walk.
 	}
 	for name, want := range cacheFalse {
 		body := readText(t, filepath.Join(root, workflowDir), name)

@@ -78,16 +78,6 @@ jobs:
       go-version: ${{ matrix.go-version }}
       runs-on: ${{ matrix.runs-on }}
     secrets: inherit
-  # Not a dependency of pull-request-tests-done, and all-green.yml ignores its
-  # check: the pilot must not gate the pull request.
-  test-optimization-pilot:
-    name: Test Optimization pilot
-    needs:
-      - changes
-      - warm-repo-cache
-    if: needs.changes.outputs.pull-request-tests == 'true'
-    uses: ./.github/workflows/test-optimization-pilot.yml
-    secrets: inherit
   # This is a simple join point to make it easy to set up branch protection rules in GitHub.
   pull-request-tests-done:
     name: PR Unit and Integration Tests / ${{ matrix.name }}

@@ -234,7 +234,6 @@ workflow-gates:
   pull-request.yml: [ pull-request-tests ]
   unit-integration-tests.yml: [ pull-request-tests ]
   multios-unit-tests.yml: [ pull-request-tests ]
-  test-optimization-pilot.yml: [ pull-request-tests ]
   main-branch-tests.yml: [ pull-request-tests ]
   system-tests.yml: [ system-tests ]
   orchestrion.yml: [ orchestrion ]
