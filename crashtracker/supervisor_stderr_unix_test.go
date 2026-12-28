@@ -65,11 +65,39 @@ func TestSupervisorTeeKeepsStderrBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Other components may log to stderr during startup, so the application
-	// bytes must appear unchanged and in order, but need not be the only bytes.
-	if want := stderrPattern(size); !bytes.Contains(got, want) {
-		t.Fatalf("stderr of %d bytes does not contain the %d bytes that the application wrote", len(got), len(want))
+	// Other components may log to stderr at startup, so the supervisor stderr
+	// can hold bytes that the application did not write. The markers frame the
+	// application bytes, so the payload itself is still checked byte for byte.
+	payload, ok := framedPayload(got)
+	if !ok {
+		t.Fatalf("stderr of %d bytes does not hold the payload markers", len(got))
 	}
+	want := stderrPattern(size)
+	if !bytes.Equal(payload, want) {
+		t.Fatalf("payload has %d bytes that differ from the %d bytes that the application wrote", len(payload), len(want))
+	}
+	// The application writes each marker once, so a repeated marker means the
+	// tee forwarded application bytes more than once.
+	for _, marker := range []string{stderrPatternStart, stderrPatternEnd} {
+		if n := bytes.Count(got, []byte(marker)); n != 1 {
+			t.Fatalf("stderr has %d copies of the marker %q, want 1", n, marker)
+		}
+	}
+	// A replayed chunk can land after the payload without repeating a marker,
+	// so check that the last bytes of the payload appear once as well.
+	if tail := want[len(want)-128:]; bytes.Count(got, tail) != 1 {
+		t.Fatalf("stderr does not hold the last %d bytes of the payload exactly once", len(tail))
+	}
+}
+
+// framedPayload returns the bytes between the payload markers.
+func framedPayload(stderr []byte) ([]byte, bool) {
+	_, rest, ok := bytes.Cut(stderr, []byte(stderrPatternStart))
+	if !ok {
+		return nil, false
+	}
+	payload, _, ok := bytes.Cut(rest, []byte(stderrPatternEnd))
+	return payload, ok
 }
 
 func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
