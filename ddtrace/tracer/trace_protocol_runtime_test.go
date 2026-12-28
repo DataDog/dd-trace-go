@@ -7,12 +7,17 @@ package tracer
 
 import (
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
 )
 
 // isV04WireByte reports whether b is the first byte of a msgpack array — the
@@ -324,4 +329,76 @@ func TestConcurrentAddNeverResurrectsDowngradedPayload(t *testing.T) {
 	for _, path := range agent.Requests() {
 		assert.Equal(t, tracesAPIPath, path, "once the protocol has settled at v0.4, every request must land there")
 	}
+}
+
+// failingSpan returns a span that fails to encode under v0.4 after its
+// encoder already wrote tagSize bytes of meta. A large tagSize makes the
+// msgp.Writer flush those bytes into the payload buffer before the failure.
+func failingSpan(id int, tagSize int) *Span {
+	s := makeSpan(id)
+	s.SetTag("payload", strings.Repeat("a", tagSize))
+	// SetMetaStruct needs a global tracer that supports meta_struct. Set the
+	// value directly instead.
+	s.mu.Lock()
+	s.setMetaStructLocked("boom", failingMarshaler{})
+	s.mu.Unlock()
+	return s
+}
+
+// TestPayloadV04PushFailureLeavesNoBytes pins that a failed push leaves the
+// payload as it was. Before the fix, the bytes encoded before the failure
+// stayed in the buffer without being counted as an item: they corrupted the
+// msgpack stream, and they counted against payloadSizeLimit.
+func TestPayloadV04PushFailureLeavesNoBytes(t *testing.T) {
+	p := newPayload(traceProtocolV04)
+	_, err := p.push(newSpanList(2))
+	require.NoError(t, err)
+	before := p.size()
+
+	_, err = p.push(spanList{failingSpan(1, 1<<20)})
+	require.Error(t, err)
+	assert.Equal(t, before, p.size(), "a failed push must not leave bytes in the payload")
+	assert.Equal(t, 1, p.itemCount())
+
+	_, err = p.push(newSpanList(3))
+	require.NoError(t, err)
+	var got spanLists
+	require.NoError(t, msgp.Decode(p, &got), "the payload must stay decodable after a failed push")
+	assert.Len(t, got, 2)
+}
+
+// TestAddAcceptsTraceAfterLargeFailedPush pins the payload bound against a
+// failed encode. A trace that fails to encode after it wrote at least
+// payloadSizeLimit bytes must not leave a full buffer with zero items behind:
+// the bound in add() would then drop every later trace with
+// reason:payload_full, and flush() leaves a payload with zero items in place.
+func TestAddAcceptsTraceAfterLargeFailedPush(t *testing.T) {
+	agent := startTestAgent(t)
+	tr := newTracerTest(t, agent, WithSendRetries(0))
+	defer stopTracerTest(tr)
+	require.True(t, tr.config.advanceTraceProtocolState(protoV04))
+	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol())
+
+	var tg statsdtest.TestStatsdClient
+	w := newAgentTraceWriter(tr.config, newPrioritySampler(), &tg)
+	w.add([]*Span{failingSpan(1, int(payloadSizeLimit))})
+	w.add([]*Span{makeSpan(2)})
+
+	var encodingDrops, payloadFullDrops int64
+	for _, c := range tg.GetCallsByName("datadog.tracer.traces_dropped") {
+		// add() reports encoding errors with Incr, which records no value:
+		// count the calls.
+		if slices.Contains(c.Tags(), "reason:encoding_error") {
+			encodingDrops++
+		}
+		if slices.Contains(c.Tags(), "reason:payload_full") {
+			payloadFullDrops += c.IntVal()
+		}
+	}
+	assert.Equal(t, int64(1), encodingDrops, "only the trace that failed to encode is dropped")
+	assert.Zero(t, payloadFullDrops, "the failed encode must not fill the payload")
+	w.mu.Lock()
+	buffered := w.payload.itemCount()
+	w.mu.Unlock()
+	assert.Equal(t, 1, buffered, "the valid trace must be buffered")
 }

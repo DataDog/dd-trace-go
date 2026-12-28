@@ -116,6 +116,11 @@ func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
 	// actual allocation until here so an idle payload never pins a buffer.
 	growTo := max(len(t)*pushSizeHintPerSpan, p.sizeHint)
 	p.sizeHint = 0
+	// Length before this push. A failed encode can leave part of t in p.buf,
+	// because the msgp.Writer flushes into p.buf whenever its own buffer
+	// fills. Those bytes are not counted as an item, so they would corrupt
+	// the msgpack stream, and they still count against payloadSizeLimit.
+	before := p.buf.Len()
 	p.buf.Grow(growTo)
 	// spanList.EncodeMsg (flushed into p.buf through the pooled msgp.Writer)
 	// serializes all of t synchronously before push returns, so
@@ -132,6 +137,7 @@ func (p *payloadV04) push(t spanList) (stats payloadStats, err error) {
 	en.Reset(io.Discard)
 	msgpWriterPool.Put(en)
 	if err != nil {
+		p.buf.Truncate(before)
 		return payloadStats{}, err
 	}
 	p.recordItem()
