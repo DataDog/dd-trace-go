@@ -172,6 +172,10 @@ func TestUnknownServiceHandlerStatsResourceName(t *testing.T) {
 		_ = rig.conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
 	}
 
+	// The client can see the final status before the server records the span
+	// for the call, so wait for all four call spans before reading them.
+	waitForSpans(mt, len(methods)+1)
+
 	resources := map[any]struct{}{}
 	originalMethods := map[string]struct{}{}
 	for _, s := range mt.FinishedSpans() {
