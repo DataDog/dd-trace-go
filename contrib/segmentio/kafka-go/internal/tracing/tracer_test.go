@@ -101,18 +101,14 @@ func (w testWriter) GetTopic() string { return w.topic }
 // Concurrent Inject calls raced on a shared trace ID during Kafka writes.
 // Before #4726, a torn read of its hex cache caused a nil pointer panic.
 //
-// The test shares one parent span across goroutines. Half of them inject the
-// parent into a message. The other half call
-// StartProduceSpan, as KafkaWriter.WriteMessages does for each message. That
-// starts a child that copies the hex cache of the parent, and injects the
-// child. Each message must then carry the trace ID of the parent.
-//
 // Run it with -race:
 //
 //	go test -race -run TestStartProduceSpanConcurrentInject ./contrib/segmentio/kafka-go/internal/tracing/
 func TestStartProduceSpanConcurrentInject(t *testing.T) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
-	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog")
+	// The datadog style alone can skip HexEncoded, because UpperHex has a fast
+	// path for local trace IDs. The tracecontext style always reads HexEncoded.
+	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog,tracecontext")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog")
 	t.Setenv("DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT", "continue")
 	// Starting the tracer refreshes the trace ID generation setting used by mocktracer.
