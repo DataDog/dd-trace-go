@@ -9,6 +9,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/DataDog/dd-trace-go/instrumentation/testutils/grpc/v2/fixturepb"
 
@@ -173,15 +174,23 @@ func TestUnknownServiceHandlerStatsResourceName(t *testing.T) {
 	}
 
 	// The client can see the final status before the server records the span
-	// for the call, so wait for all four call spans before reading them.
-	waitForSpans(mt, len(methods)+1)
+	// for the call, so wait for one span per call before reading them. The wait
+	// is bounded so a missing span fails the test instead of hanging it.
+	want := len(methods) + 1
+	var spans []*mocktracer.Span
+	require.Eventually(t, func() bool {
+		spans = spans[:0]
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.server" {
+				spans = append(spans, s)
+			}
+		}
+		return len(spans) >= want
+	}, 5*time.Second, 10*time.Millisecond, "expected %d grpc.server spans", want)
 
 	resources := map[any]struct{}{}
 	originalMethods := map[string]struct{}{}
-	for _, s := range mt.FinishedSpans() {
-		if s.OperationName() != "grpc.server" {
-			continue
-		}
+	for _, s := range spans {
 		resources[s.Tag(ext.ResourceName)] = struct{}{}
 		if original, ok := s.Tag(tagMethodOriginal).(string); ok {
 			originalMethods[original] = struct{}{}
