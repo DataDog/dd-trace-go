@@ -109,7 +109,13 @@ func TestMain(m *testing.M) {
 			os.Stderr.WriteString("crashtracker.Start: " + err.Error() + "\n")
 			os.Exit(1)
 		}
-		// A test can hold the writes back until it has set up the stderr of the supervisor.
+		// A test can wait for the application to start and hold the writes
+		// back until it has set up the stderr of the supervisor.
+		if readyFile := os.Getenv(e2eReadyFileEnv); readyFile != "" {
+			if err := os.WriteFile(readyFile, []byte("ready"), 0o600); err != nil {
+				os.Exit(1)
+			}
+		}
 		if goFile := os.Getenv(e2eGoFileEnv); goFile != "" {
 			for {
 				if _, err := os.Stat(goFile); err == nil {
@@ -122,7 +128,7 @@ func TestMain(m *testing.M) {
 		if err != nil {
 			os.Exit(1)
 		}
-		writeStderrPattern(size)
+		writeStderrPayload(size)
 		os.Exit(stderrPatternExitCode)
 
 	case "stderr-mode":
@@ -154,12 +160,23 @@ const (
 	// e2eGoFileEnv names a file. The stderr-pattern role waits for it to exist.
 	// The stderr-mode role writes its result to it.
 	e2eGoFileEnv = "_CRASHTRACKER_E2E_GO_FILE"
+	// e2eReadyFileEnv names a file. The stderr-pattern role writes it after
+	// Start returns.
+	e2eReadyFileEnv = "_CRASHTRACKER_E2E_READY_FILE"
 	// e2eStderrBytesEnv sets how many bytes the stderr-pattern role writes.
 	e2eStderrBytesEnv     = "_CRASHTRACKER_E2E_STDERR_BYTES"
 	stderrPatternExitCode = 7
 )
 
-// stderrPattern returns the size bytes that the stderr-pattern role writes.
+// stderrPatternStart and stderrPatternEnd frame the pattern that the
+// stderr-pattern role writes. Other components can log to the same stderr, so
+// a test needs the markers to find the application bytes.
+const (
+	stderrPatternStart = "<<<crashtracker stderr pattern start>>>\n"
+	stderrPatternEnd   = "<<<crashtracker stderr pattern end>>>\n"
+)
+
+// stderrPattern returns the size bytes of application output.
 func stderrPattern(size int) []byte {
 	var b bytes.Buffer
 	for i := 0; b.Len() < size; i++ {
@@ -168,13 +185,23 @@ func stderrPattern(size int) []byte {
 	return b.Bytes()[:size]
 }
 
-// writeStderrPattern writes stderrPattern in uneven pieces.
-func writeStderrPattern(size int) {
-	pattern := stderrPattern(size)
-	for piece := 1; len(pattern) > 0; piece = piece%4999 + 1237 {
-		n := min(piece, len(pattern))
-		_, _ = os.Stderr.Write(pattern[:n])
-		pattern = pattern[n:]
+// stderrPayload returns the bytes that the stderr-pattern role writes: the
+// pattern between the start and the end marker.
+func stderrPayload(size int) []byte {
+	var b bytes.Buffer
+	b.WriteString(stderrPatternStart)
+	b.Write(stderrPattern(size))
+	b.WriteString(stderrPatternEnd)
+	return b.Bytes()
+}
+
+// writeStderrPayload writes stderrPayload in uneven pieces.
+func writeStderrPayload(size int) {
+	payload := stderrPayload(size)
+	for piece := 1; len(payload) > 0; piece = piece%4999 + 1237 {
+		n := min(piece, len(payload))
+		_, _ = os.Stderr.Write(payload[:n])
+		payload = payload[n:]
 	}
 }
 
