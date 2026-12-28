@@ -233,8 +233,11 @@ aspects:
               }
             }
 
-            // __dd_initProducer creates the tracer and the cluster ID lookup once,
-            // even when the first calls come from several goroutines at once.
+            // __dd_initProducer creates the tracer, the cluster ID lookup and the
+            // delivery guard once, even when the first calls come from several
+            // goroutines at once. All instrumented methods must share one delivery
+            // guard, or Close would not stop the forwarders that Produce started
+            // (#5806).
             func __dd_initProducer(p *Producer) {
               p.__dd_initOnce.Do(func() { __dd_doInitProducer(p) })
             }
@@ -256,6 +259,7 @@ aspects:
                 }
                 return admin, nil
               })
+              p.__dd_deliveryGuard = kafkatrace.NewDeliveryGuard()
               // TODO: accessing p.events and p.produceChannel here might break if the library renames this variable...
               p.__dd_events = p.events
               p.__dd_produceChannel, p.__dd_produceDone = kafkatrace.WrapProduceChannelWithDone(p.__dd_tracer, p.produceChannel, func(msg *Message) kafkatrace.Message {
@@ -275,6 +279,7 @@ aspects:
             type __dd_configMap = kafkatrace.ConfigMap
             type __dd_once = sync.Once
             type __dd_doneChan = <-chan struct{}
+            type __dd_deliveryGuard = kafkatrace.DeliveryGuard
 
   ## Trace Consumer ##
   - id: NewConsumer
@@ -459,6 +464,9 @@ aspects:
           name: __dd_clusterID
           type: "*__dd_clusterIDFetch"
       - add-struct-field:
+          name: __dd_deliveryGuard
+          type: "*__dd_deliveryGuard"
+      - add-struct-field:
           name: __dd_initOnce
           type: "__dd_once"
 
@@ -538,6 +546,10 @@ aspects:
             // channel while they are still being sent on it.
             close({{ $p }}.__dd_produceChannel)
             <-{{ $p }}.__dd_produceDone
+            // Stop the delivery forwarders that send to the events channel:
+            // Close closes that channel, so a send still in flight would panic
+            // (#5806).
+            {{ $p }}.__dd_deliveryGuard.Close()
             // Stop the cluster ID lookup before the producer handle is closed.
             {{ $p }}.__dd_clusterID.Close()
 
@@ -568,7 +580,12 @@ aspects:
               {{ $deliveryChan }} = {{ $p }}.__dd_events
             }
 
-            {{ $deliveryChan }}, errChan = kafkatrace.WrapDeliveryChannel({{ $p }}.__dd_tracer, {{ $deliveryChan }}, span, __dd_wrapEvent)
+            // The events channel is closed by Close, so forwarding to it is guarded (#5806).
+            var guard *kafkatrace.DeliveryGuard
+            if {{ $deliveryChan }} == {{ $p }}.__dd_events {
+              guard = {{ $p }}.__dd_deliveryGuard
+            }
+            {{ $deliveryChan }}, errChan = kafkatrace.WrapDeliveryChannelGuarded({{ $p }}.__dd_tracer, {{ $deliveryChan }}, guard, span, __dd_wrapEvent)
 
             {{ $p }}.__dd_tracer.SetProduceCheckpoint(tMsg)
             defer func() {
