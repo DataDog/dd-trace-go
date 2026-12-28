@@ -236,6 +236,10 @@ type Span struct {
 	// must not read it from an APM span that the span pool has reused.
 	spanID string
 
+	// apmTraceID caches the APM trace ID for the same reason as spanID: the
+	// span event and APMTraceID are read after the APM span has finished.
+	apmTraceID string
+
 	// wireTraceID is the form of llmTraceID that the _dd.p.llmobs_trace_id tag
 	// carried into this process, or empty for a trace that started here.
 	wireTraceID string
@@ -284,6 +288,9 @@ func (s *Span) Kind() string {
 
 // APMTraceID returns the trace ID of the underlying APM span.
 func (s *Span) APMTraceID() string {
+	if s.apmTraceID != "" {
+		return s.apmTraceID
+	}
 	return s.apm.TraceID()
 }
 

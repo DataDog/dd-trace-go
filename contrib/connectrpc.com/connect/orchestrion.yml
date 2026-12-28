@@ -18,11 +18,14 @@ meta:
     - Handler constructors called with explicit type arguments, such as
       `connect.NewUnaryHandler[Req, Res](...)`, are not matched: let Go infer the type arguments, or
       add the interceptor manually.
+    - Calls through function values, such as `f := connect.WithClientOptions`, are not matched.
     - The interceptor is appended last, so it is the innermost one: RPCs rejected by earlier
       interceptors, or before the interceptor chain runs (for example while decoding a unary
-      request), produce no server span.
+      request, or by a `connect.WithRequestGate` check, added in connect v1.21.0), produce no
+      server span.
     - Handlers created by helper libraries such as `grpchealth` and `grpcreflect` are instrumented
       too.
+    - Opt a call out with an `//orchestrion:ignore` comment.
 
 aspects:
   - id: Client
@@ -34,8 +37,11 @@ aspects:
         - not:
             import-path: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
     advice:
-      # Wrapping the call, unlike append-args, never appends into the spare capacity of a caller's
-      # `opts...` slice, which other slices of the caller may share.
+      # Wrapping the option, rather than extending its arguments with append-args, leaves a caller's
+      # `opts...` slice untouched, references only qualified identifiers, and works with every
+      # Orchestrion version: append-args writes into the slice's spare capacity in v1.14.0 and
+      # earlier, which lack DataDog/orchestrion#929 (see DataDog/orchestrion#913), and users who
+      # import this integration individually may still weave with one of them.
       - wrap-expression:
           imports:
             connect: connectrpc.com/connect
@@ -58,9 +64,12 @@ aspects:
         - not:
             import-path: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
     advice:
-      # A spread `opts...` slice may share its backing array with other slices of the caller, so it
-      # is passed through connect.WithHandlerOptions rather than appended to, as append-args would.
-      # Every matched constructor takes two arguments before the options.
+      # A spread `opts...` slice is passed through connect.WithHandlerOptions unchanged, never copied
+      # or appended to, so neither it nor any slice sharing its backing array is written, with every
+      # Orchestrion version (append-args writes into it in v1.14.0 and earlier, which lack
+      # DataDog/orchestrion#929). The template references only qualified identifiers.
+      # Every matched constructor takes two arguments before the options. A helper preserves a
+      # single multi-value argument while adding the tracing option.
       - wrap-expression:
           imports:
             connect: connectrpc.com/connect
@@ -68,6 +77,8 @@ aspects:
           template: |-
             {{- if .AST.Ellipsis -}}
             {{ .AST.Fun }}({{ index .AST.Args 0 }}, {{ index .AST.Args 1 }}, connect.WithHandlerOptions({{ index .AST.Args 2 }}...), connect.WithInterceptors(connecttrace.NewServerInterceptor()))
+            {{- else if eq (len .AST.Args) 1 -}}
+            {{ .AST.Fun }}(connecttrace.OrchestrionHandlerArguments({{ index .AST.Args 0 }}))
             {{- else -}}
             {{ .AST.Fun }}({{ range .AST.Args }}{{ . }}, {{ end }}connect.WithInterceptors(connecttrace.NewServerInterceptor()))
             {{- end -}}

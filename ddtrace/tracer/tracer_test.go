@@ -619,10 +619,13 @@ func TestSamplingDecision(t *testing.T) {
 		}()
 		defer stop()
 		spans := make([]*Span, 0, 1000)
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
 		for i := range 100 {
-			s := tracer.StartSpan(fmt.Sprintf("name_%d", i))
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan(fmt.Sprintf("name_%d", i), WithSpanID(traceID))
 			for j := range 9 {
-				child := tracer.newChildSpan(fmt.Sprintf("name_%d_%d", i, j), s)
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan(fmt.Sprintf("name_%d_%d", i, j), ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}
@@ -657,10 +660,13 @@ func TestSamplingDecision(t *testing.T) {
 		assert.Nil(t, err)
 		defer stop()
 		spans := make([]*Span, 0, 1000)
-		for range 100 {
-			s := tracer.StartSpan("name_1")
-			for range 9 {
-				child := tracer.StartSpan("name_2", ChildOf(s.context))
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
+		for i := range 100 {
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan("name_1", WithSpanID(traceID))
+			for j := range 9 {
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan("name_2", ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}
@@ -691,10 +697,13 @@ func TestSamplingDecision(t *testing.T) {
 		assert.Nil(t, err)
 		defer stop()
 		spans := make([]*Span, 0, 1000)
-		for range 100 {
-			s := tracer.StartSpan("name_1")
-			for range 9 {
-				child := tracer.StartSpan("name_2", ChildOf(s.context))
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
+		for i := range 100 {
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan("name_1", WithSpanID(traceID))
+			for j := range 9 {
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan("name_2", ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}

@@ -33,10 +33,12 @@ func TestEnsureSettingsInitializationManifestModeSkipsRepositoryUpload(t *testin
 	t.Cleanup(resetCIVisibilityStateForTesting)
 
 	var uploadCalls int
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		uploadCalls++
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			uploadCalls++
+			return 0, nil
+		},
+	})
 
 	ensureSettingsInitialization("manifest-service")
 
@@ -60,10 +62,12 @@ func TestEnsureSettingsInitializationPayloadFilesModeSkipsRepositoryUploadAndDis
 	t.Cleanup(resetCIVisibilityStateForTesting)
 
 	var uploadCalls int
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		uploadCalls++
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			uploadCalls++
+			return 0, nil
+		},
+	})
 
 	ensureSettingsInitialization("payload-files-service")
 
@@ -104,10 +108,12 @@ func TestEnsureSettingsInitializationOnlineSettingsErrorRegistersCloseAction(t *
 	t.Setenv("DD_GIT_BRANCH", "refs/heads/main")
 
 	uploadDone := make(chan struct{}, 1)
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		uploadDone <- struct{}{}
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			uploadDone <- struct{}{}
+			return 0, nil
+		},
+	})
 	t.Cleanup(resetCIVisibilityStateForTesting)
 
 	ensureSettingsInitialization("online-service")
@@ -246,10 +252,12 @@ func TestEnsureSettingsInitializationAppliesEnvironmentOverrides(t *testing.T) {
 	utils.ResetCITags()
 
 	uploadDone := make(chan struct{}, 1)
-	uploadRepositoryChangesFunc = func() (int64, error) {
-		uploadDone <- struct{}{}
-		return 0, nil
-	}
+	setRepositoryUploadHooksForTesting(repositoryUploadHooks{
+		uploadRepositoryChanges: func() (int64, error) {
+			uploadDone <- struct{}{}
+			return 0, nil
+		},
+	})
 
 	ensureSettingsInitialization("online-service")
 

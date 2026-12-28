@@ -56,6 +56,7 @@ var (
 	errEvalJoinNonePresent = errors.New("must provide either span/trace IDs or tag key/value for joining")
 	errInvalidSpanJoin     = errors.New("both span and trace IDs are required for span-based joining")
 	errInvalidTagJoin      = errors.New("both tag key and value are required for tag-based joining")
+	errLLMObsStopped       = errors.New("LLMObs is stopped, evaluation metric dropped")
 )
 
 type evaluationValidationKind uint8
@@ -100,8 +101,12 @@ func (l *LLMObs) SubmitEvaluation(cfg EvaluationConfig) (err error) {
 		return validation
 	}
 
-	l.evalMetricsCh <- metric
-	return nil
+	select {
+	case l.evalMetricsCh <- metric:
+		return nil
+	case <-l.stoppedCh:
+		return errLLMObsStopped
+	}
 }
 
 func buildEvaluation(metric EvaluationConfig, defaultMLApp string) (*transport.LLMObsMetric, *evaluationValidationError) {

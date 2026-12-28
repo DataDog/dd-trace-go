@@ -6,11 +6,12 @@ on:
       # Root-module code only: the contrib/* integration modules cannot import
       # the internal/telemetry/log reporting API, so auditing their changes is
       # out of scope by construction. contrib/contrib.go, contrib/os,
-      # contrib/cloud.google.com/go/pubsubtrace, and
-      # contrib/confluentinc/confluent-kafka-go/kafkatrace (along with
-      # top-level orchestrion/) are exceptions on the other side of that
-      # rule: they have no go.mod of their own, so they are root-module code
-      # that CAN import it.
+      # contrib/cloud.google.com/go/pubsubtrace,
+      # contrib/confluentinc/confluent-kafka-go/kafkatrace, and
+      # contrib/connectrpc.com/connecttrace (along with top-level
+      # orchestrion/) are exceptions on the other side of that rule: they
+      # have no go.mod of their own, so they are root-module code that CAN
+      # import it.
       - 'appsec/**'
       - 'crashtracker/**'
       - 'civisibility/**'
@@ -18,6 +19,7 @@ on:
       - 'contrib/os/**'
       - 'contrib/cloud.google.com/go/pubsubtrace/**'
       - 'contrib/confluentinc/confluent-kafka-go/kafkatrace/**'
+      - 'contrib/connectrpc.com/connecttrace/**'
       - 'datastreams/**'
       - 'ddtrace/**'
       - 'instrumentation/**'

@@ -509,7 +509,8 @@ func (h *logTraceWriter) writeTrace(trace []*Span) (n int, err *encodingError) {
 			h.buf.WriteByte(',')
 		}
 		h.encodeSpan(s)
-		if h.buf.Len() > logBufferLimit-len(logBufferSuffix) {
+		// Reserve the closing bracket of this trace as well as the payload suffix.
+		if h.buf.Len()+1+len(logBufferSuffix) > logBufferLimit {
 			// This span is too big to fit in the current buffer.
 			if i == 0 {
 				// This was the first span in this trace. This means we should truncate

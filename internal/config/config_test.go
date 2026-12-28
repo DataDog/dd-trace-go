@@ -1088,6 +1088,73 @@ func TestOTLPGenericHeadersNotSharedBetweenSignals(t *testing.T) {
 	assert.Equal(t, map[string]string{"api-key": "generic"}, cfg.OTLPLogsHeaders())
 }
 
+func TestOTLPTLSFiles(t *testing.T) {
+	t.Run("unset", func(t *testing.T) {
+		cfg := loadConfig()
+
+		for _, files := range tlsFilesOf(cfg) {
+			assert.Equal(t, OTLPTLSFiles{}, files)
+		}
+	})
+
+	t.Run("signal and generic levels are kept apart", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "/generic-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "/generic-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_CLIENT_KEY", "/generic-key.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "/logs-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE", "/logs-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY", "/logs-key.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "/metrics-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CLIENT_CERTIFICATE", "/metrics-cert.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CLIENT_KEY", "/metrics-key.pem")
+
+		cfg := loadConfig()
+
+		generic := OTLPTLSFiles{Certificate: "/generic-ca.pem", ClientCertificate: "/generic-cert.pem", ClientKey: "/generic-key.pem"}
+		logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{Certificate: "/logs-ca.pem", ClientCertificate: "/logs-cert.pem", ClientKey: "/logs-key.pem"}, logs)
+		assert.Equal(t, generic, logsGeneric)
+		metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{Certificate: "/metrics-ca.pem", ClientCertificate: "/metrics-cert.pem", ClientKey: "/metrics-key.pem"}, metrics)
+		assert.Equal(t, generic, metricsGeneric)
+	})
+
+	t.Run("empty signal value leaves only the generic level", func(t *testing.T) {
+		t.Setenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "/generic-ca.pem")
+		t.Setenv("OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE", "")
+
+		cfg := loadConfig()
+
+		logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{}, logs)
+		assert.Equal(t, "/generic-ca.pem", logsGeneric.Certificate)
+		metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+		assert.Equal(t, OTLPTLSFiles{}, metrics)
+		assert.Equal(t, "/generic-ca.pem", metricsGeneric.Certificate)
+	})
+
+	t.Run("keys are listed in the supported configurations", func(t *testing.T) {
+		for _, signal := range []string{"", "LOGS_", "METRICS_"} {
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CERTIFICATE", "/ca.pem")
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CLIENT_CERTIFICATE", "/cert.pem")
+			t.Setenv("OTEL_EXPORTER_OTLP_"+signal+"CLIENT_KEY", "/key.pem")
+		}
+		tp := new(log.RecordLogger)
+		defer log.UseLogger(tp)()
+
+		loadConfig()
+
+		assert.NotContains(t, strings.Join(tp.Logs(), "\n"), "unlisted environment variable")
+	})
+}
+
+func tlsFilesOf(cfg *Config) []OTLPTLSFiles {
+	logs, logsGeneric := cfg.OTLPLogsTLSFiles()
+	metrics, metricsGeneric := cfg.RuntimeMetricsTLSFiles()
+	return []OTLPTLSFiles{logs, logsGeneric, metrics, metricsGeneric}
+}
+
 func TestOTLPExportMode(t *testing.T) {
 	t.Run("disabled by default", func(t *testing.T) {
 		resetGlobalState()

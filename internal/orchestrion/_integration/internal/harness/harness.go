@@ -8,6 +8,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
@@ -58,7 +59,12 @@ type TestCase interface {
 }
 
 // TestCaseExpectedSpanCount is an optional interface for test cases that need
-// to assert the total number of spans produced during Run.
+// to assert the total number of spans produced during Run. Implementing it also
+// makes matching exclusive: each expected span must match a different received
+// span, so a span expected n times under a parent must be received n times
+// under it. Siblings and top-level traces take the first fitting span in
+// ExpectedTraces order, so list an expected span before any less specific
+// sibling that would also match its span.
 type TestCaseExpectedSpanCount interface {
 	ExpectedSpanCount() int
 }
@@ -108,10 +114,11 @@ func Run(t *testing.T, tc TestCase) {
 
 	spanCount := agent.CountSpans()
 	t.Logf("Received %d spans", spanCount)
-	if expected, ok := tc.(TestCaseExpectedSpanCount); ok {
+	expected, exclusive := tc.(TestCaseExpectedSpanCount)
+	if exclusive {
 		require.Equal(t, expected.ExpectedSpanCount(), spanCount)
 	}
-	requireTraceMatch(t, agent, tc.ExpectedTraces())
+	requireTraceMatch(t, agent, tc.ExpectedTraces(), exclusive)
 }
 
 type testLogger struct {
@@ -122,55 +129,84 @@ func (l testLogger) Log(msg string) {
 	l.T.Log(msg)
 }
 
-func requireTraceMatch(t testing.TB, a agenttest.Agent, expected trace.Traces) {
+// requireTraceMatch requires a received span for each expected span, under the
+// span that its parent matched. If exclusive, no two expected spans may match
+// the same received span.
+func requireTraceMatch(t testing.TB, a agenttest.Agent, expected trace.Traces, exclusive bool) {
 	t.Helper()
+	var matched map[uint64]struct{}
+	if exclusive {
+		matched = make(map[uint64]struct{})
+	}
 	for _, exp := range expected {
-		requireSpanMatch(t, a, exp, 0)
+		requireSpanMatch(t, a, exp, 0, matched)
 	}
 }
 
 // requireSpanMatch requires a span that matches exp, with children that match
 // exp's children. Every span that matches exp is tried, so one that matches
 // but whose children don't doesn't hide another that matches with its
-// children, such as two produce spans with the same tags.
-func requireSpanMatch(t testing.TB, a agenttest.Agent, exp *trace.Trace, parentSpanID uint64) {
+// children, such as two produce spans with the same tags. A non-nil matched
+// holds the received spans that other expected spans matched: exp and its
+// children must match different ones, which are then added to it.
+func requireSpanMatch(t testing.TB, a agenttest.Agent, exp *trace.Trace, parentSpanID uint64, matched map[uint64]struct{}) {
 	t.Helper()
-	if lister, ok := a.(agenttest.SpanLister); ok && matchesSpan(lister.Spans(), exp, parentSpanID) {
+	if lister, ok := a.(agenttest.SpanLister); ok && matchesSpan(lister.Spans(), exp, parentSpanID, matched) {
 		return
 	}
 	// No match: report the first span that matches exp, and its children.
-	found := a.RequireSpan(t, spanMatcher(exp, parentSpanID))
+	found := a.RequireSpan(t, spanMatcher(exp, parentSpanID, matched))
+	if matched != nil {
+		matched[found.SpanID] = struct{}{}
+	}
 	for _, child := range exp.Children {
-		requireSpanMatch(t, a, child, uint64(found.SpanID))
+		requireSpanMatch(t, a, child, uint64(found.SpanID), matched)
 	}
 }
 
 // matchesSpan reports whether a span in spans matches exp and has children
-// that match exp's children.
-func matchesSpan(spans []*agenttest.Span, exp *trace.Trace, parentSpanID uint64) bool {
-	m := spanMatcher(exp, parentSpanID)
+// that match exp's children. If used is not nil, the spans that match must not
+// be in it, nor match more than one expected span; on success they are added
+// to it.
+func matchesSpan(spans []*agenttest.Span, exp *trace.Trace, parentSpanID uint64, used map[uint64]struct{}) bool {
+	m := spanMatcher(exp, parentSpanID, used)
 	for _, s := range spans {
 		if !m.Matches(s) {
 			continue
 		}
+		// A failed attempt must not keep the spans it claimed, so it works on a copy.
+		var trial map[uint64]struct{}
+		if used != nil {
+			trial = maps.Clone(used)
+			trial[s.SpanID] = struct{}{}
+		}
 		children := true
 		for _, child := range exp.Children {
-			if !matchesSpan(spans, child, uint64(s.SpanID)) {
+			if !matchesSpan(spans, child, uint64(s.SpanID), trial) {
 				children = false
 				break
 			}
 		}
 		if children {
+			maps.Copy(used, trial)
 			return true
 		}
 	}
 	return false
 }
 
-func spanMatcher(exp *trace.Trace, parentSpanID uint64) *agenttest.SpanMatch {
+// spanMatcher matches exp under parentSpanID. A non-nil matched excludes the
+// spans in it.
+func spanMatcher(exp *trace.Trace, parentSpanID uint64, matched map[uint64]struct{}) *agenttest.SpanMatch {
 	m := traceToMatcher(exp)
 	if parentSpanID != 0 {
 		m = m.ParentOf(parentSpanID)
+	}
+	if matched != nil {
+		m = m.Condition("not matched by another expected span", func(s *agenttest.Span) bool {
+			_, ok := matched[s.SpanID]
+			return !ok
+		})
 	}
 	return m
 }

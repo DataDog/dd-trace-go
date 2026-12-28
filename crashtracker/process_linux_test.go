@@ -10,16 +10,26 @@ import (
 	"runtime"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func retainTestProcessOwner(t *testing.T, cmd *exec.Cmd) bool {
 	t.Helper()
-	// Linux sends Pdeathsig when the calling thread exits.
+	// Pdeathsig follows the thread that forks the helper, so keep it locked.
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	// Duplicates setHelperParentDeathSignal on purpose: nested helpers skip
-	// prepareTestProcess, so this or that one must always run.
+	if cmd.SysProcAttr.Cloneflags&syscall.CLONE_NEWPID != 0 {
+		// Go sends Pdeathsig at once in a new PID namespace, and gVisor
+		// delivers it. The helper sets it itself instead.
+		return false
+	}
+	// Also set by setHelperParentDeathSignal, since nested helpers skip this.
 	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
-	// The namespaced helper cannot see the test owner's PID.
-	return cmd.SysProcAttr.Cloneflags&syscall.CLONE_NEWPID == 0
+	return true
+}
+
+// SetSelfParentDeathSignal sets Pdeathsig to SIGKILL on the calling process.
+func SetSelfParentDeathSignal() error {
+	return unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGKILL), 0, 0, 0)
 }

@@ -20,14 +20,6 @@ import (
 
 type afterRoundTrip = func(*http.Response, error) (*http.Response, error)
 
-// roundTripState carries what BeforeRoundTrip produced across to
-// AfterRoundTrip. A typed struct rather than SetKeyData keeps this to one small
-// allocation per request.
-type roundTripState struct {
-	after afterRoundTrip
-	err   error
-}
-
 // The hook module cannot import ../internal/orchestrion, so it links to it the
 // way ../orchestrion.client.yml and ../orchestrion.server.yml do.
 //
@@ -72,31 +64,26 @@ func BeforeRoundTrip(ctx hook.HookContext, _ *http.Transport, req *http.Request)
 		// AppSec blocked the request: skip the real round trip and return the
 		// error from AfterRoundTrip.
 		ctx.SetSkipCall(true)
-		ctx.SetData(&roundTripState{err: err})
+		ctx.SetData(err)
 		return
 	}
 
 	// Replace the original request with the traced one.
 	ctx.SetParam(roundTripRequestParam, traced)
-	ctx.SetData(&roundTripState{after: after})
+	ctx.SetData(after)
 }
 
 // AfterRoundTrip finishes the span BeforeRoundTrip started.
 func AfterRoundTrip(ctx hook.HookContext, resp *http.Response, err error) {
-	state, ok := ctx.GetData().(*roundTripState)
-	if !ok || state == nil {
-		return
-	}
-
-	if state.err != nil {
+	switch data := ctx.GetData().(type) {
+	case afterRoundTrip:
+		// The caller owns the response body.
+		//nolint:bodyclose
+		resp, err = data(resp, err)
+		ctx.SetReturnVal(roundTripResponseResult, resp)
+		ctx.SetReturnVal(roundTripErrorResult, err)
+	case error:
 		ctx.SetReturnVal(roundTripResponseResult, nil)
-		ctx.SetReturnVal(roundTripErrorResult, state.err)
-		return
+		ctx.SetReturnVal(roundTripErrorResult, data)
 	}
-
-	// The response is handed back to the caller, who closes it.
-	//nolint:bodyclose
-	resp, err = state.after(resp, err)
-	ctx.SetReturnVal(roundTripResponseResult, resp)
-	ctx.SetReturnVal(roundTripErrorResult, err)
 }

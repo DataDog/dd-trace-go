@@ -123,14 +123,14 @@ func (e *enrichment) injectToolsListResponse(req *mcp.ListToolsRequest, res *mcp
 
 func (e *enrichment) processToolCall(next mcp.MethodHandler, ctx context.Context, method string, req *mcp.CallToolRequest) (mcp.Result, error) {
 	telemetry, sent, ok := takeTelemetry(req, e.on)
-	if !ok || !e.on || !instrmcp.LLMObsEnabled() {
+	if !ok || !instrmcp.LLMObsEnabled() {
 		return next(ctx, method, req)
 	}
 	toolSpan, ok := toolSpanFromContext(ctx)
 	if !ok {
 		return next(ctx, method, req)
 	}
-	if intent := telemetryString(telemetry, instrmcp.IntentKey); intent != "" {
+	if intent := telemetryString(telemetry, instrmcp.IntentKey); e.on && intent != "" {
 		toolSpan.Annotate(llmobs.WithAnnotatedIntent(intent))
 	}
 	// The tool span got this session from its parent span
@@ -147,7 +147,9 @@ func (e *enrichment) processToolCall(next mcp.MethodHandler, ctx context.Context
 		annotateSession(toolSpan, transport, instrmcp.SessionSourceTransport)
 		return next(ctx, method, req)
 	}
-	if row != nil && row.SendsOnEveryCall {
+	// Reading the client and transport IDs above changes nothing the client receives, so it also
+	// runs with enrichment off. Only enrichment gives the agent a conversation ID.
+	if !e.on || (row != nil && row.SendsOnEveryCall) {
 		return next(ctx, method, req)
 	}
 	id, source, isNew := instrmcp.ResolveConversationID(telemetry)
