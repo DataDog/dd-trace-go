@@ -32,8 +32,13 @@ func TestClearCI(t *testing.T) {
 	}
 
 	ClearCI()
+	// An instrumented binary keeps the keys, so the tests still report.
+	keep := instrumented()
 	for _, key := range CIKeys {
-		if v, ok := os.LookupEnv(key); ok {
+		v, ok := os.LookupEnv(key)
+		if keep && v != "set" {
+			t.Errorf("%s = %q, want %q", key, v, "set")
+		} else if !keep && ok {
 			t.Errorf("%s = %q, want it unset", key, v)
 		}
 	}

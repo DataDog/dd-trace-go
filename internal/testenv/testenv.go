@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion"
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 // CIKeys lists the variables that Datadog Test Optimization exports for the
@@ -52,11 +53,12 @@ func UnsetCI(tb testing.TB) {
 // ClearCI removes the CIKeys from the environment of the whole test binary.
 // Call it from TestMain, before m.Run. It does not restore the values.
 //
-// In a test binary built with Orchestrion, ClearCI does nothing. There, the
-// instrumented m.Run reads DD_CIVISIBILITY_ENABLED to report the tests to Test
-// Optimization. Without that variable, a run that passes reports no results.
+// In a test binary built with Orchestrion or otelc, ClearCI does nothing.
+// There, the instrumented m.Run reads DD_CIVISIBILITY_ENABLED to report the
+// tests to Test Optimization. Without that variable, a run that passes reports
+// no results.
 func ClearCI() {
-	if orchestrion.Enabled() {
+	if instrumented() {
 		return
 	}
 	for _, key := range CIKeys {
@@ -64,4 +66,9 @@ func ClearCI() {
 			panic("testenv: unset " + key + ": " + err.Error())
 		}
 	}
+}
+
+// instrumented reports whether Orchestrion or otelc built the test binary.
+func instrumented() bool {
+	return orchestrion.Enabled() || otelc.Enabled()
 }
