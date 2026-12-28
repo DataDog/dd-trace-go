@@ -7,6 +7,7 @@ package tracer
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -407,20 +408,22 @@ func TestAddSplitsDeferredPayloadAtAgentLimit(t *testing.T) {
 	for _, protocol := range testTraceProtocols {
 		for _, tc := range []struct {
 			name       string
-			info       string
+			limit      int64
 			secondSize int
 		}{
-			{"fallback", "", 7 << 20},
-			{"large-standalone", "", 22 << 20},
-			{"advertised", `{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":6291456}}`, 3 << 20},
+			{"fallback", 0, 7 << 20},
+			{"proxy", 25 << 20, 7 << 20},
+			{"large-standalone", 0, 22 << 20},
+			{"advertised", 6 << 20, 3 << 20},
 		} {
 			t.Run(protocol.name+"/"+tc.name, func(t *testing.T) {
 				agent := startTestAgent(t)
-				if tc.info != "" {
-					agent.SetInfo(tc.info)
+				if tc.limit > 0 {
+					agent.SetInfo(fmt.Sprintf(`{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":%d}}`, tc.limit))
 				}
 				tr := newAgentTracerTest(t, agent, protocol)
 				defer stopTracerTest(tr)
+				require.Equal(t, tc.limit, tr.config.agent.load().maxRequestBytes)
 				w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
 				first, second := makeSpan(1), makeSpan(2)
 				first.SetTag("payload", strings.Repeat("a", 4<<20))

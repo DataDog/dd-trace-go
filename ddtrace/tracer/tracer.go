@@ -220,8 +220,7 @@ const (
 	// to the transport.
 	flushInterval = 2 * time.Second
 
-	// payloadMaxLimit caps allocation hints and combined batches when the
-	// Agent does not advertise a request limit.
+	// payloadMaxLimit caps allocation hints and combined batches.
 	payloadMaxLimit = 9.5 * 1024 * 1024 // 9.5 MiB
 
 	// payloadSizeLimit specifies the maximum allowed size of the payload before

@@ -109,10 +109,11 @@ func (h *agentTraceWriter) pushTrace(trace spanList) (payloadStats, error) {
 	}
 	limit := h.config.agent.load().maxRequestBytes
 	if limit <= 0 {
-		limit = payloadMaxLimit
-		if h.payload.itemCount() == 0 {
-			limit = defaultAgentRequestLimit
-		}
+		limit = defaultAgentRequestLimit
+	}
+	if h.payload.itemCount() != 0 {
+		// A proxy can enforce a lower upload limit than the Agent advertises.
+		limit = min(limit, payloadMaxLimit)
 	}
 	stats, err := h.payload.pushWithLimit(trace, limit)
 	if err == errPayloadFull && h.payload.itemCount() == 0 {
