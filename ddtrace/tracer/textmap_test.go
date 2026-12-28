@@ -4238,6 +4238,7 @@ func TestConcurrentInjectTraceIDHex(t *testing.T) {
 		t.Run(style, func(t *testing.T) {
 			t.Setenv(envPropagationStyleInject, style)
 			t.Setenv(envPropagationStyleExtract, style)
+			t.Setenv(envPropagationBehaviorExtract, "continue")
 			t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 
 			// AppSec fills the hex cache when a span starts. Turn it off so the
@@ -4317,7 +4318,9 @@ func TestConcurrentInjectTraceIDHex(t *testing.T) {
 
 			t.Run("inject while children start and parent finishes", func(t *testing.T) {
 				parent := tracer.StartSpan("parent")
-				defer parent.Finish()
+				// Finish the parent once, even if a worker exits early.
+				finishParent := sync.OnceFunc(func() { parent.Finish() })
+				defer finishParent()
 				spanCtx := parent.Context()
 				require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so Inject reads the upper half")
 				want := hex.EncodeToString(spanCtx.traceID.value[:])
@@ -4331,7 +4334,7 @@ func TestConcurrentInjectTraceIDHex(t *testing.T) {
 							if i == 0 && j == iterations/2 {
 								// Finish the parent while other goroutines
 								// still use its context.
-								parent.Finish()
+								finishParent()
 							}
 							if i%2 == 0 {
 								if !injectAndCheck(t, spanCtx, want) {

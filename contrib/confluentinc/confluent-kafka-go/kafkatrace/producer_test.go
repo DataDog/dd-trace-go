@@ -70,6 +70,7 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog")
+	t.Setenv("DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT", "continue")
 	// Starting the tracer refreshes the trace ID generation setting used by mocktracer.
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithAppSecEnabled(false)))
 	tracer.Stop()
@@ -119,10 +120,17 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 			want := hex.EncodeToString(tid[:])
 			require.NotEqual(t, "0000000000000000", want[:16], "test requires a 128-bit trace ID so Inject reads the upper half")
 
-			tr := NewKafkaTracer(testInstr, CKGoVersion2, 0, WithContext(tracer.ContextWithSpan(context.Background(), parent)))
+			// The WithContext parent takes precedence over headers. So messages
+			// with headers use a tracer without it, to depend on extraction.
+			headersTracer := NewKafkaTracer(testInstr, CKGoVersion2, 0)
+			contextTracer := NewKafkaTracer(testInstr, CKGoVersion2, 0, WithContext(tracer.ContextWithSpan(context.Background(), parent)))
 			var wg sync.WaitGroup
 			start := make(chan struct{})
 			for i := range goroutines {
+				tr := headersTracer
+				if i%2 != 0 {
+					tr = contextTracer
+				}
 				wg.Go(func() {
 					<-start
 					for range iterations {
@@ -134,6 +142,7 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 							}
 						}
 						span := tr.StartProduceSpan(msg)
+						spanID := span.Context().SpanID()
 						span.Finish()
 
 						got, err := tracer.Extract(NewMessageCarrier(msg))
@@ -143,6 +152,10 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 						}
 						if got.TraceID() != want {
 							t.Errorf("trace ID = %q, want %q", got.TraceID(), want)
+							return
+						}
+						if got.SpanID() != spanID {
+							t.Errorf("span ID = %d, want producer span ID %d", got.SpanID(), spanID)
 							return
 						}
 					}

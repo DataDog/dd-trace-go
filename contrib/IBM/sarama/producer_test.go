@@ -1222,6 +1222,7 @@ func TestSyncProducerConcurrentInject(t *testing.T) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog")
+	t.Setenv("DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT", "continue")
 	// Starting the tracer refreshes the trace ID generation setting used by mocktracer.
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithAppSecEnabled(false)))
 	tracer.Stop()
@@ -1303,6 +1304,11 @@ func TestSyncProducerConcurrentInject(t *testing.T) {
 						}
 						if got.TraceID() != want {
 							t.Errorf("trace ID = %q, want %q", got.TraceID(), want)
+							return
+						}
+						// The producer must inject its own span over the parent.
+						if got.SpanID() == parentCtx.SpanID() {
+							t.Errorf("message still carries parent span ID %d after SendMessage", got.SpanID())
 							return
 						}
 					}

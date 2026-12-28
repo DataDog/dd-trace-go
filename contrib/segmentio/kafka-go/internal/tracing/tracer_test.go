@@ -114,6 +114,7 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_INJECT", "datadog")
 	t.Setenv("DD_TRACE_PROPAGATION_STYLE_EXTRACT", "datadog")
+	t.Setenv("DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT", "continue")
 	// Starting the tracer refreshes the trace ID generation setting used by mocktracer.
 	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithAppSecEnabled(false)))
 	tracer.Stop()
@@ -173,6 +174,7 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 					<-start
 					for range iterations {
 						msg := &benchMsg{}
+						wantSpanID := parentCtx.SpanID()
 						if i%2 == 0 {
 							if err := tracer.Inject(parentCtx, NewMessageCarrier(msg)); err != nil {
 								t.Errorf("Inject failed: %v", err)
@@ -180,6 +182,7 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 							}
 						} else {
 							span := tr.StartProduceSpan(ctx, w, msg)
+							wantSpanID = span.Context().SpanID()
 							tr.FinishProduceSpan(span, 0, 0, nil)
 						}
 
@@ -190,6 +193,10 @@ func TestStartProduceSpanConcurrentInject(t *testing.T) {
 						}
 						if got.TraceID() != want {
 							t.Errorf("trace ID = %q, want %q", got.TraceID(), want)
+							return
+						}
+						if got.SpanID() != wantSpanID {
+							t.Errorf("span ID = %d, want %d", got.SpanID(), wantSpanID)
 							return
 						}
 					}
