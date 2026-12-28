@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -214,6 +215,7 @@ func TestConfigAccessors(t *testing.T) {
 }
 
 func TestService(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("WithService", func(t *testing.T) {
 		mt := startMockTracer(t)
 		startAllSpanKinds(context.Background(), newTestConfig(func(c *Config) { c.SetService("svc") }))

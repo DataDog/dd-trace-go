@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 // TestBuildDatadogResource_DDService verifies that DD_SERVICE, DD_ENV, and DD_VERSION
@@ -48,6 +50,7 @@ func TestBuildDatadogResource_DDService(t *testing.T) {
 // TestBuildDatadogResource_DDTags verifies that DD_TAGS are parsed and mapped
 // to OTel resource attributes, including reserved tags (service, env, version).
 func TestBuildDatadogResource_DDTags(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Setenv(envDDTags, "service:tag-service,env:tag-env,version:tag-version,custom:value")
 
 	res, err := buildDatadogResource(context.Background())
@@ -89,6 +92,7 @@ func TestBuildDatadogResource_Priority(t *testing.T) {
 // TestBuildDatadogResource_OtelFallback verifies that OTEL_SERVICE_NAME and
 // OTEL_RESOURCE_ATTRIBUTES are used as fallbacks when DD_* vars are not set.
 func TestBuildDatadogResource_OtelFallback(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Setenv(envOtelServiceName, "otel-service")
 	t.Setenv(envOtelResourceAttributes, "deployment.environment=otel-env,service.version=otel-version")
 
@@ -107,6 +111,7 @@ func TestBuildDatadogResource_OtelFallback(t *testing.T) {
 }
 
 func TestEnvironmentNamePrefersStableAttribute(t *testing.T) {
+	testenv.UnsetCI(t)
 	attrs := map[string]string{"deployment.environment": "legacy", "deployment.environment.name": "stable"}
 	assert.Equal(t, "stable", environmentName(nil, attrs))
 }

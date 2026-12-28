@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
 	"github.com/stretchr/testify/assert"
@@ -334,6 +335,7 @@ func TestEnvVars(t *testing.T) {
 }
 
 func TestDefaultConfig(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("base", func(t *testing.T) {
 		defaultAgentURL := "http://" + net.JoinHostPort(defaultAgentHost, defaultAgentPort) + "/profiling/v1/input"
 		cfg, err := defaultConfig()

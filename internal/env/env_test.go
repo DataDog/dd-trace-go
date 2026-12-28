@@ -9,12 +9,15 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 func TestVerifySupportedConfiguration(t *testing.T) {
 	// Known configuration - with alias
 
 	t.Run("Known configuration - with alias", func(t *testing.T) {
+		testenv.Unset(t, "DD_API_KEY", "DD-API-KEY")
 		res, ok := Lookup("DD_API_KEY")
 		require.False(t, ok)
 		require.Equal(t, "", res)

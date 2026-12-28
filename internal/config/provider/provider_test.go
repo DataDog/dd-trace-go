@@ -18,6 +18,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 // newTestProvider creates a Provider with custom sources for testing.
@@ -193,6 +194,7 @@ func TestGetMethods(t *testing.T) {
 }
 
 func TestNew(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("Settings only exist in EnvConfigSource", func(t *testing.T) {
 		t.Setenv("DD_SERVICE", "string")
 		t.Setenv("DD_TRACE_DEBUG", "true")

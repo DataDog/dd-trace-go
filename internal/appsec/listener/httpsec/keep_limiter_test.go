@@ -35,6 +35,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec/listener/waf"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 //go:embed testdata/keep_limiter_rules.json
@@ -248,6 +249,7 @@ const (
 )
 
 func TestKeepLimiter(t *testing.T) {
+	testenv.UnsetCI(t)
 	again := map[string][]string{"x-keep-limiter": {"again"}}
 
 	for _, tc := range []struct {

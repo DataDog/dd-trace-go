@@ -46,6 +46,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/remoteconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 	"github.com/DataDog/dd-trace-go/v2/internal/traceprof"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
@@ -90,6 +91,9 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	// Most tests here start a tracer, and a CI job can enable CI Visibility
+	// for the whole process. Then the tracer sends to the agentless intake.
+	testenv.ClearCI()
 	internalconfig.SetUseFreshConfig(true)
 	if internal.BoolEnv("DD_APPSEC_ENABLED", false) {
 		// things are slower with AppSec; double wait times

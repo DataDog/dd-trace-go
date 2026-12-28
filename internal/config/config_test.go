@@ -27,6 +27,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/samplingrules"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 func TestGet(t *testing.T) {
@@ -2346,6 +2347,7 @@ func TestAPIKey(t *testing.T) {
 		assert.Equal(t, "test-api-key-32charslongfake12", cfg.APIKey())
 	})
 	t.Run("default empty when unset", func(t *testing.T) {
+		testenv.Unset(t, "DD_API_KEY")
 		resetGlobalState()
 		defer resetGlobalState()
 		cfg := Get()
@@ -2370,6 +2372,10 @@ func TestCIVisibilityAgentlessActive(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			testenv.Unset(t,
+				constants.CIVisibilityEnabledEnvironmentVariable,
+				constants.CIVisibilityAgentlessEnabledEnvironmentVariable,
+			)
 			resetGlobalState()
 			defer resetGlobalState()
 			if tc.ciVis != "" {

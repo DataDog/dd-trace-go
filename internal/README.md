@@ -50,6 +50,10 @@ Provides the dependency-free CODEOWNERS parser and matcher used by CI Visibility
 
 Test helpers that skip tests hit by known Go runtime bugs. See [./goruntimetest](./goruntimetest/).
 
+### Test Environment
+
+Test helpers that hide Datadog settings in the process environment from tests. A CI job or a developer shell can export settings such as `DD_ENV` or `DD_API_KEY`, and a test that checks a default value then fails. See [./testenv](./testenv/).
+
 ### Locking
 
 Locking functionality that serves as a replacement for `sync.mutex` and similar locking mechanisms. It enables checking for deadlocks and should be used instead of `sync`. For more information, read the [README](./locking/README.md).
