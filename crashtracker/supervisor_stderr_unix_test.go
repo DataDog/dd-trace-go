@@ -137,6 +137,10 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			got, err := os.ReadFile(stderrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			select {
 			case raw := <-received:
 				gz, err := gzip.NewReader(bytes.NewReader(raw))
@@ -155,14 +159,10 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 				if report.Error.Type != tt.wantType || report.Error.Message != tt.wantMessage {
-					t.Errorf("error = (%q, %q), want (%q, %q)", report.Error.Type, report.Error.Message, tt.wantType, tt.wantMessage)
+					t.Errorf("error = (%q, %q), want (%q, %q); stderr: %.4096s", report.Error.Type, report.Error.Message, tt.wantType, tt.wantMessage, got)
 				}
 			case <-time.After(15 * time.Second):
 				t.Fatal("timeout waiting for crash report")
-			}
-			got, err := os.ReadFile(stderrPath)
-			if err != nil {
-				t.Fatal(err)
 			}
 			if tt.role == "crash-map-writes-large-stderr" {
 				if len(got) < 10<<20 {

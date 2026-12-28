@@ -186,7 +186,9 @@ func crashWithKind(role string) {
 		fallthrough
 	case "crash-map-writes":
 		runtime.GOMAXPROCS(max(runtime.GOMAXPROCS(0), 2))
-		m := make(map[int]int)
+		// Avoid concurrent map growth, which can corrupt the map before the
+		// runtime detects the intentional race.
+		m := map[int]int{0: 0}
 		ready := make(chan struct{}, 2)
 		begin := make(chan struct{})
 		for range 2 {
@@ -194,9 +196,7 @@ func crashWithKind(role string) {
 				ready <- struct{}{}
 				<-begin
 				for {
-					for i := range 1024 {
-						m[i] = i
-					}
+					m[0] = 0
 				}
 			}()
 		}
