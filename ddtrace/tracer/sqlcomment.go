@@ -85,17 +85,7 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 	case DBMPropagationModeDisabled:
 		return nil
 	case DBMPropagationModeFull:
-		var sampled int64
-		var tid traceID
-		if ctx != nil {
-			if sp, ok := ctx.SamplingPriority(); ok && sp > 0 {
-				sampled = 1
-			}
-			tid = ctx.traceID
-		} else {
-			tid.SetLower(c.SpanID)
-		}
-		tags[sqlCommentTraceParent] = encodeTraceParent(tid.HexEncoded(), c.SpanID, sampled)
+		tags[sqlCommentTraceParent] = c.traceParent(ctx)
 		c.injectServiceTags(ctx, tags)
 	case DBMPropagationModeDynamicService:
 		if hash := computeBaseHash(); hash != "" {
@@ -108,6 +98,23 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 	}
 	c.Query = commentQuery(c.Query, tags)
 	return nil
+}
+
+// traceParent returns the traceparent of the comment. The trace ID is the one of ctx, the span ID is c.SpanID.
+func (c *SQLCommentCarrier) traceParent(ctx *SpanContext) string {
+	var sampled int64
+	var tid traceID
+	if ctx != nil {
+		if sp, ok := ctx.SamplingPriority(); ok && sp > 0 {
+			sampled = 1
+		}
+		tid = ctx.traceID
+	} else {
+		// No parent: the SQL span starts later and takes its upper 64 bits from its start time.
+		// Only the lower 64 bits of this trace ID match that span.
+		tid.SetLower(c.SpanID)
+	}
+	return encodeTraceParent(&tid, c.SpanID, sampled)
 }
 
 func (c *SQLCommentCarrier) injectServiceTags(ctx *SpanContext, tags map[string]string) {
@@ -177,15 +184,14 @@ func resetBaseHashCache() {
 }
 
 // encodeTraceParent encodes trace parent as per the w3c trace context spec (https://www.w3.org/TR/trace-context/#version).
-// traceID is the 32-character hex representation of the 128-bit trace ID.
-func encodeTraceParent(traceID string, spanID uint64, sampled int64) string {
+func encodeTraceParent(tid *traceID, spanID uint64, sampled int64) string {
 	var b strings.Builder
 	// traceparent has a fixed length of 55:
 	// 2 bytes for the version, 32 for the trace id, 16 for the span id, 2 for the sampled flag and 3 for separators
 	b.Grow(55)
 	b.WriteString(w3cContextVersion)
 	b.WriteRune('-')
-	b.WriteString(traceID)
+	b.WriteString(tid.HexEncoded())
 	b.WriteRune('-')
 	sid := strconv.FormatUint(spanID, 16)
 	for i := 0; i < 16-len(sid); i++ {

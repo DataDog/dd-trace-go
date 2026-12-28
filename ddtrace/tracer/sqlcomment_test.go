@@ -211,6 +211,9 @@ func TestSQLCommentCarrier(t *testing.T) {
 			if tc.expectedExtractErr == nil {
 				assert.Equal(t, carrier.SpanID, sctx.spanID)
 				assert.Equal(t, traceID, sctx.traceID.Lower())
+				if spanCtx != nil {
+					assert.Equal(t, spanCtx.TraceID(), sctx.TraceID())
+				}
 
 				p, ok := sctx.SamplingPriority()
 				assert.True(t, ok)
@@ -329,29 +332,20 @@ func FuzzExtract(f *testing.F) {
 }
 
 func FuzzSpanContextFromTraceComment(f *testing.F) {
-	f.Fuzz(func(t *testing.T, query string, traceID uint64, spanID uint64, sampled int64) {
+	f.Add("SELECT * from FOO", uint64(0), uint64(10), uint64(20), int64(1))
+	f.Add("SELECT * from FOO", uint64(0x6a50ea1e00000000), uint64(10), uint64(20), int64(0))
+	f.Fuzz(func(t *testing.T, query string, upper uint64, lower uint64, spanID uint64, sampled int64) {
 		expectedSampled := 0
 		if sampled > 0 {
 			expectedSampled = 1
 		}
 
-		ts := strconv.FormatUint(traceID, 16)
-		var b strings.Builder
-		b.Grow(32)
-		for i := 0; i < 32-len(ts); i++ {
-			b.WriteRune('0')
-		}
-		b.WriteString(ts)
-		ts = b.String()
-
-		traceIDUpper, _ := strconv.ParseUint(ts[:16], 16, 64)
-		traceIDLower, err := strconv.ParseUint(ts[16:], 16, 64)
-		if err != nil {
-			t.Skip()
-		}
+		var tid traceID
+		tid.SetUpper(upper)
+		tid.SetLower(lower)
 
 		tags := make(map[string]string)
-		comment := encodeTraceParent(ts, spanID, int64(expectedSampled))
+		comment := encodeTraceParent(&tid, spanID, int64(expectedSampled))
 		tags[sqlCommentTraceParent] = comment
 		q := commentQuery(query, tags)
 
@@ -370,15 +364,15 @@ func FuzzSpanContextFromTraceComment(f *testing.F) {
 				got: %d
 				wanted: %d`, xctx.spanID, spanID)
 		}
-		if xctx.traceID.Lower() != traceIDLower {
+		if xctx.traceID.Lower() != lower {
 			t.Fatalf(`Inconsistent lower trace id parsing:
 				got: %d
-				wanted: %d`, xctx.traceID.Lower(), traceIDLower)
+				wanted: %d`, xctx.traceID.Lower(), lower)
 		}
-		if xctx.traceID.Upper() != traceIDUpper {
-			t.Fatalf(`Inconsistent lower trace id parsing:
+		if xctx.traceID.Upper() != upper {
+			t.Fatalf(`Inconsistent upper trace id parsing:
 				got: %d
-				wanted: %d`, xctx.traceID.Upper(), traceIDUpper)
+				wanted: %d`, xctx.traceID.Upper(), upper)
 		}
 
 		p, ok := xctx.SamplingPriority()

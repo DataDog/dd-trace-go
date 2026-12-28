@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -298,6 +299,9 @@ func TestDBMPropagation(t *testing.T) {
 				assert.Regexp(t, e, d.Executed[i])
 				// the injected span ID should not be the parent's span ID
 				assert.NotContains(t, d.Executed[i], "traceparent='00-"+s.Context().TraceID()+"-0000000000000001")
+				if strings.Contains(d.Executed[i], "traceparent=") {
+					assert.Contains(t, d.Executed[i], "traceparent='00-"+s.Context().TraceID()+"-")
+				}
 			}
 			if tc.assertExecuted != nil {
 				tc.assertExecuted(t, d)
