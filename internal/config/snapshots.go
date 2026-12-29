@@ -54,3 +54,61 @@ func (c *Config) SpanStartSnapshot() SpanStartSnapshot {
 		GlobalTags:              tags,
 	}
 }
+
+type SpanFinishSnapshot struct {
+	TracingEnabled       bool
+	ServiceName          string
+	DebugAbandonedSpans  bool
+	PartialFlush         bool
+	PartialFlushMinSpans int
+	PeerServiceDefaults  bool
+	// PeerServiceMappings is the live internal map, shared with the config, not a copy.
+	// Callers must not mutate it; use Config.PeerServiceMappings() to get a safe copy.
+	PeerServiceMappings     map[string]string
+	IsLambdaFunction        bool
+	StatsComputationEnabled bool
+	HasDiscoveryFeature     bool
+	OTLPSpanMetricsEnabled  bool
+	OTLPExportMode          bool
+	CIVisibilityEnabled     bool
+	TraceProtocol           float64
+	// StatsAdditionalTags is the live internal slice, shared with the config, not a copy.
+	// Callers must not mutate it.
+	StatsAdditionalTags []string
+}
+
+// SpanFinishSnapshot returns a snapshot of the config fields read on the
+// Span.Finish hot path under a single read lock.
+func (c *Config) SpanFinishSnapshot() SpanFinishSnapshot {
+	// SetTracingEnabled takes c.mu then tracingEnabled's lock; read tracingEnabled outside c.mu to avoid inversion.
+	tracingEnabled := c.tracingEnabled.Get()
+	c.mu.RLock()
+	var otlpSpanMetrics bool
+	if c.otlpSpanMetricsEnabled != nil {
+		otlpSpanMetrics = *c.otlpSpanMetricsEnabled
+	}
+	var additionalTags []string
+	if c.experimentalFeaturesEnabled {
+		additionalTags = c.statsAdditionalTags
+	}
+	_, hasDiscovery := c.featureFlags["discovery"]
+	snap := SpanFinishSnapshot{
+		TracingEnabled:          tracingEnabled,
+		ServiceName:             c.serviceName,
+		DebugAbandonedSpans:     c.debugAbandonedSpans,
+		PartialFlush:            c.partialFlushEnabled,
+		PartialFlushMinSpans:    c.partialFlushMinSpans,
+		PeerServiceDefaults:     c.peerServiceDefaultsEnabled,
+		PeerServiceMappings:     c.peerServiceMappings,
+		IsLambdaFunction:        c.isLambdaFunction,
+		StatsComputationEnabled: c.statsComputationEnabled,
+		HasDiscoveryFeature:     hasDiscovery,
+		OTLPSpanMetricsEnabled:  otlpSpanMetrics,
+		OTLPExportMode:          c.otlpExportMode,
+		CIVisibilityEnabled:     c.ciVisibilityEnabled,
+		TraceProtocol:           c.traceProtocol,
+		StatsAdditionalTags:     additionalTags,
+	}
+	c.mu.RUnlock()
+	return snap
+}
