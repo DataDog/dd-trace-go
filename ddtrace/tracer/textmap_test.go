@@ -6,6 +6,7 @@
 package tracer
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -4202,85 +4203,157 @@ func TestSpanContextDebugLoggingSecurity(t *testing.T) {
 	// to prevent sensitive baggage data from being exposed in debug logs.
 }
 
-// TestConcurrentInjectTraceIDHex reproduces the data race on
-// traceID.hexEncoded reported in v2.8.0-rc.2. (*traceID).HexEncoded uses an
-// unsynchronized check-then-act lazy cache, so concurrent Inject callers on
-// the same SpanContext (e.g. Sarama/Kafka producer fan-out) can torn-read the
-// {ptr,len} string header and panic in isValidPropagatableTag with
-// "invalid memory address or nil pointer dereference".
+// TestConcurrentInjectTraceIDHex is a regression test for IR-53951. The bug
+// was a data race on traceID.hexEncoded, found in v2.8.0-rc.2.
 //
-// It covers both hex-cache states a shared SpanContext can be in when injected
-// concurrently:
+// Before the fix in #4726, HexEncoded filled its cache on the read path with no
+// lock. Concurrent Inject callers on one SpanContext, such as a Kafka producer
+// fan-out, can then read a torn {ptr,len} string header. That read panics in
+// isValidPropagatableTag with a nil pointer dereference.
 //
-//   - cold cache: a locally started span. newSpanContext leaves hexEncoded empty
-//     unless AppSec is enabled, so every UpperHex() takes the non-caching
-//     fallback. AppSec must be off here, otherwise the cache is finalized at
-//     construction and this subtest would no longer exercise that path.
-//   - hot cache: an extracted context. extractTextMap finalizes the traceID via
-//     cacheHex, so UpperHex() returns the cached string.
+// Each propagator reads the trace ID through its own code path, so the test
+// runs once per inject style. For each style it covers both states of the hex
+// cache in a shared SpanContext:
 //
-// Run with -race to catch the write/read race directly:
+//   - empty cache: a span started locally. newSpanContext only fills the cache
+//     when AppSec is on, so AppSec must be off here.
+//   - filled cache: a context built by Extract. The extract paths fill the
+//     cache with cacheHex.
+//
+// A third subtest calls Inject while other goroutines start and finish child
+// spans. The parent span also finishes during the run. Child spans copy the
+// cache of the parent. A span that finishes calls UpperHex to set _dd.p.tid.
+//
+// The test extracts each injected carrier and compares the trace ID with the
+// source. Run it with -race to catch writes on the read path:
 //
 //	go test -race -run TestConcurrentInjectTraceIDHex -count=5 ./ddtrace/tracer/
 func TestConcurrentInjectTraceIDHex(t *testing.T) {
-	t.Setenv(envPropagationStyleInject, "datadog")
-	t.Setenv(envPropagationStyleExtract, "datadog")
-	t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
+	const (
+		goroutines = 64
+		iterations = 100
+	)
 
-	// Disable AppSec because it precomputes the trace ID hex cache when a span is
-	// created. Otherwise the "cold cache" case below would not test concurrent
-	// Inject's read-only fallback for an empty cache.
-	tracer, _, _, stop, err := startTestTracer(t, WithAppSecEnabled(false))
-	require.NoError(t, err)
-	defer stop()
+	for _, style := range []string{"datadog", "tracecontext", "b3multi", "b3 single header"} {
+		t.Run(style, func(t *testing.T) {
+			t.Setenv(envPropagationStyleInject, style)
+			t.Setenv(envPropagationStyleExtract, style)
+			t.Setenv(envPropagationBehaviorExtract, "continue")
+			t.Setenv("DD_TRACE_128_BIT_TRACEID_GENERATION_ENABLED", "true")
 
-	// fanOutInject runs many concurrent Inject calls on the same SpanContext.
-	// Under -race this surfaces any write performed on the HexEncoded read path.
-	fanOutInject := func(t *testing.T, spanCtx *SpanContext) {
-		const goroutines = 64
-		const iterations = 200
-		var wg sync.WaitGroup
-		wg.Add(goroutines)
-		for range goroutines {
-			go func() {
-				defer wg.Done()
-				for range iterations {
-					if err := tracer.Inject(spanCtx, TextMapCarrier(map[string]string{})); err != nil {
-						t.Errorf("Inject failed: %v", err)
-						return
-					}
+			// AppSec fills the hex cache when a span starts. Turn it off so the
+			// "empty cache" subtest covers the read-only fallback.
+			tracer, _, _, stop, err := startTestTracer(t, WithAppSecEnabled(false))
+			require.NoError(t, err)
+			defer stop()
+
+			// injectAndCheck injects spanCtx, extracts the result, and checks
+			// that the trace ID is unchanged.
+			injectAndCheck := func(t *testing.T, spanCtx *SpanContext, want string) bool {
+				carrier := TextMapCarrier(map[string]string{})
+				if err := tracer.Inject(spanCtx, carrier); err != nil {
+					t.Errorf("Inject failed: %v", err)
+					return false
 				}
-			}()
-		}
-		wg.Wait()
+				got, err := tracer.Extract(carrier)
+				if err != nil {
+					t.Errorf("Extract failed: %v (carrier: %v)", err, carrier)
+					return false
+				}
+				if got.TraceID() != want {
+					t.Errorf("trace ID = %q, want %q (carrier: %v)", got.TraceID(), want, carrier)
+					return false
+				}
+				return true
+			}
+
+			// fanOutInject calls Inject on one SpanContext from many goroutines.
+			// Under -race, this finds any write on the HexEncoded read path.
+			fanOutInject := func(t *testing.T, spanCtx *SpanContext) {
+				want := hex.EncodeToString(spanCtx.traceID.value[:])
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for range goroutines {
+					wg.Go(func() {
+						<-start
+						for range iterations {
+							if !injectAndCheck(t, spanCtx, want) {
+								return
+							}
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+			}
+
+			t.Run("empty cache (local span)", func(t *testing.T) {
+				span := tracer.StartSpan("op")
+				defer span.Finish()
+				spanCtx := span.Context()
+
+				require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so Inject reads the upper half")
+				require.Empty(t, spanCtx.traceID.hexEncoded, "local span is expected to have an empty hex cache")
+
+				fanOutInject(t, spanCtx)
+				assert.Empty(t, spanCtx.traceID.hexEncoded, "Inject must not write the hex cache")
+			})
+
+			t.Run("filled cache (extracted context)", func(t *testing.T) {
+				// Inject and then Extract, so the extract path builds the
+				// context and fills the cache with cacheHex.
+				headers := TextMapCarrier(map[string]string{})
+				src := tracer.StartSpan("op")
+				defer src.Finish()
+				require.NoError(t, tracer.Inject(src.Context(), headers))
+
+				spanCtx, err := tracer.Extract(headers)
+				require.NoError(t, err)
+
+				require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so Inject reads the upper half")
+				require.NotEmpty(t, spanCtx.traceID.hexEncoded, "extracted context is expected to have a filled hex cache")
+
+				fanOutInject(t, spanCtx)
+			})
+
+			t.Run("inject while children start and parent finishes", func(t *testing.T) {
+				parent := tracer.StartSpan("parent")
+				// Finish the parent once, even if a worker exits early.
+				finishParent := sync.OnceFunc(func() { parent.Finish() })
+				defer finishParent()
+				spanCtx := parent.Context()
+				require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so Inject reads the upper half")
+				want := hex.EncodeToString(spanCtx.traceID.value[:])
+
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				for i := range goroutines {
+					wg.Go(func() {
+						<-start
+						for j := range iterations {
+							if i == 0 && j == iterations/2 {
+								// Finish the parent while other goroutines
+								// still use its context.
+								finishParent()
+							}
+							if i%2 == 0 {
+								if !injectAndCheck(t, spanCtx, want) {
+									return
+								}
+								continue
+							}
+							child := tracer.StartSpan("child", ChildOf(spanCtx))
+							ok := injectAndCheck(t, child.Context(), want)
+							child.Finish()
+							if !ok {
+								return
+							}
+						}
+					})
+				}
+				close(start)
+				wg.Wait()
+			})
+		})
 	}
-
-	t.Run("cold cache (local span)", func(t *testing.T) {
-		span := tracer.StartSpan("op")
-		defer span.Finish()
-		spanCtx := span.Context()
-
-		require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so injectTextMap calls UpperHex()")
-		require.Empty(t, spanCtx.traceID.hexEncoded, "local span is expected to have a cold hex cache")
-
-		fanOutInject(t, spanCtx)
-	})
-
-	t.Run("hot cache (extracted context)", func(t *testing.T) {
-		// Round-trip through Inject/Extract so the context is built by
-		// extractTextMap, which finalizes the traceID via cacheHex.
-		headers := TextMapCarrier(map[string]string{})
-		src := tracer.StartSpan("op")
-		defer src.Finish()
-		require.NoError(t, tracer.Inject(src.Context(), headers))
-
-		extracted, err := tracer.Extract(headers)
-		require.NoError(t, err)
-		spanCtx := extracted
-
-		require.True(t, spanCtx.traceID.HasUpper(), "test requires a 128-bit traceID so injectTextMap calls UpperHex()")
-		require.NotEmpty(t, spanCtx.traceID.hexEncoded, "extracted context is expected to have a hot hex cache")
-
-		fanOutInject(t, spanCtx)
-	})
 }
