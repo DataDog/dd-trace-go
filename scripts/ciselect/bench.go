@@ -68,6 +68,7 @@ var (
 		"latests.txt",
 		".gitignore",
 		".checkmake",
+		".editorconfig",
 		".backpassrc.json",
 		".agents/**",
 		".claude/**",

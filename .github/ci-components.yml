@@ -421,6 +421,7 @@ components:
     paths:
       - .gitignore
       - .checkmake
+      - .editorconfig
       - .pre-commit-config.yaml
       - .backpassrc.json
       - .claude/**
