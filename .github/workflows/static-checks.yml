@@ -508,24 +508,26 @@ jobs:
             before="$EVENT_BEFORE"
             if [[ "$before" == "0000000000000000000000000000000000000000" ]]; then
               # A branch-creating push (including a merge queue's first push) has an
-              # all-zero before SHA. For a merge commit, HEAD^1 is the target-side
-              # base already present at fetch-depth 2. Otherwise fetch the pushed
-              # commit count so HEAD~N resolves to the parent before the push.
-              if git rev-parse --verify --quiet HEAD^2 > /dev/null; then
-                before="HEAD^1"
-              else
-                n="$(jq '.commits | length' "$GITHUB_EVENT_PATH")"
-                if [[ "$n" -gt 1 ]]; then
-                  git fetch --no-tags --depth="$((n + 2))" origin "$GITHUB_SHA"
-                fi
-                if [[ "$n" -gt 0 ]] && git rev-parse --verify --quiet "HEAD~${n}" > /dev/null; then
-                  before="HEAD~${n}"
-                elif git rev-parse --verify --quiet HEAD^1 > /dev/null; then
-                  before="HEAD^1"
-                else
-                  before="$GITHUB_SHA"
-                fi
+              # all-zero before SHA. Fetch the pushed commit count and walk first
+              # parents from HEAD until reaching a commit outside this push, so
+              # earlier pushed commits before a merge are included.
+              n="$(jq '.commits | length' "$GITHUB_EVENT_PATH")"
+              if [[ "$n" -gt 1 ]]; then
+                git fetch --no-tags --depth="$((n + 2))" origin "$GITHUB_SHA"
               fi
+              pushed="$(jq -r '.commits[].id' "$GITHUB_EVENT_PATH")"
+              head_sha="$(git rev-parse HEAD)"
+              cur="$head_sha"
+              while [[ -n "$pushed" ]] && grep -qxF "$cur" <<< "$pushed"; do
+                if ! parent="$(git rev-parse --verify --quiet "${cur}^1")"; then
+                  break
+                fi
+                cur="$parent"
+              done
+              if [[ "$cur" == "$head_sha" ]] && git rev-parse --verify --quiet HEAD^1 > /dev/null; then
+                cur="HEAD^1"
+              fi
+              before="$cur"
             else
               git fetch --no-tags --depth="$(( $(jq '.commits | length' "$GITHUB_EVENT_PATH") + 2 ))" origin "$GITHUB_SHA"
             fi
