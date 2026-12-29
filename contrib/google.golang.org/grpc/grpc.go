@@ -144,6 +144,7 @@ type samplingSnapshot struct {
 	delegated           []traceFieldWrite
 	pairs               []idPair
 	updated             *selectorReplay
+	selectedOnly        bool
 }
 
 type traceFieldWrite struct {
@@ -197,6 +198,15 @@ func (p idPair) requestParent() bool {
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
+	if c.selectedOnly {
+		// An isolated probe needs just the last write to each selected
+		// marker. Other aliases can be as numerous as the probes.
+		key = strings.ToLower(key)
+		if _, ok := c.MDCarrier[key]; ok {
+			metadata.MD(c.MDCarrier).Set(key, value)
+		}
+		return
+	}
 	// Record which ID pair preceded each field. This is only negative
 	// evidence for unscoped decisions: a diagnostic mirror must not
 	// borrow the transport field of a preceding independent pair.
@@ -757,37 +767,60 @@ func priorityExtractor(style string) func() tracer.Propagator {
 }
 
 var (
-	datadogPriority = priorityExtractor("datadog")
-	w3cPriority     = priorityExtractor("tracecontext")
+	datadogPriority  = priorityExtractor("datadog")
+	w3cPriority      = priorityExtractor("tracecontext")
+	b3Priority       = priorityExtractor("b3")
+	b3SinglePriority = priorityExtractor("b3 single header")
 )
 
-// Extract independently: a malformed orphan priority must not prevent
-// extraction of a valid traceparent and tracestate.
-func wirePriority(out metadata.MD, requireExplicit bool) (int, bool) {
-	dd := out.Get(tracer.DefaultPriorityHeader)
-	if len(dd) > 0 && len(out.Get(tracer.DefaultTraceIDHeader)) > 0 {
-		if sc, err := datadogPriority().Extract(grpcutil.MDCarrier(out)); err == nil && sc != nil {
-			p, ok := sc.SamplingPriority()
-			return p, ok && p >= ext.PriorityUserReject && p <= ext.PriorityUserKeep
-		}
+// Extract independently so a malformed context cannot mask another format.
+func wireContext(md metadata.MD, key string, extractor func() tracer.Propagator) *tracer.SpanContext {
+	if len(md.Get(key)) == 0 {
+		return nil
 	}
-	state := out.Get("tracestate")
-	if requireExplicit && len(state) == 0 && len(dd) == 0 {
-		return 0, false
-	}
-	sc, err := w3cPriority().Extract(grpcutil.MDCarrier(out))
+	sc, err := extractor().Extract(grpcutil.MDCarrier(md))
 	if err != nil || sc == nil {
-		return 0, false
+		return nil
 	}
 	p, ok := sc.SamplingPriority()
 	if !ok || p < ext.PriorityUserReject || p > ext.PriorityUserKeep {
+		return nil
+	}
+	return sc
+}
+
+func stagedContext(md metadata.MD) *tracer.SpanContext {
+	if sc := wireContext(md, tracer.DefaultTraceIDHeader, datadogPriority); sc != nil {
+		return sc
+	}
+	if sc := wireContext(md, "traceparent", w3cPriority); sc != nil {
+		return sc
+	}
+	if sc := wireContext(md, "b3", b3SinglePriority); sc != nil {
+		return sc
+	}
+	return wireContext(md, "x-b3-traceid", b3Priority)
+}
+
+func forwardedPriority(out metadata.MD, staged *tracer.SpanContext) (int, bool) {
+	dd := out.Get(tracer.DefaultPriorityHeader)
+	if len(out.Get(tracer.DefaultTraceIDHeader)) > 0 {
+		if sc := wireContext(out, tracer.DefaultTraceIDHeader, datadogPriority); sc != nil &&
+			(staged == nil || sc.TraceID() == staged.TraceID()) {
+			return sc.SamplingPriority()
+		}
+		// A priority with its own trace ID is not an orphan W3C hint.
+		dd = nil
+	}
+	state := out.Get("tracestate")
+	if len(state) == 0 && len(dd) == 0 {
 		return 0, false
 	}
-	// The staged sampled bit gives the original direction, even when
-	// it cannot identify an exact priority for a forwarded replay.
-	if !requireExplicit {
-		return p, true
+	sc := wireContext(out, "traceparent", w3cPriority)
+	if sc == nil || staged != nil && sc.TraceID() != staged.TraceID() {
+		return 0, false
 	}
+	p, _ := sc.SamplingPriority()
 	if len(state) > 0 {
 		if present, matches := explicitStatePriority(state[len(state)-1], p); present {
 			// An orphan priority cannot repair malformed or conflicting
@@ -871,7 +904,7 @@ func (labels probeLabels) match(value string) ([2]string, bool) {
 
 // When varying all changed items filters the marker, retry only the
 // matching labels. An unrelated selector can otherwise hide a literal.
-func (labels probeLabels) inject(span *tracer.Span, priority *int, next, probe map[string]string, selected [2]string) metadata.MD {
+func (labels probeLabels) inject(span *tracer.Span, priority *int, next, probe map[string]string, selected [2]string, keys []string) metadata.MD {
 	isolated := maps.Clone(next)
 	for _, name := range labels[selected[0]] {
 		isolated[name] = probe[name]
@@ -884,20 +917,44 @@ func (labels probeLabels) inject(span *tracer.Span, priority *int, next, probe m
 	if maps.Equal(isolated, probe) {
 		return nil
 	}
-	return injectSnapshot(span, isolated, priority)
+	return injectSnapshot(span, isolated, priority, keys...)
 }
 
-// An allowlist can silently omit a synthetic tenant. An empty copied
-// label is not a presence marker. Numeric decisions may encode either
-// the priority itself or its sampled bit.
-func filteredDecision(value string, priority int, matchesLabel, failed bool) bool {
+// A failed probe provides no output to compare. A stable prefix on the
+// same baggage item across both injections still identifies a copy.
+func (c *samplingSnapshot) prefixedCopy(key, value string, next map[string]string) bool {
+	old := c.MDCarrier[key]
+	if len(old) == 0 {
+		return false
+	}
+	for name, item := range c.items {
+		if current, ok := next[name]; ok && current != item && item != "" {
+			prefix, found := strings.CutSuffix(old[len(old)-1], item)
+			if found && prefix != "" && value == prefix+current {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Probe selection uses EqualFold, but a filtered label needs evidence
+// of an actual transformation. Lowercasing İ yields i, whereas lowering
+// yeſ does not produce the literal decision yes.
+func filteredDecision(value string, priority int, copies baggageValues, failed bool) bool {
 	if value == "" {
-		return !matchesLabel
+		return !copies[""]
 	}
 	if value == strconv.Itoa(priority) || (value == "1" && priority > 0) || (value == "0" && priority <= 0) {
 		return true
 	}
-	return !matchesLabel && (failed || matchesDecision(value, priority, true))
+	if copies[strings.ToLower(value)] {
+		return false
+	}
+	if decoded, err := url.PathUnescape(value); err == nil && decoded != value && copies[strings.ToLower(decoded)] {
+		return false
+	}
+	return failed || matchesDecision(value, priority, true)
 }
 
 // A literal at one priority can coincide with a copied label at another.
@@ -915,9 +972,11 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 	}
 	probe := maps.Clone(next)
 	labels := make(probeLabels)
+	copies := make(baggageValues)
 	for key, value := range next {
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
+			copies[strings.ToLower(value)] = true
 			label := foldLabel(value)
 			labels[label] = append(labels[label], key)
 		}
@@ -926,18 +985,15 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 		preferred, copied, decision bool
 	}
 	matches := make(map[string]evidence)
-	forwarded, known := wirePriority(out, true)
-	// An adapter can stage a decision different from the local span.
-	// Fall back to the local priority only without a usable wire decision.
+	original := stagedContext(before)
+	forwarded, known := forwardedPriority(out, original)
 	restrict := false
 	if known {
-		staged, ok := wirePriority(before, false)
-		if !ok {
-			if c.previous != nil {
-				staged, ok = *c.previous, true
-			} else {
-				staged, ok = span.Context().SamplingPriority()
-			}
+		staged, ok := span.Context().SamplingPriority()
+		if original != nil {
+			staged, ok = original.SamplingPriority()
+		} else if c.previous != nil {
+			staged, ok = *c.previous, true
 		}
 		restrict = ok && (forwarded > 0) != (staged > 0)
 	}
@@ -953,42 +1009,17 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 		}
 		preferred := known && p == forwarded
 		var varied metadata.MD
-		var isolated map[[2]string]metadata.MD
+		var isolated map[[2]string][]string
 		probed := false
-		for key, value := range rewritten {
-			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
-				continue
-			}
+		record := func(key string, values []string) {
+			value := rewritten[key]
 			e := matches[key]
-			if e.preferred && !preferred {
-				continue
-			}
 			if preferred && !e.preferred {
 				e = evidence{preferred: true}
 			}
-			if !probed {
-				varied = injectSnapshot(span, probe, priority)
-				probed = true
-			}
-			values := varied[key]
-			var matchesLabel bool
-			if len(values) == 0 {
-				selected, ok := labels.match(value)
-				matchesLabel = ok
-				if ok && len(labels) > 1 {
-					// Cache omissions too, but never share across priorities.
-					if isolated == nil {
-						isolated = make(map[[2]string]metadata.MD)
-					}
-					if _, found := isolated[selected]; !found {
-						isolated[selected] = labels.inject(span, priority, next, probe, selected)
-					}
-					values = isolated[selected][key]
-				}
-			}
 			switch {
 			case len(values) == 0:
-				if filteredDecision(value, p, matchesLabel, varied == nil) {
+				if filteredDecision(value, p, copies, varied == nil) && !(varied == nil && c.prefixedCopy(key, value, next)) {
 					e.decision = true
 				} else {
 					e.copied = true
@@ -999,6 +1030,35 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 				e.decision = true
 			}
 			matches[key] = e
+		}
+		for key, value := range rewritten {
+			if values := md[key]; len(values) == 0 || values[len(values)-1] != value {
+				continue
+			}
+			if matches[key].preferred && !preferred {
+				continue
+			}
+			if !probed {
+				varied = injectSnapshot(span, probe, priority)
+				probed = true
+			}
+			if len(varied[key]) == 0 && len(labels) > 1 {
+				if selected, ok := labels.match(value); ok {
+					if isolated == nil {
+						isolated = make(map[[2]string][]string)
+					}
+					isolated[selected] = append(isolated[selected], key)
+					continue
+				}
+			}
+			record(key, varied[key])
+		}
+		// Process each selection once without retaining other groups' outputs.
+		for selected, keys := range isolated {
+			result := labels.inject(span, priority, next, probe, selected, keys)
+			for _, key := range keys {
+				record(key, result[key])
+			}
 		}
 	})
 	if !unchanged {
@@ -1951,10 +2011,14 @@ type selectorReplay struct {
 }
 
 // Ignore partial writes from a propagator that rejects this input.
-func injectSnapshot(span *tracer.Span, items map[string]string, priority *int) metadata.MD {
+func injectSnapshot(span *tracer.Span, items map[string]string, priority *int, keys ...string) metadata.MD {
 	md := metadata.MD{}
+	for _, key := range keys {
+		md[key] = nil
+	}
 	replay := &samplingSnapshot{
 		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)},
+		selectedOnly:  len(keys) != 0,
 		items:         items,
 		previous:      priority,
 	}
