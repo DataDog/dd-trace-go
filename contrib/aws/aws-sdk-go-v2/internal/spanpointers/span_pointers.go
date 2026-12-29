@@ -42,12 +42,8 @@ type DynamoDbTableName struct{}
 // DynamoDbKeyMap is a context key for storing DynamoDB key map
 type DynamoDbKeyMap struct{}
 
-// s3ObjectKey is a context key for storing the s3Object an operation writes
-type s3ObjectKey struct{}
-
-type s3Object struct {
-	bucket, key string
-}
+// s3ParamsKey is a context key for storing the S3 operation input
+type s3ParamsKey struct{}
 
 func AddSpanPointers(context context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
 	serviceID := awsmiddleware.GetServiceID(context)
@@ -72,25 +68,22 @@ func SetDynamoDbParamsOnContext(spanctx context.Context, params interface{}) con
 	return spanctx
 }
 
-// SetS3ParamsOnContext stores the bucket and key of the operations that write an S3 object.
+// SetS3ParamsOnContext stores the operation input. The bucket and key are read from it only after
+// the request, because an SDK interceptor can still change them before the input is serialized.
 func SetS3ParamsOnContext(spanctx context.Context, params interface{}) context.Context {
-	var object s3Object
-	switch params := params.(type) {
-	case *s3.PutObjectInput:
-		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
-	case *s3.CopyObjectInput:
-		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
-	case *s3.CompleteMultipartUploadInput:
-		object = s3Object{bucket: aws.ToString(params.Bucket), key: aws.ToString(params.Key)}
-	default:
-		return spanctx
-	}
-	return context.WithValue(spanctx, s3ObjectKey{}, object)
+	return context.WithValue(spanctx, s3ParamsKey{}, params)
 }
 
 func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
-	object, ok := ctx.Value(s3ObjectKey{}).(s3Object)
-	if !ok {
+	var bucket, key string
+	switch params := ctx.Value(s3ParamsKey{}).(type) {
+	case *s3.PutObjectInput:
+		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
+	case *s3.CopyObjectInput:
+		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
+	case *s3.CompleteMultipartUploadInput:
+		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
+	default:
 		// Only the operations that write an object have a span pointer.
 		return
 	}
@@ -108,7 +101,6 @@ func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, sp
 	}
 	// S3 wraps the ETag in quotes.
 	etag = strings.Trim(etag, "\"")
-	bucket, key := object.bucket, object.key
 	if key == "" || bucket == "" || etag == "" {
 		internal.Instr.Logger().Debug("Unable to create S3 span pointer because required fields could not be found.")
 		return

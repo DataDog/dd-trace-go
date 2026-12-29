@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -2236,6 +2237,43 @@ func TestS3SpanPointers(t *testing.T) {
 			assert.Equal(t, "e721375466d4116ab551213fdea08413", spans[0].Links()[0].Attributes["ptr.hash"])
 		})
 	}
+}
+
+type rewriteS3Destination struct {
+	bucket, key *string
+}
+
+func (r rewriteS3Destination) BeforeSerialization(_ context.Context, in *smithyhttp.InterceptorContext) error {
+	params := in.Input.(*s3.PutObjectInput)
+	params.Bucket, params.Key = r.bucket, r.key
+	return nil
+}
+
+func TestS3SpanPointersInterceptor(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"ab12ef34"`)
+	}))
+	defer server.Close()
+
+	awsCfg := aws.Config{
+		Region:       "eu-west-1",
+		Credentials:  aws.AnonymousCredentials{},
+		BaseEndpoint: aws.String(server.URL),
+	}
+	awsCfg.Interceptors.AddBeforeSerialization(rewriteS3Destination{aws.String("some-bucket"), aws.String("some-key.data")})
+	AppendMiddleware(&awsCfg)
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true })
+	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String("original"), Key: aws.String("original")})
+	require.NoError(t, err)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	require.Len(t, spans[0].Links(), 1)
+	// Hash of the rewritten destination: some-bucket, some-key.data and ab12ef34.
+	assert.Equal(t, "e721375466d4116ab551213fdea08413", spans[0].Links()[0].Attributes["ptr.hash"])
 }
 
 func TestRedactURLQuery(t *testing.T) {
