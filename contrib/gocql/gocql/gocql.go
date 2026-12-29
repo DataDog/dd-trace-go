@@ -168,6 +168,9 @@ func (tq *Query) WithContext(ctx context.Context) *Query {
 
 // WithWrapOptions applies the given set of options to the query.
 func (tq *Query) WithWrapOptions(opts ...WrapOption) *Query {
+	if len(opts) == 0 {
+		return tq
+	}
 	// Iters that are still open keep the config they started with.
 	cfg := *tq.params.config
 	for _, fn := range opts {
