@@ -16,15 +16,16 @@ import (
 
 // metaMapHint is the initial capacity for the flat map m.
 // A typical span carries "language" plus a handful of internal tags
-// (_dd.base_service, runtime-id, etc.). 5 accommodates these without
-// a rehash and matches the pre-refactor initMeta allocation profile.
+// (_dd.base_service, runtime-id, etc.). The ceiling of expectedEntries * (4/3)
+// provides ~33% slack so small overestimates don't trigger an immediate rehash
+// while keeping the default allocation to a single 8-slot map group.
 const (
 	// expectedEntries should be the count of tags known at construction time.
 	expectedEntries = 5
-	// loadFactor of 4/3 (≈ inverse of the standard 0.75 load factor) provides
-	// ~33% slack so small overestimates don't trigger an immediate rehash.
-	loadFactor  = 4 / 3
-	metaMapHint = expectedEntries * loadFactor
+	// Ceiling of expectedEntries * (4/3) using integer arithmetic (7 entries ->
+	// 1 group without overflow; spans expecting >8 entries go through
+	// ReserveIfLargeEnough).
+	metaMapHint = (expectedEntries*4 + 2) / 3
 )
 
 var (
@@ -209,21 +210,24 @@ func (sm *SpanMeta) ensureAttrsLocal() {
 // +checklocksignore — called both at init time (no lock) and under lock.
 //
 // The length switch is intentionally duplicated from IsPromotedKeyLen rather
-// than calling it. Inlining IsPromotedKeyLen (cost 11) into Delete raises
-// Delete's budget from 73 to 81, crossing the 80-unit limit and preventing
-// callers from inlining Delete. The direct switch keeps Delete at cost 73.
+// than calling it. Inlining IsPromotedKeyLen (cost 11) into Delete would push
+// Delete over the 80-unit inlining budget and prevent callers from inlining it.
 func (sm *SpanMeta) Delete(key string) {
 	switch len(key) {
 	case 3, 7, 8:
 		sm.deleteSlow(key)
 	default:
-		delete(sm.m, key)
+		if sm.m != nil {
+			delete(sm.m, key)
+		}
 	}
 }
 
 // deleteSlow handles the promoted-key path for Delete.
 func (sm *SpanMeta) deleteSlow(key string) {
-	delete(sm.m, key)
+	if sm.m != nil {
+		delete(sm.m, key)
+	}
 	ak, ok := AttrKeyForTag(key)
 	if !ok {
 		return
