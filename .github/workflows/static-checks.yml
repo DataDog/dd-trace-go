@@ -488,3 +488,29 @@ jobs:
         run: |
           read -r -a ports <<< "${PORTS//$'\n'/ }"
           ./scripts/cross_build.sh "${ports[@]}"
+
+  check-whitespace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 2 # HEAD~1 is the base on pull_request
+      - name: Check added whitespace and final newlines
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |-
+          base="HEAD~1"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            before="$EVENT_BEFORE"
+            if [[ "$before" == "0000000000000000000000000000000000000000" ]]; then
+              before="$GITHUB_SHA"
+            else
+              git fetch --no-tags --depth="$(( $(jq '.commits | length' "$GITHUB_EVENT_PATH") + 2 ))" origin "$GITHUB_SHA"
+            fi
+            base="$before"
+          fi
+          ./scripts/check_added_whitespace.sh "$base"

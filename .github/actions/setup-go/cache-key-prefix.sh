@@ -19,8 +19,8 @@ set -euo pipefail
 variant_json="${VARIANT:-}"
 [[ -n "$variant_json" ]] || variant_json='{}'
 
-canonical="$(printf '{"variant":%s}' "$variant_json" \
-  | jq -cS '
+canonical="$(printf '{"variant":%s}' "$variant_json" |
+  jq -cS '
     if (.variant | type) != "object"
     then error("variant must be a JSON object")
     else .
@@ -40,8 +40,8 @@ canonical="$(printf '{"variant":%s}' "$variant_json" \
 
 # openssl is the one hasher present on the Linux, macOS and Windows
 # (Git Bash) runner images alike.
-digest="$(printf '%s' "$canonical" \
-  | openssl dgst -sha256 | awk '{print $NF}' | cut -c1-16)"
+digest="$(printf '%s' "$canonical" |
+  openssl dgst -sha256 | awk '{print $NF}' | cut -c1-16)"
 
 # The marker below is the single definition of the key layout version.
 # Comments elsewhere call it <marker> and never repeat its value. Bump

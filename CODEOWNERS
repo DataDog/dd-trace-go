@@ -21,6 +21,7 @@
 /_docs/                         @DataDog/dd-trace-go-guild
 /_eval/                         @DataDog/dd-trace-go-guild
 /.checkmake                     @DataDog/dd-trace-go-guild
+/.editorconfig                  @DataDog/dd-trace-go-guild
 /.gitattributes                 @DataDog/dd-trace-go-guild
 /.gitignore                     @DataDog/dd-trace-go-guild
 /.gitmodules                    @DataDog/dd-trace-go-guild

@@ -15,7 +15,7 @@ fi
 modules=()
 while IFS= read -r dir; do
   modules+=("$dir")
-done <<<"$module_list"
+done <<< "$module_list"
 
 failed=()
 scanned=0
