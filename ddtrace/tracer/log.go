@@ -123,7 +123,14 @@ type startupInfo struct {
 	OTelPropagators        string            `json:"OTEL_PROPAGATORS,omitempty"`         // Propagators, when inject and extract match
 	OTelTracesSampler      string            `json:"OTEL_TRACES_SAMPLER,omitempty"`      // OTel equivalent of the trace sampler, or a datadog_* name
 	OTelTracesSamplerArg   string            `json:"OTEL_TRACES_SAMPLER_ARG,omitempty"`  // Ratio of a traceidratio sampler
+
+	TraceProtocol       string `json:"trace_protocol"`        // "0.4", "1.0", or traceProtocolNotApplicable
+	V1ProtocolAvailable bool   `json:"v1_protocol_available"` // Agent advertises /v1.0/traces
 }
+
+// traceProtocolNotApplicable is the TraceProtocol value when the trace writer
+// sends no Datadog trace payloads (OTLP, CI Visibility, log-to-stdout).
+const traceProtocolNotApplicable = "n/a"
 
 // checkEndpoint tries to connect to the URL specified by endpoint.
 // If the endpoint is not reachable, checkEndpoint returns an error
@@ -189,6 +196,11 @@ func logStartup(t *tracer) {
 	}
 	af := t.config.agent.load()
 	proto := t.config.effectiveTraceProtocol()
+	// Without the agent trace writer, no Datadog protocol is in use.
+	traceProtocolStr := traceProtocolNotApplicable
+	if t.config.usesAgentTraceWriter() {
+		traceProtocolStr = internalconfig.TraceProtocolVersionString(proto)
+	}
 
 	// Determine the agent URL to use in the logs.
 	// Use the source URL from internalConfig for unix sockets (before UDS rewriting).
@@ -237,6 +249,8 @@ func logStartup(t *tracer) {
 		TracingAsTransport:          t.config.tracingAsTransport,
 		DogstatsdAddr:               t.config.internalConfig.DogstatsdAddr(),
 		DataStreamsEnabled:          t.config.internalConfig.DataStreamsMonitoringEnabled(),
+		TraceProtocol:               traceProtocolStr,
+		V1ProtocolAvailable:         af.v1TracesAdvertised,
 	}
 	if limit, ok := t.rulesSampling.TraceRateLimit(); ok {
 		info.SampleRateLimit = fmt.Sprintf("%v", limit)

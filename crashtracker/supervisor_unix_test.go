@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -222,8 +223,13 @@ func TestSupervisorHelper(t *testing.T) {
 			_, _ = io.WriteString(os.Stderr, "fatal error: concurrent map writes\n\ngoroutine 1 [running]:\n")
 			os.Exit(2)
 		case "replace-crash-output-sigabrt":
-			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
-			select {}
+			// The runtime prints this header and exits 2 for SIGABRT when
+			// GOTRACEBACK is not "crash". Do not send the signal: the kernel
+			// can deliver a self-sent SIGABRT to any thread, and under -race
+			// the runtime's fatal traceback can then die from SIGSEGV, which
+			// the supervisor correctly propagates as 139.
+			_, _ = io.WriteString(os.Stderr, "SIGABRT: abort\nPC=0x0 m=0 sigcode=0\n\n")
+			os.Exit(2)
 		}
 	}
 	if mode == "panic" || mode == "held-pipe-panic" || mode == "ignored-sigchld-panic" {
@@ -792,13 +798,24 @@ func TestSupervisorPreservesIgnoredSignals(t *testing.T) {
 func TestSupervisorForwardsReenabledSignals(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "ignored-reenabled")
 	waitForFile(t, filepath.Join(dir, "ready"))
-	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
-		t.Fatal(err)
+	want := strconv.Itoa(int(syscall.SIGHUP))
+	hasSIGHUP := func(data []byte) bool {
+		return slices.Contains(strings.Fields(string(data)), want)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	var nextSignal time.Time
 	for {
+		// The supervisor installs the handler for ignored signals only after
+		// it starts the application. An early signal can arrive while the
+		// supervisor still ignores it, so retry until one is delivered.
+		if !time.Now().Before(nextSignal) {
+			if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			nextSignal = time.Now().Add(100 * time.Millisecond)
+		}
 		data, _ := os.ReadFile(filepath.Join(dir, "signals"))
-		if string(data) == strconv.Itoa(int(syscall.SIGHUP)) {
+		if hasSIGHUP(data) {
 			break
 		}
 		if time.Now().After(deadline) {

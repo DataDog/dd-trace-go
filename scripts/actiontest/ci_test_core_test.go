@@ -55,7 +55,16 @@ func TestCITestCoreShards(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		write("go", "#!/usr/bin/env bash\nif [[ -n \"${GO_LIST_FAIL:-}\" ]]; then exit 1; fi\n[[ $* == 'list ./...' ]] || exit 1\nprintf '%s\\n' \"${GO_LIST_PACKAGES:-"+strings.Join(packages, " ")+"}\" | tr ' ' '\\n'\n")
+		write("go", `#!/usr/bin/env bash
+if [[ $* == 'tool -n covdata' ]]; then
+  printf 'covdata\n' >> "$CALLS"
+  if [[ -n "${GO_COVDATA_FAIL:-}" ]]; then exit 1; fi
+  exit 0
+fi
+if [[ -n "${GO_LIST_FAIL:-}" ]]; then exit 1; fi
+[[ $* == 'list ./...' ]] || exit 1
+printf '%s\n' "${GO_LIST_PACKAGES:-`+strings.Join(packages, " ")+`}" | tr ' ' '\n'
+`)
 		write("gotestsum", `#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$CALLS"
 profile=coverage.txt
@@ -81,9 +90,20 @@ exit 0
 			t.Fatal(err)
 		}
 		groups := make(map[string][]string)
+		var sawCovdata bool
 		for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
 			if line == "" {
 				continue
+			}
+			if line == "covdata" {
+				if len(groups) > 0 {
+					t.Fatalf("go tool -n covdata ran after gotestsum")
+				}
+				sawCovdata = true
+				continue
+			}
+			if !sawCovdata {
+				t.Fatalf("gotestsum ran before go tool -n covdata")
 			}
 			fields := strings.Fields(line)
 			var profile string
@@ -209,6 +229,15 @@ exit 0
 			}
 			if len(got) != 0 {
 				t.Fatalf("shard %s ran tests after go list failure: %v", shard, got)
+			}
+		})
+		t.Run("covdata-fail/"+shard, func(t *testing.T) {
+			got, _, err := run(t, shard, "GO_COVDATA_FAIL=1")
+			if err == nil {
+				t.Fatalf("shard %s succeeded when go tool -n covdata failed", shard)
+			}
+			if len(got) != 0 {
+				t.Fatalf("shard %s ran tests after covdata warm-up failure: %v", shard, got)
 			}
 		})
 	}

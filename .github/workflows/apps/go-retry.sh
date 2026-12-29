@@ -116,13 +116,16 @@ retry_on_corruption() {
   fi
   _go_retry_active=1
   local attempt=1 max="${RETRY_MAX_ATTEMPTS:-3}"
-  local log; log="$(mktemp)"
+  local log
+  log="$(mktemp)"
   # stdout streams straight to the caller (preserves interleaving with the job log); stderr is
   # captured for signature matching, then echoed back so nothing is lost from the logs.
-  until "$@" 2>"$log"; do
+  until "$@" 2> "$log"; do
     cat "$log" >&2
     if ! _go_retry_handle_failure "$log" "$attempt" "$max"; then
-      rm -f "$log"; _go_retry_active=0; return 1
+      rm -f "$log"
+      _go_retry_active=0
+      return 1
     fi
     attempt=$((attempt + 1))
   done
@@ -133,20 +136,25 @@ retry_on_corruption() {
 
 retry_on_corruption_to_file() {
   if [ "$_go_retry_active" = "1" ]; then
-    local outfile="$1"; shift
-    "$@" >"$outfile"
+    local outfile="$1"
+    shift
+    "$@" > "$outfile"
     return
   fi
   _go_retry_active=1
-  local outfile="$1"; shift
+  local outfile="$1"
+  shift
   local attempt=1 max="${RETRY_MAX_ATTEMPTS:-3}"
-  local log; log="$(mktemp)"
+  local log
+  log="$(mktemp)"
   # Redirecting stdout to "$outfile" here (inside the loop condition) reopens and truncates it on
   # every attempt, so a failed first attempt never leaves partial output for a retry to append to.
-  until "$@" >"$outfile" 2>"$log"; do
+  until "$@" > "$outfile" 2> "$log"; do
     cat "$log" >&2
     if ! _go_retry_handle_failure "$log" "$attempt" "$max"; then
-      rm -f "$log"; _go_retry_active=0; return 1
+      rm -f "$log"
+      _go_retry_active=0
+      return 1
     fi
     attempt=$((attempt + 1))
   done

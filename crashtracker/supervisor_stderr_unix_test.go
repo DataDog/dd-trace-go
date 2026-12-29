@@ -65,21 +65,63 @@ func TestSupervisorTeeKeepsStderrBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := stderrPattern(size); !bytes.Equal(got, want) {
-		t.Fatalf("stderr has %d bytes that differ from the %d bytes that the application wrote", len(got), len(want))
+	// Other components may log to stderr at startup, so the supervisor stderr
+	// can hold bytes that the application did not write. The markers frame the
+	// application bytes, so the payload itself is still checked byte for byte.
+	payload, ok := framedPayload(got)
+	if !ok {
+		t.Fatalf("stderr of %d bytes does not hold the payload markers", len(got))
+	}
+	want := stderrPattern(size)
+	if !bytes.Equal(payload, want) {
+		t.Fatalf("payload has %d bytes that differ from the %d bytes that the application wrote", len(payload), len(want))
+	}
+	// The application writes each marker once, so a repeated marker means the
+	// tee forwarded application bytes more than once.
+	for _, marker := range []string{stderrPatternStart, stderrPatternEnd} {
+		if n := bytes.Count(got, []byte(marker)); n != 1 {
+			t.Fatalf("stderr has %d copies of the marker %q, want 1", n, marker)
+		}
+	}
+	// A replayed chunk can land after the payload without repeating a marker,
+	// so check that the last bytes of the payload appear once as well.
+	if tail := want[len(want)-128:]; bytes.Count(got, tail) != 1 {
+		t.Fatalf("stderr does not hold the last %d bytes of the payload exactly once", len(tail))
 	}
 }
 
+// framedPayload returns the bytes between the payload markers.
+func framedPayload(stderr []byte) ([]byte, bool) {
+	_, rest, ok := bytes.Cut(stderr, []byte(stderrPatternStart))
+	if !ok {
+		return nil, false
+	}
+	payload, _, ok := bytes.Cut(rest, []byte(stderrPatternEnd))
+	return payload, ok
+}
+
 func TestSupervisorTeeDoesNotBlockApplicationWhenStderrIsBroken(t *testing.T) {
-	goFile := filepath.Join(t.TempDir(), "go")
+	dir := t.TempDir()
+	goFile := filepath.Join(dir, "go")
+	readyFile := filepath.Join(dir, "ready")
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer r.Close()
 	defer w.Close()
+	// Drain startup logs while the pipe is open. A full pipe would block the
+	// supervisor before it starts the application.
+	go func() {
+		_, _ = io.Copy(io.Discard, r)
+	}()
 	const size = 10 << 20
-	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", w, e2eGoFileEnv+"="+goFile, e2eStderrBytesEnv+"="+strconv.Itoa(size))
+	cmd := startStderrVictim(t, "stderr-pattern", "http://127.0.0.1:1", w,
+		e2eGoFileEnv+"="+goFile, e2eReadyFileEnv+"="+readyFile, e2eStderrBytesEnv+"="+strconv.Itoa(size))
+	// Wait until the application runs before breaking the stderr of the
+	// supervisor. Startup logging, if any, finishes before this point and
+	// cannot race the broken pipe.
+	waitForFile(t, readyFile)
 	// Break the stderr of the supervisor before the application writes.
 	_ = w.Close()
 	_ = r.Close()
@@ -137,6 +179,10 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			got, err := os.ReadFile(stderrPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 			select {
 			case raw := <-received:
 				gz, err := gzip.NewReader(bytes.NewReader(raw))
@@ -155,14 +201,10 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 					t.Fatal(err)
 				}
 				if report.Error.Type != tt.wantType || report.Error.Message != tt.wantMessage {
-					t.Errorf("error = (%q, %q), want (%q, %q)", report.Error.Type, report.Error.Message, tt.wantType, tt.wantMessage)
+					t.Errorf("error = (%q, %q), want (%q, %q); stderr: %.4096s", report.Error.Type, report.Error.Message, tt.wantType, tt.wantMessage, got)
 				}
 			case <-time.After(15 * time.Second):
 				t.Fatal("timeout waiting for crash report")
-			}
-			got, err := os.ReadFile(stderrPath)
-			if err != nil {
-				t.Fatal(err)
 			}
 			if tt.role == "crash-map-writes-large-stderr" {
 				if len(got) < 10<<20 {

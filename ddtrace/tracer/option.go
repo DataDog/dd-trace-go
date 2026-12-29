@@ -45,6 +45,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/stableconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/urlsanitizer"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
@@ -347,11 +348,12 @@ func newConfig(opts ...StartOption) (*config, error) {
 	af, protoState := loadAgentFeatures(agentDisabled, agentURL, c.httpClient)
 	c.agent.store(af)
 	c.advanceTraceProtocolState(protoState)
-	// The wire protocol is derived per-use from the requested protocol and the
-	// resolved protocol state (see (*config).effectiveTraceProtocol); nothing
-	// is baked into the transport or downgraded in config here. Report the
-	// resolved value to config telemetry so it reflects what is on the wire.
-	c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
+	// The wire protocol is derived on each use (see effectiveTraceProtocol).
+	// Skip the log and telemetry when no Datadog trace payload is sent.
+	logTraceProtocolDowngrade(c, agentURL, agentDisabled || !c.usesAgentTraceWriter())
+	if c.usesAgentTraceWriter() {
+		c.internalConfig.ReportEffectiveTraceProtocol(c.effectiveTraceProtocol())
+	}
 
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
@@ -405,6 +407,28 @@ func apmTracingDisabled(c *config) {
 	// tell the agent we computed them, so it doesn't do it either.
 	c.internalConfig.SetRuntimeMetricsEnabled(false, internalconfig.OriginCalculated)
 	c.internalConfig.SetRuntimeMetricsV2Enabled(false, internalconfig.OriginCalculated)
+}
+
+// logTraceProtocolDowngrade logs when the agent denies a v1.0 request. It warns
+// only for an explicit request. The default logs at debug level, because
+// pre-v1 agents are supported. An unreachable agent logs nothing.
+// agentDisabled must include !c.usesAgentTraceWriter().
+func logTraceProtocolDowngrade(c *config, agentURL *url.URL, agentDisabled bool) {
+	if agentDisabled {
+		return
+	}
+	if c.internalConfig.RequestedTraceProtocol() != traceProtocolV1 || traceProtocolState(c.protocolState.Load()) != protoV04 {
+		return // v0.4 was requested, v1 is supported, or support is still unknown.
+	}
+	// The URL may hold credentials, and this log ignores DD_TRACE_STARTUP_LOGS.
+	safeURL := urlsanitizer.SanitizeURL(agentURL.String())
+	if c.internalConfig.TraceProtocolOrigin() == internalconfig.OriginDefault {
+		log.Debug("trace-agent at %s does not expose the %s endpoint; using trace protocol v0.4",
+			safeURL, tracesAPIPathV1)
+		return
+	}
+	log.Warn("trace protocol v1.0 was requested but the trace-agent at %s does not expose the %s endpoint; falling back to v0.4. Upgrade the Datadog Agent to enable v1.0.",
+		safeURL, tracesAPIPathV1)
 }
 
 // traceTransportHeaders returns the headers to send with Datadog agent trace
@@ -723,6 +747,13 @@ func loadAgentFeatures(agentDisabled bool, agentURL *url.URL, httpClient *http.C
 // tracer itself is disabled, or in CI visibility agentless mode.
 func (c *config) agentEnabled() bool {
 	return !c.internalConfig.LogToStdout() && c.internalConfig.TracingEnabled() && !c.internalConfig.CIVisibilityAgentlessActive()
+}
+
+// usesAgentTraceWriter reports whether newUnstartedTracer selects
+// agentTraceWriter, the only writer that sends Datadog trace payloads.
+// Keep it in sync with the writer selection there.
+func (c *config) usesAgentTraceWriter() bool {
+	return !c.internalConfig.CIVisibilityEnabled() && !c.internalConfig.LogToStdout() && !c.internalConfig.OTLPExportMode()
 }
 
 // MarkIntegrationImported labels the given integration as imported

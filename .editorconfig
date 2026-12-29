@@ -1,0 +1,19 @@
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.md]
+trim_trailing_whitespace = false
+
+[internal/env/supported_configurations.json]
+insert_final_newline = false
+
+[contrib/google.golang.org/api/gen_endpoints.json]
+insert_final_newline = false
+
+[**/testdata/**]
+insert_final_newline = unset
+trim_trailing_whitespace = unset

@@ -69,8 +69,8 @@ fi
 # exact semver).
 provider="$key"
 if [[ "$key" =~ ^1\.[0-9]+$ &&
-      -n "${REQUESTED_VERSION:-}" &&
-      ! "${REQUESTED_VERSION}" =~ ^(stable|oldstable|1\.[0-9]+)$ ]]; then
+  -n "${REQUESTED_VERSION:-}" &&
+  ! "${REQUESTED_VERSION}" =~ ^(stable|oldstable|1\.[0-9]+)$ ]]; then
   provider="$version"
 fi
 

@@ -1670,15 +1670,29 @@ func TestOrchestrionRunsOnTheMergeQueue(t *testing.T) {
 
 // TestOTelcSkipsTheMergeQueue is the counterpart of
 // TestOrchestrionRunsOnTheMergeQueue: the merge queue deliberately excludes
-// the OTelc lane (see .github/AGENTS.md), so the on.push.branches list must
-// keep every merge-queue branch out. GitHub evaluates the entries in order,
+// the OTelc lane (see .github/AGENTS.md).
+func TestOTelcSkipsTheMergeQueue(t *testing.T) {
+	assertSkipsTheMergeQueue(t, "otelc.yml", "OTelc lane")
+}
+
+// TestRequiredModuleTagsSkipsTheMergeQueue keeps the required module tags check
+// out of the merge queue. The workflow relies on pull_request event context and
+// prints tag commands for the pull request head rather than an ephemeral queue
+// commit.
+func TestRequiredModuleTagsSkipsTheMergeQueue(t *testing.T) {
+	assertSkipsTheMergeQueue(t, "required-module-tags.yml", "required module tags lane")
+}
+
+// assertSkipsTheMergeQueue asserts that the on.push.branches list of file
+// keeps every merge-queue branch out. GitHub evaluates the entries in order,
 // so a "!" entry after a positive entry legitimately excludes the queue, and
 // the check honors that ordering. The trigger is decoded as YAML rather than
-// searched as text, because the explanatory comment in otelc.yml itself names
+// searched as text, because the explanatory comment in a workflow can name
 // the forbidden pattern.
-func TestOTelcSkipsTheMergeQueue(t *testing.T) {
+func assertSkipsTheMergeQueue(t *testing.T, file, lane string) {
+	t.Helper()
 	_, _, root := testTable(t)
-	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "otelc.yml"))
+	doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, file))
 
 	// parseWorkflow handles the decoder's boolean-key rules for the "on"
 	// mapping, but the event list ("on: [push, schedule]") and the single
@@ -1690,9 +1704,9 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 		}
 	}
 	unfiltered := func(why string) {
-		t.Errorf("otelc.yml: %s, so push events run on every branch, including "+
-			"the queue's. The OTelc lane is deliberately excluded from the merge "+
-			"queue (see .github/AGENTS.md).", why)
+		t.Errorf("%s: %s, so push events run on every branch, including "+
+			"the queue's. The %s is deliberately excluded from the merge "+
+			"queue (see .github/AGENTS.md).", file, why, lane)
 	}
 	var patterns []string // on.push.branches entries, if the push event is filtered
 	switch on := onVal.(type) {
@@ -1733,18 +1747,18 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 				for _, pat := range patternList(ignored) {
 					wide, err := queueWideBranchFilter(pat)
 					if err != nil {
-						t.Errorf("otelc.yml: on.push.branches-ignore %q: %v", pat, err)
+						t.Errorf("%s: on.push.branches-ignore %q: %v", file, pat, err)
 						continue
 					}
 					if wide {
 						return
 					}
 				}
-				t.Errorf("otelc.yml: on.push.branches-ignore has no queue-wide pattern " +
-					"(one of the shape mq-working-branch-** or shorter, such as mq-**; " +
-					"a single '*' cannot cross '/'). Branch pushes the list does not " +
-					"ignore run the OTelc lane on a merge-queue branch. The lane is " +
-					"deliberately excluded from the merge queue (see .github/AGENTS.md).")
+				t.Errorf("%s: on.push.branches-ignore has no queue-wide pattern "+
+					"(one of the shape mq-working-branch-** or shorter, such as mq-**; "+
+					"a single '*' cannot cross '/'). Branch pushes the list does not "+
+					"ignore run the %s on a merge-queue branch. The lane is "+
+					"deliberately excluded from the merge queue (see .github/AGENTS.md).", file, lane)
 				return
 			}
 			if push["tags"] != nil || push["tags-ignore"] != nil {
@@ -1755,16 +1769,16 @@ func TestOTelcSkipsTheMergeQueue(t *testing.T) {
 		}
 		patterns = patternList(raw)
 	default:
-		t.Errorf("otelc.yml: the on key decoded to %T, want a mapping or a list", onVal)
+		t.Errorf("%s: the on key decoded to %T, want a mapping or a list", file, onVal)
 		return
 	}
 	if offender, err := branchListRunsQueueBranch(patterns); err != nil {
-		t.Errorf("otelc.yml: %v", err)
+		t.Errorf("%s: %v", file, err)
 	} else if offender != "" {
-		t.Errorf("otelc.yml: on.push.branches %q would run the OTelc lane on a "+
+		t.Errorf("%s: on.push.branches %q would run the %s on a "+
 			"merge-queue branch that no later \"!\" entry excludes. The lane is "+
 			"deliberately excluded from the merge queue (see .github/AGENTS.md).",
-			offender)
+			file, offender, lane)
 	}
 }
 
@@ -2631,5 +2645,129 @@ func TestStaticChecksMakeOverrideTargetsExist(t *testing.T) {
 	}
 	if found == 0 {
 		t.Fatal("static-checks.yml has no make -o targets to verify")
+	}
+}
+
+// TestCoverageJobsPrewarmCovdata checks that every CI workflow job and CI
+// test script that runs go test with -coverprofile warms the cached covdata
+// binary before the first coverage test runs (golang/go#78204). Remove the
+// warm-ups and this test once every supported CI Go release includes upstream
+// commit 4bbe2752.
+func TestCoverageJobsPrewarmCovdata(t *testing.T) {
+	root, paths := workflowPaths(t)
+	covdataRe := regexp.MustCompile(`(?:\bgo|"\$GO_CMD"|\$GO_CMD)\s+tool\s+-n\s+covdata\b`)
+	coverTestRe := regexp.MustCompile(`-coverprofile=`)
+	stripComments := func(s string) string {
+		var b strings.Builder
+		for line := range strings.SplitSeq(s, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "#") {
+				continue
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+		return b.String()
+	}
+
+	var checkedJobs int
+	for _, p := range paths {
+		doc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, p))
+		jobs, _ := doc["jobs"].(map[string]any)
+		for jobID, rawJob := range jobs {
+			job, _ := rawJob.(map[string]any)
+			steps, _ := job["steps"].([]any)
+			warmIdx := -1
+			coverIdx := -1
+			for i, rawStep := range steps {
+				step, _ := rawStep.(map[string]any)
+				run, _ := step["run"].(string)
+				if run == "" {
+					continue
+				}
+				code := stripComments(run)
+				wLoc := covdataRe.FindStringIndex(code)
+				cLoc := coverTestRe.FindStringIndex(code)
+				if wLoc != nil && warmIdx == -1 {
+					warmIdx = i
+				}
+				if cLoc != nil && coverIdx == -1 {
+					coverIdx = i
+					if warmIdx == i && wLoc[0] > cLoc[0] {
+						t.Errorf("%s job %s: go tool -n covdata must run before -coverprofile", filepath.Base(p), jobID)
+					}
+				}
+			}
+			if coverIdx == -1 {
+				continue
+			}
+			checkedJobs++
+			if warmIdx == -1 || warmIdx > coverIdx {
+				t.Errorf("%s job %s runs tests with -coverprofile without warming covdata first", filepath.Base(p), jobID)
+			}
+		}
+	}
+	if checkedJobs == 0 {
+		t.Fatal("found no workflow jobs running -coverprofile")
+	}
+
+	// Verify appsec.yml golang-linux-container warms both CGO settings inside the container,
+	// and macos warms every CGO_ENABLED x GOEXPERIMENT combination.
+	appsecDoc, _ := parseWorkflow(t, filepath.Join(root, workflowDir, "appsec.yml"))
+	appsecJobs, _ := appsecDoc["jobs"].(map[string]any)
+	linuxJob, _ := appsecJobs["golang-linux-container"].(map[string]any)
+	linuxSteps, _ := linuxJob["steps"].([]any)
+	var warmedCGO0, warmedCGO1 bool
+	for _, rawStep := range linuxSteps {
+		step, _ := rawStep.(map[string]any)
+		run, _ := step["run"].(string)
+		code := stripComments(run)
+		if strings.Contains(code, "-e CGO_ENABLED=0 test.runner go tool -n covdata") {
+			warmedCGO0 = true
+		}
+		if strings.Contains(code, "-e CGO_ENABLED=1 test.runner go tool -n covdata") {
+			warmedCGO1 = true
+		}
+	}
+	if !warmedCGO0 || !warmedCGO1 {
+		t.Errorf("appsec.yml golang-linux-container must warm covdata inside test.runner for CGO_ENABLED=0 (%v) and CGO_ENABLED=1 (%v)", warmedCGO0, warmedCGO1)
+	}
+
+	macosJob, _ := appsecJobs["macos"].(map[string]any)
+	macosSteps, _ := macosJob["steps"].([]any)
+	var warmedMacosMatrix bool
+	for _, rawStep := range macosSteps {
+		step, _ := rawStep.(map[string]any)
+		run, _ := step["run"].(string)
+		code := stripComments(run)
+		wLoc := covdataRe.FindStringIndex(code)
+		cLoc := coverTestRe.FindStringIndex(code)
+		if wLoc != nil && cLoc != nil && wLoc[0] < cLoc[0] {
+			prefix := code[:cLoc[0]]
+			if strings.Contains(prefix, `for cgo in "0" "1"`) &&
+				strings.Contains(prefix, `for goexp in "${goexperiments[@]}"`) &&
+				strings.Contains(prefix, "GOEXPERIMENT=") {
+				warmedMacosMatrix = true
+			}
+		}
+	}
+	if !warmedMacosMatrix {
+		t.Error("appsec.yml macos must warm covdata across both cgo and goexperiments before running tests")
+	}
+
+	// Verify CI test scripts warm covdata before -coverprofile.
+	for _, rel := range []string{"scripts/ci_test_core.sh", "scripts/ci_test_contrib.sh"} {
+		raw, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		code := stripComments(string(raw))
+		wLoc := covdataRe.FindStringIndex(code)
+		cLoc := coverTestRe.FindStringIndex(code)
+		if cLoc == nil {
+			t.Fatalf("%s has no -coverprofile invocation", rel)
+		}
+		if wLoc == nil || wLoc[0] > cLoc[0] {
+			t.Errorf("%s must warm covdata with go tool -n covdata before -coverprofile", rel)
+		}
 	}
 }

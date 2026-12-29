@@ -54,6 +54,10 @@ Test helpers that skip tests hit by known Go runtime bugs. See [./goruntimetest]
 
 Locking functionality that serves as a replacement for `sync.mutex` and similar locking mechanisms. It enables checking for deadlocks and should be used instead of `sync`. For more information, read the [README](./locking/README.md).
 
+### OTel
+
+OpenTelemetry helpers shared by the tracer and the OTel logs and metrics bridges. [`ParseResourceAttributes`](./otel/resourceattributes.go) parses `OTEL_RESOURCE_ATTRIBUTES` as the OpenTelemetry Resource SDK specification requires: keys and values are percent-decoded and a malformed member discards the entire value.
+
 ### Orchestrion
 
 Contains internal Orchestrion implementations for all supported contribs in [./orchestrion/_integration](./orchestrion/_integration/). This includes GLS (Global Local Storage), work for generating changes to `go.mod` files, and tests for expected automatic traces. For more information, read the [README.md](./orchestrion/_integration/README.md).
