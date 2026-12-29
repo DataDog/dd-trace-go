@@ -3760,6 +3760,12 @@ func TestExtractBaggagePropagatorMalformedHeader(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			logs := new(log.RecordLogger)
+			defer log.UseLogger(logs)()
+			oldLevel := log.GetLevel()
+			log.SetLevel(log.LevelWarn)
+			defer log.SetLevel(oldLevel)
+
 			tracer, err := newTracer()
 			assert.NoError(t, err)
 			defer tracer.Stop()
@@ -3770,6 +3776,9 @@ func TestExtractBaggagePropagatorMalformedHeader(t *testing.T) {
 			}
 			s, err := tracer.Extract(headers)
 			assert.NoError(t, err)
+			warnings := strings.Join(logs.Logs(), "\n")
+			assert.Contains(t, warnings, "WARN: invalid baggage item, dropping entire header")
+			assert.NotContains(t, warnings, "value2")
 			// Because the header is malformed, no baggage items should be extracted.
 			got := make(map[string]string)
 			s.ForeachBaggageItem(func(k, v string) bool {
