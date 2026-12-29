@@ -300,6 +300,45 @@ func TestIterErrorCheck(t *testing.T) {
 	}
 }
 
+func TestIterClose(t *testing.T) {
+	session := &gocql.Session{}
+	session.Close()
+
+	t.Run("no config", func(t *testing.T) {
+		iter := session.Query("SELECT name FROM trace.person").Iter()
+		assert.Equal(t, gocql.ErrSessionClosed, (&Iter{Iter: iter}).Close())
+		assert.Equal(t, gocql.ErrSessionClosed, (&Scanner{Scanner: iter.Scanner()}).Err())
+	})
+
+	t.Run("options changed while open", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		q := WrapQuery(session.Query("SELECT name FROM trace.person"))
+		iter := q.Iter()
+		q.WithWrapOptions(WithErrorCheck(func(error) bool { return false }))
+		assert.Equal(t, gocql.ErrSessionClosed, iter.Close())
+		assert.Equal(t, gocql.ErrSessionClosed, q.Iter().Close())
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		assert.Equal(t, gocql.ErrSessionClosed.Error(), spans[0].Tag(ext.ErrorMsg))
+		assert.Zero(t, spans[1].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("closed twice", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+		var checks int
+		iter := WrapQuery(session.Query("SELECT name FROM trace.person"), WithErrorCheck(func(error) bool {
+			checks++
+			return true
+		})).Iter()
+		assert.Equal(t, gocql.ErrSessionClosed, iter.Close())
+		assert.Equal(t, gocql.ErrSessionClosed, iter.Close())
+		assert.Equal(t, 1, checks)
+	})
+}
+
 func TestAnalyticsSettings(t *testing.T) {
 	assertRate := func(t *testing.T, mt mocktracer.Tracer, rate any, opts ...WrapOption) {
 		cluster := newCassandraCluster()
