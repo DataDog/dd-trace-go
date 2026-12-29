@@ -86,9 +86,10 @@ func injectTraceContext(span *tracer.Span, input *string) *string {
 	}
 
 	modifiedInput := (*input)[:len(*input)-1] // remove closing bracket
+	separator := ""
 	if strings.TrimSpace(modifiedInput) != "{" {
-		modifiedInput += ","
+		separator = ","
 	}
-	modifiedInput += fmt.Sprintf("\"_datadog\": %s }", string(traceCtxJSON))
+	modifiedInput = modifiedInput + separator + fmt.Sprintf("\"_datadog\": %s }", string(traceCtxJSON))
 	return &modifiedInput
 }
