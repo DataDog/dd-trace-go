@@ -64,6 +64,20 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want:  "fatal error: unexpected signal during runtime execution",
 		},
 		{
+			name: "race_report_before_fatal_traceback",
+			input: "fatal error: concurrent map writes\n" +
+				"==================\nWARNING: DATA RACE\nWrite at 0x0 by goroutine 7:\n" +
+				"  main.writeMap()\n    /app/main.go:10 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "incomplete_race_report_does_not_confirm_fatal",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"not a complete report\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
 			name:  "long_prefix_does_not_leak_across_newline",
 			input: strings.Repeat("x", maxStderrLineSize+10) + "\nfatal error: concurrent map writes\n\ngoroutine 1 [running]:",
 			want:  "fatal error: concurrent map writes",

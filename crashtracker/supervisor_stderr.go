@@ -18,12 +18,14 @@ import (
 )
 
 const (
-	stderrCopyBufferSize   = 32 * 1024
-	maxStderrLineSize      = 4 * 1024
-	maxFatalMessageSize    = 256
-	stderrFatalPrefix      = "fatal error: "
-	stderrPanicPrefix      = "panic: "
-	stderrStackLimitPrefix = "runtime: goroutine stack exceeds "
+	stderrCopyBufferSize      = 32 * 1024
+	maxStderrLineSize         = 4 * 1024
+	maxFatalMessageSize       = 256
+	stderrFatalPrefix         = "fatal error: "
+	stderrPanicPrefix         = "panic: "
+	stderrStackLimitPrefix    = "runtime: goroutine stack exceeds "
+	stderrRaceReportSeparator = "=================="
+	stderrRaceReportWarning   = "WARNING: DATA RACE"
 )
 
 var qualifyingSignalHeaderPrefixes = [][]byte{
@@ -41,6 +43,8 @@ const (
 	stderrFatalNone stderrFatalState = iota
 	stderrFatalHeader
 	stderrFatalBlank
+	stderrFatalRaceWarning
+	stderrFatalRaceBody
 )
 
 // stderrCrashLines holds the last validated crash lines for the crash report.
@@ -90,6 +94,9 @@ func (l *stderrCrashLines) remember(line []byte) {
 		l.fatalState = stderrFatalNone
 		return
 	}
+	if l.rememberRaceReport(line) {
+		return
+	}
 	switch l.fatalState {
 	case stderrFatalHeader:
 		switch {
@@ -107,6 +114,31 @@ func (l *stderrCrashLines) remember(line []byte) {
 		l.pendingFatal = ""
 		l.fatalState = stderrFatalNone
 	}
+}
+
+// rememberRaceReport keeps a fatal header while the race detector prints its report.
+func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
+	switch l.fatalState {
+	case stderrFatalHeader:
+		if bytes.Equal(line, []byte(stderrRaceReportSeparator)) {
+			l.fatalState = stderrFatalRaceWarning
+			return true
+		}
+	case stderrFatalRaceWarning:
+		if bytes.Equal(line, []byte(stderrRaceReportWarning)) {
+			l.fatalState = stderrFatalRaceBody
+		} else {
+			l.pendingFatal = ""
+			l.fatalState = stderrFatalNone
+		}
+		return true
+	case stderrFatalRaceBody:
+		if bytes.Equal(line, []byte(stderrRaceReportSeparator)) {
+			l.fatalState = stderrFatalHeader
+		}
+		return true
+	}
+	return false
 }
 
 func isQualifyingSignalHeader(line []byte) bool {
