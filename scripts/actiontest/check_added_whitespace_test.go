@@ -161,6 +161,16 @@ func TestCheckAddedWhitespaceScript(t *testing.T) {
 			change: []file{{"scripts/a.sh", " \techo hi\n"}, {".github/a.yml", "run: |\n  \techo hi\n"}},
 		},
 		{
+			name:   "literal ======= separator is allowed",
+			change: []file{{"scripts/a.sh", "cat <<'EOF'\n=======\nEOF\n"}},
+		},
+		{
+			name:     "literal ======= separator does not hide trailing whitespace",
+			change:   []file{{"scripts/a.sh", "cat <<'EOF'\n=======\nEOF\necho hi \n"}},
+			wantFail: true,
+			wantOut:  []string{"Trailing whitespace or blank line at the end of a file", "scripts/a.sh:4"},
+		},
+		{
 			name:     "content line starting with ++ does not spoof header or hide missing newline",
 			change:   []file{{"scripts/a.sh", "++ hello world"}},
 			wantFail: true,

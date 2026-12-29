@@ -81,19 +81,20 @@ fi
 failed=false
 
 # Trailing whitespace on added lines, and blank lines added at the end of a file.
-# Explicitly negate space-before-tab, which Git enables by default.
+# Explicitly negate space-before-tab, which Git enables by default, and ignore
+# conflict-marker diagnostics that can flag literal "=======" separators.
 rc=0
-whitespace="$(git -c core.quotepath=off -c core.whitespace=blank-at-eol,blank-at-eof,-space-before-tab diff --check --no-color --no-ext-diff --no-textconv "$base" -- "${pathspec[@]}")" || rc=$?
-if [[ $rc -ne 0 && $rc -ne 2 ]]; then
+whitespace="$(LC_ALL=C git -c core.quotepath=off -c core.whitespace=blank-at-eol,blank-at-eof,-space-before-tab diff --check --no-color --no-ext-diff --no-textconv "$base" -- "${pathspec[@]}")" || rc=$?
+if [[ $rc -ne 0 && ($rc -ne 2 || -z $whitespace) ]]; then
   echo "git diff --check failed with status $rc" >&2
   exit "$rc"
 fi
 if [[ -n $whitespace ]]; then
+  whitespace="$(printf '%s\n' "$whitespace" | awk '/^\+/ || !/:[0-9]+: leftover conflict marker$/')"
+fi
+if [[ -n $whitespace ]]; then
   printf '> Trailing whitespace or blank line at the end of a file on added lines:\n%s\n' "$whitespace"
   failed=true
-elif [[ $rc -ne 0 ]]; then
-  echo "git diff --check failed with status $rc" >&2
-  exit "$rc"
 fi
 
 # A final newline missing from the new version of a file whose old version had
