@@ -3747,101 +3747,38 @@ func TestInjectBaggageMaxBytes(t *testing.T) {
 }
 
 func TestExtractBaggagePropagatorMalformedHeader(t *testing.T) {
-	t.Run("missing equal sign", func(t *testing.T) {
-		tracer, err := newTracer()
-		assert.NoError(t, err)
-		defer tracer.Stop()
-		headers := TextMapCarrier{
-			DefaultTraceIDHeader:  "4",
-			DefaultParentIDHeader: "1",
-			DefaultBaggageHeader:  "key1,key2=value2",
-		}
-		s, err := tracer.Extract(headers)
-		assert.NoError(t, err)
-		// since the header is malformed, we should not have any baggage items
-		got := make(map[string]string)
-		s.ForeachBaggageItem(func(k, v string) bool {
-			got[k] = v
-			return true
+	tests := []struct {
+		name   string
+		header string
+	}{
+		{name: "missing equal sign", header: "key1,key2=value2"},
+		{name: "missing value", header: "key1=value1,key2="},
+		{name: "missing key", header: "key1=value1,=value2"},
+		{name: "missing key and value", header: "=,key1=value1"},
+		{name: "missing key-value pair", header: "key1=value1,"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer, err := newTracer()
+			assert.NoError(t, err)
+			defer tracer.Stop()
+			headers := TextMapCarrier{
+				DefaultTraceIDHeader:  "4",
+				DefaultParentIDHeader: "1",
+				DefaultBaggageHeader:  tc.header,
+			}
+			s, err := tracer.Extract(headers)
+			assert.NoError(t, err)
+			// Because the header is malformed, no baggage items should be extracted.
+			got := make(map[string]string)
+			s.ForeachBaggageItem(func(k, v string) bool {
+				got[k] = v
+				return true
+			})
+			assert.Len(t, got, 0)
 		})
-		assert.Len(t, got, 0)
-	})
-	t.Run("missing value", func(t *testing.T) {
-		tracer, err := newTracer()
-		assert.NoError(t, err)
-		defer tracer.Stop()
-		headers := TextMapCarrier{
-			DefaultTraceIDHeader:  "4",
-			DefaultParentIDHeader: "1",
-			DefaultBaggageHeader:  "key1=value1,key2=",
-		}
-		s, err := tracer.Extract(headers)
-		assert.NoError(t, err)
-		// since the header is malformed, we should not have any baggage items
-		got := make(map[string]string)
-		s.ForeachBaggageItem(func(k, v string) bool {
-			got[k] = v
-			return true
-		})
-		assert.Len(t, got, 0)
-	})
-	t.Run("missing key", func(t *testing.T) {
-		tracer, err := newTracer()
-		assert.NoError(t, err)
-		defer tracer.Stop()
-		headers := TextMapCarrier{
-			DefaultTraceIDHeader:  "4",
-			DefaultParentIDHeader: "1",
-			DefaultBaggageHeader:  "key1=value1,=value2",
-		}
-		s, err := tracer.Extract(headers)
-		assert.NoError(t, err)
-		// since the header is malformed, we should not have any baggage items
-		got := make(map[string]string)
-		s.ForeachBaggageItem(func(k, v string) bool {
-			got[k] = v
-			return true
-		})
-		assert.Len(t, got, 0)
-	})
-	t.Run("missing key and value", func(t *testing.T) {
-		tracer, err := newTracer()
-		assert.NoError(t, err)
-		defer tracer.Stop()
-		headers := TextMapCarrier{
-			DefaultTraceIDHeader:  "4",
-			DefaultParentIDHeader: "1",
-			DefaultBaggageHeader:  "=,key1=value1",
-		}
-		s, err := tracer.Extract(headers)
-		assert.NoError(t, err)
-		// since the header is malformed, we should not have any baggage items
-		got := make(map[string]string)
-		s.ForeachBaggageItem(func(k, v string) bool {
-			got[k] = v
-			return true
-		})
-		assert.Len(t, got, 0)
-	})
-	t.Run("missing key-value pair", func(t *testing.T) {
-		tracer, err := newTracer()
-		assert.NoError(t, err)
-		defer tracer.Stop()
-		headers := TextMapCarrier{
-			DefaultTraceIDHeader:  "4",
-			DefaultParentIDHeader: "1",
-			DefaultBaggageHeader:  "key1=value1,",
-		}
-		s, err := tracer.Extract(headers)
-		assert.NoError(t, err)
-		// since the header is malformed, we should not have any baggage items
-		got := make(map[string]string)
-		s.ForeachBaggageItem(func(k, v string) bool {
-			got[k] = v
-			return true
-		})
-		assert.Len(t, got, 0)
-	})
+	}
 }
 
 func TestExtractBaggagePropagatorMaxItems(t *testing.T) {

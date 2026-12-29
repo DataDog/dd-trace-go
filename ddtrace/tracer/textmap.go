@@ -2212,7 +2212,7 @@ func (*propagatorBaggage) extractTextMap(reader TextMapReader) (*SpanContext, er
 		trimmedK := strings.TrimSpace(k)
 		trimmedV := strings.TrimSpace(v)
 		if !ok || trimmedK == "" || trimmedV == "" {
-			log.Warn("invalid baggage item: %q, dropping entire header", kv) //errtrack:ignore invalid propagated input on a request path
+			log.Warn("invalid baggage item, dropping entire header") //errtrack:ignore invalid propagated input on a request path
 			return nil, nil
 		}
 		if baggage == nil {
