@@ -74,20 +74,32 @@ type SQLCommentCarrier struct {
 	PeerDBName     string
 	PeerService    string
 	BaseHash       string
-
-	// StartTime is the start time passed to the SQL span. It determines the
-	// upper bits of a root trace ID. A zero value uses the time of injection.
-	StartTime time.Time
 }
 
 // Inject injects a span context in the carrier's Query field as a comment.
 func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
-	var start int64
-	if c.StartTime.IsZero() {
-		start = now()
-	} else {
-		start = c.StartTime.UnixNano()
+	c.inject(ctx, now())
+	return nil
+}
+
+// InjectForSpan injects a SQL comment and returns the ID option for the SQL span
+// that will be created after the driver returns. Use start as the span start time.
+func (c *SQLCommentCarrier) InjectForSpan(ctx *SpanContext, start time.Time) StartSpanOption {
+	upper := c.inject(ctx, start.UnixNano())
+	if ctx != nil || c.Mode != DBMPropagationModeFull {
+		return WithSpanID(c.SpanID)
 	}
+	// Keep the ID sent to the database even if the tracer is restarted with a
+	// different trace ID width while the driver is running.
+	id := c.SpanID
+	return func(cfg *StartSpanConfig) {
+		cfg.SpanID = id
+		cfg.rootTraceIDUpper = &upper
+	}
+}
+
+func (c *SQLCommentCarrier) inject(ctx *SpanContext, start int64) uint64 {
+	var upper uint64
 	c.SpanID = generateSpanID(start)
 	tags := make(map[string]string)
 	mode := c.Mode
@@ -95,7 +107,8 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 		// The SQL span starts after the driver returns. Its root trace ID
 		// uses the original start time and the span ID reserved here.
 		var id traceID
-		id.SetUpper(rootTraceIDUpper(start))
+		upper = rootTraceIDUpper(start)
+		id.SetUpper(upper)
 		id.SetLower(c.SpanID)
 		tid := id.HexEncoded()
 		tags[sqlCommentTraceParent] = w3cContextVersion + "-" + tid + "-" + tid[16:] + "-00"
@@ -105,7 +118,7 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 	case DBMPropagationModeUndefined:
 		fallthrough
 	case DBMPropagationModeDisabled:
-		return nil
+		return 0
 	case DBMPropagationModeFull:
 		var sampled int64
 		traceID := c.SpanID
@@ -127,7 +140,7 @@ func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
 		c.injectServiceTags(ctx, tags)
 	}
 	c.Query = commentQuery(c.Query, tags)
-	return nil
+	return upper
 }
 
 func (c *SQLCommentCarrier) injectServiceTags(ctx *SpanContext, tags map[string]string) {

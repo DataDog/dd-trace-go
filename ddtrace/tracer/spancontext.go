@@ -333,7 +333,7 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 // for the same span.
 // +checklocksignore — Initialization time, context not yet shared.
 func newSpanContext(span *Span, parent *SpanContext) *SpanContext {
-	return initSpanContext(&SpanContext{}, nil, span, parent)
+	return initSpanContext(&SpanContext{}, nil, span, parent, nil)
 }
 
 // A 128-bit root trace ID begins with 32 bits of Unix seconds and 32 zero bits.
@@ -344,7 +344,7 @@ func rootTraceIDUpper(start int64) uint64 {
 // initSpanContext initializes ctx (allocating one if nil) and optionally uses
 // preallocated tr when a new trace is needed.
 // +checklocksignore — Initialization time, context not yet shared.
-func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *SpanContext) *SpanContext {
+func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *SpanContext, reservedUpper *uint64) *SpanContext {
 	if context == nil {
 		context = &SpanContext{}
 	}
@@ -367,8 +367,12 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 	// We generate a new upper trace ID when the trace is brand new (no parent)
 	// or when the parent is baggage only, since baggage only parents should
 	// not propagate their trace IDs
-	if (parent == nil || parent.baggageOnly) && traceID128BitEnabled.Load() { // +checklocksignore - Read-only after init.
-		context.traceID.SetUpper(rootTraceIDUpper(span.start))
+	if parent == nil || parent.baggageOnly { // +checklocksignore - Read-only after init.
+		if reservedUpper != nil {
+			context.traceID.SetUpper(*reservedUpper)
+		} else if traceID128BitEnabled.Load() {
+			context.traceID.SetUpper(rootTraceIDUpper(span.start))
+		}
 	}
 	// Reuse a matching parent's cache so the trace pays one hex allocation.
 	if parent != nil && context.traceID.value == parent.traceID.value {

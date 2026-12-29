@@ -1174,7 +1174,7 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
 	// context.trace.root = span, making the nil check unreliable afterward.
 	isRootSpan := context == nil || context.trace == nil || context.trace.root == nil
-	span.context = initSpanContext(preCtx, preTrace, span, context)
+	span.context = initSpanContext(preCtx, preTrace, span, context, opts.rootTraceIDUpper)
 	if isRootSpan && context != nil && illmobs.Enabled() {
 		activateInboundLLMObsContext(span.context)
 	}

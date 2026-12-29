@@ -1587,6 +1587,7 @@ func Measured() StartSpanOption {
 func WithSpanID(id uint64) StartSpanOption {
 	return func(cfg *StartSpanConfig) {
 		cfg.SpanID = id
+		cfg.rootTraceIDUpper = nil
 	}
 }
 
@@ -1655,6 +1656,7 @@ func WithStartSpanConfig(cfg *StartSpanConfig) StartSpanOption {
 		// c fields have precedence, as they may have been set up before running this option
 		if c.SpanID == 0 {
 			c.SpanID = cfg.SpanID
+			c.rootTraceIDUpper = cfg.rootTraceIDUpper
 		}
 		if c.Parent == nil {
 			c.Parent = cfg.Parent

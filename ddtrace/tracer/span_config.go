@@ -37,6 +37,10 @@ type StartSpanConfig struct {
 	// TraceID to the same value.
 	SpanID uint64
 
+	// A SQL comment can reserve the full root trace ID before a span exists.
+	// Nil uses normal generation. A reserved zero explicitly selects 64 bits.
+	rootTraceIDUpper *uint64
+
 	// Context is the parent context where the span should be stored.
 	Context context.Context
 

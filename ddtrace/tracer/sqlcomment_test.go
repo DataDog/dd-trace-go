@@ -195,9 +195,7 @@ func TestSQLCommentCarrier(t *testing.T) {
 
 			carrier := SQLCommentCarrier{Query: tc.query, Mode: tc.mode, DBServiceName: "whiskey-db", PeerDBHostname: tc.peerDBHostname, PeerDBName: tc.peerDBName, PeerService: tc.peerServiceName}
 			// A start at the Unix epoch keeps the no-parent fixture deterministic.
-			carrier.StartTime = time.Unix(0, 0)
-			err = carrier.Inject(spanCtx)
-			require.NoError(t, err)
+			carrier.InjectForSpan(spanCtx, time.Unix(0, 0))
 			expected := strings.ReplaceAll(tc.expectedQuery, "<span_id>", fmt.Sprintf("%016s", strconv.FormatUint(carrier.SpanID, 16)))
 			assert.Equal(t, expected, carrier.Query)
 			if !tc.injectSpan {
@@ -561,9 +559,11 @@ func TestSQLCommentRootTraceID(t *testing.T) {
 
 			// Inject and create the span well after the operation started.
 			start := time.Unix(1700000000, 999999999)
-			carrier := SQLCommentCarrier{Query: "SELECT 1", Mode: DBMPropagationModeFull, DBServiceName: "db", StartTime: start}
-			require.NoError(t, carrier.Inject(nil))
-			span := tr.StartSpan("sql.query", StartTime(start), WithSpanID(carrier.SpanID))
+			carrier := SQLCommentCarrier{Query: "SELECT 1", Mode: DBMPropagationModeFull, DBServiceName: "db"}
+			ids := carrier.InjectForSpan(nil, start)
+			// A tracer restart can change ID generation while the driver is running.
+			traceID128BitEnabled.Store(!enabled)
+			span := tr.StartSpan("sql.query", StartTime(start), ids)
 			defer span.Finish()
 			ctx, err := carrier.Extract()
 			require.NoError(t, err)
