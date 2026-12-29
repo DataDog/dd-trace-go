@@ -144,7 +144,6 @@ type samplingSnapshot struct {
 	delegated           []traceFieldWrite
 	pairs               []idPair
 	updated             *selectorReplay
-	selectedOnly        bool
 }
 
 type traceFieldWrite struct {
@@ -198,15 +197,6 @@ func (p idPair) requestParent() bool {
 // Track each delegated writer separately. A root span has equal trace
 // and span IDs, so matching their values cannot identify parent mirrors.
 func (c *samplingSnapshot) Set(key, value string) {
-	if c.selectedOnly {
-		// An isolated probe needs just the last write to each selected
-		// marker. Other aliases can be as numerous as the probes.
-		key = strings.ToLower(key)
-		if _, ok := c.MDCarrier[key]; ok {
-			metadata.MD(c.MDCarrier).Set(key, value)
-		}
-		return
-	}
 	// Record which ID pair preceded each field. This is only negative
 	// evidence for unscoped decisions: a diagnostic mirror must not
 	// borrow the transport field of a preceding independent pair.
@@ -762,6 +752,8 @@ func priorityExtractor(style string) func() tracer.Propagator {
 	return sync.OnceValue(func() tracer.Propagator {
 		return tracer.NewPropagator(&tracer.PropagatorConfig{
 			InjectStyle: style, ExtractStyle: style, BehaviorExtract: "continue",
+			// Extract _dd.p.tid so Datadog IDs match the full W3C or B3 ID.
+			MaxTagsHeaderLen: 512,
 		})
 	})
 }
@@ -939,8 +931,7 @@ func (c *samplingSnapshot) prefixedCopy(key, value string, next map[string]strin
 }
 
 // Probe selection uses EqualFold, but a filtered label needs evidence
-// of an actual transformation. Lowercasing İ yields i, whereas lowering
-// yeſ does not produce the literal decision yes.
+// of an actual transformation. Uppercasing yeſ yields YES, not yes.
 func filteredDecision(value string, priority int, copies baggageValues, failed bool) bool {
 	if value == "" {
 		return !copies[""]
@@ -948,10 +939,10 @@ func filteredDecision(value string, priority int, copies baggageValues, failed b
 	if value == strconv.Itoa(priority) || (value == "1" && priority > 0) || (value == "0" && priority <= 0) {
 		return true
 	}
-	if copies[strings.ToLower(value)] {
+	if copies[value] || copies[strings.ToLower(value)] {
 		return false
 	}
-	if decoded, err := url.PathUnescape(value); err == nil && decoded != value && copies[strings.ToLower(decoded)] {
+	if decoded, err := url.PathUnescape(value); err == nil && decoded != value && (copies[decoded] || copies[strings.ToLower(decoded)]) {
 		return false
 	}
 	return failed || matchesDecision(value, priority, true)
@@ -977,6 +968,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
 			copies[strings.ToLower(value)] = true
+			copies[strings.ToUpper(value)] = true
 			label := foldLabel(value)
 			labels[label] = append(labels[label], key)
 		}
@@ -2013,19 +2005,26 @@ type selectorReplay struct {
 // Ignore partial writes from a propagator that rejects this input.
 func injectSnapshot(span *tracer.Span, items map[string]string, priority *int, keys ...string) metadata.MD {
 	md := metadata.MD{}
-	for _, key := range keys {
-		md[key] = nil
-	}
 	replay := &samplingSnapshot{
 		stagedCarrier: stagedCarrier{MDCarrier: grpcutil.MDCarrier(md)},
-		selectedOnly:  len(keys) != 0,
 		items:         items,
 		previous:      priority,
 	}
 	if err := tracer.Inject(span.Context(), replay); err != nil {
 		return nil
 	}
-	return md
+	if len(keys) == 0 {
+		return md
+	}
+	// Propagators may read back intermediate writes during injection.
+	// Only retain the selected markers once the full replay is complete.
+	selected := make(metadata.MD, len(keys))
+	for _, key := range keys {
+		if values := md[key]; len(values) != 0 {
+			selected[key] = []string{values[len(values)-1]}
+		}
+	}
+	return selected
 }
 
 // Middleware may append complete injections at different priorities.

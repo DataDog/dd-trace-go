@@ -2931,8 +2931,8 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 				tenant = "yes"
 			}
 		}
-	case "upper", "upper-filtered":
-		if p.mode == "upper-filtered" && tenant != "blue" && tenant != "yes" {
+	case "upper", "upper-filtered", "upper-fold":
+		if p.mode != "upper" && tenant != "blue" && tenant != "yes" && tenant != "yeſ" {
 			return nil
 		}
 		tenant = strings.ToUpper(tenant)
@@ -3029,6 +3029,11 @@ func (p forwardedAliases) Inject(sc *tracer.SpanContext, carrier any) error {
 	if region != "keep" {
 		p.isolated[priority]++
 	}
+	// The adapter reads back an intermediate field before emitting literals.
+	carrier.(tracer.TextMapWriter).Set("selector", tenant)
+	if carrier.(interface{ Get(string) string }).Get("selector") != "green" {
+		return nil
+	}
 	for i, label := range forwardedLabels {
 		carrier.(tracer.TextMapWriter).Set("audit-"+strconv.Itoa(i), label)
 	}
@@ -3113,13 +3118,38 @@ func TestUnaryMarkerForwardedLabelSelection(t *testing.T) {
 	assert.ElementsMatch(t, []string{foldLabel("keep"), foldLabel("%6Beep")}, both[:])
 }
 
+func TestUnaryMarkerForwardedTraceID(t *testing.T) {
+	p := forwardedAudit{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), "auto-yes"}
+	require.NoError(t, tracer.Start(tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(p)))
+	defer tracer.Stop()
+	span := tracer.StartSpan("kratos.request")
+	defer span.Finish()
+	span.SetTag(ext.ManualDrop, true)
+	const traceID = "1234567890abcdef0000000000000001"
+	for format, before := range map[string]metadata.MD{
+		"w3c": metadata.Pairs("traceparent", "00-"+traceID+"-0000000000000002-01"),
+		"b3":  metadata.Pairs("b3", traceID+"-0000000000000002-1"),
+	} {
+		t.Run(format, func(t *testing.T) {
+			snapshot := samplingSnapshot{items: map[string]string{"tenant": "blue"}}
+			out := metadata.Pairs(tracer.DefaultTraceIDHeader, "1", tracer.DefaultParentIDHeader, "2",
+				tracer.DefaultPriorityHeader, "1", "x-datadog-tags", "_dd.p.tid=1234567890abcdef",
+				"baggage", "tenant=yes", "audit-keep", "yes")
+			rewritten := map[string]string{"audit-keep": "yes"}
+			assert.False(t, snapshot.forwardedDecision(span, before, out, rewritten))
+			out.Set("x-datadog-tags", "_dd.p.tid=1234567890abcdee")
+			assert.True(t, snapshot.forwardedDecision(span, before, out, rewritten))
+		})
+	}
+}
+
 func TestUnaryMarkerForwardedAudit(t *testing.T) {
 	const method = "/example.Service/Call"
 	for _, mode := range []string{
 		"literal", "collision", "added", "legacy", "cleared", "upper", "priority-copy", "manual", "intermediate",
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
 		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
-		"lower-rejected", "prefix-rejected", "literal-fold",
+		"lower-rejected", "prefix-rejected", "literal-fold", "upper-fold",
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
@@ -3199,7 +3229,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				if mode == "prefix-rejected" {
 					initial = "team-blue"
 				}
-				if mode == "upper" || mode == "upper-filtered" {
+				if mode == "upper" || mode == "upper-filtered" || mode == "upper-fold" {
 					initial = "BLUE"
 				}
 				if independent {
@@ -3263,6 +3293,9 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 					md.Set("audit-keep", "2")
 				case "upper-filtered":
 					md.Set("baggage", "tenant=yes")
+					md.Set("audit-keep", "YES")
+				case "upper-fold":
+					md.Set("baggage", "tenant=ye%C5%BF")
 					md.Set("audit-keep", "YES")
 				case "orphan-priority", "last-state":
 					if mode == "orphan-priority" {
@@ -3354,7 +3387,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			case "opposite", "opposite-word", "opposite-service":
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-01"))
 			case "added", "legacy", "cleared", "upper", "priority-copy", "intermediate", "auto-yes", "upper-filtered", "stale-state", "empty-copy", "bad-orphan",
-				"vendor-only", "repeated-state", "reversed-state", "lower-rejected", "prefix-rejected":
+				"vendor-only", "repeated-state", "reversed-state", "lower-rejected", "prefix-rejected", "upper-fold":
 				assert.Equal(t, md.Get("audit-keep"), out.Get("audit-keep"))
 				assert.Equal(t, md.Get("ot-baggage-tenant"), out.Get("ot-baggage-tenant"))
 				assert.True(t, strings.HasSuffix(out.Get("traceparent")[0], "-00"))
