@@ -74,19 +74,38 @@ func SetS3ParamsOnContext(spanctx context.Context, params interface{}) context.C
 	return context.WithValue(spanctx, s3ParamsKey{}, params)
 }
 
-func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
-	var bucket, key string
-	switch params := ctx.Value(s3ParamsKey{}).(type) {
+type s3Object struct {
+	bucket, key string
+}
+
+// s3Destination returns where an S3 operation writes, or the zero value if it writes no object.
+func s3Destination(params interface{}) s3Object {
+	switch params := params.(type) {
+	case s3Object:
+		return params
 	case *s3.PutObjectInput:
-		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
 	case *s3.CopyObjectInput:
-		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
 	case *s3.CompleteMultipartUploadInput:
-		bucket, key = aws.ToString(params.Bucket), aws.ToString(params.Key)
-	default:
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
+	}
+	return s3Object{}
+}
+
+// SnapshotS3Destination copies the bucket and key just before the request is sent, so that an
+// interceptor that changes the input while handling the response does not affect the span pointer.
+func SnapshotS3Destination(ctx context.Context) context.Context {
+	return context.WithValue(ctx, s3ParamsKey{}, s3Destination(ctx.Value(s3ParamsKey{})))
+}
+
+func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
+	object := s3Destination(ctx.Value(s3ParamsKey{}))
+	if object == (s3Object{}) {
 		// Only the operations that write an object have a span pointer.
 		return
 	}
+	bucket, key := object.bucket, object.key
 
 	var etag string
 	switch result := out.Result.(type) {

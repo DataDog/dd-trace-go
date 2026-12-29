@@ -635,6 +635,8 @@ func (mw *traceMiddleware) deserializeTraceMiddleware(stack *middleware.Stack) e
 			span.SetTag(ext.AWSAgent, req.Header.Get("User-Agent"))
 		}
 
+		ctx = spanpointers.SnapshotS3Destination(ctx)
+
 		// Continue through the middleware chain which eventually sends the request.
 		out, metadata, err = next.HandleDeserialize(ctx, in)
 

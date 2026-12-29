@@ -2249,6 +2249,11 @@ func (r rewriteS3Destination) BeforeSerialization(_ context.Context, in *smithyh
 	return nil
 }
 
+func (r rewriteS3Destination) AfterDeserialization(_ context.Context, in *smithyhttp.InterceptorContext) error {
+	in.Input.(*s3.PutObjectInput).Key = nil // as a redacting interceptor would
+	return nil
+}
+
 func TestS3SpanPointersInterceptor(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
@@ -2264,6 +2269,7 @@ func TestS3SpanPointersInterceptor(t *testing.T) {
 		BaseEndpoint: aws.String(server.URL),
 	}
 	awsCfg.Interceptors.AddBeforeSerialization(rewriteS3Destination{aws.String("some-bucket"), aws.String("some-key.data")})
+	awsCfg.Interceptors.AddAfterDeserialization(rewriteS3Destination{})
 	AppendMiddleware(&awsCfg)
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true })
 	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String("original"), Key: aws.String("original")})
