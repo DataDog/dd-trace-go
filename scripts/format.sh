@@ -46,7 +46,7 @@ format_go_files() {
 
 format_shell_files() {
   message "Formatting shell scripts..."
-  run "shfmt --indent=2 --case-indent --space-redirects -l -w scripts/*.sh"
+  run "find scripts .github -name '*.sh' -exec shfmt --indent=2 --case-indent --space-redirects -l -w {} +"
 }
 
 # Parse command line arguments

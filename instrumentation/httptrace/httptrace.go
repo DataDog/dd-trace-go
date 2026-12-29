@@ -21,6 +21,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	appsechttpsec "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/httpsec"
+	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/clientip"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
@@ -155,7 +156,8 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 
 // FinishRequestSpan finishes an HTTP request span. When DD_TRACE_OTEL_SEMANTICS_ENABLED is true, it sets
 // http.response.status_code and sets error.type to the status code for responses classified as errors; otherwise,
-// it sets http.status_code. A non-nil errorFn replaces the configured server status check.
+// it sets http.status_code. A non-nil errorFn replaces the configured server status check. The status error is not
+// set on a span that already has an error.
 func FinishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, opts ...tracer.FinishOption) {
 	finishRequestSpan(s, status, errorFn, cfg.otelSemanticsEnabled, opts...)
 }
@@ -167,26 +169,19 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 	}
 	statusError := errorFn(status)
 	// if status is 0, treat it like 200 unless 0 was called out in DD_TRACE_HTTP_SERVER_ERROR_STATUSES
-	if status == 0 {
-		if statusError {
-			statusStr = "0"
-			s.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%s: %s", statusStr, http.StatusText(status)))
-		} else {
-			statusStr = "200"
-		}
+	if status == 0 && !statusError {
+		statusStr = "200"
 	} else {
 		statusStr = strconv.Itoa(status)
-		if statusError {
-			s.SetTag(ext.ErrorNoStackTrace, fmt.Errorf("%s: %s", statusStr, http.StatusText(status)))
-		}
 	}
-	fc := &tracer.FinishConfig{}
-	for _, opt := range opts {
-		if opt == nil {
-			continue
+	if statusError {
+		se := internal.StatusError{Err: fmt.Errorf("%s: %s", statusStr, http.StatusText(status))}
+		if otelSemanticsEnabled {
+			se.ErrorType = statusStr
 		}
-		opt(fc)
+		s.SetTag(ext.ErrorNoStackTrace, se)
 	}
+	fc := finishConfigFromOpts(opts)
 	if fc.NoDebugStack {
 		// This is a workaround to ensure that the error stack is not set when NoDebugStack is true.
 		// This is required because the error stack is set when we call `s.SetTag(ext.Error, err)` just
@@ -194,13 +189,14 @@ func finishRequestSpan(s *tracer.Span, status int, errorFn func(int) bool, otelS
 		// This is also caused by the fact that the error stack generation is controlled by `tracer.WithDebugStack` (globally)
 		// or `tracer.NoDebugStack` (per span, but only when we finish the span). These two options don't allow to control
 		// the error stack generation per span that happens in `FinishRequestSpan` before calling `s.Finish`.
+		// afterHandle already skips the capture when these options set
+		// NoDebugStack; clearing both here still covers a direct RecordPanic
+		// followed by finishing with NoDebugStack.
 		s.SetTag("error.stack", "")
+		s.SetTag("error.handling_stack", "")
 	}
 	if otelSemanticsEnabled {
 		s.SetTag(ext.HTTPResponseStatusCode, statusStr)
-		if statusError {
-			s.SetTag(ext.ErrorType, statusStr)
-		}
 	} else {
 		s.SetTag(ext.HTTPCode, statusStr)
 	}

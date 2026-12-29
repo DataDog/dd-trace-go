@@ -64,9 +64,10 @@ func AfterOpenFile(ctx hook.HookContext, file *os.File, err error) {
 	if !ok {
 		return
 	}
-	finish(&file, &err)
-	ctx.SetReturnVal(valueResult, file)
-	ctx.SetReturnVal(errorResult, err)
+	f, e := file, err
+	finish(&f, &e)
+	ctx.SetReturnVal(valueResult, f)
+	ctx.SetReturnVal(errorResult, e)
 }
 
 // BeforeStartProcess starts the CMDi check for os.StartProcess, which
@@ -87,7 +88,8 @@ func AfterStartProcess(ctx hook.HookContext, proc *os.Process, err error) {
 	if !ok {
 		return
 	}
-	finish(&proc, &err)
-	ctx.SetReturnVal(valueResult, proc)
-	ctx.SetReturnVal(errorResult, err)
+	p, e := proc, err
+	finish(&p, &e)
+	ctx.SetReturnVal(valueResult, p)
+	ctx.SetReturnVal(errorResult, e)
 }

@@ -18,7 +18,10 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const bpRunnerPath = ".gitlab/benchmarks/micro/bp-runner.yml"
+const (
+	bpRunnerPath   = ".gitlab/benchmarks/micro/bp-runner.yml"
+	macroBenchPath = ".gitlab/benchmarks/macro/gitlab-ci.yml"
+)
 
 var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
@@ -197,5 +200,226 @@ func TestBPRunnerBaselineCheck(t *testing.T) {
 				t.Fatalf("expected %q in output:\n%s", tc.wantText, out)
 			}
 		})
+	}
+}
+
+// resolveGitlabJobField returns the value that job name gets for field,
+// following extends the way GitLab does: a later parent overrides an earlier
+// one. An explicit null is a set value, so it stops the lookup.
+func resolveGitlabJobField(pipeline map[string]any, name, field string) any {
+	var walk func(string, map[string]bool) (any, bool)
+	walk = func(curr string, seen map[string]bool) (any, bool) {
+		if seen[curr] {
+			return nil, false
+		}
+		seen[curr] = true
+		job, ok := pipeline[curr].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if val, ok := job[field]; ok {
+			return val, true
+		}
+		switch ext := job["extends"].(type) {
+		case string:
+			return walk(ext, seen)
+		case []any:
+			for _, entry := range slices.Backward(ext) {
+				if parent, ok := entry.(string); ok {
+					if val, ok := walk(parent, seen); ok {
+						return val, true
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	val, _ := walk(name, map[string]bool{})
+	return val
+}
+
+func TestResolveGitlabJobField(t *testing.T) {
+	pipeline := map[string]any{
+		".base":    map[string]any{"resource_group": "base"},
+		".other":   map[string]any{"resource_group": "other"},
+		".cleared": map[string]any{"resource_group": nil},
+		".empty":   map[string]any{},
+		".loop-a":  map[string]any{"extends": ".loop-b"},
+		".loop-b":  map[string]any{"extends": ".loop-a"},
+		"own":      map[string]any{"resource_group": "own", "extends": ".base"},
+		"single":   map[string]any{"extends": ".base"},
+		"later":    map[string]any{"extends": []any{".base", ".other"}},
+		"skip":     map[string]any{"extends": []any{".base", ".empty"}},
+		"null":     map[string]any{"extends": []any{".base", ".cleared"}},
+		"cycle":    map[string]any{"extends": ".loop-a"},
+		"orphan":   map[string]any{"extends": ".missing"},
+	}
+	for name, want := range map[string]any{
+		"own":     "own",
+		"single":  "base",
+		"later":   "other",
+		"skip":    "base",
+		"null":    nil,
+		"cycle":   nil,
+		"orphan":  nil,
+		"unknown": nil,
+	} {
+		if got := resolveGitlabJobField(pipeline, name, "resource_group"); got != want {
+			t.Errorf("resolveGitlabJobField(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func readMacroBenchPipeline(t *testing.T) map[string]any {
+	t.Helper()
+	_, _, root := testTable(t)
+	var pipeline map[string]any
+	if err := yaml.Unmarshal([]byte(readText(t, root, macroBenchPath)), &pipeline); err != nil {
+		t.Fatal(err)
+	}
+	return pipeline
+}
+
+func checkSLOBreachesNeeds(t *testing.T, pipeline map[string]any) []string {
+	t.Helper()
+	slo, ok := pipeline["check-slo-breaches"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing check-slo-breaches job in %s", macroBenchPath)
+	}
+	return gitlabNeeds(slo["needs"])
+}
+
+// Jobs on the shared same-CPU pool must hold a fixed resource_group lock, so
+// the pool runs a bounded number of pods across all pipelines. The jobs that
+// check-slo-breaches needs must not share a lock with other jobs, so the gate
+// never queues behind them. Runs on main must be interruptible so bursts cancel
+// superseded queues, while release-v* runs stay non-interruptible.
+func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
+	pipeline := readMacroBenchPipeline(t)
+	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
+
+	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	// One group for the jobs that check-slo-breaches needs, and one group
+	// that the Envoy and HAProxy suites share.
+	const maxResourceGroups = 2
+
+	groups := map[string]int{}
+	sloGroups := map[string]bool{}
+	otherGroups := map[string]bool{}
+	sameCPUJobs := 0
+	for name, raw := range pipeline {
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		switch name {
+		case "variables", "include", "stages", "workflow", "default":
+			continue
+		}
+		if _, ok := raw.(map[string]any); !ok {
+			continue
+		}
+		tags := needsList(resolveGitlabJobField(pipeline, name, "tags"))
+		if !slices.Contains(tags, sameCPUTag) {
+			continue
+		}
+		sameCPUJobs++
+		rawRG := resolveGitlabJobField(pipeline, name, "resource_group")
+		rg, ok := rawRG.(string)
+		if rawRG != nil && !ok {
+			t.Errorf("%s has a resource_group of type %T (%v), want a string", name, rawRG, rawRG)
+			continue
+		}
+		if rg == "" {
+			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
+			continue
+		}
+		if strings.Contains(rg, "$") {
+			t.Errorf("%s has a variable in resource_group %q, want a fixed key", name, rg)
+			continue
+		}
+		checkMacrobenchmarkBranchRules(t, name, resolveGitlabJobField(pipeline, name, "rules"))
+		groups[rg]++
+		if slices.Contains(sloNeeds, name) {
+			sloGroups[rg] = true
+		} else {
+			otherGroups[rg] = true
+		}
+	}
+
+	if sameCPUJobs == 0 {
+		t.Fatalf("no jobs targeting %s found in %s", sameCPUTag, macroBenchPath)
+	}
+	if len(groups) > maxResourceGroups {
+		t.Errorf("jobs targeting %s use %d distinct resource_groups (%v), want at most %d", sameCPUTag, len(groups), groups, maxResourceGroups)
+	}
+	for rg := range sloGroups {
+		if otherGroups[rg] {
+			t.Errorf("check-slo-breaches needs jobs in resource_group %q, which other jobs share, so the gate queues behind them", rg)
+		}
+	}
+}
+
+func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any) {
+	t.Helper()
+	rules, ok := rawRules.([]any)
+	if !ok {
+		t.Errorf("%s has no rules list", jobName)
+		return
+	}
+	var sawMain, sawRelease bool
+	for _, entry := range rules {
+		rule, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		cond, _ := rule["if"].(string)
+		if strings.Contains(cond, `"main"`) {
+			sawMain = true
+			if interruptible, _ := rule["interruptible"].(bool); !interruptible {
+				t.Errorf("%s main rule must set interruptible: true so newer commits cancel queued runs", jobName)
+			}
+		}
+		if strings.Contains(cond, "release-v") {
+			sawRelease = true
+			if interruptible, ok := rule["interruptible"].(bool); !ok || interruptible {
+				t.Errorf("%s release-v* rule must set interruptible: false", jobName)
+			}
+		}
+	}
+	if !sawMain {
+		t.Errorf("%s rules must include a main branch rule", jobName)
+	}
+	if !sawRelease {
+		t.Errorf("%s rules must include a release-v* branch rule", jobName)
+	}
+}
+
+// check-slo-breaches reads the go-prof-app results. It must wait for every
+// go-* job, and every job it needs must exist in the pipeline file.
+func TestCheckSLOBreachesWaitsForEveryGoMacrobenchmark(t *testing.T) {
+	pipeline := readMacroBenchPipeline(t)
+	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
+
+	goJobs := 0
+	for name, raw := range pipeline {
+		if !strings.HasPrefix(name, "go-") {
+			continue
+		}
+		if _, ok := raw.(map[string]any); !ok {
+			t.Errorf("%s is not a job mapping", name)
+			continue
+		}
+		goJobs++
+		if !slices.Contains(sloNeeds, name) {
+			t.Errorf("check-slo-breaches must need %s", name)
+		}
+	}
+	if goJobs == 0 {
+		t.Fatalf("no go-* jobs found in %s", macroBenchPath)
+	}
+	for _, name := range sloNeeds {
+		if _, ok := pipeline[name].(map[string]any); !ok {
+			t.Errorf("check-slo-breaches needs unknown job %s", name)
+		}
 	}
 }

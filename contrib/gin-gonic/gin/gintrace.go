@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"syscall"
 
 	"github.com/gin-gonic/gin"
 
@@ -55,22 +56,57 @@ func Middleware(service string, opts ...Option) gin.HandlerFunc {
 		opts = append(opts, cfg.routeTag(route, c.Request))
 		opts = append(opts, httptrace.HeaderTagsFromRequest(c.Request, cfg.headerTags))
 		span, ctx, finishSpans := httptrace.StartRequestSpan(c.Request, opts...)
+		var (
+			normal    bool
+			panicked  bool
+			recovered any
+		)
 		defer func() {
-			finishSpan(cfg, c, finishSpans)
+			// Reached on normal return, while a panic raised again below
+			// unwinds, or while runtime.Goexit unwinds (panicked stays false).
+			nilPanic := panicked && recovered == nil
+			if nilPanic && (!cfg.useGinErrors || len(c.Errors) == 0) {
+				httptrace.RecordPanic(span, recovered)
+			}
+			finishSpan(cfg, c, finishSpans, panicked, recovered)
+			if nilPanic {
+				panic(recovered)
+			}
 		}()
 
 		// pass the span through the request context
 		c.Request = c.Request.WithContext(ctx)
 
-		// Use AppSec if enabled by user
-		if instr.AppSecEnabled() {
-			useAppSec(c, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled))
-		}
-
 		// serve the request to the next middleware
-		c.Next()
+		func() {
+			defer func() {
+				if !normal {
+					// recover returns nil for runtime.Goexit and, with
+					// GODEBUG=panicnil=1, for panic(nil). Goexit keeps unwinding
+					// past this function, so the code after it only runs for panics.
+					recovered = recover()
+					if recovered != nil {
+						if !cfg.useGinErrors || len(c.Errors) == 0 {
+							httptrace.RecordPanic(span, recovered)
+						}
+						panicked = true
+						panic(recovered)
+					}
+				}
+			}()
+			// AppSec runs the rest of the chain itself, so it has to sit inside
+			// the recovery boundary too. c.Next is then a no-op.
+			if instr.AppSecEnabled() {
+				useAppSec(c, httptrace.AppSecSpanTagSetter(span, cfg.otelEnabled))
+			}
+			c.Next()
+			normal = true
+		}()
+		panicked = !normal
 
-		if len(c.Errors) > 0 {
+		// On a panic, gin.errors is not set. finishSpan records the errors when
+		// WithUseGinErrors is on.
+		if !panicked && len(c.Errors) > 0 {
 			span.SetTag("gin.errors", c.Errors.String())
 		}
 	}
@@ -93,18 +129,53 @@ func (cfg *config) routeTag(route string, req *http.Request) tracer.StartSpanOpt
 	return tracer.Tag(ext.HTTPRoute, route)
 }
 
-func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFunc) {
+func finishSpan(cfg *config, c *gin.Context, finishSpans httptrace.FinishSpanFunc, panicked bool, recovered any) {
 	status := c.Writer.Status()
-	if cfg.isStatusError == nil {
-		finishSpans(status, nil)
-		return
+	panicked = panicked && recovered != http.ErrAbortHandler
+	if panicked && !c.Writer.Written() && !isBrokenConnection(recovered) {
+		// Nothing has been sent yet, so the response is going to be a 500. A
+		// recovery middleware further out that answers with another status is
+		// not seen here: this runs while the panic is still unwinding.
+		//
+		// isBrokenConnection matches gin.Recovery from gin v1.12, which finds a
+		// broken connection anywhere in the error chain. Before v1.12,
+		// gin.Recovery recognizes only an unwrapped *net.OpError, so it answers
+		// a wrapped broken connection with a 500 while the span keeps the
+		// staged status.
+		status = http.StatusInternalServerError
 	}
-	statusError := cfg.isStatusError(status)
+	statusError := cfg.isStatusError != nil && cfg.isStatusError(status)
 	var finishOpts []tracer.FinishOption
-	if cfg.useGinErrors && statusError && len(c.Errors) > 0 {
+	if cfg.useGinErrors && (statusError || panicked) && len(c.Errors) > 0 {
+		// Applied after the recorded panic so that the errors the user opted into win.
 		finishOpts = append(finishOpts, tracer.WithError(errors.New(c.Errors.String())))
 	}
+	if cfg.isStatusError == nil {
+		finishSpans(status, nil, finishOpts...)
+		return
+	}
 	finishSpans(status, func(int) bool { return statusError }, finishOpts...)
+}
+
+// isBrokenConnection reports whether v is a panic that gin.Recovery treats as a
+// dead connection, for which it aborts without writing a status. It follows the
+// check of gin v1.12.0: any error value that wraps a broken pipe, a reset
+// connection or http.ErrAbortHandler.
+func isBrokenConnection(v any) (broken bool) {
+	err, ok := v.(error)
+	if !ok || err == nil {
+		return false
+	}
+	// A typed nil error, such as a nil *net.OpError, makes errors.Is panic. That
+	// must not replace the panic that is being recorded.
+	defer func() {
+		if recover() != nil {
+			broken = false
+		}
+	}()
+	return errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, http.ErrAbortHandler)
 }
 
 // HTML will trace the rendering of the template as a child of the span in the given context.

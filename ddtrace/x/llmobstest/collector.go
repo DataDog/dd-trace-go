@@ -61,6 +61,13 @@ type Collector struct {
 	spanBatchSizes   []int         // raw body byte-lengths, one entry per span batch HTTP request
 	metricBatchSizes []int         // raw body byte-lengths, one entry per eval-metric batch HTTP request
 	spanDelay        time.Duration // artificial delay applied before responding to span batches
+	spanHold         *requestHold  // blocks the next span batch request until it is released
+}
+
+type requestHold struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
 }
 
 // New creates a Collector that routes LLMObs requests via an in-process
@@ -222,10 +229,27 @@ func (c *Collector) SetSpanResponseDelay(d time.Duration) {
 	c.mu.Unlock()
 }
 
+func (c *Collector) HoldNextSpanRequest() (entered <-chan struct{}, release func()) {
+	h := &requestHold{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	c.mu.Lock()
+	c.spanHold = h
+	c.mu.Unlock()
+	return h.entered, func() { h.once.Do(func() { close(h.release) }) }
+}
+
 func (c *Collector) handleSpans(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	delay := c.spanDelay
+	hold := c.spanHold
+	c.spanHold = nil
 	c.mu.Unlock()
+	if hold != nil {
+		close(hold.entered)
+		<-hold.release
+	}
 	if delay > 0 {
 		time.Sleep(delay)
 	}

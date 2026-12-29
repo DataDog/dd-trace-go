@@ -51,20 +51,23 @@ func TestCompleteFuzzParallelSeedsCapsWaitByNativeElapsed(t *testing.T) {
 		counter, ok := performanceClockValue(performanceClockCounter)
 		require.True(t, ok)
 		setFuzzPerformanceStart(t, f, counter)
-		setFuzzNativeField(t, f, "duration", 20*time.Millisecond)
+		// The native budget is longer than the one-hour virtual wait, so the
+		// capped and uncapped results differ by about one hour. Real scheduling
+		// delays on a busy runner are far smaller than that gap.
+		const nativeDuration = 2 * time.Hour
+		setFuzzNativeField(t, f, "duration", nativeDuration)
 
 		completeFuzzParallelSeeds(f)
 
 		event := fuzzTestEvent{native: f}
 		_, _, duration, durationRead := event.nativeResult(true)
 		require.True(t, durationRead)
-		// Without the cap, the subtraction consumes the whole one-hour virtual wait
-		// and drives the duration below zero. The cap bounds the subtraction at the
-		// real counter window, so the 20ms budget keeps nearly all of its length:
-		// above 10ms even when the drained window stretches to 10ms of real
-		// scheduling, and below 20ms because the real counter window is never zero.
-		require.Less(t, duration, 20*time.Millisecond, "the capped wait must exclude at least the real drained window")
-		require.Greater(t, duration, 10*time.Millisecond, "the cap must bound the subtraction to the real counter window, not the virtual wait")
+		// Without the cap, the subtraction consumes the whole one-hour virtual
+		// wait and leaves about one hour. The cap bounds the subtraction at the
+		// real counter window, so the budget keeps nearly all of its length. It
+		// stays below the budget because the real counter window is never zero.
+		require.Less(t, duration, nativeDuration, "the capped wait must exclude at least the real drained window")
+		require.Greater(t, duration, nativeDuration-time.Minute, "the cap must bound the subtraction to the real counter window, not the virtual wait")
 		require.Empty(t, *fields.sub)
 	})
 }

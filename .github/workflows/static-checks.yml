@@ -44,7 +44,7 @@ jobs:
   # gate is enabled if the diff cannot be determined or the classifier errors,
   # and for every event other than pull_request.
   #
-  # These jobs set no `name:`, so their check-run names are the job keys, and
+  # Jobs without `name:` use their job keys as check-run names, and
   # `DataDog/ensure-ci-success` in all-green.yml counts a 'skipped' conclusion
   # as success. No join job is needed here.
   changes:
@@ -132,13 +132,10 @@ jobs:
           go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
           cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
-      - name: Copyright
-        run: |
-          go run ./scripts/check_copyright.go
       - name: Run miscellaneous linters (copyright, Makefiles)
         run: |
-          export PATH="${{ github.workspace }}/bin:${PATH}"
-          make lint/misc
+          make tools-install/checkmake
+          make -o tools-install lint/misc
 
   check-github-actions:
     needs: [changes, warm-tools-cache]
@@ -169,8 +166,7 @@ jobs:
 
       - name: Lint GitHub Actions workflows
         run: |
-          export PATH="${{ github.workspace }}/bin:${PATH}"
-          make lint/action
+          make -o tools-install lint/action
       - name: Test workflows apps
         working-directory: .github/workflows/apps
         run: go test ./pr-triage-board/
@@ -215,7 +211,6 @@ jobs:
 
       - name: Run fixmodules
         run: |-
-          export PATH="${{ github.workspace }}/bin:${PATH}"
           ./scripts/fix_modules.sh
       - name: Check for changes
         run: git diff --exit-code
@@ -259,8 +254,7 @@ jobs:
 
       - name: Update documentation
         run: |-
-          export PATH="${{ github.workspace }}/bin:${PATH}"
-          make docs
+          make -o tools-install docs
       - name: Check for changes
         run: git diff --exit-code
 
@@ -293,8 +287,7 @@ jobs:
 
       - name: Format
         run: |-
-          export PATH="${{ github.workspace }}/bin:${PATH}"
-          make format
+          make -o tools-install format
       - name: Check for changes
         run: git diff --exit-code
 
@@ -366,7 +359,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_BEFORE: ${{ github.event.before }}
         run: |-
-          export PATH="${{ github.workspace }}/bin:${PATH}"
           # The reviewdog steps install golangci-lint from
           # GOLANGCI_LINT_VERSION. This step runs the binary that _tools
           # builds for the tools cache. When the two versions drift, the
@@ -465,13 +457,21 @@ jobs:
 
       - name: Run checklocks
         run: |-
-          export PATH="${{ github.workspace }}/bin:${PATH}"
           ./scripts/checklocks.sh
 
   cross-compile:
+    name: cross-compile (${{ matrix.group }})
     needs: [changes]
     if: github.event_name != 'pull_request' || needs.changes.outputs.cross-compile == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: linux
+            ports: linux/386 linux/amd64 linux/arm linux/arm64
+          - group: darwin-windows
+            ports: darwin/amd64 darwin/arm64 windows/386 windows/amd64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -482,5 +482,55 @@ jobs:
         with:
           go-version: ${{ inputs.go-version || 'stable' }}
           cache: false
-      - name: Cross-compile all first-class Go ports
-        run: ./scripts/cross_build.sh
+      - name: Cross-compile first-class Go ports
+        env:
+          PORTS: ${{ matrix.ports }}
+        run: |
+          read -r -a ports <<< "${PORTS//$'\n'/ }"
+          ./scripts/cross_build.sh "${ports[@]}"
+
+  check-whitespace:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref || (github.event_name == 'push' && github.sha) || github.ref }}
+          fetch-depth: 2 # HEAD~1 is the base on pull_request
+      - name: Check added whitespace and final newlines
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |-
+          base="HEAD~1"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            before="$EVENT_BEFORE"
+            if [[ "$before" == "0000000000000000000000000000000000000000" ]]; then
+              # A branch-creating push (including a merge queue's first push) has an
+              # all-zero before SHA. Fetch the pushed commit count and walk first
+              # parents from HEAD until reaching a commit outside this push, so
+              # earlier pushed commits before a merge are included.
+              n="$(jq '.commits | length' "$GITHUB_EVENT_PATH")"
+              if [[ "$n" -gt 1 ]]; then
+                git fetch --no-tags --depth="$((n + 2))" origin "$GITHUB_SHA"
+              fi
+              pushed="$(jq -r '.commits[].id' "$GITHUB_EVENT_PATH")"
+              head_sha="$(git rev-parse HEAD)"
+              cur="$head_sha"
+              while [[ -n "$pushed" ]] && grep -qxF "$cur" <<< "$pushed"; do
+                if ! parent="$(git rev-parse --verify --quiet "${cur}^1")"; then
+                  break
+                fi
+                cur="$parent"
+              done
+              if [[ "$cur" == "$head_sha" ]] && git rev-parse --verify --quiet HEAD^1 > /dev/null; then
+                cur="HEAD^1"
+              fi
+              before="$cur"
+            else
+              git fetch --no-tags --depth="$(( $(jq '.commits | length' "$GITHUB_EVENT_PATH") + 2 ))" origin "$GITHUB_SHA"
+            fi
+            base="$before"
+          fi
+          ./scripts/check_added_whitespace.sh "$base"

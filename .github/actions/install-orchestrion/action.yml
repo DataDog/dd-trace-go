@@ -1,33 +1,137 @@
-# Installs the orchestrion CLI that the CI Visibility fixture tests drive in
-# subprocesses. The install runs inside the orchestrion fixture module, so the
-# binary resolves the version and dependencies pinned by that module's go.mod —
-# the same resolution the fixture's `go run` fallback performs. The fixture
-# tests prefer this binary over `go run -mod=readonly github.com/DataDog/orchestrion`;
-# without it, a cold module cache makes the tool download outlast the fixture
-# build timeout (the multios macOS/Windows flake). The action exports the
-# binary's exact path through ORCHESTRION_FIXTURE_BIN rather than adding it to
-# PATH: the fixtures must run this binary, and a PATH lookup can find an
-# unrelated orchestrion install.
+# Preinstalls the fixture's pinned orchestrion CLI so a cold module cache does
+# not make the fixture's `go run` fallback outlast its build timeout. Exported
+# through ORCHESTRION_FIXTURE_BIN so fixtures never pick up an unrelated PATH
+# binary.
 name: 'Install orchestrion'
 description: 'Install the orchestrion CLI pinned by the CI Visibility fixture module and export its path in ORCHESTRION_FIXTURE_BIN'
+inputs:
+  go-version-key:
+    description: 'Go cache-key version from setup-go'
+    required: true
+  cache-metrics:
+    required: false
+    default: ''
+    description: >-
+      Optional prior cache-observation record (such as tools-cache's
+      cache-metrics output); the orchestrion restore is merged into it so
+      the job keeps one record.
+outputs:
+  cache-metrics:
+    description: 'Raw cache observations as JSON.'
+    value: ${{ steps.cache-metrics.outputs.cache-metrics }}
 runs:
   using: composite
   steps:
-    - name: Install orchestrion binary
+    - name: Resolve orchestrion cache metadata
+      id: meta
       shell: bash
-      # The fixture module is not part of go.work, so GOWORK=off keeps the
-      # install in module mode: it resolves the version required by the
-      # module's go.mod instead of @latest. The relative source path avoids
-      # the Windows backslash mangling an interpolated absolute path suffers;
-      # go-retry.sh handles the module-proxy flakiness that can hit a cold
-      # cache download.
+      run: |-
+        set -euo pipefail
+        gopath="$(go env GOPATH)"
+        goexe="$(go env GOEXE)"
+        bin_path="${gopath}/bin/orchestrion${goexe}"
+        if command -v cygpath >/dev/null; then
+          bin_path="$(cygpath -m "$bin_path")"
+        fi
+        echo "bin-path=$bin_path" >> "$GITHUB_OUTPUT"
+
+    - name: Restore orchestrion binary
+      id: cache-orchestrion-restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.meta.outputs.bin-path }}
+        # Key omits local tracer source: woven code resolves from source at
+        # fixture build time, while tracer code inside orchestrion serves only
+        # the CLI itself.
+        key: >-
+          ${{ runner.os }}-${{ runner.arch }}-go-${{ inputs.go-version-key }}-tools-orchestrion-fixture-${{
+          hashFiles('internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.mod',
+          'internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion/go.sum') }}
+
+    # Warm the fixture module graph outside test timeouts even on a binary hit;
+    # on a warm module cache this is a no-op.
+    - name: Download fixture modules
+      shell: bash
+      working-directory: internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion
+      run: |-
+        set -euo pipefail
+        source ../../../../../../../.github/workflows/apps/go-retry.sh
+        GOWORK=off retry_on_corruption go mod download
+
+    - name: Install orchestrion binary
+      if: steps.cache-orchestrion-restore.outputs.cache-hit != 'true'
+      shell: bash
+      # GOWORK=off resolves the CLI from the fixture instead of the workspace.
+      # The relative source path avoids Windows backslash mangling.
       working-directory: internal/civisibility/integrations/gotesting/fixtures/itrbackfill/orchestrion
       run: |-
         set -euo pipefail
         source ../../../../../../../.github/workflows/apps/go-retry.sh
         GOWORK=off retry_on_corruption go install "github.com/DataDog/orchestrion"
-        gobin="$(go env GOPATH)/bin"
-        if command -v cygpath >/dev/null; then
-          gobin="$(cygpath -m "$gobin")"
+
+    # Save only from scheduled or default-branch runs so PR and merge-queue
+    # refs never write duplicate entries into the shared cache pool.
+    - name: Save orchestrion binary
+      if: >-
+        success() && steps.cache-orchestrion-restore.outputs.cache-hit != 'true'
+        && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.meta.outputs.bin-path }}
+        key: ${{ steps.cache-orchestrion-restore.outputs.cache-primary-key }}
+
+    - name: Export orchestrion binary
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.meta.outputs.bin-path }}
+      run: |-
+        set -euo pipefail
+        if [[ ! -f "$BIN_PATH" ]]; then
+          echo "::error::orchestrion binary not found at '${BIN_PATH}'"
+          exit 1
         fi
-        echo "ORCHESTRION_FIXTURE_BIN=$gobin/orchestrion$(go env GOEXE)" >> "$GITHUB_ENV"
+        echo "ORCHESTRION_FIXTURE_BIN=$BIN_PATH" >> "$GITHUB_ENV"
+
+    # Merge the orchestrion restore into the prior record (or emit a
+    # standalone one) so the job log keeps a single structured
+    # cache-observation record; the collector keeps the last record in
+    # the log.
+    - name: Record cache observations
+      id: cache-metrics
+      if: always()
+      shell: bash
+      env:
+        BASE_METRICS: ${{ inputs.cache-metrics }}
+        WORKLOAD: ${{ github.job }}
+        GO_VERSION: ${{ inputs.go-version-key }}
+        ORCH_OUTCOME: ${{ steps.cache-orchestrion-restore.outcome }}
+        ORCH_HIT: ${{ steps.cache-orchestrion-restore.outputs.cache-hit }}
+        ORCH_KEY: ${{ steps.cache-orchestrion-restore.outputs.cache-matched-key }}
+      run: |
+        set -euo pipefail
+
+        if [[ -n "$BASE_METRICS" ]]; then
+          base="$BASE_METRICS"
+        else
+          # Standalone use without a prior setup record.
+          base="$(jq -cn \
+            --arg workload "$WORKLOAD" \
+            --arg version "$GO_VERSION" \
+            '{provider: "github-cache", workload: $workload,
+              runtime: {name: "go", requested: "", version: $version},
+              restores: []}')"
+        fi
+
+        orch_entry="$(jq -cn \
+          --arg outcome "$ORCH_OUTCOME" \
+          --arg hit "$ORCH_HIT" \
+          --arg matched "$ORCH_KEY" \
+          '{name: "orchestrion_fixture", enabled: "true", outcome: $outcome,
+            cache_hit: $hit, cache_matched_key: $matched}')"
+
+        metrics="$(jq -c \
+          --argjson entry "$orch_entry" '
+          .restores += [$entry]
+        ' <<<"$base")"
+        printf 'cache-metrics=%s\n' "$metrics" >> "$GITHUB_OUTPUT"
+        printf 'cache-observation:%s\n' "$metrics"

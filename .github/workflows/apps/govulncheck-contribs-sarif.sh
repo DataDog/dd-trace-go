@@ -25,7 +25,7 @@ grep -E '^\s+\./contrib/' go.work | awk '{print $1}' | while read -r dir; do
   echo "Scanning $dir"
   # Capture the module path (repo-root-relative) before any fallback rewrites
   # $dir — used as the URI prefix when rewriting SARIF paths below.
-  module_dir="${dir#./}"  # strip leading "./" → "contrib/aws/aws-sdk-go"
+  module_dir="${dir#./}" # strip leading "./" → "contrib/aws/aws-sdk-go"
 
   # govulncheck requires at least one .go file in the target directory;
   # fall back to the first subdirectory when the module root has none.
@@ -47,7 +47,7 @@ grep -E '^\s+\./contrib/' go.work | awk '{print $1}' | while read -r dir; do
       else .
       end
     )
-  ' "$SARIF_DIR/${safe_name}.sarif" >"$SARIF_DIR/${safe_name}.tmp"
+  ' "$SARIF_DIR/${safe_name}.sarif" > "$SARIF_DIR/${safe_name}.tmp"
   mv "$SARIF_DIR/${safe_name}.tmp" "$SARIF_DIR/${safe_name}.sarif"
 
   count=$((count + 1))
@@ -81,6 +81,6 @@ jq -s '
       "results": [$all[].runs[].results[]?]
     }]
   }
-' "$SARIF_DIR"/*.sarif >"$OUTPUT"
+' "$SARIF_DIR"/*.sarif > "$OUTPUT"
 
 echo "Merged $(echo "$SARIF_DIR"/*.sarif | wc -w) SARIF files into $OUTPUT"

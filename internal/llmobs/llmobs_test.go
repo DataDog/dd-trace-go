@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -2249,6 +2250,140 @@ func TestSubmitEvaluation(t *testing.T) {
 			assert.Equal(t, tc.wantMetric(), *got)
 		})
 	}
+}
+
+func TestSubmitLLMObsSpanDoesNotHangAfterStop(t *testing.T) {
+	_, coll, ll := testTracer(t)
+
+	span, _ := ll.StartSpan(context.Background(), llmobs.SpanKindLLM, "after-stop", llmobs.StartSpanConfig{})
+	ll.Stop()
+
+	done := make(chan struct{})
+	go func() {
+		span.Finish(llmobs.FinishSpanConfig{})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("span.Finish hung after LLMObs.Stop")
+	}
+	assert.Equal(t, 0, coll.SpanCount(), "no span must be sent after LLMObs.Stop")
+}
+
+func TestSubmitEvaluationDoesNotHangAfterStop(t *testing.T) {
+	_, coll, ll := testTracer(t)
+	ll.Stop()
+
+	score := 1.0
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ll.SubmitEvaluation(llmobs.EvaluationConfig{
+			SpanID:     "test-span-id",
+			TraceID:    "test-trace-id",
+			Label:      "after-stop",
+			ScoreValue: &score,
+		})
+	}()
+
+	select {
+	case err := <-errCh:
+		assert.ErrorContains(t, err, "LLMObs is stopped")
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitEvaluation hung after LLMObs.Stop")
+	}
+	assert.Equal(t, 0, coll.MetricCount(), "no metric must be sent after LLMObs.Stop")
+}
+
+func TestStopDrainsBlockedSubmissions(t *testing.T) {
+	_, coll, ll := testTracer(t)
+	ctx := context.Background()
+
+	first, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "first", llmobs.StartSpanConfig{})
+	first.Finish(llmobs.FinishSpanConfig{})
+
+	entered, release := coll.HoldNextSpanRequest()
+	t.Cleanup(release)
+	flushDone := make(chan struct{})
+	go func() {
+		ll.FlushSync()
+		close(flushDone)
+	}()
+	waitOrFail(t, entered, "worker never sent the FlushSync request")
+
+	blocked, _ := ll.StartSpan(ctx, llmobs.SpanKindLLM, "blocked", llmobs.StartSpanConfig{})
+	spanDone := make(chan struct{})
+	go func() {
+		blocked.Finish(llmobs.FinishSpanConfig{})
+		close(spanDone)
+	}()
+	score := 1.0
+	evalDone := make(chan struct{})
+	var evalErr error
+	go func() {
+		evalErr = ll.SubmitEvaluation(llmobs.EvaluationConfig{
+			SpanID:     "test-span-id",
+			TraceID:    "test-trace-id",
+			Label:      "blocked",
+			ScoreValue: &score,
+		})
+		close(evalDone)
+	}()
+	waitParkedOrDone(t, "llmobs.(*LLMObs).submitLLMObsSpan(", spanDone)
+	waitParkedOrDone(t, "llmobs.(*LLMObs).SubmitEvaluation(", evalDone)
+
+	stopDone := make(chan struct{})
+	go func() {
+		ll.Stop()
+		close(stopDone)
+	}()
+	waitOrFail(t, flushDone, "Stop never closed stopCh")
+	release()
+
+	waitOrFail(t, stopDone, "LLMObs.Stop hung")
+	waitOrFail(t, spanDone, "span.Finish hung during LLMObs.Stop")
+	waitOrFail(t, evalDone, "SubmitEvaluation hung during LLMObs.Stop")
+	require.NoError(t, evalErr)
+	coll.RequireSpan(t, "first")
+	coll.RequireSpan(t, "blocked")
+	coll.RequireMetric(t, "blocked")
+}
+
+func waitOrFail(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func waitParkedOrDone(t *testing.T, fn string, done <-chan struct{}) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+		}
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+		for g := range strings.SplitSeq(string(buf), "\n\n") {
+			header, _, _ := strings.Cut(g, "\n")
+			if strings.Contains(header, "[select") && strings.Contains(g, fn) {
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, time.Millisecond, "goroutine never parked in %s", fn)
 }
 
 func TestSubmitEvaluationDefaultsTimestamp(t *testing.T) {

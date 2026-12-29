@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -315,6 +316,7 @@ func TestSupervisorHelper(t *testing.T) {
 			_ = held.Wait()
 		}()
 		waitForFile(t, filepath.Join(dir, "holder"))
+		waitForFile(t, filepath.Join(dir, "exit"))
 		os.Exit(1)
 	}
 	switch mode {
@@ -621,8 +623,15 @@ func TestSupervisorPanicCrashDoesNotDumpSupervisor(t *testing.T) {
 }
 
 func TestSupervisorNonZeroExitDoesNotWaitFullCrashTimeoutWhenDescendantHoldsStderr(t *testing.T) {
-	started := time.Now()
-	cmd, _ := startSupervisorHelper(t, "held-stderr")
+	cmd, dir := startSupervisorHelper(t, "held-stderr")
+	// Start the clock only after the supervisor, supervised child, and
+	// stderr-holding descendant are running. That keeps subprocess startup
+	// under -race out of the timeout check.
+	waitForFile(t, filepath.Join(dir, "holder"))
+	exiting := time.Now()
+	if err := os.WriteFile(filepath.Join(dir, "exit"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := crashtracker.WaitTestProcess(t, cmd, 5*time.Second); err != nil {
 		if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 			t.Fatal(err)
@@ -631,8 +640,9 @@ func TestSupervisorNonZeroExitDoesNotWaitFullCrashTimeoutWhenDescendantHoldsStde
 	if cmd.ProcessState.ExitCode() != 1 {
 		t.Fatalf("supervisor exit code = %d, want 1", cmd.ProcessState.ExitCode())
 	}
-	if elapsed := time.Since(started); elapsed >= time.Second {
-		t.Fatalf("supervisor waited %v on plain exit(1) with held stderr, want under 1s", elapsed)
+	// normalExitStderrTimeout is 100ms, while pipeEOFTimeout is 2s.
+	if elapsed := time.Since(exiting); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("supervisor waited %v after child exit(1) with held stderr, want under 1.5s", elapsed)
 	}
 }
 
@@ -783,13 +793,24 @@ func TestSupervisorPreservesIgnoredSignals(t *testing.T) {
 func TestSupervisorForwardsReenabledSignals(t *testing.T) {
 	cmd, dir := startSupervisorHelper(t, "ignored-reenabled")
 	waitForFile(t, filepath.Join(dir, "ready"))
-	if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
-		t.Fatal(err)
+	want := strconv.Itoa(int(syscall.SIGHUP))
+	hasSIGHUP := func(data []byte) bool {
+		return slices.Contains(strings.Fields(string(data)), want)
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
+	var nextSignal time.Time
 	for {
+		// The supervisor installs the handler for ignored signals only after
+		// it starts the application. An early signal can arrive while the
+		// supervisor still ignores it, so retry until one is delivered.
+		if !time.Now().Before(nextSignal) {
+			if err := cmd.Process.Signal(syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+			nextSignal = time.Now().Add(100 * time.Millisecond)
+		}
 		data, _ := os.ReadFile(filepath.Join(dir, "signals"))
-		if string(data) == strconv.Itoa(int(syscall.SIGHUP)) {
+		if hasSIGHUP(data) {
 			break
 		}
 		if time.Now().After(deadline) {

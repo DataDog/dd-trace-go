@@ -23,6 +23,7 @@ lint_go=false
 lint_shell=false
 lint_misc=false
 lint_action=false
+lint_whitespace=false
 
 usage() {
   cat << EOF
@@ -36,6 +37,7 @@ Options:
   --shell        Run linters for Shell scripts
   --misc         Run miscellaneous linters
   --action       Run linters for GitHub Actions workflows
+  --whitespace   Run added-whitespace and final-newline check
   -t, --tools    Install linting tools
   -h, --help     Show this help message
 EOF
@@ -77,6 +79,11 @@ lint_action_files() {
   run "actionlint -ignore 'condition .false. is always evaluated to false'"
 }
 
+lint_whitespace_files() {
+  message "Checking added whitespace and final newlines..."
+  run "./scripts/check_added_whitespace.sh origin/main"
+}
+
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -85,6 +92,7 @@ while [[ $# -gt 0 ]]; do
       lint_shell=true
       lint_misc=true
       lint_action=true
+      lint_whitespace=true
       shift
       ;;
     --go)
@@ -103,6 +111,10 @@ while [[ $# -gt 0 ]]; do
       lint_action=true
       shift
       ;;
+    --whitespace)
+      lint_whitespace=true
+      shift
+      ;;
     -h | --help)
       usage
       ;;
@@ -114,11 +126,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Default behavior: run linters
-if [[ ${lint_go} == false && ${lint_shell} == false && ${lint_misc} == false && ${lint_action} == false ]]; then
+if [[ ${lint_go} == false && ${lint_shell} == false && ${lint_misc} == false && ${lint_action} == false && ${lint_whitespace} == false ]]; then
   lint_go=true
   lint_shell=true
   lint_misc=true
   lint_action=true
+  lint_whitespace=true
 fi
 
 if [[ ${lint_go} == true ]]; then
@@ -135,4 +148,8 @@ fi
 
 if [[ ${lint_action} == true ]]; then
   lint_action_files
+fi
+
+if [[ ${lint_whitespace} == true ]]; then
+  lint_whitespace_files
 fi

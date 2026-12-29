@@ -573,11 +573,12 @@ jobs:
 
           echo "::group::go get $module@$REF"
           # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
-          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go get "$module@$REF"
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
+          retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go get "$module@$REF"
           echo "::endgroup::"
 
           echo "::group::go mod tidy"
-          retry_on_corruption env GODEBUG=http2client=0${GODEBUG:+,$GODEBUG} go mod tidy
+          retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go mod tidy
           echo "::endgroup::"
 
           # Without the pin, `go mod tidy` silently settles on an older published

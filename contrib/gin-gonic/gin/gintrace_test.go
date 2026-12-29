@@ -9,9 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -24,6 +28,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/agenttest"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
 
@@ -320,6 +325,466 @@ func TestError(t *testing.T) {
 		assert.Equal(ext.SpanKindServer, span.Tag(ext.SpanKind))
 		assert.Equal("gin-gonic/gin", span.Tag(ext.Component))
 		assert.Equal(componentName, span.Integration())
+	})
+}
+
+// panicWith panics with v. It keeps the nilness analyzer quiet about the
+// deliberate panic(nil) in the panicnil=1 test.
+func panicWith(v any) { panic(v) }
+
+type savedCart struct{ quantities map[string]int }
+
+//go:noinline
+func (c *savedCart) addItem(sku string) { c.quantities[sku]++ }
+
+//go:noinline
+func sortedColumn(columns []string, idx int) string { return columns[idx] }
+
+func TestPanicsAreDistinct(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	router := gin.New()
+	router.Use(gin.Recovery())
+	router.Use(Middleware("shop"))
+	router.POST("/carts/:id/items", func(*gin.Context) {
+		(&savedCart{}).addItem("sku_TEST01")
+	})
+	router.GET("/tables/sort-column", func(c *gin.Context) {
+		c.String(http.StatusOK, sortedColumn(strings.Split(c.Query("columns"), ","), 5))
+	})
+	router.POST("/charges", func(c *gin.Context) {
+		span, _ := tracer.SpanFromContext(c.Request.Context())
+		span.SetTag(ext.Error, errors.New("charge declined for account 1001"))
+		c.Status(http.StatusInternalServerError)
+	})
+
+	for _, r := range []*http.Request{
+		httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil),
+		httptest.NewRequest(http.MethodGet, "/tables/sort-column?columns=id,name,total", nil),
+		httptest.NewRequest(http.MethodPost, "/charges", nil),
+	} {
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+	}
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 3)
+	const pkg = "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2"
+	for i, want := range []struct{ errorType, errorMsg, topFrame string }{
+		{"runtime.plainError", "assignment to entry in nil map", pkg + ".(*savedCart).addItem"},
+		{"runtime.boundsError", "runtime error: index out of range [5] with length 3", pkg + ".sortedColumn"},
+	} {
+		s := spans[i]
+		assert.Equal(t, "500", s.Tag(ext.HTTPCode))
+		assert.Equal(t, want.errorType, s.Tag(ext.ErrorType))
+		assert.Equal(t, want.errorMsg, s.Tag(ext.ErrorMsg))
+		stack, _ := s.Tag(ext.ErrorHandlingStack).(string)
+		assert.True(t, strings.HasPrefix(stack, want.topFrame+"\n"), "error.handling_stack starts with %s:\n%s", want.topFrame, stack)
+	}
+	// The 500 status doesn't replace the error the handler set.
+	assert.Equal(t, "500", spans[2].Tag(ext.HTTPCode))
+	assert.Equal(t, "*errors.errorString", spans[2].Tag(ext.ErrorType))
+	assert.Equal(t, "charge declined for account 1001", spans[2].Tag(ext.ErrorMsg))
+	assert.Contains(t, spans[2].Tag(ext.ErrorHandlingStack), pkg+".TestPanicsAreDistinct.func3")
+}
+
+func TestPanicWithRecoveryMiddleware(t *testing.T) {
+	t.Run("recovery registered before the tracer", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/boom", func(*gin.Context) {
+			panic("boom")
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		span := spans[0]
+		assert.Equal(t, "500", span.Tag(ext.HTTPCode))
+		assert.Equal(t, "string", span.Tag(ext.ErrorType))
+		assert.Equal(t, "handler panicked", span.Tag(ext.ErrorMsg))
+		assert.Equal(t, "GET /boom", span.Tag(ext.ResourceName))
+	})
+
+	// The #5920 policy: a panic value can carry request data or credentials,
+	// so a non-error value never reaches a span tag.
+	t.Run("secret string value is not recorded", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		const secret = "secret-token-123"
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/secret", func(*gin.Context) {
+			panic(secret)
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/secret", nil))
+		assert.Equal(t, http.StatusInternalServerError, w.Code)
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+		for key, v := range spans[0].Tags() {
+			if sv, ok := v.(string); ok {
+				assert.NotContains(t, sv, secret, "tag %s", key)
+			}
+		}
+	})
+
+	t.Run("panic with an error value", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/boom", func(*gin.Context) {
+			panic(errors.New("kaboom"))
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "*errors.errorString", spans[0].Tag(ext.ErrorType))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg), "only a runtime.Error keeps its message")
+	})
+
+	t.Run("broken connection keeps the staged status", func(t *testing.T) {
+		for name, errno := range map[string]syscall.Errno{
+			"broken pipe":      syscall.EPIPE,
+			"connection reset": syscall.ECONNRESET,
+		} {
+			t.Run(name, func(t *testing.T) {
+				mt := mocktracer.Start()
+				defer mt.Stop()
+
+				router := gin.New()
+				router.Use(gin.Recovery())
+				router.Use(Middleware("foobar"))
+				router.GET("/gone", func(c *gin.Context) {
+					c.Status(http.StatusNoContent)
+					panic(&net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", errno)})
+				})
+
+				w := httptest.NewRecorder()
+				router.ServeHTTP(w, httptest.NewRequest("GET", "/gone", nil))
+
+				spans := mt.FinishedSpans()
+				require.Len(t, spans, 1)
+				assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+				assert.Equal(t, http.StatusNoContent, w.Code, "gin.Recovery sends no 500 for a broken connection")
+			})
+		}
+	})
+
+	t.Run("wrapped broken connection keeps the staged status", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/gone", func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+			opErr := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)}
+			panic(fmt.Errorf("render: %w", opErr))
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/gone", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+		// Before gin v1.12, gin.Recovery recognizes only an unwrapped
+		// *net.OpError, so it answers this wrapped one with a 500.
+		wantCode := http.StatusNoContent
+		if ginBefore112 {
+			wantCode = http.StatusInternalServerError
+		}
+		assert.Equal(t, wantCode, w.Code)
+	})
+
+	t.Run("http.ErrAbortHandler keeps the status and records no error", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/abort", func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+			panic(http.ErrAbortHandler)
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/abort", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "204", spans[0].Tag(ext.HTTPCode))
+		assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+		assert.Nil(t, spans[0].Tag(ext.ErrorType))
+	})
+
+	t.Run("other network errors still report 500", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/net", func(c *gin.Context) {
+			c.Status(http.StatusNoContent)
+			panic(&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)})
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/net", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("gin errors are kept when WithUseGinErrors is set", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar", WithUseGinErrors()))
+		router.GET("/boom", func(c *gin.Context) {
+			_ = c.Error(errors.New("db down"))
+			panic("boom")
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "db down")
+		assert.Nil(t, spans[0].Tag(ext.ErrorStack))
+	})
+
+	t.Run("gin errors are not tagged on a panic without WithUseGinErrors", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/boom", func(c *gin.Context) {
+			_ = c.Error(errors.New("db down"))
+			panic("boom")
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Nil(t, spans[0].Tag("gin.errors"))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("nil panic is propagated with panicnil=1", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("foobar"))
+		router.GET("/nil", func(*gin.Context) {
+			panicWith(nil)
+		})
+
+		w := httptest.NewRecorder()
+		assert.Panics(t, func() {
+			router.ServeHTTP(w, httptest.NewRequest("GET", "/nil", nil))
+		})
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "*runtime.PanicNilError", spans[0].Tag(ext.ErrorType))
+		assert.True(t, strings.HasPrefix(spans[0].Tag(ext.ErrorStack).(string), "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2.Middleware"))
+	})
+
+	t.Run("gin errors are kept on a nil panic with panicnil=1", func(t *testing.T) {
+		t.Setenv("GODEBUG", "panicnil=1")
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("foobar", WithUseGinErrors()))
+		router.GET("/nil", func(c *gin.Context) {
+			_ = c.Error(errors.New("db down"))
+			panicWith(nil)
+		})
+
+		// recover() is nil for the re-raised panic(nil) under panicnil=1, so
+		// completion is the only sign of whether the panic kept unwinding.
+		completed := func() (completed bool) {
+			defer func() { _ = recover() }()
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/nil", nil))
+			return true
+		}()
+		assert.False(t, completed, "the nil panic must keep unwinding")
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "db down")
+		assert.NotEqual(t, "*runtime.PanicNilError", spans[0].Tag(ext.ErrorType))
+		assert.Nil(t, spans[0].Tag(ext.ErrorStack))
+	})
+
+	t.Run("panic seen by an outer traced handler", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("shop"))
+		router.POST("/carts/:id/items", func(*gin.Context) {
+			(&savedCart{}).addItem("sku_TEST01")
+		})
+		serve := func(w http.ResponseWriter, r *http.Request) {
+			tw, tr, afterHandle, _ := httptrace.BeforeHandle(nil, w, r)
+			defer afterHandle()
+			router.ServeHTTP(tw, tr)
+		}
+
+		assert.Panics(t, func() {
+			serve(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/carts/cart_000301/items", nil))
+		})
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 2)
+		for _, s := range spans {
+			stack, _ := s.Tag(ext.ErrorHandlingStack).(string)
+			assert.True(t, strings.HasPrefix(stack, "github.com/DataDog/dd-trace-go/contrib/gin-gonic/gin/v2.(*savedCart).addItem\n"), stack)
+		}
+	})
+
+	t.Run("runtime.Goexit is not turned into a panic", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("foobar"))
+		router.GET("/exit", func(*gin.Context) {
+			runtime.Goexit()
+		})
+
+		var panicked any
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() { panicked = recover() }()
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/exit", nil))
+			t.Error("ServeHTTP returned after Goexit")
+		}()
+		<-done
+		assert.Nil(t, panicked)
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "200", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("gin errors are kept with WithStatusCheck(nil)", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar", WithStatusCheck(nil), WithUseGinErrors()))
+		router.GET("/boom", func(c *gin.Context) {
+			_ = c.Error(errors.New("db down"))
+			panic("boom")
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Contains(t, spans[0].Tag(ext.ErrorMsg), "db down")
+	})
+
+	t.Run("typed nil net.OpError does not replace the panic", func(t *testing.T) {
+		testutils.SkipIfWindowsExceptionRecoveryBroken(t)
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		var nilOpErr *net.OpError
+		router := gin.New()
+		router.Use(Middleware("foobar"))
+		router.GET("/nil", func(*gin.Context) {
+			panic(nilOpErr)
+		})
+
+		assert.PanicsWithValue(t, nilOpErr, func() {
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/nil", nil))
+		})
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
+	})
+
+	t.Run("response already sent", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(gin.Recovery())
+		router.Use(Middleware("foobar"))
+		router.GET("/late", func(c *gin.Context) {
+			c.String(http.StatusAccepted, "ok")
+			panic("late")
+		})
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, httptest.NewRequest("GET", "/late", nil))
+
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "202", spans[0].Tag(ext.HTTPCode))
+		assert.Equal(t, "handler panicked", spans[0].Tag(ext.ErrorMsg))
+	})
+
+	t.Run("panic is propagated", func(t *testing.T) {
+		mt := mocktracer.Start()
+		defer mt.Stop()
+
+		router := gin.New()
+		router.Use(Middleware("foobar"))
+		router.GET("/boom", func(*gin.Context) {
+			panic("boom")
+		})
+
+		w := httptest.NewRecorder()
+		assert.PanicsWithValue(t, "boom", func() {
+			router.ServeHTTP(w, httptest.NewRequest("GET", "/boom", nil))
+		})
+		spans := mt.FinishedSpans()
+		require.Len(t, spans, 1)
+		assert.Equal(t, "500", spans[0].Tag(ext.HTTPCode))
 	})
 }
 
@@ -750,3 +1215,13 @@ func TestTracerStartedMultipleTimes(t *testing.T) {
 	span := agent.RequireSpan(t, agenttest.With().Service("global_service"))
 	assert.NotNil(span)
 }
+
+// ginBefore112 tells if the gin under test is older than v1.12, whose
+// gin.Recovery started to find a broken connection anywhere in the error chain.
+var ginBefore112 = func() bool {
+	var major, minor int
+	if _, err := fmt.Sscanf(gin.Version, "v%d.%d", &major, &minor); err != nil {
+		return false
+	}
+	return major < 1 || (major == 1 && minor < 12)
+}()

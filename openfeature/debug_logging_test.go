@@ -1230,6 +1230,8 @@ func isOnboardingLog(msg string) bool {
 		"provider ",
 		"agentless configuration ",
 		"remote_config configuration ",
+		"remote_config removed ",
+		"remote_config still assigns ",
 		"evaluation of ",
 		"evaluating flag ",
 		"queued exposure event ",

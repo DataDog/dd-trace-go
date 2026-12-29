@@ -313,10 +313,11 @@ func TestScan_RealRepo(t *testing.T) {
 	//
 	// contrib/ is deliberately absent from this list: most of contrib/* is
 	// out of scope by module boundary, not by an exclusion pattern, but
-	// contrib/contrib.go, contrib/os, pubsubtrace, and kafkatrace have no
-	// go.mod of their own and are legitimately scanned root-module code
-	// (see errtrack-audit.yml's path filters). A blanket "contrib/" check
-	// would fail this test the moment any of those gets an audited call.
+	// contrib/contrib.go, contrib/os, pubsubtrace, kafkatrace, and
+	// connecttrace have no go.mod of their own and are legitimately scanned
+	// root-module code (see errtrack-audit.yml's path filters). A blanket
+	// "contrib/" check would fail this test the moment any of those gets an
+	// audited call.
 	//
 	// The internal/telemetry/ fragment is narrowed to internal/telemetry/log/
 	// for the same reason: defaultExcludes only excludes that subpackage (the

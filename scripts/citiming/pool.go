@@ -137,7 +137,6 @@ var goBuildKeyRe = regexp.MustCompile(
 	`^go-cache-(Linux|macOS|Windows)-(X64|ARM64)-ddtg-cx[0-9]+-(.*)-([0-9a-f]{16})-` +
 		`(stable|oldstable|[0-9.]+[0-9A-Za-z.]*-[0-9A-Za-z.]+|[0-9.]+[0-9A-Za-z.]*)-(.*)-([0-9a-f]{40,64})-([0-9]+)$`)
 
-// toolsKeyRe parses the tools-cache key <os>-<arch>-go-<version>-tools-<hash>.
 var toolsKeyRe = regexp.MustCompile(`^(Linux|macOS|Windows)-(X64|ARM64)-go-.*-tools-`)
 
 // setupGoBuiltinKeyRe parses the actions/setup-go built-in cache key,
@@ -180,9 +179,9 @@ func classifyPoolKey(key string) (kind, workload, osPlatform, variant string) {
 		}
 		return "setup_go_builtin", poolNA, os, ""
 	case toolsKeyRe.MatchString(key):
-		os := "unknown"
-		if m := toolsKeyRe.FindStringSubmatch(key); m != nil {
-			os = poolOS(m[1])
+		os := poolOS(toolsKeyRe.FindStringSubmatch(key)[1])
+		if strings.Contains(key, "-tools-orchestrion-fixture-") {
+			return "orchestrion_fixture", poolNA, os, ""
 		}
 		return "tools", poolNA, os, ""
 	// build-metrics.yml saves its own module cache under a
