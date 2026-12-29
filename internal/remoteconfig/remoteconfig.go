@@ -325,7 +325,7 @@ func Stop() {
 	// Wait for the goroutine, up to the HTTP timeout (+1s grace so done wins) since
 	// a poll may be in flight. Floored at 1s; bounded so we don't block forever.
 	// A Start() during this window overlaps the draining poll until it exits,
-	// the same brief overlap the wait-timeout path has always allowed.
+	// the same overlap the wait-timeout path has always allowed.
 	wait := time.Second
 	if client.HTTP != nil && client.HTTP.Timeout > 0 {
 		wait = client.HTTP.Timeout + time.Second
