@@ -336,6 +336,11 @@ func newSpanContext(span *Span, parent *SpanContext) *SpanContext {
 	return initSpanContext(&SpanContext{}, nil, span, parent)
 }
 
+// A 128-bit root trace ID begins with 32 bits of Unix seconds and 32 zero bits.
+func rootTraceIDUpper(start int64) uint64 {
+	return uint64(uint32(time.Duration(start)/time.Second)) << 32
+}
+
 // initSpanContext initializes ctx (allocating one if nil) and optionally uses
 // preallocated tr when a new trace is needed.
 // +checklocksignore — Initialization time, context not yet shared.
@@ -363,14 +368,7 @@ func initSpanContext(context *SpanContext, preTrace *trace, span *Span, parent *
 	// or when the parent is baggage only, since baggage only parents should
 	// not propagate their trace IDs
 	if (parent == nil || parent.baggageOnly) && traceID128BitEnabled.Load() { // +checklocksignore - Read-only after init.
-		// add 128 bit trace id, if enabled, formatted as big-endian:
-		// <32-bit unix seconds> <32 bits of zero> <64 random bits>
-		id128 := time.Duration(span.start) / time.Second
-		// casting from int64 -> uint32 should be safe since the start time won't be
-		// negative, and the seconds should fit within 32-bits for the foreseeable future.
-		// (We only want 32 bits of time, then the rest is zero)
-		tUp := uint64(uint32(id128)) << 32 // We need the time at the upper 32 bits of the uint
-		context.traceID.SetUpper(tUp)
+		context.traceID.SetUpper(rootTraceIDUpper(span.start))
 	}
 	// Reuse a matching parent's cache so the trace pays one hex allocation.
 	if parent != nil && context.traceID.value == parent.traceID.value {

@@ -134,7 +134,7 @@ func (tc *TracedConn) PrepareContext(ctx context.Context, query string) (stmt dr
 	if mode == tracer.DBMPropagationModeFull {
 		mode = tracer.DBMPropagationModeService
 	}
-	cquery, spanID, baseHash := tc.injectComments(ctx, query, mode)
+	cquery, spanID, baseHash := tc.injectComments(ctx, query, mode, start)
 	if connPrepareCtx, ok := tc.Conn.(driver.ConnPrepareContext); ok {
 		ctx, end := startTraceTask(ctx, QueryTypePrepare)
 		defer end()
@@ -160,7 +160,7 @@ func (tc *TracedConn) PrepareContext(ctx context.Context, query string) (stmt dr
 func (tc *TracedConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (r driver.Result, err error) {
 	start := time.Now()
 	if execContext, ok := tc.Conn.(driver.ExecerContext); ok {
-		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode)
+		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode, start)
 		ctx, end := startTraceTask(ctx, QueryTypeExec)
 		defer end()
 		if ctx, err = checkQuerySecurityWithContext(ctx, query, tc.driverName); !events.IsSecurityError(err) {
@@ -179,7 +179,7 @@ func (tc *TracedConn) ExecContext(ctx context.Context, query string, args []driv
 			return nil, ctx.Err()
 		default:
 		}
-		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode)
+		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode, start)
 		ctx, end := startTraceTask(ctx, QueryTypeExec)
 		defer end()
 		if err = checkQuerySecurityNoContext(ctx, query, tc.driverName); !events.IsSecurityError(err) {
@@ -208,7 +208,7 @@ func (tc *TracedConn) Ping(ctx context.Context) (err error) {
 func (tc *TracedConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (rows driver.Rows, err error) {
 	start := time.Now()
 	if queryerContext, ok := tc.Conn.(driver.QueryerContext); ok {
-		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode)
+		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode, start)
 		ctx, end := startTraceTask(ctx, QueryTypeQuery)
 		defer end()
 		if ctx, err = checkQuerySecurityWithContext(ctx, query, tc.driverName); !events.IsSecurityError(err) {
@@ -227,7 +227,7 @@ func (tc *TracedConn) QueryContext(ctx context.Context, query string, args []dri
 			return nil, ctx.Err()
 		default:
 		}
-		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode)
+		cquery, spanID, baseHash := tc.injectComments(ctx, query, tc.cfg.dbmPropagationMode, start)
 		ctx, end := startTraceTask(ctx, QueryTypeQuery)
 		defer end()
 		if err = checkQuerySecurityNoContext(ctx, query, tc.driverName); !events.IsSecurityError(err) {
@@ -331,7 +331,7 @@ func (tc *TracedConn) providedPeerService(ctx context.Context) string {
 // injectComments returns the query with SQL comments injected according to the comment injection mode along
 // with a span ID injected into SQL comments. The returned span ID should be used when the SQL span is created
 // following the traced database call.
-func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tracer.DBMPropagationMode) (cquery string, spanID uint64, baseHash string) {
+func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tracer.DBMPropagationMode, start time.Time) (cquery string, spanID uint64, baseHash string) {
 	// The sql span only gets created after the call to the database because we need to be able to skip spans
 	// when a driver returns driver.ErrSkip. In order to work with those constraints, a new span id is generated and
 	// used during SQL comment injection and returned for the sql span to be used later when/if the span
@@ -341,7 +341,13 @@ func (tc *TracedConn) injectComments(ctx context.Context, query string, mode tra
 		spanCtx = span.Context()
 	}
 
-	carrier := tracer.SQLCommentCarrier{Query: query, Mode: mode, DBServiceName: tc.cfg.serviceName, PeerDBHostname: tc.meta[ext.TargetHost], PeerDBName: tc.meta[ext.DBName], PeerService: tc.providedPeerService(ctx)}
+	carrier := tracer.SQLCommentCarrier{
+		Query: query, Mode: mode, StartTime: start,
+		DBServiceName:  tc.cfg.serviceName,
+		PeerDBHostname: tc.meta[ext.TargetHost],
+		PeerDBName:     tc.meta[ext.DBName],
+		PeerService:    tc.providedPeerService(ctx),
+	}
 	if err := carrier.Inject(spanCtx); err != nil {
 		// this should never happen
 		instr.Logger().Warn("contrib/database/sql: failed to inject query comments: %s", err.Error())

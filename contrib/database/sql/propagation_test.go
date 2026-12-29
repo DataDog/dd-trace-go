@@ -723,3 +723,25 @@ func (m *mockRoundTripper) RoundTrip(_ *http.Request) (*http.Response, error) {
 		Body:       io.NopCloser(bytes.NewBufferString("{}")),
 	}, nil
 }
+
+func TestDBMRootTraceID(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+	d := &internal.MockDriver{}
+	Register("mock", d, WithDBMPropagation(tracer.DBMPropagationModeFull))
+	defer unregister("mock")
+	db, err := Open("mock", "")
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.ExecContext(context.Background(), "SELECT 1")
+	require.NoError(t, err)
+	require.Len(t, d.Executed, 1)
+	spans := spansOfType(mt.FinishedSpans(), QueryTypeExec)
+	require.Len(t, spans, 1)
+	carrier := tracer.SQLCommentCarrier{Query: d.Executed[0]}
+	ctx, err := carrier.Extract()
+	require.NoError(t, err)
+	assert.Equal(t, spans[0].Context().TraceID(), ctx.TraceID())
+	assert.Equal(t, spans[0].Context().SpanID(), ctx.SpanID())
+}

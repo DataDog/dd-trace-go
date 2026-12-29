@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
@@ -73,13 +74,34 @@ type SQLCommentCarrier struct {
 	PeerDBName     string
 	PeerService    string
 	BaseHash       string
+
+	// StartTime is the start time passed to the SQL span. It determines the
+	// upper bits of a root trace ID. A zero value uses the time of injection.
+	StartTime time.Time
 }
 
 // Inject injects a span context in the carrier's Query field as a comment.
 func (c *SQLCommentCarrier) Inject(ctx *SpanContext) error {
-	c.SpanID = generateSpanID(now())
+	var start int64
+	if c.StartTime.IsZero() {
+		start = now()
+	} else {
+		start = c.StartTime.UnixNano()
+	}
+	c.SpanID = generateSpanID(start)
 	tags := make(map[string]string)
-	switch c.Mode {
+	mode := c.Mode
+	if mode == DBMPropagationModeFull && ctx == nil && traceID128BitEnabled.Load() {
+		// The SQL span starts after the driver returns. Its root trace ID
+		// uses the original start time and the span ID reserved here.
+		var id traceID
+		id.SetUpper(rootTraceIDUpper(start))
+		id.SetLower(c.SpanID)
+		tid := id.HexEncoded()
+		tags[sqlCommentTraceParent] = w3cContextVersion + "-" + tid + "-" + tid[16:] + "-00"
+		mode = DBMPropagationModeService // Only service tags remain to be injected.
+	}
+	switch mode {
 	case DBMPropagationModeUndefined:
 		fallthrough
 	case DBMPropagationModeDisabled:
