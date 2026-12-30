@@ -45,17 +45,19 @@ const (
 	stderrFatalBlank
 	stderrFatalRaceWarning
 	stderrFatalRaceAccess
+	stderrFatalRacePrevious
 	stderrFatalRaceBody
 )
 
 // stderrCrashLines holds the last validated crash lines for the crash report.
 type stderrCrashLines struct {
-	fatal        string
-	stackLimit   string
-	signalHeader string
-	panicked     bool
-	pendingFatal string
-	fatalState   stderrFatalState
+	fatal           string
+	stackLimit      string
+	signalHeader    string
+	panicked        bool
+	pendingFatal    string
+	fatalState      stderrFatalState
+	raceResumeState stderrFatalState
 }
 
 func (l *stderrCrashLines) remember(line []byte) {
@@ -65,6 +67,7 @@ func (l *stderrCrashLines) remember(line []byte) {
 		// Invalidate any earlier committed fatal line so a prior fatal block
 		// cannot attach to a later crash whose header interleaves or fails.
 		l.fatal = ""
+		l.raceResumeState = stderrFatalNone
 		msg := bytes.TrimSpace(trimmed[len(stderrFatalPrefix):])
 		if isValidFatalMessage(msg) {
 			l.pendingFatal = string(trimmed)
@@ -79,12 +82,14 @@ func (l *stderrCrashLines) remember(line []byte) {
 		l.panicked = true
 		l.pendingFatal = ""
 		l.fatalState = stderrFatalNone
+		l.raceResumeState = stderrFatalNone
 		return
 	}
 	if isQualifyingSignalHeader(line) {
 		l.signalHeader = string(line)
 		l.pendingFatal = ""
 		l.fatalState = stderrFatalNone
+		l.raceResumeState = stderrFatalNone
 		return
 	}
 	if bytes.HasPrefix(line, []byte(stderrStackLimitPrefix)) {
@@ -93,6 +98,7 @@ func (l *stderrCrashLines) remember(line []byte) {
 		}
 		l.pendingFatal = ""
 		l.fatalState = stderrFatalNone
+		l.raceResumeState = stderrFatalNone
 		return
 	}
 	if l.rememberRaceReport(line) {
@@ -117,11 +123,12 @@ func (l *stderrCrashLines) remember(line []byte) {
 	}
 }
 
-// rememberRaceReport keeps a fatal header while the race detector prints its report.
+// rememberRaceReport keeps a fatal header only across a complete race report.
 func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 	switch l.fatalState {
-	case stderrFatalHeader:
+	case stderrFatalHeader, stderrFatalBlank:
 		if bytes.Equal(line, []byte(stderrRaceReportSeparator)) {
+			l.raceResumeState = l.fatalState
 			l.fatalState = stderrFatalRaceWarning
 			return true
 		}
@@ -129,37 +136,58 @@ func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 		if bytes.Equal(line, []byte(stderrRaceReportWarning)) {
 			l.fatalState = stderrFatalRaceAccess
 		} else {
-			l.pendingFatal = ""
-			l.fatalState = stderrFatalNone
+			l.discardPendingFatal()
 		}
 		return true
 	case stderrFatalRaceAccess:
 		if isRaceAccessLine(line) {
-			l.fatalState = stderrFatalRaceBody
+			l.fatalState = stderrFatalRacePrevious
 		} else {
-			l.pendingFatal = ""
-			l.fatalState = stderrFatalNone
+			l.discardPendingFatal()
+		}
+		return true
+	case stderrFatalRacePrevious:
+		switch {
+		case isPreviousRaceAccessLine(line):
+			l.fatalState = stderrFatalRaceBody
+		case bytes.Equal(line, []byte(stderrRaceReportSeparator)):
+			l.discardPendingFatal()
 		}
 		return true
 	case stderrFatalRaceBody:
 		if bytes.Equal(line, []byte(stderrRaceReportSeparator)) {
-			l.fatalState = stderrFatalHeader
+			l.fatalState = l.raceResumeState
+			l.raceResumeState = stderrFatalNone
 		}
 		return true
 	}
 	return false
 }
 
+func (l *stderrCrashLines) discardPendingFatal() {
+	l.pendingFatal = ""
+	l.fatalState = stderrFatalNone
+	l.raceResumeState = stderrFatalNone
+}
+
 func isRaceAccessLine(line []byte) bool {
-	if !bytes.HasPrefix(line, []byte("Read at 0x")) && !bytes.HasPrefix(line, []byte("Write at 0x")) {
+	return isRaceAccessLineWithPrefix(line, "Read at 0x", "Write at 0x")
+}
+
+func isPreviousRaceAccessLine(line []byte) bool {
+	return isRaceAccessLineWithPrefix(line, "Previous read at 0x", "Previous write at 0x")
+}
+
+func isRaceAccessLineWithPrefix(line []byte, readPrefix, writePrefix string) bool {
+	if !bytes.HasPrefix(line, []byte(readPrefix)) && !bytes.HasPrefix(line, []byte(writePrefix)) {
 		return false
 	}
 	_, rest, ok := bytes.Cut(line, []byte("0x"))
 	if !ok {
 		return false
 	}
-	address, rest, ok := bytes.Cut(rest, []byte(" by goroutine "))
-	if !ok || len(address) == 0 || len(rest) < 2 || rest[len(rest)-1] != ':' {
+	address, goroutine, ok := bytes.Cut(rest, []byte(" by "))
+	if !ok || len(address) == 0 {
 		return false
 	}
 	for _, digit := range address {
@@ -170,7 +198,14 @@ func isRaceAccessLine(line []byte) bool {
 			return false
 		}
 	}
-	for _, digit := range rest[:len(rest)-1] {
+	if bytes.Equal(goroutine, []byte("main goroutine:")) {
+		return true
+	}
+	id, ok := bytes.CutPrefix(goroutine, []byte("goroutine "))
+	if !ok || len(id) < 2 || id[len(id)-1] != ':' {
+		return false
+	}
+	for _, digit := range id[:len(id)-1] {
 		if digit < '0' || digit > '9' {
 			return false
 		}

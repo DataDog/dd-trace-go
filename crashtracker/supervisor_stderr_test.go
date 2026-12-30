@@ -68,7 +68,19 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			input: "fatal error: concurrent map writes\n" +
 				"==================\nWARNING: DATA RACE\nWrite at 0x0 by goroutine 7:\n" +
 				"  main.writeMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x1 by goroutine 9:\n" +
+				"  main.writeMap()\n    /app/main.go:11 +0x1\n" +
 				"==================\n\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "race_report_after_traceback_blank",
+			input: "fatal error: concurrent map writes\n\n" +
+				"==================\nWARNING: DATA RACE\nRead at 0x2 by main goroutine:\n" +
+				"  main.readMap()\n    /app/main.go:12 +0x1\n" +
+				"Previous write at 0x3 by goroutine 9:\n" +
+				"  main.writeMap()\n    /app/main.go:13 +0x1\n" +
+				"==================\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
 			want: "fatal error: concurrent map writes",
 		},
 		{
@@ -81,6 +93,12 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			name: "empty_race_report_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
 				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_conflicting_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x1 by goroutine 7:\n==================\n\ngoroutine 5 [running]:\n",
 			want: "",
 		},
 		{
