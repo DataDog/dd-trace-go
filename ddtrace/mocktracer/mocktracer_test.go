@@ -6,6 +6,7 @@
 package mocktracer
 
 import (
+	"context"
 	"strconv"
 	"testing"
 	"time"
@@ -15,8 +16,10 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStart(t *testing.T) {
@@ -427,4 +430,54 @@ func TestTracerExtract(t *testing.T) {
 			return true
 		})
 	})
+}
+
+func TestTracerDataStreamsHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name, dsm, http string
+		want            bool
+	}{
+		{name: "default"},
+		{name: "dsm on", dsm: "true", want: true},
+		{name: "http off", dsm: "true", http: "false"},
+		{name: "dsm off", dsm: "false", http: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.dsm != "" {
+				t.Setenv("DD_DATA_STREAMS_ENABLED", tc.dsm)
+			}
+			if tc.http != "" {
+				t.Setenv("DD_DATA_STREAMS_HTTP_ENABLED", tc.http)
+			}
+			mt := Start()
+			assert.Equal(t, tc.want, dsmhttp.Enabled())
+			mt.Stop()
+			assert.False(t, dsmhttp.Enabled())
+		})
+	}
+}
+
+func TestTracerDataStreamsHTTPPropagation(t *testing.T) {
+	t.Setenv("DD_DATA_STREAMS_ENABLED", "true")
+	for _, setting := range []string{"DD_TRACE_PROPAGATION_STYLE_INJECT", "DD_TRACE_PROPAGATION_STYLE"} {
+		t.Run(setting, func(t *testing.T) {
+			t.Setenv(setting, "none")
+			mt := Start()
+			defer mt.Stop()
+			assert.True(t, dsmhttp.Enabled())
+			assert.False(t, dsmhttp.Propagation())
+		})
+	}
+	mt := Start()
+	defer mt.Stop()
+	assert.True(t, dsmhttp.Propagation())
+}
+
+func TestSentDSMPoints(t *testing.T) {
+	mt := newMockTracer()
+	defer mt.Stop()
+	mt.dsmProcessor.SetCheckpoint(context.Background(), "direction:out", "type:http")
+	points := mt.SentDSMPoints()
+	require.NotEmpty(t, points)
+	assert.Equal(t, []string{"direction:out", "type:http"}, points[0].EdgeTags)
 }

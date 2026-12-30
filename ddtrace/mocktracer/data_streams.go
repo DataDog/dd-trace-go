@@ -16,6 +16,7 @@ import (
 
 type mockDSMTransport struct {
 	backlogs []datastreams.Backlog
+	points   []datastreams.StatsPoint
 }
 
 // RoundTrip does nothing and returns a dummy response.
@@ -32,6 +33,7 @@ func (t *mockDSMTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	}
 	for _, bucket := range p.Stats {
 		t.backlogs = append(t.backlogs, bucket.Backlogs...)
+		t.points = append(t.points, bucket.Stats...)
 	}
 	return &http.Response{
 		StatusCode:    200,

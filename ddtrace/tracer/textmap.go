@@ -243,6 +243,10 @@ type chainedPropagator struct {
 	propagationBehaviorExtract string // value of DD_TRACE_PROPAGATION_BEHAVIOR_EXTRACT
 }
 
+func (p *chainedPropagator) Injects() bool {
+	return len(p.injectors) > 0
+}
+
 // getPropagators returns a list of propagators based on ps, which is a comma seperated
 // list of propagators. If the list doesn't contain any valid values, the
 // default propagator will be returned. Any invalid values in the list will log
