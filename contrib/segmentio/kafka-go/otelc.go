@@ -105,7 +105,7 @@ func (wt *WriterTracer) StartProduceSpans(ctx context.Context, w *kafka.Writer, 
 		tMsg := wrapMessage(&msgs[i])
 		//nolint:staticcheck // A nil context is wanted here, see above.
 		spans[i] = wt.tracer.StartProduceSpan(nil, tWriter, tMsg, opts...)
-		wt.tracer.SetProduceDSMCheckpoint(tMsg, tWriter)
+		wt.tracer.SetProduceDSMCheckpoint(ctx, tMsg, tWriter)
 	}
 	return func(err error) {
 		for i, span := range spans {

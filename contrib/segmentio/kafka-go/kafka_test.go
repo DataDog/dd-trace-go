@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +25,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils/dsmtest"
 
 	kafka "github.com/segmentio/kafka-go"
 	"github.com/stretchr/testify/assert"
@@ -470,4 +475,36 @@ func BenchmarkWriterStartSpan(b *testing.B) {
 		result = tr.StartProduceSpan(ctx, wrapTracingWriter(kw), wrapMessage(&msg))
 	}
 	benchSpan = result
+}
+
+func TestDataStreamsProduceInRequest(t *testing.T) {
+	message := func() []kafka.Message { return []kafka.Message{{Value: []byte("value")}} }
+	for name, produce := range map[string]func(ctx context.Context, t *testing.T, msgs []kafka.Message){
+		"writer": func(ctx context.Context, t *testing.T, msgs []kafka.Message) {
+			w := WrapWriter(testWriter(), WithDataStreams())
+			defer w.Close()
+			require.NoError(t, w.WriteMessages(ctx, msgs...))
+		},
+		"writer tracer": func(ctx context.Context, _ *testing.T, msgs []kafka.Message) {
+			w := testWriter()
+			defer w.Close()
+			NewWriterTracer(w, WithDataStreams()).StartProduceSpans(ctx, w, msgs)(nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mt := dsmtest.Start(t)
+			_, ctx, finish := httptrace.StartRequestSpan(httptest.NewRequest(http.MethodPost, "/orders", nil))
+			defer finish(http.StatusOK, nil)
+			produce(ctx, t, message())
+			produce(context.Background(), t, message())
+
+			parents := map[uint64]int{}
+			for _, c := range mt.Checkpoints() {
+				if strings.HasPrefix(c.Tags, "direction:out,") {
+					parents[c.Parent] += c.Count
+				}
+			}
+			assert.Equal(t, map[uint64]int{mt.Only(dsmtest.HTTPIn).Hash: 1, 0: 1}, parents)
+		})
+	}
 }

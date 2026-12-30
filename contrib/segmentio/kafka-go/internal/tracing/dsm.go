@@ -11,6 +11,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/datastreams/options"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/dsm"
 )
 
 func (tr *Tracer) SetConsumeDSMCheckpoint(msg Message) {
@@ -41,7 +42,7 @@ func (tr *Tracer) SetConsumeDSMCheckpoint(msg Message) {
 	}
 }
 
-func (tr *Tracer) SetProduceDSMCheckpoint(msg Message, writer Writer) {
+func (tr *Tracer) SetProduceDSMCheckpoint(ctx context.Context, msg Message, writer Writer) {
 	if !tr.dataStreamsEnabled || msg == nil {
 		return
 	}
@@ -59,7 +60,7 @@ func (tr *Tracer) SetProduceDSMCheckpoint(msg Message, writer Writer) {
 	}
 	carrier := MessageCarrier{msg}
 	ctx, ok := tracer.SetDataStreamsCheckpointWithParams(
-		datastreams.ExtractFromBase64Carrier(context.Background(), carrier),
+		datastreams.ExtractFromBase64Carrier(dsm.RequestContext(ctx), carrier),
 		options.CheckpointParams{PayloadSize: getProducerMsgSize(msg)},
 		edges...,
 	)

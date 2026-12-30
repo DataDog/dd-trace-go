@@ -180,7 +180,7 @@ func (w *KafkaWriter) WriteMessages(ctx context.Context, msgs ...kafka.Message) 
 		tMsg := wrapMessage(&msgs[i])
 		tWriter := wrapTracingWriter(w.Writer)
 		spans[i] = w.tracer.StartProduceSpan(ctx, tWriter, tMsg)
-		w.tracer.SetProduceDSMCheckpoint(tMsg, tWriter)
+		w.tracer.SetProduceDSMCheckpoint(ctx, tMsg, tWriter)
 	}
 	err := w.Writer.WriteMessages(traceMark(ctx, w.Writer), msgs...)
 	for i, span := range spans {

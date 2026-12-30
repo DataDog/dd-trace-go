@@ -219,7 +219,7 @@ aspects:
               tMsg := __dd_wrapMessage(&{{ $msgs }}[i])
               tWriter := __dd_wrapTracingWriter({{ $w }})
               spans[i] = {{ $w }}.__dd_tracer.StartProduceSpan(nil, tWriter, tMsg, spanOpts...)
-              {{ $w }}.__dd_tracer.SetProduceDSMCheckpoint(tMsg, tWriter)
+              {{ $w }}.__dd_tracer.SetProduceDSMCheckpoint({{ $ctx }}, tMsg, tWriter)
             }
 
             defer func() {
