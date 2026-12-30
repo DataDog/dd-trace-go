@@ -16,6 +16,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	"github.com/DataDog/dd-trace-go/v2/internal/clientip"
+	"github.com/DataDog/dd-trace-go/v2/internal/httpsemconv"
 )
 
 // ServeConfig specifies the tracing configuration when using TraceAndServe.
@@ -116,6 +117,10 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 	span, ctx, finishSpans := startRequestSpan(r, ipTags, opts...)
 	rw, ddrw := wrapResponseWriter(w)
 	rt := r.WithContext(ctx)
+	var observation *serverObservation
+	if recorder := httpsemconv.Get(); recorder != nil {
+		observation = observeServerRequest(recorder, ddrw, rt)
+	}
 	var secAfterHandle func()
 	handled := false
 	if appsecEnabled {
@@ -144,6 +149,9 @@ func BeforeHandle(cfg *ServeConfig, w http.ResponseWriter, r *http.Request) (htt
 		status := ddrw.Status()
 		if panicked && !ddrw.Committed() {
 			status = http.StatusInternalServerError
+		}
+		if observation != nil {
+			observation.finish(span)
 		}
 		finishSpans(status, cfg.IsStatusError, cfg.FinishOpts...)
 		if v != nil {

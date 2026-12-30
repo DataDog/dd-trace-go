@@ -95,6 +95,14 @@ func (w *responseWriter) WriteHeader(status int) {
 
 // Unwrap returns the underlying wrapped http.ResponseWriter.
 func (w *responseWriter) Unwrap() http.ResponseWriter {
+	return w.underlying()
+}
+
+// underlying returns the writer that was wrapped, without the byte counter.
+func (w *responseWriter) underlying() http.ResponseWriter {
+	if c, ok := w.ResponseWriter.(*countingResponseWriter); ok {
+		return c.ResponseWriter
+	}
 	return w.ResponseWriter
 }
 
@@ -104,11 +112,12 @@ func (w *responseWriter) Unwrap() http.ResponseWriter {
 // because the writer below can ignore the Flush: gzhttp does this when nothing
 // is written yet. A Flush that panics records nothing.
 func (w *responseWriter) flush() {
-	w.ResponseWriter.(http.Flusher).Flush()
+	next := w.underlying()
+	next.(http.Flusher).Flush()
 	if w.committed || w.opaque {
 		return
 	}
-	onWire, final := flushIsOnWire(w.ResponseWriter)
+	onWire, final := flushIsOnWire(next)
 	if !onWire {
 		w.opaque = final
 		return
@@ -123,9 +132,12 @@ func (w *responseWriter) flush() {
 // server does not send anything more on the connection, so a block response
 // cannot reach the client.
 func (w *responseWriter) hijack() (net.Conn, *bufio.ReadWriter, error) {
-	c, rw, err := w.ResponseWriter.(http.Hijacker).Hijack()
+	c, rw, err := w.underlying().(http.Hijacker).Hijack()
 	if err == nil {
 		w.committed = true
+		if counter, ok := w.ResponseWriter.(*countingResponseWriter); ok {
+			counter.hijacked.Store(true)
+		}
 	}
 	return c, rw, err
 }
