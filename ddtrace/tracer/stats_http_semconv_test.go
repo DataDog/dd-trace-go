@@ -436,3 +436,33 @@ func TestFlushAndSendHTTPSemconvOverflowTelemetry(t *testing.T) {
 	calls := testStats.GetCallsByName("datadog.tracer.stats.collapsed_spans")
 	assert.Equal(t, int64(1), testStats.CountCallsByTag(calls, "collapsed:http_semconv_attributes"))
 }
+
+func BenchmarkConcentratorHTTPSemconv(b *testing.B) {
+	for _, bm := range []struct {
+		name string
+		gate bool
+	}{{"gate-off", false}, {"gate-on", true}} {
+		b.Run(bm.name, func(b *testing.B) {
+			cfg, err := newTestConfig(withNoopInfoHTTPClient())
+			require.NoError(b, err)
+			c := newConcentrator(cfg, testSemconvBucketSize, &statsd.NoOpClientDirect{})
+			if bm.gate {
+				c.httpSemconv = newHTTPSemconvAggregator(testSemconvBucketSize)
+			}
+			spans := []*Span{
+				newHTTPTestSpan(ext.SpanTypeWeb, serverSpanMeta(), nil),
+				newHTTPTestSpan(ext.SpanTypeHTTP, clientSpanMeta(), map[string]float64{ext.ServerPort: 443}),
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, s := range spans {
+					ss, ok := c.newTracerStatSpan(s, nil)
+					if ok {
+						c.add(ss)
+					}
+				}
+			}
+		})
+	}
+}
