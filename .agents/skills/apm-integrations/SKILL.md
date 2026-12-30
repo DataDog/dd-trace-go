@@ -5,7 +5,8 @@ description: |
   debugging a contrib integration or its Orchestrion and otelc auto-instrumentation.
   Triggers: "add a new integration", "instrument a library", "contrib", "contrib module",
   "orchestrion", "orchestrion.yml", "otelc", "otelc.yaml", "auto-instrumentation", "join point",
-  "wrap-expression", "wrap_call", "inject_hooks", "_integration test".
+  "wrap-expression", "wrap_call", "inject_hooks", "_integration test", "manifest.yaml",
+  "integration manifest".
 ---
 
 # dd-trace-go APM integrations
@@ -16,13 +17,15 @@ hand. Each is a nested Go module under `/contrib`.
 - [`/contrib/INTEGRATIONS.md`](/contrib/INTEGRATIONS.md), the authoring guide.
 - [`/contrib/ORCHESTRION.md`](/contrib/ORCHESTRION.md), the Orchestrion auto-instrumentation guide.
 - [`/contrib/OTELC.md`](/contrib/OTELC.md), the otelc auto-instrumentation guide.
+- [`/contrib/MANIFESTS.md`](/contrib/MANIFESTS.md), the `manifest.yaml` guide.
 
 Every rule lives in those guides, not here. Open the linked section, not the whole file. Read
 INTEGRATIONS.md end to end only when building a new integration from scratch. For reviewing or
 debugging an existing integration, skip the workflow and open the section that matches the change:
 [§5](/contrib/INTEGRATIONS.md#5-spans-tags-and-naming) for spans, tags, and naming,
-[§10](/contrib/INTEGRATIONS.md#10-testing) for tests, and
-[ORCHESTRION.md](/contrib/ORCHESTRION.md) or [OTELC.md](/contrib/OTELC.md) for weaving problems.
+[§10](/contrib/INTEGRATIONS.md#10-testing) for tests,
+[ORCHESTRION.md](/contrib/ORCHESTRION.md) or [OTELC.md](/contrib/OTELC.md) for weaving problems, and
+[MANIFESTS.md](/contrib/MANIFESTS.md) for `manifest.yaml`.
 
 ## Workflow
 
@@ -51,5 +54,9 @@ debugging an existing integration, skip the workflow and open the section that m
    [otelc tests](/contrib/OTELC.md#integration-tests)
 9. Write tests and a package-level `Example`.
    [§10](/contrib/INTEGRATIONS.md#10-testing)
-10. Run the pre-PR command sequence and commit everything it produces.
+10. Write `manifest.yaml`. Fetch the public v1 JSON Schema for the allowed values, and validate the
+    file against it.
+    [Add a manifest](/contrib/MANIFESTS.md#add-a-manifest),
+    [Validate a manifest](/contrib/MANIFESTS.md#validate-a-manifest)
+11. Run the pre-PR command sequence and commit everything it produces.
     [§11](/contrib/INTEGRATIONS.md#11-before-you-open-a-pr)
