@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 
 	"github.com/DataDog/datadog-agent/pkg/remoteconfig/state"
@@ -957,4 +958,20 @@ func TestPollCallbackRegisterDuringStopWait(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("RegisterProduct blocked on clientMux")
 	}
+}
+
+func TestRequestsSkipDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	var allowed []bool
+	cfg := recordingClientConfig(t, nil)
+	next := cfg.HTTP.Transport
+	cfg.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		allowed = append(allowed, dsmhttp.Allowed(r.Context()))
+		return next.RoundTrip(r)
+	})
+	client, err := newClient(cfg)
+	require.NoError(t, err)
+	client.updateState()
+	assert.Equal(t, []bool{false}, allowed)
 }

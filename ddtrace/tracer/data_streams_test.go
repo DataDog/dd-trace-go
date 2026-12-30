@@ -7,6 +7,8 @@ package tracer
 
 import (
 	"context"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -177,4 +179,79 @@ func TestTrackDataStreamsTransactionWarnsOnce(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(logs, "TrackDataStreamsTransactionAt is a no-op"),
 		"expected exactly one warning for TrackDataStreamsTransactionAt, got logs:\n%s", logs)
 	assert.Contains(t, logs, "transaction tracking has been removed")
+}
+
+type ownRequestsRoundTripper struct {
+	mu      sync.Mutex
+	allowed map[string]bool
+}
+
+func (rt *ownRequestsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		_, _ = io.Copy(io.Discard, req.Body)
+		req.Body.Close()
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	rt.allowed[req.URL.Path] = rt.allowed[req.URL.Path] || dsmhttp.Allowed(req.Context())
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{
+			"endpoints":["/v0.4/traces","/v0.6/stats","/v0.7/config","/telemetry/proxy/"],
+			"client_drop_p0s":true
+		}`)),
+	}, nil
+}
+
+func TestOwnRequestsSkipDataStreams(t *testing.T) {
+	t.Setenv("DD_DATA_STREAMS_ENABLED", "true")
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "true")
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+
+	rt := &ownRequestsRoundTripper{allowed: map[string]bool{}}
+	require.NoError(t, Start(WithHTTPClient(&http.Client{Transport: rt}), WithStatsComputation(true), WithLogStartup(true), withNoopStats()))
+	StartSpan("web.request").Finish()
+	SetDataStreamsCheckpoint(context.Background(), "direction:in", "type:http")
+	Flush()
+	Stop()
+
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, path := range []string{
+		"/info",
+		"/v0.4/traces",
+		"/v0.6/stats",
+		"/v0.7/config",
+		"/v0.1/pipeline_stats",
+		"/telemetry/proxy/api/v2/apmtelemetry",
+	} {
+		assert.Contains(t, rt.allowed, path)
+	}
+	for path, allowed := range rt.allowed {
+		assert.False(t, allowed, path)
+	}
+}
+
+func TestCIVisibilityRequestsSkipDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	rt := &ownRequestsRoundTripper{allowed: map[string]bool{}}
+	cfg, err := newTestConfig(WithHTTPClient(&http.Client{Transport: rt}))
+	require.NoError(t, err)
+	transport := newCiVisibilityTransport(cfg)
+	transport.testCycleURLPath = "http://agent.test/citestcycle"
+	rt.allowed = map[string]bool{}
+	_, err = transport.send(newSingleEventCIVisibilityPayload(t))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"/citestcycle": false}, rt.allowed)
+}
+
+func TestStartupCheckSkipsDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	rt := &ownRequestsRoundTripper{allowed: map[string]bool{}}
+	require.NoError(t, checkEndpoint(&http.Client{Transport: rt}, "http://agent.test/v0.4/traces", traceProtocolV04, nil))
+	assert.Equal(t, map[string]bool{"/v0.4/traces": false}, rt.allowed)
 }

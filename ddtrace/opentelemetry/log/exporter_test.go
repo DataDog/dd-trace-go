@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	internallog "github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
@@ -330,4 +331,23 @@ func TestOTLPLogsDuplicatePathWarning(t *testing.T) {
 			}
 		})
 	}
+}
+
+type contextExporter struct {
+	sdklog.Exporter
+	ctx context.Context
+}
+
+func (e *contextExporter) Export(ctx context.Context, _ []sdklog.Record) error {
+	e.ctx = ctx
+	return nil
+}
+
+func TestExportSkipsDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	inner := &contextExporter{}
+	exporter := &telemetryExporter{Exporter: inner, telemetry: NewLogsExportTelemetry("http", "protobuf")}
+	require.NoError(t, exporter.Export(context.Background(), nil))
+	assert.False(t, dsmhttp.Allowed(inner.ctx))
 }

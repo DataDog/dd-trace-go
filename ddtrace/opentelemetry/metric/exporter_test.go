@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -219,4 +220,23 @@ func TestExportIntervalAndTimeoutOptions(t *testing.T) {
 			assert.Equal(t, internalconfig.Get().RuntimeMetricsExportInterval(), newConfig().exportInterval)
 		})
 	}
+}
+
+type contextExporter struct {
+	metric.Exporter
+	ctx context.Context
+}
+
+func (e *contextExporter) Export(ctx context.Context, _ *metricdata.ResourceMetrics) error {
+	e.ctx = ctx
+	return nil
+}
+
+func TestExportSkipsDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	inner := &contextExporter{}
+	exporter := &telemetryExporter{Exporter: inner, telemetry: NewMetricsExportTelemetry("http", "protobuf")}
+	require.NoError(t, exporter.Export(context.Background(), &metricdata.ResourceMetrics{}))
+	assert.False(t, dsmhttp.Allowed(inner.ctx))
 }

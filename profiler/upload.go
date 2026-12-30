@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion"
@@ -121,7 +122,7 @@ func (p *profiler) doRequest(bat batch) error {
 	req.Header.Set(headerEVPOriginVersion, version.Tag)
 	req.Header.Set("Content-Type", contentType)
 
-	resp, err := p.cfg.httpClient.Do(req)
+	resp, err := p.cfg.httpClient.Do(dsmhttp.SkipRequest(req))
 	if err != nil {
 		return &retriableError{err}
 	}

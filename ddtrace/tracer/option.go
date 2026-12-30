@@ -34,6 +34,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	appsecconfig "github.com/DataDog/dd-trace-go/v2/internal/appsec/config"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -615,7 +616,7 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 		return agentFeatures{}, fmt.Errorf("creating /info request: %w", err)
 	}
 	setContainerHeaders(req.Header)
-	resp, err := httpClient.Do(req)
+	resp, err := httpClient.Do(dsmhttp.SkipRequest(req))
 	if err != nil {
 		return agentFeatures{}, fmt.Errorf("loading features: %w", err)
 	}

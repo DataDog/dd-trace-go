@@ -21,6 +21,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	appsechttpsec "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/httpsec"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/dsm"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -126,6 +127,10 @@ func middlewareWithDetach(cfg *config) func(c *fiber.Ctx, detached *bool) error 
 			tracer.Tag(ext.SpanKind, ext.SpanKindServer),
 		)
 		span, ctx := tracer.StartSpanFromContext(c.UserContext(), cfg.spanName, opts...)
+		ctx = dsm.ServerHTTP(ctx, span, c.Method(), 1, h)
+		if key, mark := dsm.ServerMark(ctx); mark != nil {
+			c.Context().SetUserValue(key, mark)
+		}
 
 		defer span.Finish()
 

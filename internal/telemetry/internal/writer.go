@@ -21,6 +21,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/bazel"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/hostname"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -311,7 +312,7 @@ func (w *writer) Flush(payload transport.Payload) ([]EndpointRequestResult, erro
 		)
 
 		request.Body = sumReaderCloser
-		response, err := w.httpClient.Do(request)
+		response, err := w.httpClient.Do(dsmhttp.SkipRequest(request))
 		if err != nil {
 			results = append(results, EndpointRequestResult{Error: err, RequestAttempted: true})
 			continue

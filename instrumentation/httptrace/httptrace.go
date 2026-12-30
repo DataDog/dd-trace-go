@@ -21,6 +21,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	appsechttpsec "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/httpsec"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/dsm"
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/clientip"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
@@ -146,6 +147,7 @@ func startRequestSpan(r *http.Request, ipTags map[string]string, opts ...tracer.
 	}
 
 	span, ctx := tracer.StartSpanFromContext(requestContext, instr.OperationName(instrumentation.ComponentServer, nil), nopts...)
+	ctx = dsm.ServerHTTP(ctx, span, r.Method, r.ProtoMajor, r.Header)
 	return span, ctx, func(status int, errorFn func(int) bool, opts ...tracer.FinishOption) {
 		finishRequestSpan(span, status, errorFn, otelSemanticsEnabled, opts...)
 		if inferredProxySpan != nil {

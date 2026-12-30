@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
@@ -377,7 +378,7 @@ func (c *Client) updateState() {
 		req.Header.Set("Datadog-Entity-ID", internal.EntityID())
 	}
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.HTTP.Do(dsmhttp.SkipRequest(req))
 	if err != nil {
 		log.Debug("remoteconfig: http request error: %s", err.Error())
 		return

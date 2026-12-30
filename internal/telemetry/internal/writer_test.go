@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/bazel"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/internal/transport"
 )
@@ -520,4 +521,31 @@ func TestWriterParallel(t *testing.T) {
 
 	assert.EqualValues(t, numRequests*2, marshalJSONCalled.Load())
 	assert.EqualValues(t, numRequests*2, payloadReceived.Load())
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestWriter_Flush_SkipsDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	req, err := http.NewRequest(http.MethodPost, "http://agent.test/telemetry", nil)
+	require.NoError(t, err)
+	var allowed []bool
+	w, err := NewWriter(WriterConfig{
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			allowed = append(allowed, dsmhttp.Allowed(r.Context()))
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})},
+		Endpoints: []*http.Request{req},
+	})
+	require.NoError(t, err)
+	_, err = w.Flush(&testPayload{
+		RequestTypeValue: "test",
+		marshalJSON:      func() ([]byte, error) { return []byte(`{}`), nil },
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []bool{false}, allowed)
 }

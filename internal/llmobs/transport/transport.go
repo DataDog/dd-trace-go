@@ -24,6 +24,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 )
@@ -316,7 +317,7 @@ func (c *Transport) request(ctx context.Context, method, path, subdomain string,
 		defer cancel()
 		req = req.WithContext(timeoutCtx)
 
-		resp, err := c.httpClient.Do(req)
+		resp, err := c.httpClient.Do(dsmhttp.SkipRequest(req))
 		if err != nil {
 			last = requestResult{attempts: attempts, retriable: ctx.Err() == nil}
 			return requestResult{}, err
