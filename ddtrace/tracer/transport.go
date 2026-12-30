@@ -22,6 +22,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/internal/tracerstats"
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 
@@ -322,6 +323,7 @@ const staleConnRetryAttempts = 6
 // Idempotency-Key header, so a duplicate payload is harmless. We only retry
 // on the narrow set of errors that signal a connection torn down by the peer.
 func (t *httpTransport) doWithStaleConnRetry(req *http.Request) (*http.Response, error) {
+	req = dsmhttp.SkipRequest(req)
 	resp, err := t.client.Do(req)
 	for range staleConnRetryAttempts {
 		// req.GetBody is nil when the caller did not set it explicitly and

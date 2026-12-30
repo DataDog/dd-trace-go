@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/httpsec"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec/emitter/waf"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 )
 
 var _ io.Closer = (*RequestState)(nil)
@@ -56,6 +57,8 @@ func newRequestState(request *http.Request, clientIP netip.Addr, bodyLimit int, 
 	if blockingUnavailable {
 		request = request.WithContext(waf.ContextWithBlockingUnavailable(request.Context()))
 	}
+
+	request = dsmhttp.SkipRequest(request)
 
 	fakeResponseWriter := newFakeResponseWriter()
 	// BeforeHandle can already block on the request headers, which is delivered

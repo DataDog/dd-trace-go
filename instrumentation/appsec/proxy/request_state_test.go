@@ -10,12 +10,15 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"sync"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/waf/actions"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils/dsmtest"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 )
 
 func TestFakeResponseWriterReportsBlockMessageFailure(t *testing.T) {
@@ -134,5 +137,19 @@ func TestResourceName(t *testing.T) {
 				t.Fatalf("resourceName() = (%q, %q), want (%q, %q)", resource, endpoint, tc.resource, tc.endpoint)
 			}
 		})
+	}
+}
+
+func TestRequestSkipsDataStreams(t *testing.T) {
+	mt := dsmtest.Start(t)
+	state, _ := newRequestState(httptest.NewRequest(http.MethodGet, "/", nil), netip.Addr{}, 0, "test", false, false, nil)
+	if err := state.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if dsmhttp.Allowed(state.Context) {
+		t.Fatal("the request of a proxied client is recorded in Data Streams")
+	}
+	if counts := mt.Counts(); len(counts) != 0 {
+		t.Fatalf("checkpoints = %v, want none", counts)
 	}
 }

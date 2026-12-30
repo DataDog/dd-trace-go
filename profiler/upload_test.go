@@ -6,6 +6,7 @@
 package profiler
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httpmem"
 	maininternal "github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
@@ -222,4 +224,27 @@ func TestProcessTags(t *testing.T) {
 		profile := doOneShortProfileUpload(t)
 		assert.Empty(t, profile.event.ProcessTags)
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestUploadSkipsDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	allowed := make(chan bool, 1)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if strings.HasSuffix(r.URL.Path, "/profiling/v1/input") {
+			select {
+			case allowed <- dsmhttp.Allowed(r.Context()):
+			default:
+			}
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	require.NoError(t, Start(WithHTTPClient(client), WithProfileTypes(), WithPeriod(10*time.Millisecond)))
+	defer Stop()
+	assert.False(t, <-allowed)
 }

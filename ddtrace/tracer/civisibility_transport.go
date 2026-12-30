@@ -21,6 +21,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/bazel"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils/telemetry"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/urlsanitizer"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
@@ -195,7 +196,7 @@ func (t *ciVisibilityTransport) send(p payload) (body io.ReadCloser, err error) 
 	log.Debug("ciVisibilityTransport: sending transport request: %d bytes", buffer.Len())
 
 	startTime := time.Now()
-	response, err := t.httpClient.Do(req)
+	response, err := t.httpClient.Do(dsmhttp.SkipRequest(req))
 	telemetry.EndpointPayloadRequestsMs(telemetry.TestCycleEndpointType, float64(time.Since(startTime).Milliseconds()))
 	if err != nil {
 		return nil, err

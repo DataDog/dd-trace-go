@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlplog/otlploggrpc"
@@ -57,7 +58,7 @@ var _ sdklog.Exporter = (*telemetryExporter)(nil)
 
 // Export implements sdklog.Exporter.
 func (e *telemetryExporter) Export(ctx context.Context, records []sdklog.Record) error {
-	err := e.Exporter.Export(ctx, records)
+	err := e.Exporter.Export(dsmhttp.Skip(ctx), records)
 	// Record the number of log records exported (success or failure)
 	// This matches the RFC requirement to track log_records counter
 	if len(records) > 0 {

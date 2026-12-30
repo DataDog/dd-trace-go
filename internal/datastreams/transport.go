@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"github.com/tinylib/msgp/msgp"
@@ -74,7 +75,7 @@ func (t *httpTransport) sendPipelineStats(p *StatsPayload) error {
 	for header, value := range t.headers {
 		req.Header.Set(header, value)
 	}
-	resp, err := t.client.Do(req)
+	resp, err := t.client.Do(dsmhttp.SkipRequest(req))
 	if err != nil {
 		return err
 	}

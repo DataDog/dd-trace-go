@@ -12,6 +12,7 @@ import (
 	"time"
 
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
@@ -43,7 +44,7 @@ type telemetryExporter struct {
 // Export implements metric.Exporter.
 func (e *telemetryExporter) Export(ctx context.Context, rm *metricdata.ResourceMetrics) error {
 	e.telemetry.RecordAttempt()
-	err := e.Exporter.Export(ctx, rm)
+	err := e.Exporter.Export(dsmhttp.Skip(ctx), rm)
 	if err == nil {
 		e.telemetry.RecordSuccess()
 	}

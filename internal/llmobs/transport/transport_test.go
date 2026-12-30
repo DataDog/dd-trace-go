@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs/config"
 )
 
@@ -394,4 +395,21 @@ func TestResponseBodySizeLimit(t *testing.T) {
 		assert.Less(t, srv.written.Load(), int64(total),
 			"server should have been cut off before sending the whole body")
 	})
+}
+
+func TestRequestsSkipDataStreams(t *testing.T) {
+	dsmhttp.SetEnabled(true)
+	defer dsmhttp.SetEnabled(false)
+	var allowed []bool
+	tr := &Transport{
+		httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			allowed = append(allowed, dsmhttp.Allowed(req.Context()))
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		})},
+		testBaseURL: "http://agent.test",
+		agentless:   true,
+	}
+	_, err := tr.PushSpanEventsWithResult(context.Background(), []*LLMObsSpanEvent{{TraceID: "trace", SpanID: "span"}})
+	require.NoError(t, err)
+	assert.Equal(t, []bool{false}, allowed)
 }

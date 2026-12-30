@@ -20,6 +20,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/internal/appsec"
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/orchestrion"
@@ -149,7 +150,7 @@ func checkEndpoint(c *http.Client, endpoint string, protocol float64, extraHeade
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}
-	res, err := c.Do(req)
+	res, err := c.Do(dsmhttp.SkipRequest(req))
 	if err != nil {
 		return err
 	}
