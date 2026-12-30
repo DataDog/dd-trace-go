@@ -119,6 +119,9 @@ type upperHexEntry struct {
 // of locally-generated 128-bit trace IDs (<32-bit unix seconds><32 bits zero>).
 var upperHexCache atomic.Pointer[upperHexEntry]
 
+// UpperHex returns the upper 64 bits of the trace ID as 16 hexadecimal characters.
+// It reuses the full encoding when available. Otherwise, IDs with the local timestamp
+// format share a cache keyed by Unix seconds. Other IDs use the full encoding.
 func (t *traceID) UpperHex() string {
 	if t.hexEncoded != "" {
 		return t.hexEncoded[:16]

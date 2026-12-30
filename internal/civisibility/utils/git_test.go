@@ -974,6 +974,14 @@ func TestGetBaseBranchShaWithCIBaseBranch(t *testing.T) {
 // still find where the source branch left its base branch, after the base
 // branch moved on, without losing history that was already enough.
 func TestGetBaseBranchShaInShallowClones(t *testing.T) {
+	// CI metadata belongs to the outer checkout, not to any of these origins.
+	originalGetProviderTagsFunc := getProviderTagsFunc
+	getProviderTagsFunc = func() map[string]string {
+		t.Error("fixture must not read CI provider metadata")
+		return map[string]string{constants.GitHeadCommit: strings.Repeat("f", 40)}
+	}
+	t.Cleanup(func() { getProviderTagsFunc = originalGetProviderTagsFunc })
+
 	const day = 24 * time.Hour
 	tests := []struct {
 		name string
@@ -1075,15 +1083,11 @@ func TestGetBaseBranchShaInShallowClones(t *testing.T) {
 
 				t.Chdir(checkout)
 				resetGitCommandCachesForTesting(t)
-				ResetCITags()
-				t.Cleanup(ResetCITags)
-				AddCITags(constants.GitPrBaseBranch, prBaseBranch)
-				// The CI running these tests can give a head commit of its own.
 				headCommit := ""
 				if tt.pullRequest {
 					headCommit = feature
 				}
-				AddCITags(constants.GitHeadCommit, headCommit)
+				setBaseBranchCITags(t, prBaseBranch, headCommit)
 
 				sha, err := GetBaseBranchSha("")
 				if tt.noBase {
@@ -1131,10 +1135,7 @@ func TestGetBaseBranchShaAfterTheGitUploadCompletesTheHistory(t *testing.T) {
 	pushCheckout(t, origin, checkout, feature, main)
 	t.Chdir(checkout)
 	resetGitCommandCachesForTesting(t)
-	ResetCITags()
-	t.Cleanup(ResetCITags)
-	AddCITags(constants.GitPrBaseBranch, "")
-	AddCITags(constants.GitHeadCommit, "")
+	setBaseBranchCITags(t, "", "")
 
 	require.True(t, isGitFound())
 	testBinary, err := os.Executable()
@@ -1219,10 +1220,7 @@ func TestGetBaseBranchShaDeepensOnlyTheComparedHistory(t *testing.T) {
 	require.Len(t, strings.Fields(string(shallow)), unrelated+1)
 	t.Chdir(checkout)
 	resetGitCommandCachesForTesting(t)
-	ResetCITags()
-	t.Cleanup(ResetCITags)
-	AddCITags(constants.GitPrBaseBranch, "")
-	AddCITags(constants.GitHeadCommit, "")
+	setBaseBranchCITags(t, "", "")
 	trace := filepath.Join(root, "trace.log")
 	t.Setenv("GIT_TRACE", trace)
 
@@ -1236,6 +1234,17 @@ func TestGetBaseBranchShaDeepensOnlyTheComparedHistory(t *testing.T) {
 	assert.Equal(t, "true", runFixtureGit(t, checkout, "rev-parse", "--is-shallow-repository"))
 }
 
+// setBaseBranchCITags keeps fixture checkouts from loading the outer CI's git metadata.
+func setBaseBranchCITags(t *testing.T, prBaseBranch, headCommit string) {
+	t.Helper()
+	ResetCITags()
+	t.Cleanup(ResetCITags)
+	originalCiTags = map[string]string{
+		constants.GitPrBaseBranch: prBaseBranch,
+		constants.GitHeadCommit:   headCommit,
+	}
+}
+
 // useBaseBranchCheckout changes to checkout and resets what base branch
 // detection caches, with prBaseBranch as the CI's pull request base branch and
 // no head commit. It returns a function that counts, in git's trace of the
@@ -1244,10 +1253,7 @@ func useBaseBranchCheckout(t *testing.T, checkout, prBaseBranch string) (count f
 	t.Helper()
 	t.Chdir(checkout)
 	resetGitCommandCachesForTesting(t)
-	ResetCITags()
-	t.Cleanup(ResetCITags)
-	AddCITags(constants.GitPrBaseBranch, prBaseBranch)
-	AddCITags(constants.GitHeadCommit, "")
+	setBaseBranchCITags(t, prBaseBranch, "")
 	trace := filepath.Join(t.TempDir(), "trace.log")
 	t.Setenv("GIT_TRACE", trace)
 	return func(prefix string) int {
