@@ -245,7 +245,9 @@ func TestDataStreamsNestedHandlers(t *testing.T) {
 	inner.HandleFunc("/", func(http.ResponseWriter, *http.Request) {})
 	forward := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://internal/next", nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		inner.ServeHTTP(w, next)
 	})
 	for name, handler := range map[string]http.Handler{
@@ -580,7 +582,9 @@ func TestDataStreamsPropagationStyleNone(t *testing.T) {
 			client := &http.Client{Transport: layers([]RoundTripperOption{WithPropagation(true)}, WrapRoundTripper(http.DefaultTransport))}
 			outer := WrapHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 				req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, target.URL+"/redirect", nil)
-				require.NoError(t, err)
+				if !assert.NoError(t, err) {
+					return
+				}
 				req.Header = r.Header.Clone()
 				do(t, client, req)
 			}), "service", "resource")
@@ -652,7 +656,9 @@ func TestDataStreamsCallBlockedByAppSec(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/?value=169.254.169.254", nil)
 	TraceAndServe(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, "http://169.254.169.254", nil)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		resp, err := client.RoundTrip(req)
 		if !assert.True(t, events.IsSecurityError(err)) && resp != nil {
 			resp.Body.Close()
