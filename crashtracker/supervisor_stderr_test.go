@@ -32,6 +32,25 @@ func TestStderrLineScannerKeepsLastCrashLines(t *testing.T) {
 	}
 }
 
+func TestStderrLineScannerRaceReportAcrossChunks(t *testing.T) {
+	var scanner stderrLineScanner
+	chunks := []string{
+		"fatal error: concurrent map writes\n" + stderrRaceReportSeparator[:8],
+		stderrRaceReportSeparator[8:] + "\nWARNING: DATA ",
+		"RACE\nRead at 0x1 by goroutine",
+		" 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+			"Previous write at 0x2 by goroutine ",
+		"9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+			stderrRaceReportSeparator + "\n\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+	}
+	for _, chunk := range chunks {
+		scanner.scan([]byte(chunk))
+	}
+	if got, want := scanner.snapshot().fatal, "fatal error: concurrent map writes"; got != want {
+		t.Errorf("fatal = %q, want %q", got, want)
+	}
+}
+
 func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
@@ -105,6 +124,37 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			name: "invalid_race_access_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
 				"Write at 0xinvalid by goroutine 7:\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_access_stacks_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\nPrevious write at 0x2 by goroutine 9:\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_previous_access_stack_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_closing_separator_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+				"\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "invalid_previous_race_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0xinvalid by goroutine 9:\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
 			want: "",
 		},
 		{
