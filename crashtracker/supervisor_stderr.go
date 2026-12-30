@@ -44,6 +44,7 @@ const (
 	stderrFatalHeader
 	stderrFatalBlank
 	stderrFatalRaceWarning
+	stderrFatalRaceAccess
 	stderrFatalRaceBody
 )
 
@@ -126,6 +127,14 @@ func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 		}
 	case stderrFatalRaceWarning:
 		if bytes.Equal(line, []byte(stderrRaceReportWarning)) {
+			l.fatalState = stderrFatalRaceAccess
+		} else {
+			l.pendingFatal = ""
+			l.fatalState = stderrFatalNone
+		}
+		return true
+	case stderrFatalRaceAccess:
+		if isRaceAccessLine(line) {
 			l.fatalState = stderrFatalRaceBody
 		} else {
 			l.pendingFatal = ""
@@ -139,6 +148,34 @@ func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 		return true
 	}
 	return false
+}
+
+func isRaceAccessLine(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("Read at 0x")) && !bytes.HasPrefix(line, []byte("Write at 0x")) {
+		return false
+	}
+	_, rest, ok := bytes.Cut(line, []byte("0x"))
+	if !ok {
+		return false
+	}
+	address, rest, ok := bytes.Cut(rest, []byte(" by goroutine "))
+	if !ok || len(address) == 0 || len(rest) < 2 || rest[len(rest)-1] != ':' {
+		return false
+	}
+	for _, digit := range address {
+		decimal := digit >= '0' && digit <= '9'
+		lowerHex := digit >= 'a' && digit <= 'f'
+		upperHex := digit >= 'A' && digit <= 'F'
+		if !decimal && !lowerHex && !upperHex {
+			return false
+		}
+	}
+	for _, digit := range rest[:len(rest)-1] {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func isQualifyingSignalHeader(line []byte) bool {

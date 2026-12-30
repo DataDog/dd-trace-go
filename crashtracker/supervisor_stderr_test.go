@@ -78,6 +78,18 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "empty_race_report_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "invalid_race_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0xinvalid by goroutine 7:\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
 			name:  "long_prefix_does_not_leak_across_newline",
 			input: strings.Repeat("x", maxStderrLineSize+10) + "\nfatal error: concurrent map writes\n\ngoroutine 1 [running]:",
 			want:  "fatal error: concurrent map writes",
