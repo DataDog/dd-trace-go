@@ -161,6 +161,15 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "race_report_does_not_use_creation_stack_as_access_stack",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\n" +
+				"Goroutine 9 (running) created at:\n  main.startWorker()\n" +
+				"    /app/main.go:20 +0x1\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
 			name: "race_report_without_closing_separator_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
 				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +

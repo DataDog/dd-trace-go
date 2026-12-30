@@ -230,10 +230,16 @@ func (l *stderrCrashLines) rememberPreviousRaceAccessFrame(line []byte) bool {
 
 func isRaceStackBoundary(line []byte) bool {
 	return bytes.Equal(line, []byte(stderrRaceReportSeparator)) ||
+		isRaceGoroutineCreationHeader(line) ||
 		bytes.HasPrefix(line, []byte("Read at 0x")) ||
 		bytes.HasPrefix(line, []byte("Write at 0x")) ||
 		bytes.HasPrefix(line, []byte("Previous read at 0x")) ||
 		bytes.HasPrefix(line, []byte("Previous write at 0x"))
+}
+
+func isRaceGoroutineCreationHeader(line []byte) bool {
+	return bytes.HasPrefix(line, []byte("Goroutine ")) &&
+		bytes.HasSuffix(line, []byte(") created at:"))
 }
 
 func (l *stderrCrashLines) discardPendingFatal() {
