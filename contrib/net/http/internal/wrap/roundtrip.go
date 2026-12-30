@@ -225,6 +225,12 @@ func ObserveRoundTrip(cfg *config.RoundTripperConfig, req *http.Request) (*http.
 		}
 	}
 
+	// Observe last, so that blocked requests are not counted.
+	var observation *clientObservation
+	if recorder := semconvRecorder(); recorder != nil {
+		observation = observeClientRequest(recorder, req)
+	}
+
 	after := func(resp *http.Response, err error) (*http.Response, error) {
 		if afterAppsec != nil {
 			afterAppsec(resp)
@@ -261,6 +267,12 @@ func ObserveRoundTrip(cfg *config.RoundTripperConfig, req *http.Request) (*http.
 		// Run the after hooks & finish the span
 		if cfg.After != nil {
 			cfg.After(resp, span)
+		}
+		if observation != nil {
+			observation.finish(span)
+			if err == nil {
+				observation.observeResponse(resp, cfg.IsStatusError)
+			}
 		}
 		if !events.IsSecurityError(err) && (cfg.ErrCheck == nil || cfg.ErrCheck(err)) {
 			span.Finish(tracer.WithError(err))
