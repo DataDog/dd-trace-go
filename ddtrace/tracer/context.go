@@ -17,21 +17,16 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 )
 
-// activeSpanContextKey is a context key for the snapshotted SpanContext.
-// When a Span is stored in a Go context via ContextWithSpan, we also snapshot
-// its SpanContext so that StartSpanFromContext reads the original parent
+// spanCtx carries the active *Span and the snapshot of its *SpanContext in a
+// single context node. Two chained context.WithValue nodes would allocate twice
+// for one logical fact; one spanCtx allocates once and answers both keys.
+//
+// Storing the SpanContext snapshot under internal.ActiveSpanContextKey lets
+// StartSpanFromContext and integration helpers read the original parent
 // identity (traceID, spanID, sampling priority) even after the *Span is
 // recycled and its s.context field replaced. This does NOT protect the
 // underlying trace from being finished or flushed; callers must ensure the
 // parent's trace lifetime exceeds child span creation.
-// ContextWithSpan(ctx, nil) clears this snapshot too, not just
-// internal.ActiveSpanKey, so detaching from an ambient span also detaches
-// from any snapshot inherited from an ancestor context.
-type activeSpanContextKey struct{}
-
-// spanCtx carries the active *Span and the snapshot of its *SpanContext in a
-// single context node. Two chained context.WithValue nodes would allocate twice
-// for one logical fact; one spanCtx allocates once and answers both keys.
 //
 // A nil span yields a typed-nil for both keys. That is what makes
 // ContextWithSpan(ctx, nil) a true detach: the typed-nil shadows any snapshot an
@@ -44,11 +39,11 @@ type spanCtx struct {
 }
 
 func (c *spanCtx) Value(key any) any {
-	if _, ok := key.(activeSpanContextKey); ok {
+	// Interface comparison: a differing dynamic type is simply unequal, and both
+	// keys in internal are comparable empty structs, so these cannot panic.
+	if key == internal.ActiveSpanContextKey {
 		return c.snapshot
 	}
-	// Interface comparison: a differing dynamic type is simply unequal, and
-	// internal.contextKey is a comparable empty struct, so this cannot panic.
 	if key == internal.ActiveSpanKey {
 		return c.span
 	}
@@ -80,7 +75,7 @@ func (c *spanCtx) String() string {
 		span = c.span.String()
 	}
 	return fmt.Sprintf("%s.WithValue(%T, %s).WithValue(%T, %T)",
-		contextName(c.Context), internal.ActiveSpanKey, span, activeSpanContextKey{}, c.snapshot)
+		contextName(c.Context), internal.ActiveSpanKey, span, internal.ActiveSpanContextKey, c.snapshot)
 }
 
 // ContextWithSpan returns a copy of the given context which includes the span s.
@@ -191,7 +186,7 @@ func spanContextSnapshot(ctx context.Context) *SpanContext {
 	if ctx == nil {
 		return nil
 	}
-	sc, _ := ctx.Value(activeSpanContextKey{}).(*SpanContext)
+	sc, _ := ctx.Value(internal.ActiveSpanContextKey).(*SpanContext)
 	return sc
 }
 
@@ -212,7 +207,7 @@ func StartSpanFromContext(ctx context.Context, operationName string, opts ...Sta
 	if ctx == nil {
 		// default to context.Background() to avoid panics on Go >= 1.15
 		ctx = context.Background()
-	} else if sc, ok := ctx.Value(activeSpanContextKey{}).(*SpanContext); ok && sc != nil {
+	} else if sc, ok := ctx.Value(internal.ActiveSpanContextKey).(*SpanContext); ok && sc != nil {
 		// Prefer the snapshotted SpanContext to handle span pool recycling.
 		optsLocal = append(optsLocal, ChildOf(sc))
 	} else if s, ok := SpanFromContext(ctx); ok {
