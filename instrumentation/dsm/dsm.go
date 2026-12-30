@@ -109,7 +109,7 @@ func RequestContext(ctx context.Context) context.Context {
 	if ctx == nil || ctx.Value(serverKey{}) == nil {
 		return context.Background()
 	}
-	return ctx
+	return withRequestPathway(ctx)
 }
 
 func ClientHTTP(span *tracer.Span, req *http.Request, propagate bool) (out *http.Request, done func()) {
@@ -181,11 +181,18 @@ func enter(ctx context.Context, span *tracer.Span, m *serverMark, header string,
 
 func rejoin(ctx context.Context, span *tracer.Span, m *serverMark) context.Context {
 	tagSpan(span, m.pathway.GetHash())
-	ctx = withoutClientMark(ctx)
-	if _, ok := datastreams.PathwayFromContext(ctx); !ok {
-		return datastreams.ContextWithPathway(ctx, m.pathway)
+	return withRequestPathway(withoutClientMark(ctx))
+}
+
+func withRequestPathway(ctx context.Context) context.Context {
+	m, ok := ctx.Value(serverKey{}).(*serverMark)
+	if !ok {
+		return ctx
 	}
-	return ctx
+	if _, ok := datastreams.PathwayFromContext(ctx); ok {
+		return ctx
+	}
+	return datastreams.ContextWithPathway(ctx, m.pathway)
 }
 
 func leave(ctx context.Context, span *tracer.Span, seen *clientMark, sameCall bool, tags []string) *clientMark {
@@ -193,7 +200,7 @@ func leave(ctx context.Context, span *tracer.Span, seen *clientMark, sameCall bo
 		tagSpan(span, seen.hash)
 		return &clientMark{header: seen.header, hash: seen.hash}
 	}
-	outCtx, ok := tracer.SetDataStreamsCheckpoint(ctx, tags...)
+	outCtx, ok := tracer.SetDataStreamsCheckpoint(withRequestPathway(ctx), tags...)
 	if !ok {
 		return nil
 	}
