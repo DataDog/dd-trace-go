@@ -6,10 +6,14 @@
 package tracer
 
 import (
+	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	pb "github.com/DataDog/datadog-agent/pkg/proto/pbgo/trace"
+	"github.com/DataDog/datadog-go/v5/statsd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	otlpcommon "go.opentelemetry.io/proto/otlp/common/v1"
@@ -17,6 +21,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	tinternal "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
 )
 
 func newHTTPTestSpan(spanType string, meta map[string]string, metrics map[string]float64) *Span {
@@ -261,4 +266,173 @@ func TestHTTPSemconvAggregatorLateSpan(t *testing.T) {
 	points := flushHTTPPoints(t, a)
 	require.Len(t, points, 2)
 	assert.Equal(t, points[0].StartTimeUnixNano, points[1].StartTimeUnixNano)
+}
+
+// otlpMetricsBody is the subset of an OTLP/JSON metrics request read by the tests.
+type otlpMetricsBody struct {
+	ResourceMetrics []struct {
+		Resource struct {
+			Attributes []struct {
+				Key   string `json:"key"`
+				Value struct {
+					StringValue string `json:"stringValue"`
+				} `json:"value"`
+			} `json:"attributes"`
+		} `json:"resource"`
+		ScopeMetrics []struct {
+			Metrics []struct {
+				Name string `json:"name"`
+			} `json:"metrics"`
+		} `json:"scopeMetrics"`
+	} `json:"resourceMetrics"`
+}
+
+// receivedHTTPMetrics returns the names of the HTTP semconv metrics received,
+// keyed by the service.version of their resource.
+func receivedHTTPMetrics(t *testing.T, srv *captureMetricsServer) map[string][]string {
+	t.Helper()
+	names := make(map[string][]string)
+	for _, raw := range srv.receivedBodies() {
+		var body otlpMetricsBody
+		require.NoError(t, json.Unmarshal(raw, &body))
+		for _, rm := range body.ResourceMetrics {
+			version := ""
+			for _, attr := range rm.Resource.Attributes {
+				if attr.Key == "service.version" {
+					version = attr.Value.StringValue
+				}
+			}
+			for _, sm := range rm.ScopeMetrics {
+				for _, m := range sm.Metrics {
+					if strings.HasPrefix(m.Name, "http.") {
+						names[version] = append(names[version], m.Name)
+					}
+				}
+			}
+		}
+	}
+	return names
+}
+
+func newHTTPSemconvMetricsServer(t *testing.T, spanMetrics, otelSemantics string) *captureMetricsServer {
+	t.Helper()
+	srv := newCaptureMetricsServer(t)
+	t.Setenv("OTEL_TRACES_SPAN_METRICS_ENABLED", spanMetrics)
+	t.Setenv("DD_TRACE_OTEL_SEMANTICS_ENABLED", otelSemantics)
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", srv.URL+"/v1/metrics")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/json")
+	return srv
+}
+
+func TestOTLPConcentratorHTTPSemconvGate(t *testing.T) {
+	for _, spanMetrics := range []string{"true", "false"} {
+		for _, otelSemantics := range []string{"true", "false"} {
+			t.Run("span metrics="+spanMetrics+"/otel semantics="+otelSemantics, func(t *testing.T) {
+				srv := newHTTPSemconvMetricsServer(t, spanMetrics, otelSemantics)
+				tr, err := newUnstartedTracer(withNoopInfoHTTPClient())
+				require.NoError(t, err)
+				defer tr.Stop()
+
+				if ss, ok := tr.stats.newTracerStatSpan(newHTTPTestSpan(ext.SpanTypeWeb, serverSpanMeta(), nil), nil); ok {
+					tr.stats.trySendSpan(ss)
+				}
+				tr.stats.flushAndSend(time.Now(), withCurrentBucket)
+
+				var want map[string][]string
+				if spanMetrics == "true" && otelSemantics == "true" {
+					want = map[string][]string{"": {"http.server.request.duration"}}
+				}
+				if want == nil {
+					assert.Empty(t, receivedHTTPMetrics(t, srv))
+					return
+				}
+				assert.Equal(t, want, receivedHTTPMetrics(t, srv))
+			})
+		}
+	}
+}
+
+func TestOTLPConcentratorHTTPSemconvFlushPaths(t *testing.T) {
+	finishServerSpan := func(trc *tracer) {
+		span := trc.StartSpan("http.request", SpanType(ext.SpanTypeWeb))
+		for key, value := range serverSpanMeta() {
+			span.SetTag(key, value)
+		}
+		span.Finish()
+	}
+	start := func(t *testing.T) (*tracer, *captureMetricsServer) {
+		srv := newHTTPSemconvMetricsServer(t, "true", "true")
+		trc, err := newTracer(withNoopInfoHTTPClient())
+		require.NoError(t, err)
+		setGlobalTracer(trc)
+		return trc, srv
+	}
+	want := map[string][]string{"": {"http.server.request.duration"}}
+
+	t.Run("flush", func(t *testing.T) {
+		trc, srv := start(t)
+		defer trc.Stop()
+		finishServerSpan(trc)
+		trc.Flush()
+		assert.Equal(t, want, receivedHTTPMetrics(t, srv))
+	})
+	t.Run("stop", func(t *testing.T) {
+		trc, srv := start(t)
+		finishServerSpan(trc)
+		trc.Stop()
+		assert.Equal(t, want, receivedHTTPMetrics(t, srv))
+	})
+	t.Run("no span metric payload for the version", func(t *testing.T) {
+		srv := newHTTPSemconvMetricsServer(t, "true", "true")
+		cfg, err := newTestConfig(withNoopInfoHTTPClient())
+		require.NoError(t, err)
+		c := newOTLPMetricsConcentrator(cfg, &statsd.NoOpClientDirect{})
+
+		c.httpSemconv.add(testHTTPPoint("/a", time.Millisecond), "v9")
+		c.flushAndSend(time.Now(), withCurrentBucket)
+
+		assert.Equal(t, map[string][]string{"v9": {"http.server.request.duration"}}, receivedHTTPMetrics(t, srv))
+	})
+}
+
+func TestBuildOTLPMetricsRequestHTTPSemconvMetrics(t *testing.T) {
+	cfg, err := newTestConfig(withNoopInfoHTTPClient())
+	require.NoError(t, err)
+	a := newHTTPSemconvAggregator(testSemconvBucketSize)
+	a.add(testHTTPPoint("/a", time.Millisecond), "1.0")
+	metrics, _ := a.flush(time.Now().UnixNano(), withCurrentBucket)
+
+	gs := &pb.ClientGroupedStats{Service: "svc", Hits: 1, OkSummary: encodeSketch(t, 1e6)}
+	rms, err := buildOTLPMetricsRequest(makePayload("svc", "prod", "1.0", []*pb.ClientGroupedStats{gs}), cfg.internalConfig, metrics["1.0"])
+	require.NoError(t, err)
+	require.Len(t, rms, 1)
+	require.Len(t, rms[0].ScopeMetrics, 1)
+	got := rms[0].ScopeMetrics[0].Metrics
+	require.Len(t, got, 2)
+	assert.Equal(t, spanDurationMetricName, got[0].Name)
+	assert.Equal(t, "http.server.request.duration", got[1].Name)
+
+	rms, err = buildOTLPMetricsRequest(makePayload("svc", "prod", "1.0", nil), cfg.internalConfig, metrics["1.0"])
+	require.NoError(t, err)
+	require.Len(t, rms, 1)
+	require.Len(t, rms[0].ScopeMetrics[0].Metrics, 1)
+}
+
+func TestFlushAndSendHTTPSemconvOverflowTelemetry(t *testing.T) {
+	newHTTPSemconvMetricsServer(t, "true", "true")
+	cfg, err := newTestConfig(withNoopInfoHTTPClient())
+	require.NoError(t, err)
+	testStats := &statsdtest.TestStatsdClient{}
+	c := newOTLPMetricsConcentrator(cfg, testStats)
+
+	end := time.Now().UnixNano()
+	for i := range httpSemconvCardinalityLimit + 1 {
+		p := testHTTPPoint("/"+strconv.Itoa(i), time.Millisecond)
+		p.end = end
+		c.httpSemconv.add(p, "")
+	}
+	c.flushAndSend(time.Now(), withCurrentBucket)
+
+	calls := testStats.GetCallsByName("datadog.tracer.stats.collapsed_spans")
+	assert.Equal(t, int64(1), testStats.CountCallsByTag(calls, "collapsed:http_semconv_attributes"))
 }

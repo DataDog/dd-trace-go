@@ -58,8 +58,9 @@ const (
 var spanMetricBounds = [16]float64{0.002, 0.004, 0.006, 0.008, 0.01, 0.05, 0.1, 0.2, 0.4, 0.8, 1, 1.4, 2, 5, 10, 15}
 
 // buildOTLPMetricsRequest converts a ClientStatsPayload to OTLP ResourceMetrics (DELTA histogram).
+// httpMetrics are appended after the span duration metric.
 // Returns nil when empty and the first sketch decoding error, if any.
-func buildOTLPMetricsRequest(payload *pb.ClientStatsPayload, cfg *internalconfig.Config) ([]*otlpmetrics.ResourceMetrics, error) {
+func buildOTLPMetricsRequest(payload *pb.ClientStatsPayload, cfg *internalconfig.Config, httpMetrics []*otlpmetrics.Metric) ([]*otlpmetrics.ResourceMetrics, error) {
 	var allPoints []*otlpmetrics.HistogramDataPoint
 	var firstSketchDecodeErr error
 	for _, bucket := range payload.Stats {
@@ -73,33 +74,30 @@ func buildOTLPMetricsRequest(payload *pb.ClientStatsPayload, cfg *internalconfig
 		}
 	}
 
-	if len(allPoints) == 0 {
+	var metrics []*otlpmetrics.Metric
+	if len(allPoints) > 0 {
+		metrics = append(metrics, &otlpmetrics.Metric{
+			Name: spanDurationMetricName,
+			Unit: "s",
+			Data: &otlpmetrics.Metric_Histogram{
+				Histogram: &otlpmetrics.Histogram{
+					AggregationTemporality: otlpmetrics.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
+					DataPoints:             allPoints,
+				},
+			},
+		})
+	}
+	metrics = append(metrics, httpMetrics...)
+	if len(metrics) == 0 {
 		return nil, firstSketchDecodeErr
 	}
 
 	resource := buildMetricsResource(payload, cfg.ReportHostname(), cfg.Hostname(), cfg.OTelSemanticsEnabled())
 
-	scopeMetrics := []*otlpmetrics.ScopeMetrics{
-		{
-			Metrics: []*otlpmetrics.Metric{
-				{
-					Name: spanDurationMetricName,
-					Unit: "s",
-					Data: &otlpmetrics.Metric_Histogram{
-						Histogram: &otlpmetrics.Histogram{
-							AggregationTemporality: otlpmetrics.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
-							DataPoints:             allPoints,
-						},
-					},
-				},
-			},
-		},
-	}
-
 	return []*otlpmetrics.ResourceMetrics{
 		{
 			Resource:     resource,
-			ScopeMetrics: scopeMetrics,
+			ScopeMetrics: []*otlpmetrics.ScopeMetrics{{Metrics: metrics}},
 		},
 	}, firstSketchDecodeErr
 }

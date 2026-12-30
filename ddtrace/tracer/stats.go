@@ -15,6 +15,7 @@ import (
 	"github.com/DataDog/datadog-agent/pkg/obfuscate"
 	pb "github.com/DataDog/datadog-agent/pkg/proto/pbgo/trace"
 	"github.com/DataDog/datadog-agent/pkg/trace/stats"
+	otlpmetrics "go.opentelemetry.io/proto/otlp/metrics/v1"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal"
@@ -75,6 +76,10 @@ type concentrator struct {
 	// becomes dynamically configurable, the concentrator must be recreated or this value updated.
 	otelSemantics bool
 
+	// httpSemconv aggregates the OTel HTTP semantic-convention metrics. It is nil
+	// unless stats go to the OTLP metrics endpoint in OTel semantics mode.
+	httpSemconv *httpSemconvAggregator
+
 	// sender determines where flushed stats go (the Datadog Agent or an OTLP
 	// metrics endpoint) and the destination-specific policy that comes with it.
 	sender statsSender
@@ -110,7 +115,9 @@ func reportStatsSendError(err error) {
 // statsSender abstracts a concentrator's stats destination: how a flushed
 // payload is sent, and the obfuscation/peer-tags policy for that destination.
 type statsSender interface {
-	send(csp *pb.ClientStatsPayload, retries int, interval time.Duration) error
+	// send sends csp. httpMetrics are the OTel HTTP metrics of the same
+	// payload version, which only the OTLP destination exports.
+	send(csp *pb.ClientStatsPayload, httpMetrics []*otlpmetrics.Metric, retries int, interval time.Duration) error
 	shouldObfuscate() bool
 	// peerTags returns the peer tags to use for a stat span, given the
 	// agent-advertised peer tags.
@@ -142,7 +149,7 @@ func (s *ddStatsSender) httpRouteFallback() bool {
 	return false
 }
 
-func (s *ddStatsSender) send(csp *pb.ClientStatsPayload, retries int, interval time.Duration) error {
+func (s *ddStatsSender) send(csp *pb.ClientStatsPayload, _ []*otlpmetrics.Metric, retries int, interval time.Duration) error {
 	obfVersion := 0
 	if s.shouldObfuscate() {
 		obfVersion = tracerObfuscationVersion
@@ -173,8 +180,8 @@ func (s *otlpStatsSender) httpRouteFallback() bool {
 	return true
 }
 
-func (s *otlpStatsSender) send(csp *pb.ClientStatsPayload, retries int, interval time.Duration) error {
-	rms, sketchDecodeErr := buildOTLPMetricsRequest(csp, s.exporter.cfg)
+func (s *otlpStatsSender) send(csp *pb.ClientStatsPayload, httpMetrics []*otlpmetrics.Metric, retries int, interval time.Duration) error {
+	rms, sketchDecodeErr := buildOTLPMetricsRequest(csp, s.exporter.cfg, httpMetrics)
 	if sketchDecodeErr != nil {
 		// Report once per flushed payload, before the transport retry loop. The
 		// decoder logs every malformed summary locally and drops only that summary.
@@ -190,6 +197,8 @@ type tracerStatSpan struct {
 	origin   string
 	version  string // per-span version tag; "" means use global aggKey version
 	single   [1]*tracerStatSpan
+	// httpPoint is set for the HTTP spans counted by the OTel HTTP metrics.
+	httpPoint *httpSemconvPoint
 }
 
 // newConcentrator creates a new concentrator using the given tracer
@@ -386,10 +395,15 @@ func (c *concentrator) newTracerStatSpan(s *Span, obfuscator *obfuscate.Obfuscat
 	}
 	origin, _ := s.meta.Get(keyOrigin)
 	version, _ := s.meta.Version()
+	var httpPoint *httpSemconvPoint
+	if c.httpSemconv != nil {
+		httpPoint, _ = newHTTPSemconvPoint(s)
+	}
 	return &tracerStatSpan{
-		statSpan: statSpan,
-		origin:   origin,
-		version:  version,
+		statSpan:  statSpan,
+		origin:    origin,
+		version:   version,
+		httpPoint: httpPoint,
 	}, true
 }
 
@@ -400,6 +414,9 @@ func (c *concentrator) add(s *tracerStatSpan) {
 		aggKey.Version = s.version
 	}
 	c.spanConcentrator.AddSpan(s.statSpan, aggKey, "", nil, s.origin)
+	if s.httpPoint != nil {
+		c.httpSemconv.add(s.httpPoint, aggKey.Version)
+	}
 }
 
 // Stop stops the concentrator and blocks until the operation completes.
@@ -459,6 +476,13 @@ func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
 	csps := c.spanConcentrator.Flush(timenow.UnixNano(), includeCurrent)
 	bc := c.spanConcentrator.DrainBlockCounts()
 	c.emitCollapseMetrics(bc)
+	var httpMetrics map[string][]*otlpmetrics.Metric
+	if c.httpSemconv != nil {
+		var overflow int64
+		httpMetrics, overflow = c.httpSemconv.flush(timenow.UnixNano(), includeCurrent)
+		c.countCollapsedSpans(overflow, "collapsed:http_semconv_attributes")
+		csps = c.addMissingPayloads(csps, httpMetrics)
+	}
 	if len(csps) == 0 {
 		// nothing to flush
 		return
@@ -474,7 +498,7 @@ func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
 		csp.Service = c.cfg.internalConfig.ServiceName()
 		csp.ProcessTags = processtags.GlobalTags().String()
 		flushedBuckets += len(csp.Stats)
-		err := c.sender.send(csp, sendRetries, retryInterval)
+		err := c.sender.send(csp, httpMetrics[csp.Version], sendRetries, retryInterval)
 		if err != nil {
 			c.statsd().Incr("datadog.tracer.stats.flush_errors", nil, 1)
 			reportStatsSendError(err)
@@ -483,10 +507,29 @@ func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
 	c.statsd().Incr("datadog.tracer.stats.flush_buckets", nil, float64(flushedBuckets))
 }
 
+// addMissingPayloads adds an empty payload for each version which has HTTP
+// metrics but no span stats to flush.
+func (c *concentrator) addMissingPayloads(csps []*pb.ClientStatsPayload, httpMetrics map[string][]*otlpmetrics.Metric) []*pb.ClientStatsPayload {
+	for version := range httpMetrics {
+		if slices.ContainsFunc(csps, func(csp *pb.ClientStatsPayload) bool { return csp.Version == version }) {
+			continue
+		}
+		csps = append(csps, &pb.ClientStatsPayload{
+			Hostname: c.aggregationKey.Hostname,
+			Env:      c.aggregationKey.Env,
+			Version:  version,
+		})
+	}
+	return csps
+}
+
 // newOTLPMetricsConcentrator creates a concentrator that exports to the OTLP metrics endpoint.
 func newOTLPMetricsConcentrator(c *config, statsdClient internal.StatsdClient) *concentrator {
 	conc := newConcentrator(c, c.internalConfig.OTLPMetricsFlushInterval().Nanoseconds(), statsdClient)
 	conc.sender = &otlpStatsSender{exporter: newOTLPMetricsExporter(c.internalConfig)}
+	if conc.otelSemantics {
+		conc.httpSemconv = newHTTPSemconvAggregator(conc.bucketSize)
+	}
 	return conc
 }
 
@@ -516,16 +559,24 @@ func (c *concentrator) emitCollapseMetrics(bc stats.BlockCounts) {
 			continue
 		}
 		anyCollapse = true
-		tags := []string{e.tag}
-		// Health metric (statsd, may be off by default in some deployments)
-		c.statsd().Count("datadog.tracer.stats.collapsed_spans", e.count, tags, 1)
-		// Instrumentation telemetry (on by default, internal-facing)
-		telemetry.Count(telemetry.NamespaceTracers, "stats_collapsed_spans", tags).Submit(float64(e.count))
+		c.countCollapsedSpans(e.count, e.tag)
 	}
 	if anyCollapse {
 		log.Debug("Client-side stats values are being collapsed to 'tracer_blocked_value' in the current flush window. " +
 			"This is caused by a tag value exceeding 200 characters, or by exceeding one of the DD_TRACE_STATS_*_CARDINALITY_LIMIT caps.")
 	}
+}
+
+// countCollapsedSpans reports the spans collapsed for the reason given by tag.
+func (c *concentrator) countCollapsedSpans(count int64, tag string) {
+	if count <= 0 {
+		return
+	}
+	tags := []string{tag}
+	// Health metric (statsd, may be off by default in some deployments)
+	c.statsd().Count("datadog.tracer.stats.collapsed_spans", count, tags, 1)
+	// Instrumentation telemetry (on by default, internal-facing)
+	telemetry.Count(telemetry.NamespaceTracers, "stats_collapsed_spans", tags).Submit(float64(count))
 }
 
 // trySendSpan attempts a non-blocking send of the stat span to the

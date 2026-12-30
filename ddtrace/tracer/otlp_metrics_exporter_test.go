@@ -54,7 +54,7 @@ func makeExporterWithServer(t *testing.T, srv *captureServer, protocol string) *
 
 func exportPayload(t *testing.T, exporter *otlpMetricsExporter, payload *pb.ClientStatsPayload) error {
 	t.Helper()
-	rms, err := buildOTLPMetricsRequest(payload, exporter.cfg)
+	rms, err := buildOTLPMetricsRequest(payload, exporter.cfg, nil)
 	if err != nil {
 		return err
 	}
