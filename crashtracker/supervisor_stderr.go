@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	stderrCopyBufferSize      = 32 * 1024
-	maxStderrLineSize         = 4 * 1024
-	maxFatalMessageSize       = 256
-	stderrFatalPrefix         = "fatal error: "
-	stderrPanicPrefix         = "panic: "
-	stderrStackLimitPrefix    = "runtime: goroutine stack exceeds "
-	stderrRaceReportSeparator = "=================="
-	stderrRaceReportWarning   = "WARNING: DATA RACE"
+	stderrCopyBufferSize          = 32 * 1024
+	maxStderrLineSize             = 4 * 1024
+	maxFatalMessageSize           = 256
+	stderrFatalPrefix             = "fatal error: "
+	stderrPanicPrefix             = "panic: "
+	stderrStackLimitPrefix        = "runtime: goroutine stack exceeds "
+	stderrRaceReportSeparator     = "=================="
+	stderrRaceReportWarning       = "WARNING: DATA RACE"
+	stderrRaceStackRestoreFailure = "  [failed to restore the stack]"
 )
 
 var qualifyingSignalHeaderPrefixes = [][]byte{
@@ -132,7 +133,7 @@ func (l *stderrCrashLines) confirmFatal(line []byte) {
 	}
 }
 
-// rememberRaceReport keeps a fatal header only after both accesses include a stack frame.
+// rememberRaceReport keeps a fatal header only after both accesses include stack evidence.
 func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 	switch l.fatalState {
 	case stderrFatalHeader, stderrFatalBlank:
@@ -178,15 +179,19 @@ func (l *stderrCrashLines) rememberRaceAccess(line []byte) bool {
 func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
 	switch l.fatalState {
 	case stderrFatalRaceAccessFunction:
-		if isRaceStackFunctionLine(line) {
+		switch {
+		case isRaceStackRestoreFailureLine(line):
+			l.fatalState = stderrFatalRaceAccessStack
+		case isRaceStackFunctionLine(line):
 			l.fatalState = stderrFatalRaceAccessLocation
-		} else {
+		default:
 			l.discardPendingFatal()
 		}
 	case stderrFatalRaceAccessLocation:
-		if isRaceStackLocationLine(line) {
+		switch {
+		case isRaceStackRestoreFailureLine(line), isRaceStackLocationLine(line):
 			l.fatalState = stderrFatalRaceAccessStack
-		} else {
+		default:
 			l.discardPendingFatal()
 		}
 	}
@@ -206,15 +211,19 @@ func (l *stderrCrashLines) rememberPreviousRaceAccess(line []byte) bool {
 func (l *stderrCrashLines) rememberPreviousRaceAccessFrame(line []byte) bool {
 	switch l.fatalState {
 	case stderrFatalRacePreviousFunction:
-		if isRaceStackFunctionLine(line) {
+		switch {
+		case isRaceStackRestoreFailureLine(line):
+			l.fatalState = stderrFatalRaceBody
+		case isRaceStackFunctionLine(line):
 			l.fatalState = stderrFatalRacePreviousLocation
-		} else {
+		default:
 			l.discardPendingFatal()
 		}
 	case stderrFatalRacePreviousLocation:
-		if isRaceStackLocationLine(line) {
+		switch {
+		case isRaceStackRestoreFailureLine(line), isRaceStackLocationLine(line):
 			l.fatalState = stderrFatalRaceBody
-		} else {
+		default:
 			l.discardPendingFatal()
 		}
 	}
@@ -287,6 +296,10 @@ func isRaceGoroutine(goroutine []byte) bool {
 		}
 	}
 	return true
+}
+
+func isRaceStackRestoreFailureLine(line []byte) bool {
+	return bytes.Equal(line, []byte(stderrRaceStackRestoreFailure))
 }
 
 func isRaceStackFunctionLine(line []byte) bool {
