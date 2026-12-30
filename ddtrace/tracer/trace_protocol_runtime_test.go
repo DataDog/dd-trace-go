@@ -7,12 +7,18 @@ package tracer
 
 import (
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tinylib/msgp/msgp"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
 )
 
 // isV04WireByte reports whether b is the first byte of a msgpack array — the
@@ -323,5 +329,162 @@ func TestConcurrentAddNeverResurrectsDowngradedPayload(t *testing.T) {
 
 	for _, path := range agent.Requests() {
 		assert.Equal(t, tracesAPIPath, path, "once the protocol has settled at v0.4, every request must land there")
+	}
+}
+
+// failingSpan returns a span that fails to encode under v0.4 after its
+// encoder already wrote tagSize bytes of meta. A large tagSize makes the
+// msgp.Writer flush those bytes into the payload buffer before the failure.
+func failingSpan(id int, tagSize int) *Span {
+	s := makeSpan(id)
+	s.SetTag("payload", strings.Repeat("a", tagSize))
+	// SetMetaStruct needs a global tracer that supports meta_struct. Set the
+	// value directly instead.
+	s.mu.Lock()
+	s.setMetaStructLocked("boom", failingMarshaler{})
+	s.mu.Unlock()
+	return s
+}
+
+// TestPayloadV04PushFailureLeavesNoBytes pins that a failed push leaves the
+// payload as it was. Before the fix, the bytes encoded before the failure
+// stayed in the buffer without being counted as an item: they corrupted the
+// msgpack stream, and they counted against payloadSizeLimit.
+func TestPayloadV04PushFailureLeavesNoBytes(t *testing.T) {
+	p := newPayload(traceProtocolV04)
+	_, err := p.push(newSpanList(2))
+	require.NoError(t, err)
+	before := p.size()
+
+	_, err = p.push(spanList{failingSpan(1, 1<<20)})
+	require.Error(t, err)
+	assert.Equal(t, before, p.size(), "a failed push must not leave bytes in the payload")
+	assert.Equal(t, 1, p.itemCount())
+
+	_, err = p.push(newSpanList(3))
+	require.NoError(t, err)
+	var got spanLists
+	require.NoError(t, msgp.Decode(p, &got), "the payload must stay decodable after a failed push")
+	assert.Len(t, got, 2)
+}
+
+// TestAddAcceptsTraceAfterLargeFailedPush pins the payload bound against a
+// failed encode. A trace that fails to encode after it wrote at least
+// payloadSizeLimit bytes must not leave a full buffer with zero items behind:
+// the bound in add() would then drop every later trace with
+// reason:payload_full, and flush() leaves a payload with zero items in place.
+func TestAddAcceptsTraceAfterLargeFailedPush(t *testing.T) {
+	agent := startTestAgent(t)
+	tr := newTracerTest(t, agent, WithSendRetries(0))
+	defer stopTracerTest(tr)
+	require.True(t, tr.config.advanceTraceProtocolState(protoV04))
+	require.Equal(t, traceProtocolV04, tr.config.effectiveTraceProtocol())
+
+	var tg statsdtest.TestStatsdClient
+	w := newAgentTraceWriter(tr.config, newPrioritySampler(), &tg)
+	w.add([]*Span{failingSpan(1, int(payloadSizeLimit))})
+	w.add([]*Span{makeSpan(2)})
+
+	var encodingDrops, payloadFullDrops int64
+	for _, c := range tg.GetCallsByName("datadog.tracer.traces_dropped") {
+		// add() reports encoding errors with Incr, which records no value:
+		// count the calls.
+		if slices.Contains(c.Tags(), "reason:encoding_error") {
+			encodingDrops++
+		}
+		if slices.Contains(c.Tags(), "reason:payload_full") {
+			payloadFullDrops += c.IntVal()
+		}
+	}
+	assert.Equal(t, int64(1), encodingDrops, "only the trace that failed to encode is dropped")
+	assert.Zero(t, payloadFullDrops, "the failed encode must not fill the payload")
+	w.mu.Lock()
+	buffered := w.payload.itemCount()
+	w.mu.Unlock()
+	assert.Equal(t, 1, buffered, "the valid trace must be buffered")
+}
+
+func TestAddSplitsDeferredPayloadAtAgentLimit(t *testing.T) {
+	for _, protocol := range testTraceProtocols {
+		for _, tc := range []struct {
+			name       string
+			limit      int64
+			secondSize int
+		}{
+			{"fallback", 0, 7 << 20},
+			{"proxy", 25 << 20, 7 << 20},
+			{"large-standalone", 0, 22 << 20},
+			{"advertised", 6 << 20, 3 << 20},
+		} {
+			t.Run(protocol.name+"/"+tc.name, func(t *testing.T) {
+				agent := startTestAgent(t)
+				if tc.limit > 0 {
+					agent.SetInfo(fmt.Sprintf(`{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":%d}}`, tc.limit))
+				}
+				tr := newAgentTracerTest(t, agent, protocol)
+				defer stopTracerTest(tr)
+				require.Equal(t, tc.limit, tr.config.agent.load().maxRequestBytes)
+				w := newAgentTraceWriter(tr.config, newPrioritySampler(), tr.statsd)
+				first, second := makeSpan(1), makeSpan(2)
+				first.SetTag("payload", strings.Repeat("a", 4<<20))
+				second.SetTag("payload", strings.Repeat("b", tc.secondSize))
+				w.add([]*Span{first})
+				before := w.payload.stats()
+
+				for range cap(w.climit) {
+					w.climit <- struct{}{}
+				}
+				w.tryFlush()
+				// While all slots are busy, reject only the incoming trace.
+				w.add([]*Span{second})
+				require.Equal(t, before, w.payload.stats())
+
+				// Once slots open, send the two traces in separate requests.
+				<-w.climit
+				<-w.climit
+				w.add([]*Span{second})
+				w.flush()
+				w.wg.Wait()
+
+				require.Equal(t, []string{protocol.path, protocol.path}, agent.Requests())
+			})
+		}
+	}
+}
+
+func TestAddRejectsOversizedStandaloneTraceDuringStall(t *testing.T) {
+	for _, protocol := range testTraceProtocols {
+		t.Run(protocol.name, func(t *testing.T) {
+			agent := startTestAgent(t)
+			tr := newAgentTracerTest(t, agent, protocol)
+			defer stopTracerTest(tr)
+			var tg statsdtest.TestStatsdClient
+			w := newAgentTraceWriter(tr.config, newPrioritySampler(), &tg)
+			for range cap(w.climit) {
+				w.climit <- struct{}{}
+			}
+			large := makeSpan(1)
+			large.SetTag("payload", strings.Repeat("x", 26<<20))
+			w.add([]*Span{large})
+			require.Zero(t, w.payload.itemCount())
+
+			agent.SetInfo(`{"endpoints":["/v1.0/traces","/v0.4/traces"],"config":{"max_request_bytes":1048576}}`)
+			tr.refreshAgentFeatures()
+			large = makeSpan(2)
+			large.SetTag("payload", strings.Repeat("x", 2<<20))
+			w.add([]*Span{large})
+			require.Zero(t, w.payload.itemCount())
+			w.add([]*Span{makeSpan(3)})
+			require.Equal(t, 1, w.payload.itemCount())
+			<-w.climit
+			w.flush()
+			w.wg.Wait()
+			require.Equal(t, []string{protocol.path}, agent.Requests())
+			drops := tg.GetCallsByName("datadog.tracer.traces_dropped")
+			require.Len(t, drops, 2)
+			for _, drop := range drops {
+				assert.Contains(t, drop.Tags(), "reason:trace_too_large")
+			}
+		})
 	}
 }

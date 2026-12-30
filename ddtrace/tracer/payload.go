@@ -6,12 +6,20 @@
 package tracer
 
 import (
+	"errors"
 	"io"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/locking"
 )
 
-// payloadStats contains the statistics of a payload.
+// Without an advertised limit, allow a single trace up to the Agent default.
+// Combined batches use the smaller payloadMaxLimit budget.
+const defaultAgentRequestLimit = 25 << 20
+
+var errTraceTooLarge = errors.New("trace exceeds the Agent request limit")
+
+var errPayloadFull = errors.New("trace does not fit in the current payload")
+
 type payloadStats struct {
 	size      int // size in bytes
 	itemCount int // number of items (traces)
@@ -22,6 +30,8 @@ type payloadWriter interface {
 	io.Writer
 
 	push(t spanList) (stats payloadStats, err error)
+	// A zero limit leaves raw encoding unrestricted. The Agent writer supplies a positive limit.
+	pushWithLimit(t spanList, limit int64) (payloadStats, error)
 	grow(n int)
 	reset()
 	clear()
@@ -80,9 +90,13 @@ type safePayload struct {
 
 // push pushes a new item into the stream in a thread-safe manner.
 func (sp *safePayload) push(t spanList) (stats payloadStats, err error) {
+	return sp.pushWithLimit(t, 0)
+}
+
+func (sp *safePayload) pushWithLimit(t spanList, limit int64) (payloadStats, error) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.p.push(t)
+	return sp.p.pushWithLimit(t, limit)
 }
 
 // itemCount returns the number of items available in the stream in a thread-safe manner.

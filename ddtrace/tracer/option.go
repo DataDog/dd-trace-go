@@ -465,6 +465,9 @@ type integrationConfig struct {
 // When running WithLambdaMode, a zero-value of this struct will be used
 // as features.
 type agentFeatures struct {
+	// maxRequestBytes is the request limit from the latest Agent /info response.
+	maxRequestBytes int64
+
 	// DropP0s reports whether it's ok for the tracer to not send any
 	// P0 traces to the agent.
 	DropP0s bool
@@ -648,8 +651,9 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 		} `json:"filter_tags_regex"`
 		IgnoreResources []string `json:"ignore_resources"`
 		Config          struct {
-			StatsdPort int    `json:"statsd_port"`
-			DefaultEnv string `json:"default_env"`
+			MaxRequestBytes int64  `json:"max_request_bytes"`
+			StatsdPort      int    `json:"statsd_port"`
+			DefaultEnv      string `json:"default_env"`
 		} `json:"config"`
 	}
 	var info infoResponse
@@ -672,6 +676,7 @@ func fetchAgentFeatures(ctx context.Context, agentURL *url.URL, httpClient *http
 	}
 	var features agentFeatures
 	features.DropP0s = info.ClientDropP0s
+	features.maxRequestBytes = info.Config.MaxRequestBytes
 	features.StatsdPort = info.Config.StatsdPort
 	features.AgentVersion = info.Version
 	features.v1StatsLangUnfixed = agentOmitsLangInV1Stats(info.Version)
