@@ -50,6 +50,10 @@ Provides the dependency-free CODEOWNERS parser and matcher used by CI Visibility
 
 Test helpers that skip tests hit by known Go runtime bugs. See [./goruntimetest](./goruntimetest/).
 
+### HTTP semconv
+
+Connects HTTP instrumentation to the tracer for the OTel HTTP metrics that cannot be computed from finished spans. The tracer registers a recorder, and instrumentation looks it up. See [./httpsemconv](./httpsemconv/).
+
 ### Locking
 
 Locking functionality that serves as a replacement for `sync.mutex` and similar locking mechanisms. It enables checking for deadlocks and should be used instead of `sync`. For more information, read the [README](./locking/README.md).
