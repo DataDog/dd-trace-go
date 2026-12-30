@@ -173,7 +173,7 @@ func TestSupervisorReportsFatalErrorMessage(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer stderr.Close()
-			cmd := startStderrVictim(t, tt.role, srv.URL, stderr)
+			cmd := startStderrVictim(t, tt.role, srv.URL, stderr, "GORACE=report_bugs=0 atexit_sleep_ms=0")
 			if err := crashtracker.WaitTestProcess(t, cmd, 30*time.Second); err != nil {
 				if _, ok := errors.AsType[*exec.ExitError](err); !ok {
 					t.Fatal(err)
