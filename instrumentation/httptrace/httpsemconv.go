@@ -19,8 +19,9 @@ import (
 // monitored writer, so that requests do not pay for it when nothing is counted.
 type countingResponseWriter struct {
 	http.ResponseWriter
-	written  atomic.Int64
-	hijacked atomic.Bool
+	written     atomic.Int64
+	hijacked    atomic.Bool
+	observation serverObservation
 }
 
 func (w *countingResponseWriter) Write(b []byte) (int, error) {
@@ -47,30 +48,34 @@ type serverObservation struct {
 	attrs         httpsemconv.ServerAttrs
 	contentLength int64
 	requestBody   *countingBody // set when contentLength is unknown
-	response      *countingResponseWriter
 }
 
 // observeServerRequest counts r as active and starts counting its body sizes.
-// It modifies r and w, which must not be shared with the caller yet.
-func observeServerRequest(recorder httpsemconv.Recorder, w *responseWriter, r *http.Request) *serverObservation {
+// It modifies r and w, which must not be shared with the caller yet. The
+// observation is kept in w, so that the caller does not have to hold it.
+func observeServerRequest(recorder httpsemconv.Recorder, w *responseWriter, r *http.Request) {
 	method, _, _ := NormalizeHTTPMethod(r.Method)
-	o := &serverObservation{
-		recorder:      recorder,
-		attrs:         httpsemconv.ServerAttrs{Method: method, Scheme: serverScheme(r)},
-		contentLength: r.ContentLength,
-		response:      &countingResponseWriter{ResponseWriter: w.ResponseWriter},
-	}
-	w.ResponseWriter = o.response
+	response := &countingResponseWriter{ResponseWriter: w.ResponseWriter}
+	o := &response.observation
+	o.recorder = recorder
+	o.attrs = httpsemconv.ServerAttrs{Method: method, Scheme: serverScheme(r)}
+	o.contentLength = r.ContentLength
+	w.ResponseWriter = response
 	if r.ContentLength < 0 && r.Body != nil {
 		o.requestBody = &countingBody{ReadCloser: r.Body}
 		r.Body = o.requestBody
 	}
 	recorder.AddServerActiveRequests(o.attrs, 1)
-	return o
 }
 
-// finish counts the request as done and sets its body sizes on span.
-func (o *serverObservation) finish(span *tracer.Span) {
+// finishObservation counts the request of w as done, if it is observed, and
+// sets its body sizes on span.
+func finishObservation(w *responseWriter, span *tracer.Span) {
+	response, ok := w.ResponseWriter.(*countingResponseWriter)
+	if !ok {
+		return
+	}
+	o := &response.observation
 	o.recorder.AddServerActiveRequests(o.attrs, -1)
 	switch {
 	case o.contentLength >= 0:
@@ -78,7 +83,7 @@ func (o *serverObservation) finish(span *tracer.Span) {
 	case o.requestBody != nil:
 		span.SetTag(ext.HTTPRequestBodySize, o.requestBody.read.Load())
 	}
-	if !o.response.hijacked.Load() {
-		span.SetTag(ext.HTTPResponseBodySize, o.response.written.Load())
+	if !response.hijacked.Load() {
+		span.SetTag(ext.HTTPResponseBodySize, response.written.Load())
 	}
 }
