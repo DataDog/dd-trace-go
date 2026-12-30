@@ -7,7 +7,7 @@ package tracer
 
 // Lock order for root snapshots and late readers/writers:
 //   - span.mu -> trace.mu (in finish, sampleRulesFor, and applyTraceRuleSampling)
-//   - root.mu -> trace.mu (in rootSnapshotOf and SetUser)
+//   - root.mu -> trace.mu (in readRootSnapshot and SetUser)
 //   - publishRootSnapshot runs on the worker with no trace lock held, and unlocks
 //     root.mu before it locks trace.mu.
 
@@ -37,6 +37,22 @@ func (s *Span) snapshotLocked() rootSnapshot {
 // at any time. While t is not flushed, root is alive and is read under root.mu.
 // After t is flushed, the copy taken before the release is returned.
 func rootSnapshotOf(root *Span, t *trace) rootSnapshot {
+	return readRootSnapshot(root, t, true)
+}
+
+// rootStartSnapshotOf is rootSnapshotOf for readers that run while a span
+// starts, such as the endpoint profiler and CI Visibility routing. Spans can
+// start concurrently from the same extracted context, so the root may still be
+// in StartSpan. StartSpan sets the root service without root.mu after the root
+// is published, so a live read leaves service empty. The resource and span type
+// are set before the root is published, and later writes hold root.mu.
+func rootStartSnapshotOf(root *Span, t *trace) rootSnapshot {
+	return readRootSnapshot(root, t, false)
+}
+
+// readRootSnapshot reads the root values, live under root.mu or from the
+// published copy. It skips the live service read unless withService is true.
+func readRootSnapshot(root *Span, t *trace, withService bool) rootSnapshot {
 	if root == nil {
 		return rootSnapshot{}
 	}
@@ -48,7 +64,15 @@ func rootSnapshotOf(root *Span, t *trace) rootSnapshot {
 	if snap, flushed := t.flushedRootSnapshot(); flushed {
 		return snap
 	}
-	return root.snapshotLocked()
+	snap := rootSnapshot{
+		resource: root.resource,
+		spanType: root.spanType,
+		piiSafe:  spanResourcePIISafe(root),
+	}
+	if withService {
+		snap.service = root.service
+	}
+	return snap
 }
 
 // flushedRootSnapshot returns the root copy and whether t is flushed.
@@ -68,7 +92,7 @@ func (t *trace) publishRootSnapshot() {
 	if t.isFlushed() {
 		return
 	}
-	root := t.root
+	root := t.root.Load()
 	if root == nil {
 		return
 	}

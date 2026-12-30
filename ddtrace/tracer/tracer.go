@@ -989,8 +989,8 @@ func (t *tracer) releaseDeferredRoot(tr *trace) {
 		return
 	}
 	tr.publishRootSnapshot()
-	if tr.root != nil {
-		root := [1]*Span{tr.root}
+	if r := tr.root.Load(); r != nil {
+		root := [1]*Span{r}
 		releaseSpans(t.config.internalConfig.SpanPoolEnabled(), root[:])
 	}
 }
@@ -1174,7 +1174,7 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 		if p, ok := context.SamplingPriority(); ok {
 			span.setMetricInit(keySamplingPriority, float64(p))
 		}
-		if (context.trace == nil || context.trace.root == nil) && context.origin != "" { // +checklocksignore - Read-only after init.
+		if (context.trace == nil || context.trace.root.Load() == nil) && context.origin != "" { // +checklocksignore - Read-only after init.
 			// mark origin
 			span.setMetaInit(keyOrigin, context.origin) // +checklocksignore - Read-only after init.
 		}
@@ -1183,10 +1183,10 @@ func spanStart(operationName string, sharedAttrs *traceinternal.SpanAttributes, 
 		}
 
 	}
-	// Must evaluate isRootSpan before newSpanContext: newSpanContext sets
-	// context.trace.root = span, making the nil check unreliable afterward.
-	isRootSpan := context == nil || context.trace == nil || context.trace.root == nil
 	span.context = initSpanContext(preCtx, preTrace, span, context)
+	// initSpanContext elects the trace root. Use its result, not a nil check on
+	// trace.root, so root-specific setup and root release agree on one span.
+	isRootSpan := span.isTraceRoot
 	if isRootSpan && context != nil && illmobs.Enabled() {
 		activateInboundLLMObsContext(span.context)
 	}
@@ -1365,7 +1365,7 @@ func (t *tracer) applyPPROFLabels(ctx gocontext.Context, span *Span, snap intern
 		labels = append(labels, traceprof.SpanID, strconv.FormatUint(span.spanID, 10))
 	}
 	if root := span.Root(); snap.ProfilerEndpoints && root != nil {
-		rs := rootSnapshotOf(root, span.context.trace)
+		rs := rootStartSnapshotOf(root, span.context.trace)
 		if rs.piiSafe {
 			labels = append(labels, traceprof.TraceEndpoint, rs.resource)
 			if span.isTraceRoot {
@@ -1500,7 +1500,11 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 		return
 	}
 	// without this check some mock spans tests fail
-	if t.rulesSampling == nil || ctx.trace == nil || ctx.trace.root == nil {
+	if t.rulesSampling == nil || ctx.trace == nil {
+		return
+	}
+	root := ctx.trace.root.Load()
+	if root == nil {
 		return
 	}
 	// want to avoid locking the entire trace from a span for long.
@@ -1517,7 +1521,7 @@ func (t *tracer) updateSampling(ctx *SpanContext) {
 		return
 	}
 	// if sampling was successful, need to lock the trace to prevent further re-sampling
-	if t.rulesSampling.sampleTraceOf(ctx.trace.root, ctx.trace) {
+	if t.rulesSampling.sampleTraceOf(root, ctx.trace) {
 		ctx.trace.setLocked(true)
 	}
 }

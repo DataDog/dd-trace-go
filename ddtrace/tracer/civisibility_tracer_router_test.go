@@ -713,7 +713,7 @@ func TestCIVisibilityTracerRouter_SeparatesCrossTracerParentAndUsesApplicationFi
 	assert.Equal(t, testSpan.traceID, applicationSpan.traceID)
 	assert.Equal(t, testSpan.spanID, applicationSpan.parentID)
 	assert.NotSame(t, testSpan.context.trace, applicationSpan.context.trace)
-	assert.Same(t, applicationSpan, applicationSpan.context.trace.root)
+	assert.Same(t, applicationSpan, applicationSpan.context.trace.root.Load())
 	assert.Equal(t, "ci-service", applicationSpan.service)
 	assert.Equal(t, "acme", applicationSpan.BaggageItem("tenant"))
 	origin, ok := applicationSpan.meta.Get(keyOrigin)
@@ -1009,7 +1009,7 @@ func TestCIVisibilityTracerRouter_SeparatesCIChildFromApplicationTrace(t *testin
 
 	assert.Same(t, applicationParent.context.trace, applicationChild.context.trace)
 	assert.NotSame(t, applicationParent.context.trace, ciChild.context.trace)
-	assert.Same(t, ciChild, ciChild.context.trace.root)
+	assert.Same(t, ciChild, ciChild.context.trace.root.Load())
 	assert.Equal(t, applicationParent.traceID, ciChild.traceID)
 	assert.Equal(t, applicationParent.spanID, ciChild.parentID)
 	assert.Equal(t, "test", ciChild.BaggageItem("tenant"))
