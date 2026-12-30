@@ -9,6 +9,7 @@ on:
     branches:
       - release-v*
       - mq-working-branch-**
+      - hannahkm/fix-testsupervisorreportsfatalerrormessage-race
     tags-ignore:
       - 'contrib/**'
       - 'instrumentation/**'
@@ -38,7 +39,7 @@ jobs:
         # dispatch, where the run seeds the cache. Pushes (merge
         # queue, releases) cannot seed, so they keep the single
         # highest version instead of doubling the expansion.
-        go-version: ${{ fromJSON(github.event_name == 'push' && '["stable"]' || '["oldstable", "stable"]') }}
+        go-version: ${{ fromJSON(github.event_name == 'push' && '["oldstable"]' || '["oldstable", "stable"]') }}
       fail-fast: false
     uses: ./.github/workflows/unit-integration-tests.yml
     permissions:
