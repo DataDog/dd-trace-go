@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/utils"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
+	"github.com/DataDog/dd-trace-go/v2/internal/httpsemconv"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
@@ -79,6 +80,10 @@ type concentrator struct {
 	// httpSemconv aggregates the OTel HTTP semantic-convention metrics. It is nil
 	// unless stats go to the OTLP metrics endpoint in OTel semantics mode.
 	httpSemconv *httpSemconvAggregator
+	// httpRecorder records the OTel HTTP metrics still in development. It is nil
+	// unless the experimental features are enabled along with httpSemconv.
+	httpRecorder           *httpSemconvRecorder
+	unregisterHTTPRecorder func()
 
 	// sender determines where flushed stats go (the Datadog Agent or an OTLP
 	// metrics endpoint) and the destination-specific policy that comes with it.
@@ -267,6 +272,9 @@ func (c *concentrator) Start() {
 		return
 	}
 	c.stop = make(chan struct{})
+	if c.httpRecorder != nil {
+		c.unregisterHTTPRecorder = httpsemconv.Register(c.httpRecorder)
+	}
 	c.wg.Go(func() {
 		tick := time.NewTicker(time.Duration(c.bucketSize) * time.Nanosecond)
 		defer tick.Stop()
@@ -424,6 +432,9 @@ func (c *concentrator) Stop() {
 	if atomic.SwapUint32(&c.stopped, 1) > 0 {
 		return
 	}
+	if c.unregisterHTTPRecorder != nil {
+		c.unregisterHTTPRecorder()
+	}
 	close(c.stop)
 	c.wg.Wait()
 	c.drainIn()
@@ -480,6 +491,14 @@ func (c *concentrator) flushAndSend(timenow time.Time, includeCurrent bool) {
 	if c.httpSemconv != nil {
 		var overflow int64
 		httpMetrics, overflow = c.httpSemconv.flush(timenow.UnixNano(), includeCurrent)
+		if c.httpRecorder != nil {
+			sums, sumOverflow := c.httpRecorder.flush(timenow.UnixNano())
+			if len(sums) > 0 {
+				version := c.aggregationKey.Version
+				httpMetrics[version] = append(httpMetrics[version], sums...)
+			}
+			overflow += sumOverflow
+		}
 		c.countCollapsedSpans(overflow, "collapsed:http_semconv_attributes")
 		csps = c.addMissingPayloads(csps, httpMetrics)
 	}
@@ -529,6 +548,10 @@ func newOTLPMetricsConcentrator(c *config, statsdClient internal.StatsdClient) *
 	conc.sender = &otlpStatsSender{exporter: newOTLPMetricsExporter(c.internalConfig)}
 	if conc.otelSemantics {
 		conc.httpSemconv = newHTTPSemconvAggregator(conc.bucketSize)
+		if c.internalConfig.ExperimentalFeaturesEnabled() {
+			conc.httpSemconv.development = true
+			conc.httpRecorder = newHTTPSemconvRecorder(conc.httpSemconv, conc.aggregationKey.Version)
+		}
 	}
 	return conc
 }

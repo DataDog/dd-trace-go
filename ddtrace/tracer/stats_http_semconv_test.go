@@ -171,8 +171,12 @@ func flushHTTPPoints(t *testing.T, a *httpSemconvAggregator) []*otlpmetrics.Hist
 }
 
 func pointAttributes(dp *otlpmetrics.HistogramDataPoint) map[string]any {
-	attrs := make(map[string]any, len(dp.Attributes))
-	for _, kv := range dp.Attributes {
+	return attributeMap(dp.Attributes)
+}
+
+func attributeMap(kvs []*otlpcommon.KeyValue) map[string]any {
+	attrs := make(map[string]any, len(kvs))
+	for _, kv := range kvs {
 		switch v := kv.Value.Value.(type) {
 		case *otlpcommon.AnyValue_StringValue:
 			attrs[kv.Key] = v.StringValue

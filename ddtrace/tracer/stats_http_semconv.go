@@ -22,6 +22,14 @@ type httpSemconvMetric uint8
 const (
 	httpServerDuration httpSemconvMetric = iota
 	httpClientDuration
+	httpServerRequestBodySize
+	httpServerResponseBodySize
+	httpClientRequestBodySize
+	httpClientResponseBodySize
+	httpClientConnectionDuration
+	httpServerActiveRequests
+	httpClientActiveRequests
+	httpClientOpenConnections
 	httpSemconvMetricCount
 )
 
@@ -35,21 +43,43 @@ const (
 	// httpSemconvBufferLen is the number of past time buckets kept open for late
 	// spans, as in the agent's span concentrator.
 	httpSemconvBufferLen = 2
+	// httpSemconvUnknownSize marks a body size that the span does not carry.
+	httpSemconvUnknownSize = -1
 )
 
-var httpSemconvMetricNames = [httpSemconvMetricCount]string{
-	httpServerDuration: "http.server.request.duration",
-	httpClientDuration: "http.client.request.duration",
+// The bucket boundaries are the ones the OTel HTTP semantic conventions advise
+// for durations. Body sizes have no advice, so they use the OTel SDK default.
+var (
+	httpSemconvDurationBounds   = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
+	httpSemconvConnectionBounds = []float64{0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+	httpSemconvSizeBounds       = []float64{0, 5, 10, 25, 50, 75, 100, 250, 500, 750, 1000, 2500, 5000, 7500, 10000}
+)
+
+type httpSemconvInstrument struct {
+	name, unit string
+	bounds     []float64 // nil for an UpDownCounter
+	// protocol reports whether the metric has network.protocol.name.
+	protocol bool
 }
 
-// httpSemconvDurationBounds are the bucket boundaries, in seconds, that the
-// OTel HTTP semantic conventions advise for request durations.
-var httpSemconvDurationBounds = []float64{0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10}
+var httpSemconvInstruments = [httpSemconvMetricCount]httpSemconvInstrument{
+	httpServerDuration:           {"http.server.request.duration", "s", httpSemconvDurationBounds, true},
+	httpClientDuration:           {"http.client.request.duration", "s", httpSemconvDurationBounds, true},
+	httpServerRequestBodySize:    {"http.server.request.body.size", "By", httpSemconvSizeBounds, true},
+	httpServerResponseBodySize:   {"http.server.response.body.size", "By", httpSemconvSizeBounds, true},
+	httpClientRequestBodySize:    {"http.client.request.body.size", "By", httpSemconvSizeBounds, true},
+	httpClientResponseBodySize:   {"http.client.response.body.size", "By", httpSemconvSizeBounds, true},
+	httpClientConnectionDuration: {"http.client.connection.duration", "s", httpSemconvConnectionBounds, false},
+	httpServerActiveRequests:     {"http.server.active_requests", "{request}", nil, false},
+	httpClientActiveRequests:     {"http.client.active_requests", "{request}", nil, false},
+	httpClientOpenConnections:    {"http.client.open_connections", "{connection}", nil, false},
+}
 
 // httpSemconvAttrs holds the attributes of an OTel HTTP semantic-convention
 // data point. A zero value means the attribute is absent.
 type httpSemconvAttrs struct {
 	method, scheme, route, address, errorType string
+	connectionState                           string
 	port, statusCode                          int
 }
 
@@ -58,6 +88,8 @@ type httpSemconvPoint struct {
 	attrs    httpSemconvAttrs
 	duration int64 // nanoseconds
 	end      int64 // nanoseconds since the Unix epoch
+	// body sizes in bytes, or httpSemconvUnknownSize
+	requestBodySize, responseBodySize int64
 }
 
 // newHTTPSemconvPoint returns the data point for s, and false when s is not an
@@ -99,12 +131,26 @@ func newHTTPSemconvPoint(s *Span) (*httpSemconvPoint, bool) {
 			attrs.errorType = errorTypeUnknown
 		}
 	}
-	return &httpSemconvPoint{
-		metric:   metric,
-		attrs:    attrs,
-		duration: s.duration,
-		end:      s.start + s.duration,
-	}, true
+	p := &httpSemconvPoint{
+		metric:           metric,
+		attrs:            attrs,
+		duration:         s.duration,
+		end:              s.start + s.duration,
+		requestBodySize:  bodySize(s.metrics, ext.HTTPRequestBodySize),
+		responseBodySize: httpSemconvUnknownSize,
+	}
+	// The client response is read after its span ends, so the recorder gets it.
+	if metric == httpServerDuration {
+		p.responseBodySize = bodySize(s.metrics, ext.HTTPResponseBodySize)
+	}
+	return p, true
+}
+
+func bodySize(metrics map[string]float64, key string) int64 {
+	if size, ok := metrics[key]; ok {
+		return int64(size)
+	}
+	return httpSemconvUnknownSize
 }
 
 type httpSemconvKey struct {
@@ -117,7 +163,7 @@ type httpSemconvKey struct {
 type httpSemconvHistogram struct {
 	bucketCounts  []uint64
 	count         uint64
-	sum, min, max float64 // seconds
+	sum, min, max float64 // in the unit of the metric
 }
 
 type httpSemconvBucket struct {
@@ -133,6 +179,8 @@ type httpSemconvBucket struct {
 // shared aggregation key lacks some of the semantic-convention attributes.
 type httpSemconvAggregator struct {
 	bucketSize int64
+	// development enables the body size metrics, which are still in development.
+	development bool
 
 	mu       locking.Mutex
 	buckets  map[int64]*httpSemconvBucket // +checklocks:mu
@@ -148,11 +196,38 @@ func newHTTPSemconvAggregator(bucketSize int64) *httpSemconvAggregator {
 	}
 }
 
+// add records the metrics of p.
 func (a *httpSemconvAggregator) add(p *httpSemconvPoint, version string) {
 	now := time.Now().UnixNano()
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	start := max(alignTs(p.end, a.bucketSize), a.oldest)
+	a.recordLocked(now, p.end, httpSemconvKey{version: version, metric: p.metric, attrs: p.attrs}, float64(p.duration)/float64(time.Second))
+	if !a.development {
+		return
+	}
+	requestMetric, responseMetric := httpClientRequestBodySize, httpClientResponseBodySize
+	if p.metric == httpServerDuration {
+		requestMetric, responseMetric = httpServerRequestBodySize, httpServerResponseBodySize
+	}
+	if p.requestBodySize != httpSemconvUnknownSize {
+		a.recordLocked(now, p.end, httpSemconvKey{version: version, metric: requestMetric, attrs: p.attrs}, float64(p.requestBodySize))
+	}
+	if p.responseBodySize != httpSemconvUnknownSize {
+		a.recordLocked(now, p.end, httpSemconvKey{version: version, metric: responseMetric, attrs: p.attrs}, float64(p.responseBodySize))
+	}
+}
+
+// record adds a value measured now to a histogram.
+func (a *httpSemconvAggregator) record(version string, metric httpSemconvMetric, attrs httpSemconvAttrs, value float64) {
+	now := time.Now().UnixNano()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.recordLocked(now, now, httpSemconvKey{version: version, metric: metric, attrs: attrs}, value)
+}
+
+// +checklocks:a.mu
+func (a *httpSemconvAggregator) recordLocked(now, end int64, key httpSemconvKey, value float64) {
+	start := max(alignTs(end, a.bucketSize), a.oldest)
 	if start > now {
 		start = max(alignTs(now, a.bucketSize), a.oldest)
 	}
@@ -162,25 +237,26 @@ func (a *httpSemconvAggregator) add(p *httpSemconvPoint, version string) {
 		a.buckets[start] = bucket
 	}
 
-	key := httpSemconvKey{version: version, metric: p.metric, attrs: p.attrs}
+	metric := key.metric
+	bounds := httpSemconvInstruments[metric].bounds
 	histogram, ok := bucket.histograms[key]
-	if !ok && bucket.attributeSets[p.metric] >= httpSemconvCardinalityLimit {
+	if !ok && bucket.attributeSets[metric] >= httpSemconvCardinalityLimit {
 		a.overflow++
 		// The version is dropped too, so that there is a single overflow series.
-		key = httpSemconvKey{metric: p.metric, overflow: true}
+		key = httpSemconvKey{metric: metric, overflow: true}
 		histogram, ok = bucket.histograms[key]
 	}
 	if !ok {
-		histogram = &httpSemconvHistogram{bucketCounts: make([]uint64, len(httpSemconvDurationBounds)+1)}
+		histogram = &httpSemconvHistogram{bucketCounts: make([]uint64, len(bounds)+1)}
 		bucket.histograms[key] = histogram
 		if !key.overflow {
-			bucket.attributeSets[p.metric]++
+			bucket.attributeSets[metric]++
 		}
 	}
-	histogram.record(float64(p.duration) / float64(time.Second))
+	histogram.record(value, bounds)
 }
 
-func (h *httpSemconvHistogram) record(value float64) {
+func (h *httpSemconvHistogram) record(value float64, bounds []float64) {
 	if h.count == 0 || value < h.min {
 		h.min = value
 	}
@@ -188,7 +264,7 @@ func (h *httpSemconvHistogram) record(value float64) {
 	h.sum += value
 	h.count++
 	// Bucket i covers (bounds[i-1], bounds[i]].
-	i, _ := slices.BinarySearch(httpSemconvDurationBounds, value)
+	i, _ := slices.BinarySearch(bounds, value)
 	h.bucketCounts[i]++
 }
 
@@ -219,8 +295,8 @@ func (a *httpSemconvAggregator) flush(now int64, includeCurrent bool) (map[strin
 	metrics := make(map[string][]*otlpmetrics.Metric)
 	for s, dataPoints := range points {
 		metrics[s.version] = append(metrics[s.version], &otlpmetrics.Metric{
-			Name: httpSemconvMetricNames[s.metric],
-			Unit: "s",
+			Name: httpSemconvInstruments[s.metric].name,
+			Unit: httpSemconvInstruments[s.metric].unit,
 			Data: &otlpmetrics.Metric_Histogram{
 				Histogram: &otlpmetrics.Histogram{
 					AggregationTemporality: otlpmetrics.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA,
@@ -242,7 +318,7 @@ func (h *httpSemconvHistogram) dataPoint(key httpSemconvKey, start, end int64) *
 		Sum:               &h.sum,
 		Min:               &h.min,
 		Max:               &h.max,
-		ExplicitBounds:    httpSemconvDurationBounds,
+		ExplicitBounds:    httpSemconvInstruments[key.metric].bounds,
 		BucketCounts:      h.bucketCounts,
 		Attributes:        key.attributes(),
 	}
@@ -252,7 +328,10 @@ func (k httpSemconvKey) attributes() []*otlpcommon.KeyValue {
 	if k.overflow {
 		return []*otlpcommon.KeyValue{otlpKeyValue("otel.metric.overflow", otlpBoolValue(true))}
 	}
-	attrs := []*otlpcommon.KeyValue{otlpKeyValue("network.protocol.name", otlpStringValue("http"))}
+	var attrs []*otlpcommon.KeyValue
+	if httpSemconvInstruments[k.metric].protocol {
+		attrs = append(attrs, otlpKeyValue("network.protocol.name", otlpStringValue("http")))
+	}
 	addString := func(name, value string) {
 		if value != "" {
 			attrs = append(attrs, otlpKeyValue(name, otlpStringValue(value)))
@@ -270,5 +349,6 @@ func (k httpSemconvKey) attributes() []*otlpcommon.KeyValue {
 	addInt(ext.ServerPort, k.attrs.port)
 	addInt(ext.HTTPResponseStatusCode, k.attrs.statusCode)
 	addString(ext.ErrorType, k.attrs.errorType)
+	addString("http.connection.state", k.attrs.connectionState)
 	return attrs
 }
