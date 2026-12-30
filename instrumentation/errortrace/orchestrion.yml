@@ -28,7 +28,7 @@ aspects:
             {{ with $ret }}
               defer func() {
                 if {{ $ret }} != nil {
-                  {{ $ret }} = errortrace.Wrap({{ $ret }})
+                  {{ $ret }} = errortrace.WrapN({{ $ret }}, 2)
                 }
               }()
             {{- end -}}

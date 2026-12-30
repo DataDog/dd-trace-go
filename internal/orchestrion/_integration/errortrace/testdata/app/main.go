@@ -49,6 +49,9 @@ func report(name string, err error, function string) {
 	stack := "no stack"
 	if f, ok := err.(interface{ Format() string }); ok && strings.Contains(f.Format(), function) {
 		stack = "stack names " + function
+		if strings.Contains(f.Format(), "<generated>") {
+			stack = "stack has a generated frame"
+		}
 	}
 	fmt.Printf("%s: %T: %v: %s\n", name, err, err, stack)
 }

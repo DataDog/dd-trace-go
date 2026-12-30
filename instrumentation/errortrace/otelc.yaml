@@ -13,6 +13,10 @@
 # `order: 100` puts this code above the code of the other rules, the same as
 # crashtracker_start, so its deferred function runs last: a //dd:span on the
 # same function finishes its span with the error before it is wrapped.
+#
+# Known gap: when a function returns several errors, this wraps the first one.
+# Orchestrion wraps the last one. See
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/2030
 error_tracking:
   target: [$root, main]
   where:
@@ -25,7 +29,7 @@ error_tracking:
           {{- with .FuncReturnOfType "error" }}
           defer func() {
             if {{ . }} != nil {
-              {{ . }} = __dd_errortrace.Wrap({{ . }})
+              {{ . }} = __dd_errortrace.WrapN({{ . }}, 2)
             }
           }()
           {{- end }}
