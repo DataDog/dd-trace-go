@@ -820,6 +820,28 @@ func TestTracerStartSpanOptions(t *testing.T) {
 	assert.Equal(1.0, span.metrics[keyTopLevel])
 }
 
+func TestStartSpanUnixEpochAndRuntimeIDGlobalTag(t *testing.T) {
+	tr, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	t.Run("unix_epoch", func(t *testing.T) {
+		s := tr.StartSpan("epoch", StartTime(time.Unix(0, 0)))
+		assert.Equal(t, int64(0), s.start)
+		s.Finish()
+	})
+
+	t.Run("runtime_id_global_tag", func(t *testing.T) {
+		want, _ := tr.config.internalConfig.GlobalTags()[ext.RuntimeID].(string)
+		require.NotEmpty(t, want)
+		s := tr.StartSpan("override-rid", Tag(ext.RuntimeID, "custom-rid"))
+		got, ok := s.meta.RuntimeID()
+		assert.True(t, ok)
+		assert.Equal(t, want, got)
+		s.Finish()
+	})
+}
+
 func TestTracerStartSpanOptions128(t *testing.T) {
 	tracer, err := newTracer()
 	assert.NoError(t, err)

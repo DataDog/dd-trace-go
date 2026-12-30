@@ -783,6 +783,39 @@ func TestPayloadV1PromotedFields(t *testing.T) {
 		assert.Equal(t, 1, count)
 	})
 
+	t.Run("with runtime-id", func(t *testing.T) {
+		const rid = "payload-v1-runtime-id"
+		p := newPayloadV1()
+		s := newBasicSpan("test-span")
+		s.meta.Set(ext.RuntimeID, rid)
+		// runtime-id is a promoted attribute, so it must not be in the flat map.
+		gotRID, ok := s.meta.RuntimeID()
+		require.True(t, ok)
+		require.Equal(t, rid, gotRID)
+		require.NotContains(t, s.meta.Map(false), ext.RuntimeID)
+
+		_, err := p.push(spanList{s})
+		require.NoError(t, err)
+		encoded, err := io.ReadAll(p)
+		require.NoError(t, err)
+
+		got := newPayloadV1()
+		_, err = bytes.NewBuffer(encoded).WriteTo(got)
+		require.NoError(t, err)
+
+		_, err = got.decodeBuffer()
+		require.NoError(t, err)
+		require.Len(t, got.chunks, 1)
+		require.Len(t, got.chunks[0].spans, 1)
+		sp := got.chunks[0].spans[0]
+
+		v, ok := sp.meta.Get(ext.RuntimeID)
+		assert.True(t, ok)
+		assert.Equal(t, rid, v)
+		v, ok = sp.meta.RuntimeID()
+		assert.True(t, ok)
+		assert.Equal(t, rid, v)
+	})
 }
 
 func BenchmarkPayloadThroughput(b *testing.B) {

@@ -223,8 +223,13 @@ func TestSupervisorHelper(t *testing.T) {
 			_, _ = io.WriteString(os.Stderr, "fatal error: concurrent map writes\n\ngoroutine 1 [running]:\n")
 			os.Exit(2)
 		case "replace-crash-output-sigabrt":
-			_ = syscall.Kill(os.Getpid(), syscall.SIGABRT)
-			select {}
+			// The runtime prints this header and exits 2 for SIGABRT when
+			// GOTRACEBACK is not "crash". Do not send the signal: the kernel
+			// can deliver a self-sent SIGABRT to any thread, and under -race
+			// the runtime's fatal traceback can then die from SIGSEGV, which
+			// the supervisor correctly propagates as 139.
+			_, _ = io.WriteString(os.Stderr, "SIGABRT: abort\nPC=0x0 m=0 sigcode=0\n\n")
+			os.Exit(2)
 		}
 	}
 	if mode == "panic" || mode == "held-pipe-panic" || mode == "ignored-sigchld-panic" {
