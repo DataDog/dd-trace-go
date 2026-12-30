@@ -18,10 +18,13 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/options"
 )
 
-var cfg = newConfig()
+var (
+	cfg   = newConfig()
+	instr *instrumentation.Instrumentation
+)
 
 func init() {
-	_ = instrumentation.Load(instrumentation.PackageLogSlog)
+	instr = instrumentation.Load(instrumentation.PackageLogSlog)
 }
 
 var _ slog.Handler = (*handler)(nil)
@@ -72,16 +75,16 @@ func (h *handler) Handle(ctx context.Context, rec slog.Record) error {
 	// https://docs.datadoghq.com/tracing/other_telemetry/connect_logs_and_traces/
 	// In case the user has created group loggers, we ignore those and
 	// set them at the root level.
-	span, ok := tracer.SpanFromContext(ctx)
-	if ok && span.Context().TraceID() != tracer.TraceIDZero && !h.correlatedByOuter(ctx) {
+	spanCtx, ok := instr.SpanContextFromContext(ctx)
+	if ok && spanCtx.TraceID() != tracer.TraceIDZero && !h.correlatedByOuter(ctx) {
 		var traceID string
 		if cfg.log128bits {
-			traceID = span.Context().TraceID()
+			traceID = spanCtx.TraceID()
 		} else {
-			traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+			traceID = strconv.FormatUint(spanCtx.TraceIDLower(), 10)
 		}
 
-		spanID := strconv.FormatUint(span.Context().SpanID(), 10)
+		spanID := strconv.FormatUint(spanCtx.SpanID(), 10)
 
 		attrs := []slog.Attr{
 			slog.String(ext.LogKeyTraceID, traceID),

@@ -210,9 +210,9 @@ aspects:
             __dd_initWriter(w)
 
             var spanOpts []tracer.StartSpanOption
-            prevSpan, ok := tracer.SpanFromContext({{ $ctx }})
+            prevSpanCtx, ok := tracing.SpanContextFromContext({{ $ctx }})
             if ok {
-              spanOpts = append(spanOpts, tracer.ChildOf(prevSpan.Context()))
+              spanOpts = append(spanOpts, tracer.ChildOf(prevSpanCtx))
             }
 
             for i := range {{ $msgs }} {

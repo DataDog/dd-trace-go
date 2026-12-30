@@ -14,6 +14,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/baggage"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	telemetrylog "github.com/DataDog/dd-trace-go/v2/internal/telemetry/log"
 
@@ -45,10 +46,10 @@ func (t *oteltracer) Start(ctx context.Context, spanName string, opts ...oteltra
 	// OTel name is akin to resource name in Datadog
 	var ddopts = []tracer.StartSpanOption{tracer.ResourceName(spanName)}
 	if !ssConfig.NewRoot() {
-		if s, ok := tracer.SpanFromContext(ctx); ok {
+		if sc, ok := (*instrumentation.Instrumentation)(nil).SpanContextFromContext(ctx); ok {
 			// if the span originates from the Datadog tracer,
 			// inherit given span context as a parent
-			ddopts = append(ddopts, tracer.ChildOf(s.Context()))
+			ddopts = append(ddopts, tracer.ChildOf(sc))
 		} else if sctx := oteltrace.SpanFromContext(ctx).SpanContext(); sctx.IsValid() {
 			// if the span doesn't originate from the Datadog tracer,
 			// use SpanContextW3C implementation struct to pass span context information

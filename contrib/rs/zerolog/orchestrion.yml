@@ -15,6 +15,7 @@ aspects:
     advice:
       - inject-declarations:
           imports:
+            instrumentation: github.com/DataDog/dd-trace-go/v2/instrumentation
             telemetry: github.com/DataDog/dd-trace-go/v2/internal/telemetry
             tracer: github.com/DataDog/dd-trace-go/v2/ddtrace/tracer
             ext: github.com/DataDog/dd-trace-go/v2/ddtrace/ext
@@ -30,12 +31,12 @@ aspects:
 
             // Run implements zerolog.Hook interface, attaches trace and span details found in entry context
             func (d DDContextLogHook) Run(e *Event, _ Level, _ string) {
-                span, found := tracer.SpanFromContext(e.GetCtx())
+                spanCtx, found := (*instrumentation.Instrumentation)(nil).SpanContextFromContext(e.GetCtx())
                 if !found {
                     return
                 }
-                e.Str(ext.LogKeyTraceID, span.Context().TraceID())
-                e.Str(ext.LogKeySpanID, strconv.FormatUint(span.Context().SpanID(), 10))
+                e.Str(ext.LogKeyTraceID, spanCtx.TraceID())
+                e.Str(ext.LogKeySpanID, strconv.FormatUint(spanCtx.SpanID(), 10))
             }
   - id: New
     join-point:

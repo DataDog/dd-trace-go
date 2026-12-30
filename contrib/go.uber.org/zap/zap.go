@@ -59,19 +59,19 @@ func newConfig() *config {
 // TraceFields returns zap.Field values carrying the Datadog trace and span IDs
 // from the active span in ctx. Returns nil when no span is active.
 func TraceFields(ctx context.Context) []zap.Field {
-	span, ok := tracer.SpanFromContext(ctx)
+	spanCtx, ok := instr.SpanContextFromContext(ctx)
 	if !ok {
 		return nil
 	}
 	var traceID string
-	if cfg.log128bits && span.Context().TraceID() != tracer.TraceIDZero {
-		traceID = span.Context().TraceID()
+	if cfg.log128bits && spanCtx.TraceID() != tracer.TraceIDZero {
+		traceID = spanCtx.TraceID()
 	} else {
-		traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+		traceID = strconv.FormatUint(spanCtx.TraceIDLower(), 10)
 	}
 	return []zap.Field{
 		zap.String(ext.LogKeyTraceID, traceID),
-		zap.String(ext.LogKeySpanID, strconv.FormatUint(span.Context().SpanID(), 10)),
+		zap.String(ext.LogKeySpanID, strconv.FormatUint(spanCtx.SpanID(), 10)),
 	}
 }
 

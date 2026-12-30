@@ -43,15 +43,15 @@ func newConfig() *config {
 // Run implements zerolog.Hook interface, attaches trace and span details found in entry context
 func (d DDContextLogHook) Run(e *zerolog.Event, _ zerolog.Level, _ string) {
 	ctx := e.GetCtx()
-	span, found := tracer.SpanFromContext(ctx)
+	spanCtx, found := instr.SpanContextFromContext(ctx)
 	if !found || correlatedByOther(ctx, e) {
 		return
 	}
-	if cfg.log128bits && span.Context().TraceID() != tracer.TraceIDZero {
-		e.Str(ext.LogKeyTraceID, span.Context().TraceID())
+	if cfg.log128bits && spanCtx.TraceID() != tracer.TraceIDZero {
+		e.Str(ext.LogKeyTraceID, spanCtx.TraceID())
 	} else {
-		e.Str(ext.LogKeyTraceID, strconv.FormatUint(span.Context().TraceIDLower(), 10))
+		e.Str(ext.LogKeyTraceID, strconv.FormatUint(spanCtx.TraceIDLower(), 10))
 	}
-	e.Str(ext.LogKeySpanID, strconv.FormatUint(span.Context().SpanID(), 10))
+	e.Str(ext.LogKeySpanID, strconv.FormatUint(spanCtx.SpanID(), 10))
 	markCorrelated(ctx, e)
 }

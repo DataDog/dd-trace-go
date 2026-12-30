@@ -18,8 +18,10 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/options"
 )
 
+var instr *instrumentation.Instrumentation
+
 func init() {
-	instrumentation.Load(instrumentation.PackageSirupsenLogrus)
+	instr = instrumentation.Load(instrumentation.PackageSirupsenLogrus)
 }
 
 type config struct {
@@ -37,14 +39,14 @@ func newConfig() *config {
 // InjectTraceFields adds the trace and span IDs of the span in ctx to fields.
 // It does nothing if ctx holds no span.
 func InjectTraceFields(ctx context.Context, fields map[string]any) {
-	span, found := tracer.SpanFromContext(ctx)
+	spanCtx, found := instr.SpanContextFromContext(ctx)
 	if !found {
 		return
 	}
-	if cfg.log128bits && span.Context().TraceID() != tracer.TraceIDZero {
-		fields[ext.LogKeyTraceID] = span.Context().TraceID()
+	if cfg.log128bits && spanCtx.TraceID() != tracer.TraceIDZero {
+		fields[ext.LogKeyTraceID] = spanCtx.TraceID()
 	} else {
-		fields[ext.LogKeyTraceID] = strconv.FormatUint(span.Context().TraceIDLower(), 10)
+		fields[ext.LogKeyTraceID] = strconv.FormatUint(spanCtx.TraceIDLower(), 10)
 	}
-	fields[ext.LogKeySpanID] = strconv.FormatUint(span.Context().SpanID(), 10)
+	fields[ext.LogKeySpanID] = strconv.FormatUint(spanCtx.SpanID(), 10)
 }
