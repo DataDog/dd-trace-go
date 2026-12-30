@@ -307,7 +307,7 @@ func TestRequestsBelowAnotherClient(t *testing.T) {
 		}, 2},
 		{"another request first", func(outer *http.Request, _ func()) {
 			other, _ := callHTTP(newRequest(t, outer.Context(), nil), true)
-			assert.Equal(t, outer.Header[dsmtest.Header], other.Header[dsmtest.Header])
+			assert.Equal(t, dsmtest.HeaderHash(t, outer.Header[dsmtest.Header]), dsmtest.HeaderHash(t, other.Header[dsmtest.Header]))
 			callHTTP(outer, true)
 		}, 2},
 		{"only another request", func(outer *http.Request, _ func()) {
