@@ -131,7 +131,9 @@ func TestHTTPSemconvServerMetrics(t *testing.T) {
 		defer httpsemconv.Register(&fakeRecorder{})()
 		span := serveObserved(t, func(w http.ResponseWriter, _ *http.Request) {
 			conn, _, err := w.(http.Hijacker).Hijack()
-			require.NoError(t, err)
+			if !assert.NoError(t, err) {
+				return
+			}
 			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
 			_ = conn.Close()
 		}, func(url string) { post(t, url, nil) })
