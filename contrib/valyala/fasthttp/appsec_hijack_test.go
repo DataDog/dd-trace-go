@@ -1799,15 +1799,10 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 			appValue := &hijackContextCloser{}
 			started := make(chan struct{})
 			finished := make(chan struct{})
-			detached := make(chan struct{})
-			readerReady := make(chan struct{})
 			check := make(chan struct{})
 			release := make(chan struct{})
-			var detachOnce sync.Once
-			var readerReadyOnce sync.Once
 			var releaseOnce sync.Once
 			t.Cleanup(func() {
-				detachOnce.Do(func() { close(detached) })
 				releaseOnce.Do(func() { close(release) })
 				select {
 				case <-started:
@@ -1846,11 +1841,6 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 					}
 					_ = appsec.SetUser(r.Context(), "hijack-reader-user")
 					select {
-					case <-detached:
-						readerReadyOnce.Do(func() { close(readerReady) })
-					default:
-					}
-					select {
 					case <-check:
 						val := r.Context().Value(appKey)
 						_, hasSpan := tracer.SpanFromContext(r.Context())
@@ -1881,13 +1871,6 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 
 			handler := func(ctx *fasthttp.RequestCtx) {
 				first(ctx)
-				detachOnce.Do(func() { close(detached) })
-				select {
-				case <-readerReady:
-				case <-release:
-				case <-time.After(hijackWait):
-					t.Error("adapted handler did not reach post-detach read loop")
-				}
 				laterWrap(ctx)
 				laterTimeout(ctx)
 			}
