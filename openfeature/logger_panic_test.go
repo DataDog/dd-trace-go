@@ -105,7 +105,8 @@ func TestShutdownAndWait_JoinsInFlightSend(t *testing.T) {
 	t.Cleanup(srv.Close)
 	var once sync.Once
 	unblock := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(unblock) // runs before srv.Close, even if the test fails
+	// If the test fails, unblock the server before srv.Close runs.
+	t.Cleanup(unblock)
 	evp := testAgentlessEVPClient(t, nil, srv, "test-api-key")
 	p := newDatadogProviderWithSourceAndEVP(ProviderConfig{
 		ExposureFlushInterval:       5 * time.Millisecond,
@@ -191,9 +192,9 @@ func shutdownAndWait(tb testing.TB, p *DatadogProvider) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = p.ShutdownWithContext(ctx)
-	// The teardown can finish before the goroutines it stops have exited: a
-	// periodic exposure send may still be in flight, and the poll loop may
-	// outlive an expired Stop. Join each of them.
+	// The teardown can finish before its goroutines exit. A periodic exposure
+	// send may still be in flight, and the poll loop may outlive an expired Stop.
+	// Join each goroutine.
 	p.mu.Lock()
 	waits := map[string]<-chan struct{}{"teardown": p.teardownDone}
 	if p.exposureWriter != nil {
@@ -232,8 +233,8 @@ var strayProviderGoroutines = []string{
 	"(*agentlessSource).run",
 }
 
-// strayGoroutineKind returns the entry of strayProviderGoroutines whose
-// function a stack frame line names, or "" if it names none of them.
+// strayGoroutineKind returns the matching entry when a stack frame names one.
+// It returns an empty string when none match.
 func strayGoroutineKind(line string) string {
 	for _, fn := range strayProviderGoroutines {
 		if strings.HasPrefix(line, "github.com/DataDog/dd-trace-go/v2/openfeature."+fn+"(") {
@@ -291,20 +292,19 @@ func providerGoroutines() []string {
 	return found
 }
 
-// requireNoStrayProviderGoroutines fails the test if goroutines of providers
-// from earlier tests are still running. Call it before swapping the global
-// logger and before starting the test's own provider: a stray goroutine
-// would log into the swapped logger, which can panic, stall or fail
-// assertions on what was logged. Use cleanupProvider in the leaking test.
-// This targeted stack scan is used instead of goleak: it looks only for the
-// provider's named goroutines and reports the leaking stack directly, so the
-// check stays scoped to provider-owned leaks without maintaining an ignore
-// list for every goroutine the test binary's dependencies run.
+// requireNoStrayProviderGoroutines reports an error when a provider from an
+// earlier test still runs. Call it before swapping the global logger or
+// starting the test's provider. A stray goroutine can log into the swapped
+// logger. It can panic, stall, or fail log assertions. Use cleanupProvider in
+// the leaking test.
+// This stack scan replaces goleak. It checks only named provider goroutines
+// and reports their stacks. It stays focused on provider-owned leaks without
+// an ignore list for every goroutine from test dependencies.
 func requireNoStrayProviderGoroutines(tb testing.TB) {
 	tb.Helper()
-	// cleanupProvider joins every goroutine through the channel it closes on
-	// exit, so a goroutine can still be returning right after the join. A
-	// short grace covers that; a leaked goroutine never exits.
+	// cleanupProvider joins each goroutine through a channel it closes on exit.
+	// A goroutine can still return soon after the join, so wait 100ms. A leaked
+	// goroutine never exits.
 	deadline := time.Now().Add(100 * time.Millisecond)
 	for {
 		found := providerGoroutines()
@@ -401,8 +401,8 @@ func TestMalformedSplitFeatureDecode_ContainsLoggerPanics(t *testing.T) {
 // TestProviderGoroutines_FindsRunningProvider guards providerGoroutines
 // against renames: if a matcher stops matching its goroutine, leak detection
 // is silently disabled for that goroutine class. Each subtest starts only
-// one class and holds it live, then requires the scan to report exactly that
-// class, and to report nothing once the goroutine has been joined. A broken
+// one class and holds it live, then requires the scan to report that class
+// and nothing after the test joins the goroutine. A broken
 // matcher therefore fails its own subtest, and no other class can satisfy it.
 func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 	t.Setenv(flagEvalCountsEnabledEnvVar, "true")
@@ -479,9 +479,9 @@ func TestProviderGoroutines_FindsRunningProvider(t *testing.T) {
 			kind: "(*DatadogProvider).ShutdownWithContext.func1",
 			start: func(t *testing.T) func() {
 				srv, entered, release := blockingServer(t)
-				// No configuration is applied, so the writers never start;
-				// the teardown's final exposure flush is the only send, and
-				// it holds the teardown goroutine blocked in the handler.
+				// No configuration is applied, so the writers never start. The
+				// teardown's final exposure flush is the only send. It blocks the
+				// teardown goroutine in the handler.
 				p := newDatadogProviderWithSourceAndEVP(hourly, internalffe.SourceAgentless,
 					testAgentlessEVPClient(t, nil, srv, "test-api-key"))
 				cleanupProvider(t, p)
