@@ -154,7 +154,10 @@
 // An explicit new(true) or new(false) option overrides the environment setting.
 // Activation defaults to false. The provider copies the resolved value at construction.
 // When enabled, only boolean true in the final merged context suppresses new
-// evaluation events, evaluation metrics, and automatic flag span enrichment.
+// evaluation events and automatic flag span enrichment. The aggregate
+// feature_flag.evaluations OpenTelemetry metric remains active because it does
+// not contain subject identifiers or evaluation context. Opt-out does not alter
+// the OpenTelemetry context used to record the metric.
 // Missing values, false, null, strings, and numbers preserve existing behavior.
 // The provider reads the parameter on every evaluation. It does not remember a
 // subject's decision. Supply the parameter before each evaluation, either in its
@@ -291,8 +294,8 @@
 // matching doLog=false allocation in the configuration received by the SDK.
 // Immediate withdrawal can change an enrolled subject's experience without notifying
 // experiment analysis. Customers must account for that change in their analysis.
-// No withdrawal event is emitted. Evaluation telemetry remains enabled unless separately
-// suppressed with the evaluation telemetry opt-out parameter.
+// No withdrawal event is emitted. Experimentation opt-out does not suppress evaluation
+// events or automatic span enrichment; the evaluation telemetry opt-out parameter does.
 //
 // To continue older experiments, set the environment value to "future_experiments_only"
 // or configure ExperimentationOptOutFutureExperimentsOnly. Use the same subject attribute.
@@ -823,7 +826,17 @@
 //
 //   - Configuration updates replace the entire flag set (no incremental updates)
 //   - Provider shutdown doesn't fully unsubscribe from Remote Config yet (remote_config source only)
-//   - Multi-config tracking (multiple Remote Config paths) not yet supported
+//   - With Remote Config, each configuration path delivers a complete flag set and
+//     the provider uses one at a time: the most recently applied path, never a
+//     merge of several. Removing the path in use clears the flags, unless another
+//     assigned path was rejected: the last valid flags then stay in use until a
+//     valid configuration arrives or no rejected path remains assigned. A provider
+//     created while several valid paths are assigned uses the last in sorted order.
+//     A provider created after a path was rejected does not know about that
+//     rejection, so it clears its flags when the path it uses is removed.
+//   - After a Remote Config client restart, for example a tracer restart, the
+//     provider keeps its last flags until the new client delivers a flag
+//     configuration. If the new client is assigned none, the last flags stay in use.
 //
 // # Additional Resources
 //

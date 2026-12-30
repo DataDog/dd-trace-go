@@ -88,7 +88,16 @@ integration-suites:
     - otel_api
     - otel_api_disabled
     - otel_api_provider
+    - otelhttp
     - profiler-autostart
+    # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
+    # civisibility_failnow_benchmark needs -bench and is in neither lane.
+    - civisibility
+    - civisibility_failnow
+    - civisibility_failnow_retry
+    - gotesting
+    - parallel_testing_retries
+    - retryprocess
   # Modules so cross-cutting that a change affects suites which never import
   # them: the weavers inject `net/http` spans into more than 20 suites, and
   # the `slog` aspect and otelc rules link `WrapHandler` into every
@@ -123,6 +132,7 @@ integration-suites:
     contrib/confluentinc/confluent-kafka-go/kafka: [ confluent-kafka-go.v1 ]
     contrib/confluentinc/confluent-kafka-go/kafka.v2: [ confluent-kafka-go.v2 ]
     contrib/connectrpc.com/connect: [ connectrpc ]
+    contrib/connectrpc.com/connect.v2: [ connectrpc.v2 ]
     contrib/database/sql: [ sql ]
     contrib/dimfeld/httptreemux.v5: []
     contrib/elastic/go-elasticsearch.v6: [ go-elasticsearch ]
@@ -130,8 +140,8 @@ integration-suites:
     contrib/envoyproxy/go-control-plane: []
     contrib/gin-gonic/gin: [ gin ]
     contrib/globalsign/mgo: []
-    contrib/go-chi/chi: [ chi ]
-    contrib/go-chi/chi.v5: [ chi.v5 ]
+    contrib/go-chi/chi: [ chi, chi-ignored, chi-mixed ]
+    contrib/go-chi/chi.v5: [ chi.v5, chi.v5-ignored, chi.v5-mixed ]
     contrib/go-pg/pg.v10: []
     contrib/go-redis/redis: [ go-redis.v0 ]
     contrib/go-redis/redis.v7: [ go-redis.v7 ]
@@ -267,6 +277,7 @@ workflow-gates:
   outdated-integrations.yml: []
   pr-triage-board.yml: []
   pull-request-title-validation.yml: []
+  required-module-tags.yml: []
   smoke-tests.yml: []
   stale.yml: []
   sync-cue-actions.yml: []
@@ -288,6 +299,7 @@ native-path-filters:
   - errtrack-audit.yml
   - ecosystems-label-pr.yml
   - govulncheck.yml
+  - required-module-tags.yml
   - sync-cue-actions.yml
 
 # Ordered. First match wins, so narrow entries precede broad ones.
@@ -354,13 +366,14 @@ components:
       The reference-bump script executed only by the scheduled
       update-system-tests.yml workflow. It feeds no PR gate; static-actions
       keeps the ciselect invariants that validate its own registration.
+      static-lint runs shellcheck on the script.
     paths: [ .github/scripts/update_reference.sh ]
-    gates: [ static-actions ]
+    gates: [ static-actions, static-lint ]
 
   - id: github-meta
     paths:
-      - .github/ISSUE_TEMPLATE/**
-      - .github/DISCUSSION_TEMPLATE/**
+      - .github/ISSUE_TEMPLATE/*.yml
+      - .github/DISCUSSION_TEMPLATE/*.yml
       - .github/pull_request_template.md
       - .github/dependabot.yml
       - .github/release.yml
@@ -393,9 +406,12 @@ components:
   - id: gitlab
     why: >-
       A separate pipeline; .gitlab/ is its own Go module, not imported here. It
-      still needs static-actions, because gitlab_test.go checks that the
-      microbenchmark path filter covers every package declaring a benchmark
-      named in BENCHMARKS -- exactly the file being edited.
+      still needs static-actions, because the scripts/ciselect tests read the
+      benchmark pipeline files. In the microbenchmark files, every BENCHMARKS
+      entry must resolve to one benchmark, and the jobs must use the benchmark
+      selection. In the macrobenchmark file, jobs on the shared same-CPU pool
+      must hold a resource_group lock, and check-slo-breaches must wait for
+      every go-* job.
     paths:
       - .gitlab/**
       - .gitlab-ci.yml
@@ -405,6 +421,7 @@ components:
     paths:
       - .gitignore
       - .checkmake
+      - .editorconfig
       - .pre-commit-config.yaml
       - .backpassrc.json
       - .claude/**
@@ -438,16 +455,23 @@ components:
 
   - id: orchestrion-suite
     why: >-
-      The orchestrion integration module and its Go-version matrix, which the
-      otelc lane also runs (go run ./internal/orchestrion/matrix). Distinct from
-      internal/orchestrion/*.go (context.go, gls.go, orchestrion.go), which is
-      imported by 78 workspace modules and is therefore matched by `core`.
-      Every otelc test suite also lives under internal/orchestrion/_integration,
-      which this component claims, so it owns the otelc gate for those suites.
+      The orchestrion integration module. Distinct from internal/orchestrion/*.go
+      (context.go, gls.go, orchestrion.go), which is imported by 78 workspace
+      modules and is therefore matched by `core`. Every otelc test suite also
+      lives under internal/orchestrion/_integration, which this component
+      claims, so it owns the otelc gate for those suites.
     paths:
       - internal/orchestrion/_integration/**
-      - internal/orchestrion/matrix/**
     gates: [ "@go-hygiene", orchestrion, otelc ]
+
+  - id: orchestrion-matrix
+    why: >-
+      Computes the Go-version matrix for both the orchestrion and otelc lanes
+      (go run ./internal/orchestrion/matrix). Lives in the root module with
+      unit tests, so pull-request-tests stays on alongside both lanes.
+    paths:
+      - internal/orchestrion/matrix/**
+    gates: [ "@go-hygiene", orchestrion, otelc, pull-request-tests ]
 
   - id: orchestrion-generators
     why: >-
@@ -515,10 +539,12 @@ components:
     gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, otelc ]
 
   - id: civisibility
-    why: Public wrapper. internal/civisibility is core and matched by `core`.
+    why: >-
+      Public wrapper, and the otelc rules for the testing package.
+      internal/civisibility is core and matched by `core`.
     paths: [ civisibility/** ]
     dependent-modules: []
-    gates: [ "@go-hygiene", pull-request-tests ]
+    gates: [ "@go-hygiene", pull-request-tests, otelc ]
 
   - id: civisibility-fixtures
     why: >-
@@ -631,6 +657,18 @@ components:
     gates: [ "@everything" ]
 
   # ----------------------------------------------------------------- contrib
+  - id: connecttrace
+    why: >-
+      Root-module code shared by the connectrpc.com/connect and connect.v2
+      contribs only. Under `contrib` below it would find no go.mod and test
+      every contrib module, so its dependent-modules seed the matrix instead.
+      Suite selection doesn't follow dependent-modules, so it gates otelc
+      itself: the connect/otelc and connect.v2/otelc rules inject interceptors
+      built on it.
+    paths: [ contrib/connectrpc.com/connecttrace/** ]
+    dependent-modules: [ contrib/connectrpc.com/connect, contrib/connectrpc.com/connect/otelc, contrib/connectrpc.com/connect.v2, contrib/connectrpc.com/connect.v2/otelc, internal/orchestrion/_integration ]
+    gates: [ "@go-hygiene", pull-request-tests, orchestrion, benchmark-apps, system-tests, otelc ]
+
   # Module-scoped: ci_contrib_matrix.go narrows the test matrix to the changed
   # modules and their intra-repo reverse dependencies.
   - id: contrib

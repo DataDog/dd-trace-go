@@ -93,26 +93,30 @@ func TestConcentrator(t *testing.T) {
 		assert.EqualValues(atomic.LoadUint32(&c.stopped), 1)
 	})
 	t.Run("batch", func(t *testing.T) {
-		transport := newDummyTransport()
-		c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), bucketSize, &statsd.NoOpClientDirect{})
-		// Use two spans sharing a bucket: this subtest verifies batch delivery
-		// (a single send carrying multiple spans), not bucket alignment.
-		start := time.Now().UnixNano() + 3*bucketSize
-		b1 := Span{name: "http.request", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
-		b2 := Span{name: "sql.query", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
-		ss1, ok := c.newTracerStatSpan(&b1, nil)
-		require.True(t, ok)
-		ss2, ok := c.newTracerStatSpan(&b2, nil)
-		require.True(t, ok)
+		// The fake clock keeps both spans in one bucket: the agent moves spans that
+		// start in the future to the bucket of the current time.
+		synctest.Test(t, func(t *testing.T) {
+			transport := newDummyTransport()
+			c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), bucketSize, &statsd.NoOpClientDirect{})
+			// Use two spans sharing a bucket: this subtest verifies batch delivery
+			// (a single send carrying multiple spans), not bucket alignment.
+			start := time.Now().UnixNano() + 3*bucketSize
+			b1 := Span{name: "http.request", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
+			b2 := Span{name: "sql.query", start: start, duration: 1, metrics: map[string]float64{keyMeasured: 1}}
+			ss1, ok := c.newTracerStatSpan(&b1, nil)
+			require.True(t, ok)
+			ss2, ok := c.newTracerStatSpan(&b2, nil)
+			require.True(t, ok)
 
-		c.Start()
-		c.trySendSpans([]*tracerStatSpan{ss1, ss2})
-		c.Stop()
+			c.Start()
+			c.trySendSpans([]*tracerStatSpan{ss1, ss2})
+			c.Stop()
 
-		payloads := transport.Stats()
-		require.Len(t, payloads, 1)
-		require.Len(t, payloads[0].Stats, 1)
-		assert.Len(t, payloads[0].Stats[0].Stats, 2)
+			payloads := transport.Stats()
+			require.Len(t, payloads, 1)
+			require.Len(t, payloads[0].Stats, 1)
+			assert.Len(t, payloads[0].Stats[0].Stats, 2)
+		})
 	})
 	t.Run("flusher", func(t *testing.T) {
 		t.Run("old", func(t *testing.T) {
@@ -313,13 +317,16 @@ func TestNewConcentratorAdditionalMetricTagsCardinalityLimit(t *testing.T) {
 			testStats := &statsdtest.TestStatsdClient{}
 			c := newConcentrator(newTestConfigWithTransport(t, transport), defaultStatsBucketSize, testStats)
 
-			now := time.Now().UnixNano()
+			// Cardinality limits are per stats bucket. Spans that end in the
+			// current bucket stay in it even if the clock reaches the next
+			// bucket while they are added.
+			bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 			for i := range tc.sendCount {
 				s := Span{
 					name:     "test.op",
 					service:  "svc",
 					resource: "res",
-					start:    now + int64(i),
+					start:    bucketStart,
 					duration: int64(time.Millisecond),
 					metrics:  map[string]float64{keyMeasured: 1},
 					meta:     tinternal.NewSpanMetaFromMap(map[string]string{"customer_id": fmt.Sprintf("val%d", i)}),
@@ -349,13 +356,13 @@ func TestFlushAndSendCollapsedSpansMetric(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	spans := []Span{
 		{
 			name:     "checkout.process",
 			service:  "checkout",
 			resource: "POST /checkout",
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta: tinternal.NewSpanMetaFromMap(map[string]string{
@@ -367,7 +374,7 @@ func TestFlushAndSendCollapsedSpansMetric(t *testing.T) {
 			name:     "checkout.process",
 			service:  "checkout",
 			resource: "POST /checkout",
-			start:    now + 1,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta: tinternal.NewSpanMetaFromMap(map[string]string{
@@ -399,13 +406,13 @@ func TestFlushAndSendCollapsedSpansMetricResourceLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, resource := range []string{"GET /a", "GET /b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: resource,
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 		}, nil)
@@ -425,13 +432,13 @@ func TestFlushAndSendCollapsedSpansMetricHTTPEndpointLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, endpoint := range []string{"GET /endpoint-a", "GET /endpoint-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: "GET /endpoint",
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{ext.HTTPEndpoint: endpoint}),
@@ -456,13 +463,13 @@ func TestFlushAndSendCollapsedSpansMetricPeerTagsLimit(t *testing.T) {
 	af.peerTags = []string{"peer.service"}
 	cfg.agent.store(af)
 	c := newConcentrator(cfg, defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, peerSvc := range []string{"svc-a", "svc-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "db.query",
 			service:  "web",
 			resource: "SELECT 1",
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{"peer.service": peerSvc, "span.kind": "client"}),
@@ -483,13 +490,13 @@ func TestFlushAndSendCollapsedSpansMetricOriginLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, origin := range []string{"synthetics-user", "origin-b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: "GET /test",
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 			meta:     tinternal.NewSpanMetaFromMap(map[string]string{keyOrigin: origin}),
@@ -510,13 +517,13 @@ func TestFlushAndSendCollapsedSpansMetricWholeKeyLimit(t *testing.T) {
 	transport := newDummyTransport()
 	testStats := &statsdtest.TestStatsdClient{}
 	c := newConcentrator(newTestConfigWithTransportAndEnv(t, transport, "someEnv"), defaultStatsBucketSize, testStats)
-	now := time.Now().UnixNano()
+	bucketStart := alignTs(time.Now().UnixNano(), defaultStatsBucketSize)
 	for _, resource := range []string{"GET /a", "GET /b"} {
 		ss, ok := c.newTracerStatSpan(&Span{
 			name:     "http.request",
 			service:  "web",
 			resource: resource,
-			start:    now,
+			start:    bucketStart,
 			duration: int64(time.Millisecond),
 			metrics:  map[string]float64{keyMeasured: 1},
 		}, nil)
@@ -615,6 +622,90 @@ func TestStatsByKind(t *testing.T) {
 
 	_, ok = c.newTracerStatSpan(&s2, nil)
 	assert.False(t, ok)
+}
+
+// TestNewTracerStatSpanParityGuards covers the cases where newTracerStatSpan
+// must not take its fast paths: the legacy top-level metric, and runtime-id
+// requested as an additional stats tag or as a peer tag. Each subtest fails
+// if its guard is removed.
+func TestNewTracerStatSpanParityGuards(t *testing.T) {
+	const rid = "stats-parity-runtime-id"
+
+	// flushOne sends ss through the concentrator and returns the only
+	// grouped stats entry.
+	flushOne := func(t *testing.T, c *concentrator, transport *dummyTransport, ss *tracerStatSpan) *pb.ClientGroupedStats {
+		t.Helper()
+		c.Start()
+		c.In <- []*tracerStatSpan{ss}
+		c.Stop()
+		actualStats := transport.Stats()
+		require.NotEmpty(t, actualStats)
+		require.Len(t, actualStats[0].Stats, 1)
+		require.Len(t, actualStats[0].Stats[0].Stats, 1)
+		return actualStats[0].Stats[0].Stats[0]
+	}
+
+	t.Run("legacy top-level metric", func(t *testing.T) {
+		c := newConcentrator(newTestConfigWithTransport(t, newDummyTransport()), 100, &statsd.NoOpClientDirect{})
+		// No meta, and only the legacy top-level metric. The Agent counts this
+		// span as top-level, so the tracer must compute stats for it.
+		_, ok := c.newTracerStatSpan(&Span{
+			name:     "http.request",
+			start:    time.Now().UnixNano(),
+			duration: 1,
+			metrics:  map[string]float64{keyTopLevelLegacy: 1},
+		}, nil)
+		assert.True(t, ok)
+	})
+
+	t.Run("runtime-id as additional stats tag", func(t *testing.T) {
+		t.Setenv("DD_TRACE_EXPERIMENTAL_FEATURES_ENABLED", "true")
+		t.Setenv("DD_TRACE_STATS_ADDITIONAL_TAGS", ext.RuntimeID)
+
+		transport := newDummyTransport()
+		c := newConcentrator(newTestConfigWithTransport(t, transport), defaultStatsBucketSize, &statsd.NoOpClientDirect{})
+		require.Contains(t, c.cfg.internalConfig.StatsAdditionalTags(), ext.RuntimeID)
+
+		s := Span{
+			name:     "http.request",
+			start:    time.Now().UnixNano(),
+			duration: int64(time.Millisecond),
+			metrics:  map[string]float64{keyMeasured: 1},
+		}
+		s.meta.Set(ext.RuntimeID, rid)
+		// runtime-id is promoted, so it is not in the flat map.
+		require.NotContains(t, s.meta.Map(false), ext.RuntimeID)
+
+		ss, ok := c.newTracerStatSpan(&s, nil)
+		require.True(t, ok)
+		group := flushOne(t, c, transport, ss)
+		assert.Contains(t, group.GetAdditionalMetricTags(), ext.RuntimeID+":"+rid)
+	})
+
+	t.Run("runtime-id as peer tag", func(t *testing.T) {
+		transport := newDummyTransport()
+		cfg := newTestConfigWithTransport(t, transport)
+		af := cfg.agent.load()
+		af.peerTags = []string{ext.RuntimeID}
+		cfg.agent.store(af)
+		c := newConcentrator(cfg, defaultStatsBucketSize, &statsd.NoOpClientDirect{})
+
+		s := Span{
+			name:     "db.query",
+			start:    time.Now().UnixNano(),
+			duration: int64(time.Millisecond),
+			metrics:  map[string]float64{keyMeasured: 1},
+		}
+		s.meta.Set(ext.SpanKind, ext.SpanKindClient)
+		s.meta.Set(ext.RuntimeID, rid)
+		// runtime-id is promoted, so it is not in the flat map.
+		require.NotContains(t, s.meta.Map(false), ext.RuntimeID)
+
+		ss, ok := c.newTracerStatSpan(&s, nil)
+		require.True(t, ok)
+		group := flushOne(t, c, transport, ss)
+		assert.Contains(t, group.GetPeerTags(), ext.RuntimeID+":"+rid)
+	})
 }
 
 func TestConcentratorDefaultEnv(t *testing.T) {

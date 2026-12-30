@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
 )
@@ -60,6 +61,30 @@ func startSpan(t *testing.T) context.Context {
 	span, ctx := tracer.StartSpanFromContext(context.Background(), "test")
 	t.Cleanup(func() { span.Finish() })
 	return ctx
+}
+
+func TestCorrelatedByOuterSkipsTraceIDFormatting(t *testing.T) {
+	setOtelcEnabled(t, true)
+	// Avoid real tracer workers in this process-wide allocation check.
+	mt := mocktracer.Start()
+	t.Cleanup(mt.Stop)
+	span, ctx := tracer.StartSpanFromContext(context.Background(), "test", tracer.WithSpanID(123456789))
+	span.Finish()
+	mt.Stop()
+	ids := correlatedIDs{traceID: "outer trace", spanID: "outer span"}
+	ctx = markCorrelated(ctx, ids)
+	h := &handler{wrapped: slog.DiscardHandler, rootIDs: ids}
+	orig := cfg.log128bits
+	t.Cleanup(func() { cfg.log128bits = orig })
+	for _, log128bits := range []bool{true, false} {
+		cfg.log128bits = log128bits
+		allocs := testing.AllocsPerRun(100, func() {
+			if err := h.Handle(ctx, slog.Record{}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		assert.Zero(t, allocs, "log128bits=%v", log128bits)
+	}
 }
 
 func TestNestedHandler(t *testing.T) {

@@ -1,0 +1,96 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "runtime.plainError",
+    "message": "sync: unlock of unlocked mutex",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "internal/sync.fatal",
+          "file": "/usr/local/go/src/runtime/panic.go",
+          "line": 1191
+        },
+        {
+          "function": "internal/sync.(*Mutex).unlockSlow",
+          "file": "/usr/local/go/src/internal/sync/mutex.go",
+          "line": 204
+        },
+        {
+          "function": "internal/sync.(*Mutex).Unlock",
+          "file": "/usr/local/go/src/internal/sync/mutex.go",
+          "line": 198
+        },
+        {
+          "function": "sync.(*Mutex).Unlock",
+          "file": "/usr/local/go/src/sync/mutex.go",
+          "line": 65
+        },
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 129
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "internal/sync.fatal",
+              "file": "/usr/local/go/src/runtime/panic.go",
+              "line": 1191
+            },
+            {
+              "function": "internal/sync.(*Mutex).unlockSlow",
+              "file": "/usr/local/go/src/internal/sync/mutex.go",
+              "line": 204
+            },
+            {
+              "function": "internal/sync.(*Mutex).Unlock",
+              "file": "/usr/local/go/src/internal/sync/mutex.go",
+              "line": 198
+            },
+            {
+              "function": "sync.(*Mutex).Unlock",
+              "file": "/usr/local/go/src/sync/mutex.go",
+              "line": 65
+            },
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 129
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "running"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}

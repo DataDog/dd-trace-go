@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/DataDog/dd-trace-go/contrib/go-chi/chi.v5/v2/internal/endpointhook"
+
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/emitter/httpsec"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/trace"
 
@@ -21,6 +23,9 @@ import (
 
 // withAppsec returns the handler that runs the AppSec operation of a request.
 // The handler expects the chi response writer that [Middleware] creates.
+//
+// Woven builds inspect endpoint path parameters before the handler. For manual
+// placement and opt-out behavior, see [Middleware].
 //
 // With Use before routing, chi has not selected the route when this middleware
 // starts. The WAF gets the route and the path parameters that chi knows at that
@@ -271,6 +276,13 @@ func isMountHandler(h http.Handler) bool {
 
 // handlerCode returns the code of h when it is a function, or 0.
 func handlerCode(h http.Handler) uintptr {
+	for {
+		unwrapped, ok := endpointhook.Unwrap(h)
+		if !ok {
+			break
+		}
+		h = unwrapped
+	}
 	if v := reflect.ValueOf(h); v.Kind() == reflect.Func {
 		return v.Pointer()
 	}

@@ -8,12 +8,14 @@ package provider
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/env"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
+	"github.com/DataDog/dd-trace-go/v2/internal/otel"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 )
 
@@ -229,44 +231,16 @@ func mapPropagationStyle(ot string) (string, error) {
 	return strings.Join(supportedStyles, ","), nil
 }
 
-// parseResourceAttributes returns the OTEL_RESOURCE_ATTRIBUTES members in order,
-// or an error naming every malformed member.
-// Members are separated by commas, or by spaces when the value has no comma.
-// Empty members are skipped. A member is malformed when it has no "=" or an empty key.
-func parseResourceAttributes(ot string) ([][2]string, error) {
-	sep := " "
-	if strings.Contains(ot, ",") {
-		sep = ","
-	}
-	var attrs [][2]string
-	var malformed []string
-	for member := range strings.SplitSeq(ot, sep) {
-		member = strings.TrimSpace(member)
-		if member == "" {
-			continue
-		}
-		key, val, found := strings.Cut(member, internal.OtelTagsDelimeter)
-		key = strings.TrimSpace(key)
-		if !found || key == "" {
-			malformed = append(malformed, member)
-			continue
-		}
-		attrs = append(attrs, [2]string{key, strings.TrimSpace(val)})
-	}
-	if len(malformed) > 0 {
-		return nil, fmt.Errorf("invalid OTEL_RESOURCE_ATTRIBUTES, the entire value is discarded: malformed member(s) %q, expected key=value", malformed)
-	}
-	return attrs, nil
-}
-
-// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
-// The entire value is discarded when any member is malformed, as the OpenTelemetry spec requires.
-func mapDDTags(ot string) (string, error) {
-	attrs, err := parseResourceAttributes(ot)
+// mapResourceAttributesToDDTags returns the OTEL_RESOURCE_ATTRIBUTES members as ordered
+// global tag pairs (env first, then service and version, then other keys in input order).
+// Keys and values are percent-decoded, and the entire value is discarded when any member is
+// malformed or cannot be decoded, as the OpenTelemetry spec requires.
+func mapResourceAttributesToDDTags(ot string) ([][2]string, error) {
+	attrs, err := otel.ParseResourceAttributes(ot)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	ddTags := make([]string, 0)
+	ddTags := make([][2]string, 0, len(attrs))
 	var stableEnv, legacyEnv string
 	for _, attr := range attrs {
 		key, val := attr[0], attr[1]
@@ -278,15 +252,31 @@ func mapDDTags(ot string) (string, error) {
 			legacyEnv = val
 			continue
 		}
-		// replace otel delimiter with dd delimiter and normalize tag names
+		// normalize tag names
 		if ddkey, ok := ddTagsMapping[key]; ok {
-			ddTags = append([]string{ddkey + internal.DDTagsDelimiter + val}, ddTags...)
+			ddTags = slices.Insert(ddTags, 0, [2]string{ddkey, val})
 		} else {
-			ddTags = append(ddTags, key+internal.DDTagsDelimiter+val)
+			ddTags = append(ddTags, [2]string{key, val})
 		}
 	}
 	if env := cmp.Or(stableEnv, legacyEnv); env != "" {
-		ddTags = append([]string{"env" + internal.DDTagsDelimiter + env}, ddTags...)
+		ddTags = slices.Insert(ddTags, 0, [2]string{"env", env})
+	}
+	return ddTags, nil
+}
+
+// mapDDTags maps OTEL_RESOURCE_ATTRIBUTES to DD_TAGS.
+// Keys and values are percent-decoded, and the entire value is discarded when any member is
+// malformed or cannot be decoded, as the OpenTelemetry spec requires.
+func mapDDTags(ot string) (string, error) {
+	pairs, err := mapResourceAttributesToDDTags(ot)
+	if err != nil {
+		return "", err
+	}
+	ddTags := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		// replace otel delimiter with dd delimiter
+		ddTags = append(ddTags, pair[0]+internal.DDTagsDelimiter+pair[1])
 	}
 	// ForEachStringTag splits on spaces when DD_TAGS has no comma, which would break
 	// a lone tag whose value contains a space. A trailing comma forces comma splitting.
@@ -294,4 +284,22 @@ func mapDDTags(ot string) (string, error) {
 		return ddTags[0] + ",", nil
 	}
 	return strings.Join(ddTags, ","), nil
+}
+
+// tags returns the global tags behind get("DD_TAGS"), as pairs rather than as a
+// "k:v,k:v" string, so that ',' in a value and ':' in a key survive. Any other key returns nil.
+func (o *otelEnvConfigSource) tags(key string) map[string]string {
+	if normalizeKey(key) != "DD_TAGS" {
+		return nil
+	}
+	pairs, err := mapResourceAttributesToDDTags(env.Get("OTEL_RESOURCE_ATTRIBUTES"))
+	if err != nil {
+		return nil
+	}
+	tags := make(map[string]string, len(pairs))
+	for _, pair := range pairs {
+		// The last duplicate wins, as in internal.ParseTagString.
+		tags[pair[0]] = pair[1]
+	}
+	return tags
 }

@@ -234,12 +234,12 @@ func TestSpanCounts(t *testing.T) {
 			},
 		},
 		{
-			// The observer otelc set at gocql.NewCluster is removed too.
-			// Orchestrion sets its own there, which the contrib keeps. This
-			// also checks that the DDOtelcAutomatic method of the otelc
-			// module matches the interface the contrib looks for.
+			// The observer the rules set at gocql.NewCluster is removed too.
+			// This also checks that the DDOtelcAutomatic method of the otelc
+			// module and of the contrib's AutomaticObserver match the
+			// interface the contrib looks for.
 			name:         "ContribCreateTracedSessionNewClusterQueryDisabled",
-			otelcQueries: 0, orchestrionQueries: 1,
+			otelcQueries: 0, orchestrionQueries: 0,
 			session: func(t *testing.T) *gocql.Session {
 				session, err := gocqltrace.CreateTracedSession(gocql.NewCluster(host), gocqltrace.WithTraceQuery(false))
 				require.NoError(t, err)

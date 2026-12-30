@@ -119,6 +119,9 @@ type upperHexEntry struct {
 // of locally-generated 128-bit trace IDs (<32-bit unix seconds><32 bits zero>).
 var upperHexCache atomic.Pointer[upperHexEntry]
 
+// UpperHex returns the upper 64 bits of the trace ID as 16 hexadecimal characters.
+// It reuses the full encoding when available. Otherwise, IDs with the local timestamp
+// format share a cache keyed by Unix seconds. Other IDs use the full encoding.
 func (t *traceID) UpperHex() string {
 	if t.hexEncoded != "" {
 		return t.hexEncoded[:16]
@@ -223,7 +226,8 @@ type spanContextWithTracestate interface {
 }
 
 // FromGenericCtx converts a ddtrace.SpanContext to a *SpanContext, which can be used
-// to start child spans.
+// to start child spans. If c has no trace ID (all 128 bits are zero), the result
+// carries only c's baggage, and spans started from it begin a new trace.
 func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 	var sc SpanContext
 	sc.traceID.set(c.TraceIDBytes())
@@ -234,6 +238,18 @@ func FromGenericCtx(c ddtrace.SpanContext) *SpanContext {
 		sc.baggage[k] = v // +checklocksignore - Initialization time, not shared yet.
 		return true
 	})
+
+	// A context without a trace ID (for example the v1 shim's NoopSpanContext,
+	// returned when SpanFromContext finds no span) has no trace to continue.
+	// Treat it like an extracted baggage-only context: keep the baggage, but
+	// start a new trace instead of creating children with trace ID 0, which
+	// the Agent drops (reason:trace_id_zero). Check all 128 bits: an ID with
+	// only upper bits set is still a valid W3C/OTel trace ID and must be
+	// continued.
+	if sc.traceID.Empty() {
+		sc.baggageOnly = true // +checklocksignore - Initialization time, not shared yet.
+		return &sc
+	}
 
 	ctxSpl, ok := c.(spanContextWithSamplingDecision)
 	if !ok {
@@ -688,6 +704,15 @@ type trace struct {
 	// Writes still happen under mu (because they also touch propagatingTags).
 	// +checkatomic
 	priority atomic.Pointer[float64]
+	// last trace sampling rule applied to this trace
+	// +checklocks:mu
+	matchedSamplingRule *SamplingRule
+	// limiter rate cached when matchedSamplingRule was evaluated
+	// +checklocks:mu
+	matchedLimiterRate float64
+	// reports whether matchedLimiterRate was set by the rate limiter
+	// +checklocks:mu
+	matchedLimiterRateSet bool
 	// specifies if the sampling priority can be altered
 	// +checklocks:mu
 	locked bool
@@ -787,16 +812,21 @@ func (t *trace) setOtelUpstream(rv uint64, rvOK bool, th uint64, thOK bool, unkn
 // was inherited (DD honors it) or when rate is 0 (a rejection with no
 // representable threshold, so nothing is emitted).
 func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.setOtelProbabilityLocked(traceIDLower, rate)
+}
+
+// +checklocks:t.mu
+func (t *trace) setOtelProbabilityLocked(traceIDLower uint64, rate float64) {
 	if rate <= 0 {
 		// A rate-0 decision is a drop with no representable threshold. Clear any
 		// previously derived local (rv, th) so a re-sample (e.g. a trace rule with
 		// sample_rate:0 applied after an earlier agent-rate decision) can't leave a
 		// stale threshold to be injected. Upstream-decided values are preserved.
-		t.clearOtelProbability()
+		t.clearOtelProbabilityLocked()
 		return
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.otel == nil {
 		t.otel = &otelTraceState{}
 	} else if t.otel.hasUpstreamDecision {
@@ -825,6 +855,11 @@ func (t *trace) setOtelProbability(traceIDLower uint64, rate float64) {
 func (t *trace) clearOtelProbability() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.clearOtelProbabilityLocked()
+}
+
+// +checklocks:t.mu
+func (t *trace) clearOtelProbabilityLocked() {
 	if t.otel == nil || t.otel.hasUpstreamDecision {
 		return
 	}
@@ -1042,6 +1077,7 @@ func (t *trace) push(sp *Span) {
 		if !t.finalChunkUsed {
 			clear(t.initialSpans[:]) // drop inline references to spans.
 		}
+		t.closeLLMObsSpans()
 		log.Error("trace buffer full (%d spans), dropping trace", traceMaxSize) //errtrack:ignore per-span capacity limit
 		if tr != nil {
 			tracerstats.Signal(tracerstats.TracesDropped, 1)
@@ -1187,6 +1223,9 @@ func (t *trace) finishedOneLocked(s *Span) {
 		// t.filterReject is guarded by t.mu, so capture it before unlocking below.
 		// The root has finished by full flush, so its decision is set.
 		filterRejected := t.filterReject
+		// A context kept after the root finished can start and finish more spans,
+		// each in its own full flush, so their LLMObs entries are removed here too.
+		t.forgetLLMObsSpans(spans)
 		t.spans = nil
 		t.finished = 0 // important, because a buffer can be used for several flushes
 		var ch *chunk

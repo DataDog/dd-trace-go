@@ -53,11 +53,12 @@ import "encoding/json"
     {
         name: "prod",
         site: "datadoghq.com",
+        org_uuid: "${{ secrets.DATADOG_ORG_UUID }}",
     },
     {
         name: "staging",
         site: "datad0g.com",
-        policy: "dd-trace-go-staging",
+        org_uuid: "${{ secrets.DATADOG_STAGING_ORG_UUID }}",
     },
 ]
 
@@ -147,33 +148,19 @@ jobs: {
                     },
                     {
                         name: "Get Datadog credentials",
-                        if env.name == "prod" {
-                            id: "dd-wif",
-                            uses: "DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70", // v1.1.0
-                            with: {
-                                org_uuid: "${{ secrets.DATADOG_ORG_UUID }}",
-                                site: "\(env.site)",
-                                exchange_retries: 5,
-                            },
-                        },
-                        if env.name != "prod" {
-                            id: "dd-sts",
-                            uses: "DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2",
-                            with: {
-                                policy: "\(env.policy)",
-                            },
+                        id: "dd-wif",
+                        uses: "DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70", // v1.1.0
+                        with: {
+                            org_uuid: "\(env.org_uuid)",
+                            site: "\(env.site)",
+                            exchange_retries: 5,
                         },
                     },
                     {
                         name: "Start Agent",
                         uses: "datadog/agent-github-action@8240b406d73cb84cd5085a3919a78f59c258da3a", // v1.3.1
                         with: {
-                            if env.name == "prod" {
-                                api_key: "${{ steps.dd-wif.outputs.api_key }}",
-                            },
-                            if env.name != "prod" {
-                                api_key: "${{ steps.dd-sts.outputs.api_key }}",
-                            },
+                            api_key: "${{ steps.dd-wif.outputs.api_key }}",
                             datadog_site: "\(env.site)",
                         },
                     },

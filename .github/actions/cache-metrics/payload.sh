@@ -13,11 +13,11 @@ normalize_tag() {
 
 size_bytes() {
   local path="$1" kb
-  if command -v cygpath >/dev/null 2>&1; then
+  if command -v cygpath > /dev/null 2>&1; then
     path="$(cygpath -u "$path")"
   fi
   [[ -d "$path" ]] || return 0
-  kb="$(du -sk "$path" 2>/dev/null | awk 'NR == 1 {print $1}')"
+  kb="$(du -sk "$path" 2> /dev/null | awk 'NR == 1 {print $1}')"
   [[ "$kb" =~ ^[0-9]+$ ]] || return 0
   printf '%s' "$((kb * 1024))"
 }
@@ -30,20 +30,21 @@ if [[ "${MEASURE_SIZES:-false}" == "true" ]]; then
   done < <(jq -j '.cache_paths[] | select(.path != null and .path != "") | .name, "\u0000", .path, "\u0000"' <<< "$CACHE_METRICS")
 fi
 
-provider_raw="$(jq -r '.provider // empty' <<<"$CACHE_METRICS")"
-workload_raw="$(jq -r '.workload // empty' <<<"$CACHE_METRICS")"
+provider_raw="$(jq -r '.provider // empty' <<< "$CACHE_METRICS")"
+workload_raw="$(jq -r '.workload // empty' <<< "$CACHE_METRICS")"
 provider_tag="$(normalize_tag "${provider_raw:-github-cache}")"
 workload_tag="$(normalize_tag "${workload_raw:-unknown}")"
-tags="$(jq -cn \
-  --arg repository "$(normalize_tag "${GITHUB_REPOSITORY##*/}")" \
-  --arg os_platform "$(normalize_tag "${RUNNER_OS:-unknown}")" \
-  --arg os_architecture "$(normalize_tag "${RUNNER_ARCH:-unknown}")" \
-  --arg pipeline "$(normalize_tag "${CI_PIPELINE_NAME:-unknown}")" \
-  --arg job "$(normalize_tag "${CI_JOB_NAME:-unknown}")" \
-  --arg trigger "$(normalize_tag "${CI_TRIGGER:-unknown}")" \
-  --arg provider "$provider_tag" \
-  --arg workload "$workload_tag" \
-  '["repository:" + (if $repository == ""
+tags="$(
+  jq -cn \
+    --arg repository "$(normalize_tag "${GITHUB_REPOSITORY##*/}")" \
+    --arg os_platform "$(normalize_tag "${RUNNER_OS:-unknown}")" \
+    --arg os_architecture "$(normalize_tag "${RUNNER_ARCH:-unknown}")" \
+    --arg pipeline "$(normalize_tag "${CI_PIPELINE_NAME:-unknown}")" \
+    --arg job "$(normalize_tag "${CI_JOB_NAME:-unknown}")" \
+    --arg trigger "$(normalize_tag "${CI_TRIGGER:-unknown}")" \
+    --arg provider "$provider_tag" \
+    --arg workload "$workload_tag" \
+    '["repository:" + (if $repository == ""
     then "unknown" else $repository end),
     "os.platform:" + $os_platform,
     "os.architecture:" + $os_architecture,

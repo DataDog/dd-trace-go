@@ -60,11 +60,13 @@ func compileGlob(pattern string, dialect Dialect) (globPattern, bool) {
 		}
 		file.segments = append(file.segments, segment)
 	}
-	// A rooted literal prefix also owns files below a matching directory.
-	// Terminal /* keeps its existing immediate-child rule.
+	// A rooted literal prefix or an unanchored name wildcard also owns files
+	// below a matching directory, as gitignore does. Terminal /* keeps its
+	// existing immediate-child rule.
 	anchoredFilenamePrefix := strings.HasPrefix(pattern, "/") && strings.HasSuffix(pattern, "*") &&
 		!strings.HasSuffix(pattern, "/*") && !strings.ContainsAny(pattern[:len(pattern)-1], "*?[]\\")
-	if trailing || dialect == GitHub && (literalLastSegment(pattern) || anchoredFilenamePrefix) {
+	unanchoredNameWildcard := firstSlash < 0 && pattern != "*" && pattern != "**"
+	if trailing || dialect == GitHub && (literalLastSegment(pattern) || anchoredFilenamePrefix || unanchoredNameWildcard) {
 		file.addGlobstar(trailing)
 	}
 	// A rooted literal prefix cannot backtrack. Compare it once instead of

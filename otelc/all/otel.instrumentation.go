@@ -22,6 +22,9 @@ import (
 	// AppSec operation GLS lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/instrumentation/appsec/dyngo"
 
+	// CI Visibility for go test (testing and testify/suite).
+	_ "github.com/DataDog/dd-trace-go/v2/civisibility"
+
 	// Profiler lifecycle.
 	_ "github.com/DataDog/dd-trace-go/v2/profiler"
 
@@ -32,11 +35,13 @@ import (
 	_ "github.com/DataDog/dd-trace-go/contrib/aerospike/aerospike-client-go.v7/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v1/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloud.google.com/go/pubsub.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/cloudevents/sdk-go.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/confluentinc/confluent-kafka-go/kafka/otelc/v2"
+	_ "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/database/sql/otelc/v2"
 	_ "github.com/DataDog/dd-trace-go/contrib/elastic/go-elasticsearch.v6/otelc/v2"

@@ -217,6 +217,7 @@ type Producer struct {
 	produceDone    <-chan struct{} // closed when produceChannel is drained
 	events         chan kafka.Event
 	clusterID      *kafkatrace.ClusterIDFetch
+	deliveryGuard  *kafkatrace.DeliveryGuard
 }
 
 // WrapProducer wraps a kafka.Producer so requests are traced.
@@ -226,9 +227,10 @@ type Producer struct {
 // bootstrap servers. NewProducer does this.
 func WrapProducer(p *kafka.Producer, opts ...Option) *Producer {
 	wrapped := &Producer{
-		Producer: p,
-		tracer:   newKafkaTracer(opts...),
-		events:   p.Events(),
+		Producer:      p,
+		tracer:        newKafkaTracer(opts...),
+		events:        p.Events(),
+		deliveryGuard: kafkatrace.NewDeliveryGuard(),
 	}
 	instr.Logger().Debug("%s: Wrapping Producer: %#v", pkgPath, wrapped.tracer)
 	// The cluster ID is fetched asynchronously for the span tags and data
@@ -270,15 +272,19 @@ func (p *Producer) Close() {
 }
 
 // BeforeClose closes the channel [Producer.ProduceChannel] returns, waits until
-// the messages already sent on it are forwarded, and stops the cluster ID
-// fetch if it is still running. The otelc hooks call it before
-// kafka.Producer.Close.
+// the messages already sent on it are forwarded, stops the forwarding of
+// delivery reports to the events channel, and stops the cluster ID fetch if it
+// is still running. The otelc hooks call it before kafka.Producer.Close.
 func (p *Producer) BeforeClose() {
 	// Wait until the messages already sent on the produce channel are
 	// forwarded, so the producer does not close its own produce channel while
 	// they are still being sent on it.
 	close(p.produceChannel)
 	<-p.produceDone
+	// Stop the forwarders that send delivery reports to the events channel:
+	// kafka.Producer.Close closes that channel, so a send still in flight
+	// would panic.
+	p.deliveryGuard.Close()
 	// Stop the cluster ID fetch if it is still running
 	p.clusterID.Close()
 }
@@ -304,8 +310,16 @@ func (p *Producer) BeforeProduce(msg *kafka.Message, deliveryChan chan kafka.Eve
 	if deliveryChan == nil {
 		deliveryChan = p.events
 	}
+	// The events channels are closed by Close, so forwarding to them is guarded.
+	// p.events covers the nil redirect and Events(). With data streams enabled,
+	// p.events is a wrapped channel, so the raw channel handed out by the
+	// embedded Producer.Events() needs a separate check.
+	var guard *kafkatrace.DeliveryGuard
+	if deliveryChan == p.events || deliveryChan == p.Producer.Events() {
+		guard = p.deliveryGuard
+	}
 
-	deliveryChan, errChan = kafkatrace.WrapDeliveryChannel(p.tracer, deliveryChan, span, wrapEvent)
+	deliveryChan, errChan = kafkatrace.WrapDeliveryChannelGuarded(p.tracer, deliveryChan, guard, span, wrapEvent)
 
 	p.tracer.SetProduceCheckpoint(tMsg)
 

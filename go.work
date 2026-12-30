@@ -17,6 +17,7 @@ use (
 	./contrib/aws/aws-sdk-go-v2
 	./contrib/aws/aws-sdk-go-v2/otelc
 	./contrib/aws/datadog-lambda-go
+	./contrib/aws/datadog-lambda-go/otelc
 	./contrib/bradfitz/gomemcache
 	./contrib/cloud.google.com/go/pubsub.v1
 	./contrib/cloud.google.com/go/pubsub.v1/otelc
@@ -30,6 +31,8 @@ use (
 	./contrib/confluentinc/confluent-kafka-go/kafka.v2/otelc
 	./contrib/connectrpc.com/connect
 	./contrib/connectrpc.com/connect/otelc
+	./contrib/connectrpc.com/connect.v2
+	./contrib/connectrpc.com/connect.v2/otelc
 	./contrib/database/sql
 	./contrib/database/sql/otelc
 	./contrib/dimfeld/httptreemux.v5

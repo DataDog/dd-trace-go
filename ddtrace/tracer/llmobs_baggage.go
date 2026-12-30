@@ -111,6 +111,12 @@ func propagatedLLMSpan(spanCtx *SpanContext) (p *illmobs.PropagatedLLMSpan, carr
 		SamplingDecision:  read(baggageKeyLLMObsSamplingDecision, keyPropagatedLLMObsSamplingDecision),
 		ParentAgentSpanID: read(baggageKeyLLMObsParentAgentSpanID, keyPropagatedLLMObsParentAgentSpanID),
 	}
+	// The agent span ID is a decimal uint64 like the parent ID. Nothing caps the
+	// inbound value, and an oversized one would make the encoder drop the whole
+	// x-datadog-tags header, so an invalid one is dropped with its name.
+	if _, err := strconv.ParseUint(p.ParentAgentSpanID, 10, 64); err != nil {
+		p.ParentAgentSpanID = ""
+	}
 	if p.ParentAgentSpanID != "" {
 		p.ParentAgentName = read(baggageKeyLLMObsParentAgentName, keyPropagatedLLMObsParentAgentName)
 	}
@@ -161,6 +167,10 @@ type traceLLMObs struct {
 	// APM span carry: the LLMObs span active when it started, or its parent's.
 	// +checklocks:mu
 	spans map[uint64]*illmobs.Span
+	// closed is set once the trace's span buffer overflowed. No partial flush
+	// runs after that, so new entries would never be removed.
+	// +checklocks:mu
+	closed bool
 }
 
 func (t *trace) llmobsState() *traceLLMObs {
@@ -171,8 +181,9 @@ func (t *trace) llmobsState() *traceLLMObs {
 	return t.llmobs.Load()
 }
 
-// forgetLLMObsSpans drops the map entries of spans that a partial flush sent, so
-// the map stays bounded like the trace's span buffer on a long-running trace.
+// forgetLLMObsSpans drops the map entries of spans that a full or partial flush
+// sent, so the map stays bounded like the trace's span buffer on a long-running
+// trace, and on a trace whose context starts more spans after the root finished.
 // Unflushed spans keep their entry, so their contexts still propagate after
 // Finish. Called with t.mu held; traceLLMObs.mu is never held while taking t.mu.
 func (t *trace) forgetLLMObsSpans(flushed []*Span) {
@@ -185,6 +196,20 @@ func (t *trace) forgetLLMObsSpans(flushed []*Span) {
 	for _, span := range flushed {
 		delete(s.spans, span.context.SpanID())
 	}
+}
+
+// closeLLMObsSpans stops recording span entries for a trace whose span buffer
+// overflowed: finishedOneLocked returns early for a full trace, so
+// forgetLLMObsSpans would never remove them. The inbound context stays, so
+// requests from the trace still carry it. The state is created if the trace had
+// no LLMObs activity yet, so a span recorded after the overflow still sees closed.
+// Called with t.mu held.
+func (t *trace) closeLLMObsSpans() {
+	s := t.llmobsState()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	s.spans = nil
 }
 
 // llmobsContext returns the LLMObs span, or else the inbound context, that
@@ -209,6 +234,9 @@ func (c *SpanContext) setLLMObsSpan(span *illmobs.Span) {
 	s := c.trace.llmobsState()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	if s.spans == nil {
 		s.spans = make(map[uint64]*illmobs.Span)
 	}
@@ -273,6 +301,11 @@ func setLLMObsTagsForInjection(ctx *SpanContext) {
 	}
 	for _, kv := range optional {
 		t.unsetPropagatingTag(kv[0])
+	}
+	t.unsetPropagatingTag(keyPropagatedLLMObsParentAgentSpanID)
+	t.unsetPropagatingTag(keyPropagatedLLMObsParentAgentName)
+	if dc.ParentAgentSpanID != "" && !fitsPropagatingTagBudget(ctx, keyPropagatedLLMObsParentAgentSpanID, dc.ParentAgentSpanID) {
+		dc.ParentAgentSpanID, dc.ParentAgentName = "", ""
 	}
 	setPropagatingParentAgentTags(ctx, dc.ParentAgentSpanID, "")
 	for _, kv := range optional {

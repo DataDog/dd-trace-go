@@ -11,10 +11,11 @@ import (
 	"github.com/DataDog/dd-trace-go/contrib/aws/datadog-lambda-go/v2/internal/wrapper"
 )
 
-// wrapOrchestrion is called through go:linkname from the Orchestrion aspect
-// injected into aws-lambda-go's start function, once per process. It sets up
-// ddlambda and returns handler wrapped with the trace, metrics, and payload
-// listeners. It stays unexported so it is not part of the public API.
+// wrapOrchestrion is called through go:linkname from the code Orchestrion and
+// otelc inject into aws-lambda-go, once per process, after the handler options
+// are applied. It sets up ddlambda and returns handler wrapped with the trace,
+// metrics, and payload listeners. It stays unexported so it is not part of the
+// public API.
 //
 // If the application already wrapped its handler with WrapFunction or
 // WrapLambdaHandlerInterface, handler is returned unchanged, so each

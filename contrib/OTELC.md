@@ -81,6 +81,10 @@ For `wrap_call` templates:
 - When callers may run the call with `go` or `defer`, keep the call in the closure body and pass
   its arguments as the closure's parameters. See `fasthttp_serve_conn_func` in
   [fasthttp](./valyala/fasthttp/otelc/otelc.yaml).
+- To append variadic options to a call, use `append_args` with `variadic_type` instead of
+  rebuilding the call in a template. It preserves explicit type arguments, handles multi-result
+  call arguments, and copies spread `opts...` slices without mutating the caller's spare capacity.
+  See [connect](./connectrpc.com/connect/otelc/otelc.yaml).
 - Use `{{ .CallArguments }}` to pass all of a call's arguments. A caller may pass a single call
   that returns every argument, which `{{ .CallArgument 1 }}` cannot handle.
 - `{{ .CallReceiver }}` rebuilds a method call around a wrapped receiver.
@@ -88,7 +92,9 @@ For `wrap_call` templates:
   `{{ .FuncArgumentThatImplements "context.Context" }}`.
 - Give every rule import a private alias, such as `__dd_<name>`. Injected code uses the aliases as
   written, and the build fails when a name at the injection point or a declaration in the user's
-  file has the same name as one of them.
+  file has the same name as one of them. Every integration's rules load together, so an alias must
+  stand for the same import path in all of them: a file that two rule sets rewrite fails to build if
+  they import different packages under one alias.
 
 ## Avoiding double spans
 

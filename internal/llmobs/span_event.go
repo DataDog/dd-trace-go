@@ -147,7 +147,20 @@ func SetSpanErrorMeta(meta map[string]any, msg *transport.ErrorMessage) {
 }
 
 func (l *LLMObs) submitLLMObsSpan(span *Span) {
-	l.spanEventsCh <- l.llmobsSpanEvent(span)
+	// Return early if the run loop has already exited
+	select {
+	case <-l.stoppedCh:
+		log.Debug("llmobs: LLMObs is stopped, dropping span event")
+		return
+	default:
+	}
+	ev := l.llmobsSpanEvent(span)
+
+	select {
+	case l.spanEventsCh <- ev:
+	case <-l.stoppedCh:
+		log.Debug("llmobs: LLMObs is stopped, dropping span event")
+	}
 }
 
 func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
@@ -250,10 +263,13 @@ func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
 		}
 	}
 
-	spanID := span.apm.SpanID()
+	// Read the IDs cached at start, not the APM spans: Finish has already
+	// finished this span's APM span, and the span pool can reuse it (or the
+	// parent's) before the event is built.
+	spanID := span.SpanID()
 	parentID := DefaultParentID
 	if span.parent != nil {
-		parentID = span.parent.apm.SpanID()
+		parentID = span.parent.SpanID()
 	} else if span.propagated != nil {
 		parentID = span.propagated.SpanID
 	}
@@ -295,7 +311,7 @@ func (l *LLMObs) llmobsSpanEvent(span *Span) *transport.LLMObsSpanEvent {
 	ddAttrs := transport.DDAttributes{
 		SpanID:     spanID,
 		TraceID:    span.llmTraceID,
-		APMTraceID: span.apm.TraceID(),
+		APMTraceID: span.APMTraceID(),
 	}
 	if span.scope != "" {
 		ddAttrs.Scope = span.scope

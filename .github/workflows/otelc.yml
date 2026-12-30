@@ -27,14 +27,15 @@ permissions:
   contents: read
 
 concurrency:
-  # Automatically cancel previous runs if a new one is triggered to conserve resources.
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ inputs.otelc-version && format('-{0}', inputs.otelc-version) }}
+  # Automatically cancel previous runs if a new one is triggered to conserve resources,
+  # except on main, where each run gets its own group so none is cancelled.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}${{ inputs.otelc-version && format('-{0}', inputs.otelc-version) }}
   cancel-in-progress: true
 
 env:
   # The single place to bump the tested otelc release. Upstream only; do not point
   # this at a fork.
-  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.2.1-0.20261130152559-09f51c49da2e' }}
+  OTELC_VERSION: ${{ inputs.otelc-version || 'v1.3.1-0.20261224091920-cc3772209cf8' }}
   # Suites that also run with the buildtag tag, as the orchestrion lane does in
   # DRIVER mode.
   OTELC_BUILDTAG_TEST_PACKAGES: >-
@@ -83,11 +84,16 @@ jobs:
           workload: otelc-matrix
           cache-provider: github-cache
           cache: "false"
+      # Include a Go release candidate only on manual dispatch. Keeping RCs off
+      # pull_request, push, and schedule runs avoids blocking merges or polluting
+      # default-branch test health while upstream instrumentation catches up.
       - name: Compute Matrix
         id: matrix
+        env:
+          INCLUDE_RC: ${{ github.event_name == 'workflow_dispatch' }}
         run: |-
-          echo -n "json="                      >> "${GITHUB_OUTPUT}"
-          go run ./internal/orchestrion/matrix >> "${GITHUB_OUTPUT}"
+          echo -n "json="                                                 >> "${GITHUB_OUTPUT}"
+          go run ./internal/orchestrion/matrix "-include-rc=${INCLUDE_RC}" >> "${GITHUB_OUTPUT}"
 
   # The same service containers as the orchestrion lane, so the suites reuse
   # them on Linux instead of starting their own with default settings.
@@ -187,10 +193,12 @@ jobs:
         shell: bash
         run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
 
-      # Deliberately not tools-cache: `make tools-install` also installs
-      # checkmake, which the tools cache does not cover.
-      - name: Install development tools
-        run: make tools-install
+      - name: Restore and install development tools
+        id: tools
+        uses: ./.github/actions/tools-cache
+        with:
+          go-version-key: ${{ steps.setup-go.outputs.go-version-key }}
+          cache-metrics: ${{ steps.setup-go.outputs.cache-metrics }}
 
       # `go install` is enough: unlike the upstream Makefile's `make install`, it
       # produces a binary that resolves rules purely from this repository's tool
@@ -200,7 +208,11 @@ jobs:
       # "version must not be empty".
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
+          retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # GitHub runs this on a candidate merge commit, so dependency updates landed
       # on main since the branch was cut can leave go.mod/go.sum stale.
@@ -263,6 +275,7 @@ jobs:
           esac
 
           PACKAGE_NAMES=""
+          OUTSIDE_GOTESTSUM=""
           for pkg in ${SUITES}; do
             # Some suites only build on Linux in CI (//go:build linux || !githubci),
             # and otelc fails on a package with no Go files left to build.
@@ -270,9 +283,17 @@ jobs:
               echo "Skipping ${pkg}: no Go files for this platform"
               continue
             fi
+            # These suites fail tests on purpose. They run outside gotestsum,
+            # so those failures stay out of the report uploaded to CI App.
+            case "${pkg}" in
+              civisibility | civisibility_failnow | civisibility_failnow_retry)
+                OUTSIDE_GOTESTSUM+=" ${PREFIX}/${pkg}"
+                continue
+                ;;
+            esac
             PACKAGE_NAMES+=" ${PREFIX}/${pkg}"
           done
-          if [[ -z "${PACKAGE_NAMES}" ]]; then
+          if [[ -z "${PACKAGE_NAMES}" && -z "${OUTSIDE_GOTESTSUM}" ]]; then
             echo "No otelc suites to run on this platform"
             exit 0
           fi
@@ -290,9 +311,18 @@ jobs:
           # closure once. An invocation per suite re-ran otelc's build plan
           # and rebuilt that closure every time, which made the lane take hours.
           rc=0
-          # shellcheck disable=SC2086
-          gotestsum --junitfile "${XML_PATH}" --raw-command -- \
-            otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
+          # A selection of only those suites leaves PACKAGE_NAMES empty, and go
+          # test without packages would test the current directory instead.
+          if [[ -n "${PACKAGE_NAMES}" ]]; then
+            # shellcheck disable=SC2086
+            gotestsum --junitfile "${XML_PATH}" --raw-command -- \
+              otelc go test -json -shuffle=on ${PACKAGE_NAMES} || rc=$?
+          fi
+          if [[ -n "${OUTSIDE_GOTESTSUM}" ]]; then
+            echo "Running otelc tests outside gotestsum for: ${OUTSIDE_GOTESTSUM}"
+            # shellcheck disable=SC2086
+            otelc go test -shuffle=on ${OUTSIDE_GOTESTSUM} || rc=$?
+          fi
           if [[ -n "${BUILDTAG_PACKAGE_NAMES}" ]]; then
             echo "Running otelc tests with the buildtag tag for: ${BUILDTAG_PACKAGE_NAMES}"
             # The command line -tags replaces the one in GOFLAGS, so githubci
@@ -320,6 +350,8 @@ jobs:
 
       - name: Get Datadog credentials
         id: dd-wif
+        # Also when the tests fail: the upload below needs the key to report those failures
+        if: always()
         continue-on-error: true
         uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
@@ -334,6 +366,14 @@ jobs:
           dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
           path: ${{ runner.temp }}${{ matrix.runs-on == 'windows' && '\' || '/' }}
           tags: go:${{ steps.setup-go.outputs.go-version }},arch:${{ runner.arch }},os:${{ runner.os }}
+      - name: Report cache metrics to Datadog
+        if: always()
+        continue-on-error: true
+        uses: ./.github/actions/cache-metrics
+        with:
+          cache-metrics: ${{ steps.tools.outputs.cache-metrics }}
+          dd-api-key: ${{ steps.dd-wif.outputs.api_key }}
+          measure-sizes: ${{ github.event_name != 'pull_request' }}
 
   # Catches breakage the suites above cannot see, since they are all applications
   # inside this module. See scripts/build_otelc_external_app.sh.
@@ -366,7 +406,11 @@ jobs:
 
       - name: Install otelc binary
         shell: bash
-        run: go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
+        run: |-
+          source .github/workflows/apps/go-retry.sh
+          # HTTP/2 is off for module fetches only. It avoids INTERNAL_ERROR resets.
+          # http2client=0 goes last because Go uses the last value of a repeated GODEBUG key.
+          retry_on_corruption env "GODEBUG=${GODEBUG:+$GODEBUG,}http2client=0" go install "go.opentelemetry.io/otelc/tool/cmd/otelc@${OTELC_VERSION}"
 
       # Same reason as the integration-test lane: GitHub builds a candidate merge
       # commit, so dependency updates landed on main since the branch was cut can

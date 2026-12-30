@@ -7,90 +7,23 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
-	"sort"
 	"strings"
 	"testing"
 
 	"go.yaml.in/yaml/v3"
 )
 
-const microBenchPath = ".gitlab/benchmarks/micro/gitlab-ci.yml"
-
-// knownMissingBenchmarks are names listed in a BENCHMARKS variable for which no
-// function exists, so the runner's `go test -bench ^Name$` matches nothing and
-// the benchmark silently does not run.
-//
-// This is a pre-existing gap, not something this change introduced. Removing an
-// entry here is the fix; see the tracked follow-up.
-var knownMissingBenchmarks = map[string]bool{
-	"BenchmarkAgentTraceWriter": true,
-}
-
-var (
-	benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
-	changesPaths  = regexp.MustCompile(`(?s)\.benchmark-changes: &benchmark-changes\n  paths:\n(.*?)\n  compare_to:`)
-	pathEntry     = regexp.MustCompile(`(?m)^\s+- (.+)$`)
+const (
+	bpRunnerPath   = ".gitlab/benchmarks/micro/bp-runner.yml"
+	macroBenchPath = ".gitlab/benchmarks/macro/gitlab-ci.yml"
 )
 
-// TestBenchmarkChangesCoverEveryBenchmark is the reason the GitLab path list
-// can be trusted.
-//
-// The microbenchmarks measure hot paths that live in specific packages, and
-// three of them live in contrib modules. Hand-maintaining the path list would
-// mean a benchmark could move to a new package and quietly stop being gated,
-// with the only symptom a performance regression nobody caught. So the list is
-// checked against where the functions actually are.
-func TestBenchmarkChangesCoverEveryBenchmark(t *testing.T) {
-	_, _, root := testTable(t)
-
-	src := readText(t, root, microBenchPath)
-
-	names := benchmarkNames(src)
-	if len(names) == 0 {
-		t.Fatalf("%s: found no BENCHMARKS variables", microBenchPath)
-	}
-	patterns := changesPatterns(t, src)
-
-	tracked := trackedFiles(t, root)
-	owners := benchmarkOwners(t, root, tracked)
-
-	var missing []string
-	for _, name := range names {
-		pkgs := owners[name]
-		if len(pkgs) == 0 {
-			if !knownMissingBenchmarks[name] {
-				missing = append(missing, name)
-			}
-			continue
-		}
-		if knownMissingBenchmarks[name] {
-			t.Errorf("%q is in knownMissingBenchmarks but now exists in %v; remove the exception",
-				name, pkgs)
-		}
-		for _, pkg := range pkgs {
-			probe := pkg + "/probe_test.go"
-			covered := false
-			for _, p := range patterns {
-				if p.match(probe) {
-					covered = true
-					break
-				}
-			}
-			if !covered {
-				t.Errorf("benchmark %s lives in %s, which no .benchmark-changes path covers. "+
-					"A change there would skip the benchmark that measures it.", name, pkg)
-			}
-		}
-	}
-	sort.Strings(missing)
-	for _, name := range missing {
-		t.Errorf("%s lists benchmark %q, but no `func %s(` exists. The runner matches with "+
-			"`-bench ^%s$`, so it measures nothing.", microBenchPath, name, name, name)
-	}
-}
+var benchmarksVar = regexp.MustCompile(`BENCHMARKS: "([^"]*)"`)
 
 // The gate reads uploaded results. It must wait for every microbenchmarks-N
 // job in the local pipeline file, including jobs added after this test.
@@ -165,73 +98,328 @@ func TestGitlabNeeds(t *testing.T) {
 	}
 }
 
-func benchmarkNames(src string) []string {
-	seen := map[string]bool{}
-	var out []string
-	for _, m := range benchmarksVar.FindAllStringSubmatch(src, -1) {
-		for name := range strings.SplitSeq(m[1], "|") {
-			name = strings.TrimSpace(name)
-			if name == "" || seen[name] {
-				continue
+func loadBPRunnerScript(t *testing.T, root string) string {
+	t.Helper()
+	var cfg struct {
+		Experiments []struct {
+			Steps []struct {
+				HowToRun string `yaml:"how_to_run_benchmarks"`
+			} `yaml:"steps"`
+		} `yaml:"experiments"`
+	}
+	if err := yaml.Unmarshal([]byte(readText(t, root, bpRunnerPath)), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	for _, exp := range cfg.Experiments {
+		for _, step := range exp.Steps {
+			if step.HowToRun != "" {
+				return step.HowToRun
 			}
-			seen[name] = true
-			out = append(out, name)
 		}
 	}
-	sort.Strings(out)
-	return out
+	t.Fatalf("%s: missing how_to_run_benchmarks", bpRunnerPath)
+	return ""
 }
 
-// changesPatterns parses the `.benchmark-changes` path list. GitLab writes
-// subtrees as "dir/**/*", which the rule table's matcher spells "dir/**".
-func changesPatterns(t *testing.T, src string) []pattern {
-	t.Helper()
-	m := changesPaths.FindStringSubmatch(src)
-	if m == nil {
-		t.Fatalf("%s: could not find the .benchmark-changes paths block", microBenchPath)
+func TestBPRunnerBaselineCheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("bp-runner microbenchmarks script runs on Linux bash runners")
 	}
-	entries := pathEntry.FindAllStringSubmatch(m[1], -1)
-	out := make([]pattern, 0, len(entries))
-	for _, e := range entries {
-		raw := strings.TrimSpace(e[1])
-		raw = strings.TrimSuffix(raw, "/**/*")
-		if raw != strings.TrimSpace(e[1]) {
-			raw += "/**"
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+	_, _, root := testTable(t)
+	howToRun := loadBPRunnerScript(t, root)
+
+	syntaxCmd := exec.CommandContext(t.Context(), "bash", "-n")
+	syntaxCmd.Stdin = strings.NewReader(howToRun)
+	if out, err := syntaxCmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash -n failed: %v\n%s", err, out)
+	}
+
+	writeFixtures := func(dir string, files map[string]string) {
+		for rel, content := range files {
+			p := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
 		}
-		p, err := parsePattern(raw)
-		if err != nil {
-			t.Fatalf("%s: path entry %q: %v", microBenchPath, e[1], err)
-		}
-		out = append(out, p)
 	}
-	if len(out) == 0 {
-		t.Fatalf("%s: .benchmark-changes has no paths", microBenchPath)
+
+	// Run from a directory with v2/ (selecting the v2 loop) and no matching
+	// benchmark so bench_loop_x10 produces no output and triggers the fallback
+	// check against CODE_SRC without depending on `seq 1 0` (which counts down
+	// on BSD/macOS).
+	runDir := t.TempDir()
+	writeFixtures(runDir, map[string]string{
+		"v2/.canary":    "",
+		"empty_test.go": "package fixture\n",
+	})
+
+	baselineDir := t.TempDir()
+	writeFixtures(baselineDir, map[string]string{
+		".git/fake-blob":               "func BenchmarkNew(b *testing.B) {}\n",
+		".git/scripts/ignored_test.go": "func BenchmarkNew(b *testing.B) {}\n",
+		"notes.txt":                    "func BenchmarkNew(b *testing.B) {}\n",
+		"scripts/excluded_test.go":     "package scripts\nfunc BenchmarkExcluded(b *testing.B) {}\n",
+	})
+
+	cases := []struct {
+		name     string
+		bench    string
+		wantFail bool
+		wantText string
+	}{
+		{"ignores non-test files and .git", "BenchmarkNew", false, "Skipping baseline comparison."},
+		{"skips absent benchmark", "BenchmarkAbsent", false, "Skipping baseline comparison."},
+		{"skips new package", "newpkg.BenchmarkNewPkg", false, "Skipping baseline comparison."},
+		{"fails and prints path when test file exists without output", "BenchmarkExcluded", true, "scripts/excluded_test.go"},
+		{"fails and prints path for package-qualified benchmark", "scripts.BenchmarkExcluded", true, "scripts/excluded_test.go"},
 	}
-	return out
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "bash", "-e")
+			cmd.Stdin = strings.NewReader(howToRun)
+			cmd.Dir = runDir
+			cmd.Env = append(os.Environ(),
+				"PARALLEL_ITEM="+tc.bench,
+				"BASELINE_OR_CANDIDATE=baseline",
+				"GROUP_ID=group-test",
+				"REPETITIONS=1",
+				"ARTIFACTS_DIR="+t.TempDir(),
+				"CODE_SRC="+baselineDir,
+			)
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantFail {
+				t.Fatalf("wantFail=%t, got err=%v\n%s", tc.wantFail, err, out)
+			}
+			if !strings.Contains(string(out), tc.wantText) {
+				t.Fatalf("expected %q in output:\n%s", tc.wantText, out)
+			}
+		})
+	}
 }
 
-// benchmarkOwners maps a benchmark function name to the package directories
-// declaring it. A name can legitimately appear in more than one package -- the
-// runner's regex matches all of them.
-func benchmarkOwners(t *testing.T, root string, tracked []string) map[string][]string {
+// resolveGitlabJobField returns the value that job name gets for field,
+// following extends the way GitLab does: a later parent overrides an earlier
+// one. An explicit null is a set value, so it stops the lookup.
+func resolveGitlabJobField(pipeline map[string]any, name, field string) any {
+	var walk func(string, map[string]bool) (any, bool)
+	walk = func(curr string, seen map[string]bool) (any, bool) {
+		if seen[curr] {
+			return nil, false
+		}
+		seen[curr] = true
+		job, ok := pipeline[curr].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		if val, ok := job[field]; ok {
+			return val, true
+		}
+		switch ext := job["extends"].(type) {
+		case string:
+			return walk(ext, seen)
+		case []any:
+			for _, entry := range slices.Backward(ext) {
+				if parent, ok := entry.(string); ok {
+					if val, ok := walk(parent, seen); ok {
+						return val, true
+					}
+				}
+			}
+		}
+		return nil, false
+	}
+	val, _ := walk(name, map[string]bool{})
+	return val
+}
+
+func TestResolveGitlabJobField(t *testing.T) {
+	pipeline := map[string]any{
+		".base":    map[string]any{"resource_group": "base"},
+		".other":   map[string]any{"resource_group": "other"},
+		".cleared": map[string]any{"resource_group": nil},
+		".empty":   map[string]any{},
+		".loop-a":  map[string]any{"extends": ".loop-b"},
+		".loop-b":  map[string]any{"extends": ".loop-a"},
+		"own":      map[string]any{"resource_group": "own", "extends": ".base"},
+		"single":   map[string]any{"extends": ".base"},
+		"later":    map[string]any{"extends": []any{".base", ".other"}},
+		"skip":     map[string]any{"extends": []any{".base", ".empty"}},
+		"null":     map[string]any{"extends": []any{".base", ".cleared"}},
+		"cycle":    map[string]any{"extends": ".loop-a"},
+		"orphan":   map[string]any{"extends": ".missing"},
+	}
+	for name, want := range map[string]any{
+		"own":     "own",
+		"single":  "base",
+		"later":   "other",
+		"skip":    "base",
+		"null":    nil,
+		"cycle":   nil,
+		"orphan":  nil,
+		"unknown": nil,
+	} {
+		if got := resolveGitlabJobField(pipeline, name, "resource_group"); got != want {
+			t.Errorf("resolveGitlabJobField(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func readMacroBenchPipeline(t *testing.T) map[string]any {
 	t.Helper()
-	decl := regexp.MustCompile(`(?m)^func (Benchmark[A-Za-z0-9_]*)\(`)
-	owners := map[string][]string{}
-	for _, f := range tracked {
-		if !strings.HasSuffix(f, "_test.go") {
+	_, _, root := testTable(t)
+	var pipeline map[string]any
+	if err := yaml.Unmarshal([]byte(readText(t, root, macroBenchPath)), &pipeline); err != nil {
+		t.Fatal(err)
+	}
+	return pipeline
+}
+
+func checkSLOBreachesNeeds(t *testing.T, pipeline map[string]any) []string {
+	t.Helper()
+	slo, ok := pipeline["check-slo-breaches"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing check-slo-breaches job in %s", macroBenchPath)
+	}
+	return gitlabNeeds(slo["needs"])
+}
+
+// Jobs on the shared same-CPU pool must hold a fixed resource_group lock, so
+// the pool runs a bounded number of pods across all pipelines. The jobs that
+// check-slo-breaches needs must not share a lock with other jobs, so the gate
+// never queues behind them. Runs on main must be interruptible so bursts cancel
+// superseded queues, while release-v* runs stay non-interruptible.
+func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
+	pipeline := readMacroBenchPipeline(t)
+	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
+
+	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	// One group for the jobs that check-slo-breaches needs, and one group
+	// that the Envoy and HAProxy suites share.
+	const maxResourceGroups = 2
+
+	groups := map[string]int{}
+	sloGroups := map[string]bool{}
+	otherGroups := map[string]bool{}
+	sameCPUJobs := 0
+	for name, raw := range pipeline {
+		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(root, f))
-		if err != nil {
-			continue // a gitlink or a file removed since ls-files ran
+		switch name {
+		case "variables", "include", "stages", "workflow", "default":
+			continue
 		}
-		dir := filepath.ToSlash(filepath.Dir(f))
-		for _, m := range decl.FindAllStringSubmatch(string(body), -1) {
-			name := m[1]
-			if !contains(owners[name], dir) {
-				owners[name] = append(owners[name], dir)
+		if _, ok := raw.(map[string]any); !ok {
+			continue
+		}
+		tags := needsList(resolveGitlabJobField(pipeline, name, "tags"))
+		if !slices.Contains(tags, sameCPUTag) {
+			continue
+		}
+		sameCPUJobs++
+		rawRG := resolveGitlabJobField(pipeline, name, "resource_group")
+		rg, ok := rawRG.(string)
+		if rawRG != nil && !ok {
+			t.Errorf("%s has a resource_group of type %T (%v), want a string", name, rawRG, rawRG)
+			continue
+		}
+		if rg == "" {
+			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
+			continue
+		}
+		if strings.Contains(rg, "$") {
+			t.Errorf("%s has a variable in resource_group %q, want a fixed key", name, rg)
+			continue
+		}
+		checkMacrobenchmarkBranchRules(t, name, resolveGitlabJobField(pipeline, name, "rules"))
+		groups[rg]++
+		if slices.Contains(sloNeeds, name) {
+			sloGroups[rg] = true
+		} else {
+			otherGroups[rg] = true
+		}
+	}
+
+	if sameCPUJobs == 0 {
+		t.Fatalf("no jobs targeting %s found in %s", sameCPUTag, macroBenchPath)
+	}
+	if len(groups) > maxResourceGroups {
+		t.Errorf("jobs targeting %s use %d distinct resource_groups (%v), want at most %d", sameCPUTag, len(groups), groups, maxResourceGroups)
+	}
+	for rg := range sloGroups {
+		if otherGroups[rg] {
+			t.Errorf("check-slo-breaches needs jobs in resource_group %q, which other jobs share, so the gate queues behind them", rg)
+		}
+	}
+}
+
+func checkMacrobenchmarkBranchRules(t *testing.T, jobName string, rawRules any) {
+	t.Helper()
+	rules, ok := rawRules.([]any)
+	if !ok {
+		t.Errorf("%s has no rules list", jobName)
+		return
+	}
+	var sawMain, sawRelease bool
+	for _, entry := range rules {
+		rule, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		cond, _ := rule["if"].(string)
+		if strings.Contains(cond, `"main"`) {
+			sawMain = true
+			if interruptible, _ := rule["interruptible"].(bool); !interruptible {
+				t.Errorf("%s main rule must set interruptible: true so newer commits cancel queued runs", jobName)
+			}
+		}
+		if strings.Contains(cond, "release-v") {
+			sawRelease = true
+			if interruptible, ok := rule["interruptible"].(bool); !ok || interruptible {
+				t.Errorf("%s release-v* rule must set interruptible: false", jobName)
 			}
 		}
 	}
-	return owners
+	if !sawMain {
+		t.Errorf("%s rules must include a main branch rule", jobName)
+	}
+	if !sawRelease {
+		t.Errorf("%s rules must include a release-v* branch rule", jobName)
+	}
+}
+
+// check-slo-breaches reads the go-prof-app results. It must wait for every
+// go-* job, and every job it needs must exist in the pipeline file.
+func TestCheckSLOBreachesWaitsForEveryGoMacrobenchmark(t *testing.T) {
+	pipeline := readMacroBenchPipeline(t)
+	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
+
+	goJobs := 0
+	for name, raw := range pipeline {
+		if !strings.HasPrefix(name, "go-") {
+			continue
+		}
+		if _, ok := raw.(map[string]any); !ok {
+			t.Errorf("%s is not a job mapping", name)
+			continue
+		}
+		goJobs++
+		if !slices.Contains(sloNeeds, name) {
+			t.Errorf("check-slo-breaches must need %s", name)
+		}
+	}
+	if goJobs == 0 {
+		t.Fatalf("no go-* jobs found in %s", macroBenchPath)
+	}
+	for _, name := range sloNeeds {
+		if _, ok := pipeline[name].(map[string]any); !ok {
+			t.Errorf("check-slo-breaches needs unknown job %s", name)
+		}
+	}
 }

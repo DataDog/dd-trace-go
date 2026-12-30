@@ -978,6 +978,35 @@ func TestTimeoutHandlerPooledTimer(t *testing.T) {
 	}
 }
 
+func TestTimerNotReusedAfterExpiry(t *testing.T) {
+	t.Run("resetTimer-reuses-active", func(t *testing.T) {
+		orig := time.NewTimer(time.Hour)
+		got := resetTimer(orig, time.Hour)
+		defer got.Stop()
+		require.Same(t, orig, got)
+	})
+
+	t.Run("resetTimer-replaces-expired", func(t *testing.T) {
+		orig := time.NewTimer(time.Nanosecond)
+		<-orig.C
+		got := resetTimer(orig, time.Hour)
+		defer got.Stop()
+		require.NotSame(t, orig, got)
+	})
+
+	t.Run("releaseTimer-skips-expired", func(t *testing.T) {
+		// Drain any previously pooled timers.
+		for timerPool.Get() != nil {
+		}
+		expired := time.NewTimer(time.Nanosecond)
+		<-expired.C
+		releaseTimer(expired)
+		got := acquireTimer(time.Hour)
+		defer got.Stop()
+		require.NotSame(t, expired, got)
+	})
+}
+
 // BenchmarkTimeoutHandler measures a request that completes before its
 // deadline, with tracing only and with AppSec. The native fasthttp wrapper does
 // not synchronize with tracing or AppSec. Its result shows the added cost; it

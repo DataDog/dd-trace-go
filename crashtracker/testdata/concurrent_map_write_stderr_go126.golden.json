@@ -1,0 +1,81 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "runtime.plainError",
+    "message": "concurrent map writes",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "internal/runtime/maps.fatal",
+          "file": "/usr/local/go/src/runtime/panic.go",
+          "line": 1181
+        },
+        {
+          "function": "main.writeMap",
+          "file": "/app/generate.go",
+          "line": 190
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 5",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "internal/runtime/maps.fatal",
+              "file": "/usr/local/go/src/runtime/panic.go",
+              "line": 1181
+            },
+            {
+              "function": "main.writeMap",
+              "file": "/app/generate.go",
+              "line": 190
+            }
+          ]
+        },
+        "state": "running"
+      },
+      {
+        "crashed": false,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.writeMap",
+              "file": "/app/generate.go",
+              "line": 190
+            },
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 118
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "runnable"
+      }
+    ],
+    "thread_name": "goroutine 5",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}

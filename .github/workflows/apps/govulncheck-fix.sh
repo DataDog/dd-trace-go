@@ -78,10 +78,10 @@ fi
 
 # Deduplicate: for the same module, keep only the highest fixed version.
 # sort -k2,2V sorts by semver (GNU sort extension, available on Ubuntu runners).
-sort -u "${FIXES_FILE}" \
-  | sort -t' ' -k1,1 -k2,2Vr \
-  | awk '!seen[$1]++' \
-  > "${FIXES_FILE}.dedup"
+sort -u "${FIXES_FILE}" |
+  sort -t' ' -k1,1 -k2,2Vr |
+  awk '!seen[$1]++' \
+    > "${FIXES_FILE}.dedup"
 mv "${FIXES_FILE}.dedup" "${FIXES_FILE}"
 
 echo ""

@@ -6,6 +6,7 @@
 package tracer
 
 import (
+	"errors"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
+	sharedinternal "github.com/DataDog/dd-trace-go/v2/internal"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,6 +89,7 @@ func waitFor(fn func(), d time.Duration) bool {
 }
 
 func TestSpanFinishWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			srv, received := newFakeAgent(t)
@@ -123,6 +127,7 @@ func TestSpanFinishWithPanickingError(t *testing.T) {
 // SetTag uses a deferred unlock, so it releases the lock even when Error
 // panics. It still panics, which it should not.
 func TestSpanSetTagWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			s := newBasicSpan("op")
@@ -133,8 +138,73 @@ func TestSpanSetTagWithPanickingError(t *testing.T) {
 	}
 }
 
+// A recovered panic value follows the message policy of safePanicMessage: a
+// runtime.Error keeps its own message; any other value, other errors included,
+// hides behind a fixed message, because it can carry request data or
+// credentials that must not reach the span tags.
+func TestSpanSetTagPanicValueMessage(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
+	const secret = "secret-token-123"
+	type credentials struct{ Token string }
+	for _, tt := range []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{
+			name: "runtime error keeps its message",
+			value: callRecover(func() {
+				var m map[string]int
+				m["k"] = 1 //nolint:govet // the nil map write is the panic under test
+			}),
+			want: "assignment to entry in nil map",
+		},
+		{
+			name:  "error gets the fixed message",
+			value: errors.New("dial postgres://app:" + secret + "@db"),
+			want:  "handler panicked",
+		},
+		{
+			name:  "string gets the fixed message",
+			value: secret,
+			want:  "handler panicked",
+		},
+		{
+			name:  "struct gets the fixed message",
+			value: credentials{Token: secret},
+			want:  "handler panicked",
+		},
+		{
+			name:  "typed-nil error pointer gets the fixed message",
+			value: (*nilPtrError)(nil),
+			want:  "handler panicked",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newBasicSpan("op")
+			r := callRecover(func() { s.SetTag(ext.Error, sharedinternal.PanicError{Value: tt.value}) })
+			assert.Nil(t, r, "SetTag must not panic")
+			assertSpanUnlocked(t, s)
+			msg, _ := getMeta(s, ext.ErrorMsg)
+			assert.Equal(t, tt.want, msg)
+		})
+	}
+
+	// The panic value never reaches a span tag.
+	for _, value := range []any{secret, credentials{Token: secret}, errors.New("token " + secret)} {
+		s := newBasicSpan("op")
+		s.SetTag(ext.Error, sharedinternal.PanicError{Value: value})
+		s.mu.RLock()
+		for key, v := range s.meta.All() {
+			assert.NotContains(t, v, secret, "meta %s", key)
+		}
+		s.mu.RUnlock()
+	}
+}
+
 // StartSpan applies Tag options through setTags, which unlocks without defer.
 func TestStartSpanTagWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			tr, _, _, stop, err := startTestTracer(t)
@@ -154,6 +224,7 @@ func TestStartSpanTagWithPanickingError(t *testing.T) {
 // existing span makes the lock leak observable even though StartSpan itself
 // never returns the span when it panics.
 func TestSpanSetTagsWithPanickingError(t *testing.T) {
+	goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 	for name, newErr := range panickingErrors() {
 		t.Run(name, func(t *testing.T) {
 			s := newBasicSpan("op")

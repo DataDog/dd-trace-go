@@ -64,8 +64,10 @@ type ProviderConfig struct {
 
 	// EnableEvaluationTelemetryOptOutParameter enables the per-evaluation
 	// dd_evaluation_telemetry_opt_out context parameter. Only boolean true
-	// suppresses evaluation events, evaluation metrics, and automatic span
-	// enrichment. Flag results and experiment exposures are unchanged.
+	// suppresses evaluation events and automatic span enrichment. The aggregate
+	// feature_flag.evaluations OpenTelemetry metric still counts opted-out
+	// evaluations using the ordinary OpenTelemetry context.
+	// Flag results and experiment exposures are unchanged.
 	// The attribute remains available to targeting rules and exposure reporting.
 	// Nil uses DD_FEATURE_FLAGS_EVALUATION_TELEMETRY_PER_SUBJECT_OPT_OUT_ENABLED,
 	// which defaults to false. A non-nil value overrides the environment setting.
@@ -172,6 +174,18 @@ type DatadogProvider struct {
 	agentless *agentlessSource
 	// rcDetach detaches this provider from Remote Config; nil unless attached. // +checklocks:mu
 	rcDetach func()
+	// rcMu serializes Remote Config callbacks. It is never taken while mu is held.
+	rcMu sync.Mutex
+	// rcPath is the Remote Config path whose configuration is in use, or ""
+	// when Remote Config no longer assigns it. // +checklocks:rcMu
+	rcPath string
+	// rcRejected holds the paths Remote Config assigns whose latest content was
+	// rejected. While there is one, removing rcPath keeps the last valid
+	// configuration. // +checklocks:rcMu
+	rcRejected map[string]struct{}
+	// rcGeneration is the Remote Config subscription that delivered rcPath and
+	// rcRejected. // +checklocks:rcMu
+	rcGeneration uint64
 	// shutdownCalled reports whether ShutdownWithContext has already run. // +checklocks:mu
 	shutdownCalled bool
 	// teardownDone is closed when the teardown goroutine started by
@@ -386,7 +400,7 @@ func newDatadogProviderWithSourceAndEVP(
 		hooks = append(hooks, exposureLoggingHook)
 	}
 	if evalMetricsHook != nil {
-		hooks = append(hooks, withEvaluationTelemetryOptOut(evalMetricsHook, telemetryOptOutEnabled))
+		hooks = append(hooks, evalMetricsHook)
 	}
 	if evalLoggingHook != nil {
 		hooks = append(hooks, withEvaluationTelemetryOptOut(evalLoggingHook, telemetryOptOutEnabled))

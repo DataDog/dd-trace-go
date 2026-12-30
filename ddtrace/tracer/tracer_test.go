@@ -619,10 +619,13 @@ func TestSamplingDecision(t *testing.T) {
 		}()
 		defer stop()
 		spans := make([]*Span, 0, 1000)
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
 		for i := range 100 {
-			s := tracer.StartSpan(fmt.Sprintf("name_%d", i))
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan(fmt.Sprintf("name_%d", i), WithSpanID(traceID))
 			for j := range 9 {
-				child := tracer.newChildSpan(fmt.Sprintf("name_%d_%d", i, j), s)
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan(fmt.Sprintf("name_%d_%d", i, j), ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}
@@ -657,10 +660,13 @@ func TestSamplingDecision(t *testing.T) {
 		assert.Nil(t, err)
 		defer stop()
 		spans := make([]*Span, 0, 1000)
-		for range 100 {
-			s := tracer.StartSpan("name_1")
-			for range 9 {
-				child := tracer.StartSpan("name_2", ChildOf(s.context))
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
+		for i := range 100 {
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan("name_1", WithSpanID(traceID))
+			for j := range 9 {
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan("name_2", ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}
@@ -691,10 +697,13 @@ func TestSamplingDecision(t *testing.T) {
 		assert.Nil(t, err)
 		defer stop()
 		spans := make([]*Span, 0, 1000)
-		for range 100 {
-			s := tracer.StartSpan("name_1")
-			for range 9 {
-				child := tracer.StartSpan("name_2", ChildOf(s.context))
+		// Use deterministic IDs so Knuth hash sampling is reproducible across runs.
+		for i := range 100 {
+			traceID := uint64(i + 1)
+			s := tracer.StartSpan("name_1", WithSpanID(traceID))
+			for j := range 9 {
+				childID := traceID*100 + uint64(j+1)
+				child := tracer.StartSpan("name_2", ChildOf(s.context), WithSpanID(childID))
 				child.Finish()
 				spans = append(spans, child)
 			}
@@ -809,6 +818,28 @@ func TestTracerStartSpanOptions(t *testing.T) {
 	assert.Equal(uint64(420), span.spanID)
 	assert.Equal(uint64(420), span.traceID)
 	assert.Equal(1.0, span.metrics[keyTopLevel])
+}
+
+func TestStartSpanUnixEpochAndRuntimeIDGlobalTag(t *testing.T) {
+	tr, _, _, stop, err := startTestTracer(t)
+	require.NoError(t, err)
+	defer stop()
+
+	t.Run("unix_epoch", func(t *testing.T) {
+		s := tr.StartSpan("epoch", StartTime(time.Unix(0, 0)))
+		assert.Equal(t, int64(0), s.start)
+		s.Finish()
+	})
+
+	t.Run("runtime_id_global_tag", func(t *testing.T) {
+		want, _ := tr.config.internalConfig.GlobalTags()[ext.RuntimeID].(string)
+		require.NotEmpty(t, want)
+		s := tr.StartSpan("override-rid", Tag(ext.RuntimeID, "custom-rid"))
+		got, ok := s.meta.RuntimeID()
+		assert.True(t, ok)
+		assert.Equal(t, want, got)
+		s.Finish()
+	})
 }
 
 func TestTracerStartSpanOptions128(t *testing.T) {

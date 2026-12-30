@@ -523,8 +523,14 @@ func runQuarantinedRaceIsolationFixture(m *testing.M) {
 		checkSpansByTagValue(parallelRoot, constants.TestStatus, constants.TestStatusFail, 1)
 		parallelChild := checkSpansByResourceName(spans, suite+".TestQuarantinedRaceTerminalDescendantsFixture/parallel/child", 1)
 		checkSpansByTagValue(parallelChild, constants.TestStatus, constants.TestStatusFail, 1)
-		if parallelRoot[0].Duration() >= parallelChild[0].Duration() {
-			panic(fmt.Sprintf("parallel descendant wait leaked into selected root duration: root=%s child=%s", parallelRoot[0].Duration(), parallelChild[0].Duration()))
+		// Compare finish times because slow coverage snapshots can make the
+		// root's own work take longer than the child's work.
+		childFinished, err := strconv.ParseInt(readPID("terminal-descendants-parallel-child-finished"), 10, 64)
+		if err != nil {
+			panic(err)
+		}
+		if rootFinished := parallelRoot[0].FinishTime(); !rootFinished.Before(time.Unix(0, childFinished)) {
+			panic(fmt.Sprintf("parallel descendant wait leaked into selected root duration: root=%s finished %s after the child body", parallelRoot[0].Duration(), rootFinished.Sub(time.Unix(0, childFinished))))
 		}
 		panicRoot := checkSpansByResourceName(spans, suite+".TestQuarantinedRaceTerminalDescendantsFixture/panic", 1)
 		checkSpansByTagValue(panicRoot, constants.TestStatus, constants.TestStatusFail, 1)
@@ -1473,6 +1479,8 @@ func TestQuarantinedRaceTerminalDescendantsFixture(t *testing.T) {
 		t.Run("child", instrumentTestingTFunc(func(t *testing.T) {
 			(*T)(t).Parallel()
 			runQuarantinedRaceActiveWork()
+			path := filepath.Join(os.Getenv(quarantinedRaceIsolationPIDDirEnv), "terminal-descendants-parallel-child-finished")
+			require.NoError(t, os.WriteFile(path, []byte(strconv.FormatInt(time.Now().UnixNano(), 10)), 0o600))
 			t.Error("parallel descendant sentinel")
 		}))
 	}))

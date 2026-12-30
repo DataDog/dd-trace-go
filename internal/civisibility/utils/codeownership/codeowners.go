@@ -14,7 +14,8 @@
 // Deliberate divergences:
 //   - GitLab section headers and role owners are scanned instead of matched
 //     with upstream's regular expressions.
-//   - A rooted GitHub filename prefix such as "/src/ci_*" also owns files
+//   - A rooted GitHub filename prefix such as "/src/ci_*" and an unanchored
+//     GitHub wildcard name such as "appsec_*.go" or "*special" also own files
 //     below a matching directory, as gitignore does; upstream adds
 //     descendants only to directory patterns.
 //   - "?" and character classes match one Unicode code point, not one UTF-16

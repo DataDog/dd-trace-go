@@ -23,10 +23,13 @@ import (
 // children: the tracer must start before the main span and stop after it
 // finishes.
 func TestAnnotatedMain(t *testing.T) {
+	const pkg = "./dd-span/mainapp"
+	var bin string
 	if otelc.Enabled() {
-		t.Skip("otelc runs the //dd:span code before the injected tracer start: open-telemetry/opentelemetry-go-compile-instrumentation#583")
+		bin = maintest.Build(t, pkg, true)
+	} else {
+		bin = maintest.BuildWithOrchestrion(t, pkg)
 	}
-	bin := maintest.BuildWithOrchestrion(t, "./dd-span/mainapp")
 	agent := maintest.NewAgent(t)
 	t.Logf("app output:\n%s", agent.Exec(t, bin))
 

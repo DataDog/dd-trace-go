@@ -13,6 +13,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils"
+	"github.com/DataDog/dd-trace-go/v2/internal/goruntimetest"
 )
 
 func TestSetPropagatingTag(t *testing.T) {
@@ -35,6 +36,7 @@ func TestSetPropagatingTag(t *testing.T) {
 		require.Contains(t, propagatingTags, "test=test")
 	})
 	t.Run("panics", func(t *testing.T) {
+		goruntimetest.SkipIfWindowsExceptionRecoveryBroken(t)
 		require.Panics(t, func() {
 			ctx := tracer.SpanContext{}
 			// No trace attached to the context, it will panic

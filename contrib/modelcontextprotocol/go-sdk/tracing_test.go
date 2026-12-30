@@ -171,7 +171,7 @@ func TestIntegrationToolCallSuccess(t *testing.T) {
 	ctx := context.Background()
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "test-server", Version: "1.0.0"}, nil)
-	AddTracing(server, WithIntentCapture())
+	AddTracing(server)
 
 	type CalcArgs struct {
 		Operation string  `json:"operation"`

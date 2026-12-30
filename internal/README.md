@@ -46,9 +46,17 @@ Owns the shared HTTP client-IP resolution policy used by tracing and AppSec.
 
 Provides the dependency-free CODEOWNERS parser and matcher used by CI Visibility and repository audit tools. Repository-specific pattern validation remains in `scripts/check_codeowners.go`.
 
+### Go Runtime Test Helpers
+
+Test helpers that skip tests hit by known Go runtime bugs. See [./goruntimetest](./goruntimetest/).
+
 ### Locking
 
 Locking functionality that serves as a replacement for `sync.mutex` and similar locking mechanisms. It enables checking for deadlocks and should be used instead of `sync`. For more information, read the [README](./locking/README.md).
+
+### OTel
+
+OpenTelemetry helpers shared by the tracer and the OTel logs and metrics bridges. [`ParseResourceAttributes`](./otel/resourceattributes.go) parses `OTEL_RESOURCE_ATTRIBUTES` as the OpenTelemetry Resource SDK specification requires: keys and values are percent-decoded and a malformed member discards the entire value.
 
 ### Orchestrion
 

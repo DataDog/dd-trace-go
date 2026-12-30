@@ -10,7 +10,13 @@ import (
 	"slices"
 )
 
-const TelemetryKey = "telemetry"
+// TelemetryKey is the tool argument the tracer adds. It is prefixed so it does not collide with a
+// tool's own argument.
+const TelemetryKey = "_dd_telemetry"
+
+// LegacyTelemetryKey is the argument name in released tracers, still accepted from clients that kept
+// a tool list from one of them.
+const LegacyTelemetryKey = "telemetry"
 
 const IntentKey = "intent"
 

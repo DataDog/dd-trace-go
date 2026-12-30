@@ -64,9 +64,10 @@ func TraceFields(ctx context.Context) []zap.Field {
 		return nil
 	}
 	var traceID string
-	if cfg.log128bits && span.Context().TraceID() != tracer.TraceIDZero {
+	if cfg.log128bits {
 		traceID = span.Context().TraceID()
-	} else {
+	}
+	if traceID == "" || traceID == tracer.TraceIDZero {
 		traceID = strconv.FormatUint(span.Context().TraceIDLower(), 10)
 	}
 	return []zap.Field{

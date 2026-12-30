@@ -1,0 +1,76 @@
+{
+  "timestamp": 0,
+  "ddsource": "crashtracker",
+  "status": "emergency",
+  "ddtags": "",
+  "error": {
+    "type": "panic",
+    "message": "repanic after: first",
+    "stack": {
+      "format": "Datadog Crashtracker 1.0",
+      "frames": [
+        {
+          "function": "main.crash.func1",
+          "file": "/app/generate.go",
+          "line": 148
+        },
+        {
+          "function": "panic",
+          "file": "/usr/local/go/src/runtime/panic.go",
+          "line": 860
+        },
+        {
+          "function": "main.crash",
+          "file": "/app/generate.go",
+          "line": 150
+        },
+        {
+          "function": "main.main",
+          "file": "/app/generate.go",
+          "line": 35
+        }
+      ]
+    },
+    "threads": [
+      {
+        "crashed": true,
+        "name": "goroutine 1",
+        "stack": {
+          "format": "Datadog Crashtracker 1.0",
+          "frames": [
+            {
+              "function": "main.crash.func1",
+              "file": "/app/generate.go",
+              "line": 148
+            },
+            {
+              "function": "panic",
+              "file": "/usr/local/go/src/runtime/panic.go",
+              "line": 860
+            },
+            {
+              "function": "main.crash",
+              "file": "/app/generate.go",
+              "line": 150
+            },
+            {
+              "function": "main.main",
+              "file": "/app/generate.go",
+              "line": 35
+            }
+          ]
+        },
+        "state": "running"
+      }
+    ],
+    "thread_name": "goroutine 1",
+    "is_crash": true,
+    "source_type": "Crashtracking"
+  },
+  "os_info": {
+    "architecture": "",
+    "bitness": "",
+    "os_type": "",
+    "version": ""
+  }
+}

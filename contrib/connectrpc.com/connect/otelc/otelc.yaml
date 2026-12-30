@@ -8,12 +8,9 @@
 # contrib are excluded: the contrib's own calls must not be traced twice, and
 # this module imports it.
 #
-# append_args with variadic_type would append into the spare capacity of a
-# caller's spread `opts...` slice, which other slices of the caller may share,
-# so the client option is wrapped instead.
-# TODO: switch to append_args with variadic_type once
-# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
-# is fixed.
+# Each rule appends the interceptor as the last option of the original call.
+# That keeps explicit type arguments, multi-result arguments and spread
+# `opts...` slices working.
 with_client_options:
   target:
     - "**"
@@ -23,30 +20,13 @@ with_client_options:
     function_call: connectrpc.com/connect.WithClientOptions
   do:
     - wrap_call:
-        replace: "__dd_connect.WithClientOptions({{ . }}, __dd_connect.WithInterceptors(__dd_connecttrace.NewClientInterceptor()))"
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewClientInterceptor())"
+        variadic_type: "__dd_connect.ClientOption"
   imports:
     __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
-# A built *connect.Handler takes no more options, so the call is rebuilt with
-# the server interceptor as the last option. A spread `opts...` slice is passed
-# through connect.WithHandlerOptions instead of appended to, for the same reason
-# as above. Templates cannot read whether a call spreads its last argument, so
-# the first branch compares the arguments with their spread form. A spread call
-# of these constructors always has three arguments. The rebuilt call drops
-# explicit type arguments, and Go infers them from the handler function.
-# TODO: switch to append_args with variadic_type once
-# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1949
-# is fixed. That keeps the original call, so the spread check, the dropped type
-# arguments and the per-rule aliases below all go away.
-#
-# The rebuilt call can remove the last use of the file's connect import. otelc
-# renames that import to the alias of the rule that removes its last use, but
-# only when that alias is not imported yet, so each rule has its own alias for
-# connect.
-# TODO: use one alias once
-# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/1903
-# is fixed.
 new_unary_handler:
   target:
     - "**"
@@ -56,14 +36,11 @@ new_unary_handler:
     function_call: connectrpc.com/connect.NewUnaryHandler
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectunary.NewUnaryHandler({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectunary.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectunary.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectunary.NewUnaryHandler({{ .CallArguments }}, __dd_connectunary.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectunary: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_unary_handler_simple:
@@ -75,14 +52,11 @@ new_unary_handler_simple:
     function_call: connectrpc.com/connect.NewUnaryHandlerSimple
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectunarysimple.NewUnaryHandlerSimple({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectunarysimple.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectunarysimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectunarysimple.NewUnaryHandlerSimple({{ .CallArguments }}, __dd_connectunarysimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectunarysimple: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_client_stream_handler:
@@ -94,14 +68,11 @@ new_client_stream_handler:
     function_call: connectrpc.com/connect.NewClientStreamHandler
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectclientstream.NewClientStreamHandler({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectclientstream.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectclientstream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectclientstream.NewClientStreamHandler({{ .CallArguments }}, __dd_connectclientstream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectclientstream: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_client_stream_handler_simple:
@@ -113,14 +84,11 @@ new_client_stream_handler_simple:
     function_call: connectrpc.com/connect.NewClientStreamHandlerSimple
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectclientstreamsimple.NewClientStreamHandlerSimple({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectclientstreamsimple.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectclientstreamsimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectclientstreamsimple.NewClientStreamHandlerSimple({{ .CallArguments }}, __dd_connectclientstreamsimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectclientstreamsimple: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_server_stream_handler:
@@ -132,14 +100,11 @@ new_server_stream_handler:
     function_call: connectrpc.com/connect.NewServerStreamHandler
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectserverstream.NewServerStreamHandler({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectserverstream.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectserverstream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectserverstream.NewServerStreamHandler({{ .CallArguments }}, __dd_connectserverstream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectserverstream: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_server_stream_handler_simple:
@@ -151,14 +116,11 @@ new_server_stream_handler_simple:
     function_call: connectrpc.com/connect.NewServerStreamHandlerSimple
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectserverstreamsimple.NewServerStreamHandlerSimple({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectserverstreamsimple.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectserverstreamsimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectserverstreamsimple.NewServerStreamHandlerSimple({{ .CallArguments }}, __dd_connectserverstreamsimple.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectserverstreamsimple: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2
 
 new_bidi_stream_handler:
@@ -170,12 +132,9 @@ new_bidi_stream_handler:
     function_call: connectrpc.com/connect.NewBidiStreamHandler
   do:
     - wrap_call:
-        replace: |-
-          {{- if and (eq .CallArgumentCount 3) (eq .CallArguments (printf "%s, %s, %s..." (.CallArgument 0) (.CallArgument 1) (.CallArgument 2))) -}}
-          __dd_connectbidistream.NewBidiStreamHandler({{ .CallArgument 0 }}, {{ .CallArgument 1 }}, __dd_connectbidistream.WithHandlerOptions({{ .CallArgument 2 }}...), __dd_connectbidistream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- else -}}
-          __dd_connectbidistream.NewBidiStreamHandler({{ .CallArguments }}, __dd_connectbidistream.WithInterceptors(__dd_connecttrace.NewServerInterceptor()))
-          {{- end -}}
+        append_args:
+          - "__dd_connect.WithInterceptors(__dd_connecttrace.NewServerInterceptor())"
+        variadic_type: "__dd_connect.HandlerOption"
   imports:
-    __dd_connectbidistream: connectrpc.com/connect
+    __dd_connect: connectrpc.com/connect
     __dd_connecttrace: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect/v2

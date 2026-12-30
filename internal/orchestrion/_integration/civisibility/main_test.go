@@ -18,14 +18,16 @@ import (
 
 	"github.com/DataDog/orchestrion/runtime/built"
 	"github.com/tinylib/msgp/msgp"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
 )
 
 var ciVisibilityPayloads mockPayloads
 
 func TestMain(m *testing.M) {
-	// check if orchestrion is enabled
-	if !built.WithOrchestrion {
-		panic("Orchestrion is not enabled, please run this test with orchestrion")
+	// check that orchestrion or otelc wove the build
+	if !built.WithOrchestrion && !otelc.Enabled() {
+		panic("this test suite must be run with either orchestrion or otelc enabled")
 	}
 
 	// let's enable CI Visibility mode

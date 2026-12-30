@@ -14,13 +14,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"math"
 	"reflect"
+	"runtime"
 	"runtime/pprof"
 	rt "runtime/trace"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -299,8 +302,10 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // applyTraceRuleSampling applies trace rule sampling to the span.
 // It sets the applied rate metric, evaluates Knuth rate-based sampling,
 // applies rate limiting, and sets the appropriate sampling priority.
+// If trace sampling is already decided, it reuses the existing decision and limiter rate.
+// A nil rule uses the global rate path.
 // Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -308,41 +313,80 @@ func (s *Span) applyTraceRuleSampling(rate float64, sampler samplernames.Sampler
 		return false
 	}
 
+	if s.context == nil {
+		return true
+	}
+	if s.context.trace == nil {
+		s.context.trace = newTrace()
+	}
+	s.applyTraceRuleSamplingLocked(s.context.trace, rule, rate, sampler, limiter, now)
+	return true
+}
+
+// +checklocks:s.mu
+func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	reuse := rule != nil && t.matchedSamplingRule == rule
+	if t.locked || reuse {
+		if reuse {
+			s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
+			delete(s.metrics, keySamplingPriorityRate)
+			s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
+			if t.matchedLimiterRateSet {
+				s.setMetricLocked(keyRulesSamplerLimiterRate, t.matchedLimiterRate)
+			}
+		}
+		return
+	}
+
 	s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 	delete(s.metrics, keySamplingPriorityRate)
 	s.setMetaLocked(keyKnuthSamplingRate, formatKnuthSamplingRate(rate))
-	trace := s.context.trace
+
+	var (
+		priority       int
+		limiterRate    float64
+		limiterRateSet bool
+		setOtel        bool
+	)
 	if !sampledByRate(s.traceID, rate) {
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	if limiter == nil {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
-		return true
-	}
-	sampled, limiterRate := limiter.AllowOne(now)
-	if sampled {
-		s.setSamplingPriorityLocked(ext.PriorityUserKeep, sampler)
-		if trace != nil {
-			trace.setOtelProbability(s.traceID, rate)
-		}
+		priority = ext.PriorityUserReject
+		setOtel = true
+	} else if limiter == nil {
+		priority = ext.PriorityUserKeep
+		setOtel = true
 	} else {
-		// The Knuth rate would have kept this trace; the limiter is what dropped
-		// it. That is a non-probability outcome, so erase any threshold rather
-		// than encode the configured rate.
-		s.setSamplingPriorityLocked(ext.PriorityUserReject, sampler)
-		if trace != nil {
-			trace.clearOtelProbability()
+		var sampled bool
+		sampled, limiterRate = limiter.AllowOne(now)
+		limiterRateSet = true
+		if sampled {
+			priority = ext.PriorityUserKeep
+			setOtel = true
+		} else {
+			// The Knuth rate would have kept this trace; the limiter is what dropped
+			// it. That is a non-probability outcome, so erase any threshold rather
+			// than encode the configured rate.
+			priority = ext.PriorityUserReject
 		}
 	}
-	s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
-	return true
+
+	s.setMetricLocked(keySamplingPriority, float64(priority))
+	if t.setSamplingPriorityLocked(priority, sampler) {
+		s.context.updated = true
+	}
+	if setOtel {
+		t.setOtelProbabilityLocked(s.traceID, rate)
+	} else {
+		t.clearOtelProbabilityLocked()
+	}
+	if limiterRateSet {
+		s.setMetricLocked(keyRulesSamplerLimiterRate, limiterRate)
+	}
+	t.matchedSamplingRule = rule
+	t.matchedLimiterRate = limiterRate
+	t.matchedLimiterRateSet = limiterRateSet
 }
 
 // applySingleSpanSamplingWithLock applies single-span sampling rule to the span with the lock held.
@@ -458,6 +502,41 @@ func safeErrorMessage(err error) (msg string) {
 	return strings.Clone(err.Error())
 }
 
+// safeWrappedTracerError returns the first *errortrace.TracerError in the
+// chain of err, or nil. errors.AsType calls the Unwrap and As methods of the
+// errors in the chain, so it returns nil when one of them panics.
+func safeWrappedTracerError(err error) (traced *errortrace.TracerError) {
+	defer func() {
+		if recover() != nil {
+			traced = nil
+		}
+	}()
+	traced, _ = errors.AsType[*errortrace.TracerError](err)
+	return traced
+}
+
+var wrapErrorType = reflect.TypeOf(fmt.Errorf("%w", errors.New("")))
+
+// errorType returns the type of the first error in the chain of err that
+// fmt.Errorf did not create with a single %w verb.
+func errorType(err error) string {
+	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
+	for t == wrapErrorType {
+		if rv := reflect.ValueOf(err); rv.Kind() == reflect.Pointer && rv.IsNil() {
+			break
+		}
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			break
+		}
+		err, t = inner, reflect.TypeOf(inner)
+	}
+	return t.String()
+}
+
 // safeErrorDetails returns fmt.Sprintf("%+v", err). fmt recovers panics in
 // Format, but re-panics when rendering the panic value itself panics. In that
 // case it returns a placeholder naming the error type.
@@ -468,6 +547,19 @@ func safeErrorDetails(err error) (details string) {
 		}
 	}()
 	return fmt.Sprintf("%+v", err)
+}
+
+// safePanicMessage returns the error.message of a recovered panic value v. A
+// runtime.Error keeps its own message through safeErrorMessage; any other
+// value, other errors included, becomes a fixed "handler panicked", matching
+// the message fasthttp records, because a panic value can carry request data
+// or credentials that must not reach the span tags. error.type and the stack
+// still identify the panic.
+func safePanicMessage(v any) string {
+	if err, ok := v.(runtime.Error); ok {
+		return safeErrorMessage(err)
+	}
+	return "handler panicked"
 }
 
 // SetTag adds a set of key/value metadata to the span.
@@ -549,11 +641,27 @@ func (s *Span) setTagLocked(key string, value any) {
 	value = dereference(value)
 	switch key {
 	case ext.Error:
+		if p, ok := value.(sharedinternal.PanicError); ok {
+			s.setTagPanicLocked(p.Value, p.NoStack)
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: s.noDebugStack,
 		})
 		return
 	case ext.ErrorNoStackTrace:
+		if se, ok := value.(sharedinternal.StatusError); ok {
+			if s.error != 0 {
+				return
+			}
+			s.setTagErrorLocked(se.Err, errorConfig{
+				noDebugStack: true,
+			})
+			if se.ErrorType != "" {
+				s.setMetaLocked(ext.ErrorType, se.ErrorType)
+			}
+			return
+		}
 		s.setTagErrorLocked(value, errorConfig{
 			noDebugStack: true,
 		})
@@ -828,13 +936,21 @@ func (s *Span) setTagErrorLocked(value any, cfg errorConfig) {
 		// and provide all the benefits.
 		s.setErrorFlagLocked(true)
 		s.setMetaLocked(ext.ErrorMsg, safeErrorMessage(v))
-		s.setMetaLocked(ext.ErrorType, reflect.TypeOf(v).String())
+		s.setMetaLocked(ext.ErrorType, errorType(v))
 		if cfg.noDebugStack {
 			return
 		}
-		switch v.(type) {
-		case xerrors.Formatter, fmt.Formatter, *errortrace.TracerError:
+		// A TracerError holds the stack recorded where it was created. It is
+		// not a fmt.Formatter, so %+v would print only its message.
+		switch err := v.(type) {
+		case *errortrace.TracerError:
+			s.setMetaLocked(ext.ErrorStack, err.Format())
+		case xerrors.Formatter, fmt.Formatter:
 			s.setMetaLocked(ext.ErrorStack, safeErrorDetails(v))
+		default:
+			if traced := safeWrappedTracerError(v); traced != nil {
+				s.setMetaLocked(ext.ErrorStack, traced.Format())
+			}
 		}
 		handlingStack := takeStacktrace(cfg.stackFrames, cfg.stackSkip)
 		s.setMetaLocked(ext.ErrorHandlingStack, handlingStack)
@@ -863,6 +979,54 @@ func takeStacktrace(depth uint, skip uint) string {
 	// of the stacktrace package's own machinery.
 	stack := stacktrace.SkipAndCaptureWithInternalFrames(int(depth), int(skip)+1)
 	return stacktrace.Format(stack)
+}
+
+// setTagPanicLocked sets the value v of a recovered panic as the span error.
+// +checklocks:s.mu
+func (s *Span) setTagPanicLocked(v any, noStack bool) {
+	assert.RWMutexLocked(&s.mu)
+	s.setErrorFlagLocked(true)
+	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(v))
+	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
+	if noStack || s.noDebugStack {
+		return
+	}
+	stack := panicStack()
+	s.setMetaLocked(ext.ErrorStack, stack)
+	s.setMetaLocked(ext.ErrorHandlingStack, stack)
+}
+
+// panicStack returns the stack of the panicking goroutine, starting at the
+// function that raised the first panic, or at the caller of RecordPanic
+// outside of a panic.
+func panicStack() string {
+	// A capture keeps only the innermost and outermost frames of a stack
+	// deeper than its depth, so the first runtime.gopanic boundary is located
+	// before the reported stack is limited.
+	stack := stacktrace.SkipAndCaptureWithInternalFrames(1024, 1)
+	panicking := false
+	for i, f := range slices.Backward(stack) {
+		if f.Namespace == "runtime" && f.Function == "gopanic" {
+			stack, panicking = stack[i+1:], true
+			break
+		}
+	}
+	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
+		stack = stack[1:]
+	}
+	// Cap the reported stack at the default depth, like takeStacktrace.
+	if len(stack) > 32 {
+		stack = stack[:32]
+	}
+	return stacktrace.Format(stack)
+}
+
+func isPanicMachinery(pkg string, panicking bool) bool {
+	if pkg == "runtime" || strings.HasPrefix(pkg, "internal/runtime/") {
+		return true
+	}
+	return !panicking && (pkg == "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer" ||
+		pkg == "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace")
 }
 
 // setMeta sets a string tag during span initialization (before the span is published).
@@ -1522,6 +1686,10 @@ const (
 	// keyTopLevel is the key of top level metric indicating if a span is top level.
 	// A top level span is a local root (parent span of the local trace) or the first span of each service.
 	keyTopLevel = "_dd.top_level"
+	// keyTopLevelLegacy is the legacy top-level metric name. The Agent's
+	// HasTopLevelMetrics still accepts it, so stats eligibility checks must
+	// accept it too.
+	keyTopLevelLegacy = "_top_level"
 	// keyPropagationError holds any error from propagated trace tags (if any)
 	keyPropagationError = "_dd.propagation_error"
 	// keySpanSamplingMechanism specifies the sampling mechanism by which an individual span was sampled

@@ -43,6 +43,10 @@ updates:
       # moves to the first tag that contains #8.
       - dependency-name: "cloudx-io/setup-go"
         versions: ["<=1.0.0"]
+      # DataDog/system-tests refs are owned by update-system-tests.yml. It moves
+      # SYSTEM_TESTS_REF and the matching uses/ref lines together. Dependabot
+      # would move them one at a time and roll the suite back.
+      - dependency-name: "DataDog/system-tests"
 
   # Docker — updates base image digests (sha256 pins) to latest verified digests.
   # Do not add .gitlab/benchmarks/micro/container here. GitLab CI builds it from

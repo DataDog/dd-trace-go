@@ -7,6 +7,7 @@ package redis
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -49,5 +50,24 @@ func BenchmarkProcessHook(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		_ = hook(ctx, cmd)
+	}
+}
+
+func BenchmarkToValidUTF8(b *testing.B) {
+	for _, bc := range []struct {
+		name string
+		s    string
+	}{
+		{"short", "set test_key test_value: "},
+		{"ascii", strings.Repeat("a", 10*1024)},
+		{"multibyte", strings.Repeat("€", 10*1024/len("€"))},
+		{"invalid", strings.Repeat("a\xff", 10*1024/2)},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = toValidUTF8(bc.s)
+			}
+		})
 	}
 }

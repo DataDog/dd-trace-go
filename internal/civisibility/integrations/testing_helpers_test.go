@@ -68,3 +68,23 @@ func resetCIVisibilityStateForTesting() {
 	utils.ResetCodeOwnersForTesting()
 	bazel.ResetForTesting()
 }
+
+// setRepositoryUploadHooksForTesting updates non-nil repository upload test seams
+// while holding repositoryUploadHooksMu so concurrent snapshots do not race.
+func setRepositoryUploadHooksForTesting(hooks repositoryUploadHooks) {
+	repositoryUploadHooksMu.Lock()
+	defer repositoryUploadHooksMu.Unlock()
+
+	if hooks.uploadRepositoryChanges != nil {
+		uploadRepositoryChangesFunc = hooks.uploadRepositoryChanges
+	}
+	if hooks.getSearchCommits != nil {
+		getSearchCommitsFunc = hooks.getSearchCommits
+	}
+	if hooks.unshallowGitRepository != nil {
+		unshallowGitRepositoryFunc = hooks.unshallowGitRepository
+	}
+	if hooks.sendObjectsPackFile != nil {
+		sendObjectsPackFileFunc = hooks.sendObjectsPackFile
+	}
+}

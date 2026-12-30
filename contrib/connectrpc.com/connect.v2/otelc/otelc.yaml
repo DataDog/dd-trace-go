@@ -1,0 +1,44 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# The interceptor goes last, innermost, so one the application added itself
+# takes precedence. The contrib is excluded because it creates a client itself,
+# in probeSendEOF, and its tests create clients and servers: rewriting those
+# would import the contrib into itself.
+#
+# Each rule appends the interceptor as the last argument of the original call.
+# otelc copies a spread slice before appending to it, so the caller's slice is
+# never written, and keeps a call whose only argument returns every argument.
+new_client:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/**"
+  where:
+    function_call: connectrpc.com/connect/v2.NewClient
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connecttrace_v2.NewClientInterceptor()"
+        variadic_type: "__dd_connect_v2.ClientInterceptor"
+  imports:
+    __dd_connect_v2: connectrpc.com/connect/v2
+    __dd_connecttrace_v2: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
+
+new_server:
+  target:
+    - "**"
+    - not: "connectrpc.com/connect/v2/**"
+    - not: "github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/**"
+  where:
+    function_call: connectrpc.com/connect/v2.NewServer
+  do:
+    - wrap_call:
+        append_args:
+          - "__dd_connecttrace_v2.NewServerInterceptor()"
+        variadic_type: "__dd_connect_v2.ServerInterceptor"
+  imports:
+    __dd_connect_v2: connectrpc.com/connect/v2
+    __dd_connecttrace_v2: github.com/DataDog/dd-trace-go/contrib/connectrpc.com/connect.v2/v2
