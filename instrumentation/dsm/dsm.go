@@ -44,6 +44,7 @@ type serverKey struct{}
 
 type serverMark struct {
 	grpc       bool
+	grpcWeb    bool
 	protoMajor int
 	pathway    datastreams.Pathway
 }
@@ -87,14 +88,14 @@ func ServerHTTP(ctx context.Context, span *tracer.Span, method string, protoMajo
 			return rejoin(ctx, span, m)
 		}
 	}
-	return enter(ctx, span, &serverMark{protoMajor: protoMajor}, header, httpIn)
+	return enter(ctx, span, &serverMark{protoMajor: protoMajor, grpcWeb: isGRPCWeb(h)}, header, httpIn)
 }
 
 func ServerGRPC(ctx context.Context, span *tracer.Span, fullMethod, header string) context.Context {
 	if !dsmhttp.Allowed(ctx) || isPubSub(fullMethod) {
 		return ctx
 	}
-	if m, ok := ctx.Value(serverKey{}).(*serverMark); ok && m.grpc && !sentInProcess(ctx, header) {
+	if m, ok := ctx.Value(serverKey{}).(*serverMark); ok && (m.grpc || m.grpcWeb) && !sentInProcess(ctx, header) {
 		return rejoin(ctx, span, m)
 	}
 	return enter(ctx, span, &serverMark{grpc: true}, header, grpcIn)
@@ -235,7 +236,13 @@ func isPubSub(fullMethod string) bool {
 }
 
 func isGRPC(h http.Header) bool {
-	return strings.HasPrefix(h.Get("Content-Type"), "application/grpc")
+	contentType, _, _ := strings.Cut(h.Get("Content-Type"), ";")
+	contentType = strings.TrimSpace(contentType)
+	return contentType == "application/grpc" || strings.HasPrefix(contentType, "application/grpc+")
+}
+
+func isGRPCWeb(h http.Header) bool {
+	return strings.HasPrefix(h.Get("Content-Type"), "application/grpc-web")
 }
 
 func isWebSocket(h http.Header) bool {
