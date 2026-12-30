@@ -3760,15 +3760,17 @@ func TestExtractBaggagePropagatorMalformedHeader(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DD_TRACE_LOG_DIRECTORY", "")
 			logs := new(log.RecordLogger)
 			defer log.UseLogger(logs)()
 			oldLevel := log.GetLevel()
-			log.SetLevel(log.LevelWarn)
 			defer log.SetLevel(oldLevel)
 
 			tracer, err := newTracer()
-			assert.NoError(t, err)
+			require.NoError(t, err)
 			defer tracer.Stop()
+			log.SetLevel(log.LevelWarn)
+			logs.Reset()
 			headers := TextMapCarrier{
 				DefaultTraceIDHeader:  "4",
 				DefaultParentIDHeader: "1",
