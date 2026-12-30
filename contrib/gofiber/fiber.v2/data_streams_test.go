@@ -22,6 +22,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/datastreams"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
+	"github.com/DataDog/dd-trace-go/v2/instrumentation/dsm"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils/dsmtest"
 )
@@ -61,6 +62,31 @@ func TestDataStreams(t *testing.T) {
 	assert.Equal(t, hash, in.Parent)
 	assert.Equal(t, in.Hash, mt.Only("direction:out,topic:orders,type:kafka").Parent)
 	assert.Equal(t, []string{in.SpanTag()}, mt.SpanHashes("server"))
+}
+
+func TestDataStreamsBothContexts(t *testing.T) {
+	for name, pick := range map[string]func(c *fiber.Ctx) context.Context{
+		"user context":     func(c *fiber.Ctx) context.Context { return c.UserContext() },
+		"fasthttp context": func(c *fiber.Ctx) context.Context { return c.Context() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			mt := dsmtest.Start(t)
+			app := fiber.New()
+			app.Use(Middleware())
+			app.Get("/", func(c *fiber.Ctx) error {
+				_, _, done := dsm.ClientGRPC(pick(c), nil, nil, "/s/M", "")
+				done()
+				produce(dsm.RequestContext(pick(c)), t)
+				return nil
+			})
+			resp, err := app.Test(httptest.NewRequest(http.MethodGet, "/", nil))
+			require.NoError(t, err)
+			resp.Body.Close()
+			in := mt.Only(dsmtest.HTTPIn)
+			assert.Equal(t, in.Hash, mt.Only(dsmtest.GRPCOut).Parent)
+			assert.Equal(t, in.Hash, mt.Only("direction:out,topic:orders,type:kafka").Parent)
+		})
+	}
 }
 
 func TestDataStreamsEveryOutcomeCounts(t *testing.T) {

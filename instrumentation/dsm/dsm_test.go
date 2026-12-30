@@ -81,6 +81,8 @@ func TestServerHTTP(t *testing.T) {
 		{name: "http2 preface", method: "PRI", none: true},
 		{name: "grpc", header: http.Header{"Content-Type": {"application/grpc"}}, none: true},
 		{name: "grpc with a codec", header: http.Header{"Content-Type": {"application/grpc+proto"}}, none: true},
+		{name: "grpc with a parameter", header: http.Header{"Content-Type": {"application/grpc; charset=utf-8"}}, none: true},
+		{name: "grpc-web", header: http.Header{"Content-Type": {"application/grpc-web+proto"}, dsmtest.Header: {upstreamHeader}}, parent: upstreamHash},
 		{name: "websocket", header: http.Header{"Upgrade": {"WebSocket"}}, none: true},
 		{name: "h2c upgrade", header: http.Header{"Upgrade": {"h2c"}}},
 	} {
@@ -175,6 +177,14 @@ func TestGRPCInsideHTTP(t *testing.T) {
 	serveGRPC(ctx, "/s/M", upstreamHeader)
 	assert.Equal(t, map[string]int{dsmtest.HTTPIn: 1, dsmtest.GRPCIn: 1}, mt.Counts())
 	assert.Equal(t, upstreamHash, mt.Only(dsmtest.GRPCIn).Parent)
+}
+
+func TestGRPCWebInFrontOfAGRPCServer(t *testing.T) {
+	mt := dsmtest.Start(t)
+	h := http.Header{"Content-Type": {"application/grpc-web+proto"}, dsmtest.Header: {upstreamHeader}}
+	serveGRPC(serveHTTP(context.Background(), 1, h), "/s/M", upstreamHeader)
+	assert.Equal(t, map[string]int{dsmtest.HTTPIn: 1}, mt.Counts())
+	assert.Equal(t, upstreamHash, mt.Only(dsmtest.HTTPIn).Parent)
 }
 
 func TestPubSubMethods(t *testing.T) {
@@ -627,7 +637,14 @@ func TestServerMark(t *testing.T) {
 
 	key, mark := ServerMark(serveHTTP(context.Background(), 1, nil))
 	require.NotNil(t, mark)
-	ctx := serveHTTP(context.WithValue(context.Background(), key, mark), 1, nil)
+	marked := context.WithValue(context.Background(), key, mark)
+	p, ok := datastreams.PathwayFromContext(RequestContext(marked))
+	assert.True(t, ok)
+	assert.Equal(t, mt.Only(dsmtest.HTTPIn).Hash, p.GetHash())
+	callHTTP(newRequest(t, marked, nil), true)
+	callGRPC(marked, "/s/M", "")
+	assert.Equal(t, mt.Only(dsmtest.HTTPIn).Hash, mt.Only(dsmtest.GRPCOut).Parent)
+	ctx := serveHTTP(marked, 1, nil)
 	assert.Equal(t, 1, mt.Counts()[dsmtest.HTTPIn])
 	callHTTP(newRequest(t, ctx, nil), true)
 	assert.Equal(t, mt.Only(dsmtest.HTTPIn).Hash, mt.Only(dsmtest.HTTPOut).Parent)

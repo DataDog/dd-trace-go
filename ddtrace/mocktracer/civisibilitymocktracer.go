@@ -280,6 +280,13 @@ func (t *civisibilitymocktracer) SentDSMBacklogs() []datastreams.Backlog {
 	return t.mock.dsmTransport.backlogs
 }
 
+func (t *civisibilitymocktracer) SentDSMPoints() []datastreams.StatsPoint {
+	if t.isnoop.Load() {
+		return nil
+	}
+	return t.mock.SentDSMPoints()
+}
+
 func (t *civisibilitymocktracer) OpenSpans() []*Span {
 	return t.mock.OpenSpans()
 }
