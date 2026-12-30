@@ -111,6 +111,16 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want: "fatal error: concurrent map writes",
 		},
 		{
+			name: "race_report_with_interleaved_logs_before_access_stacks",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\nother process log\n" +
+				"  main.readMap()\nother process log\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\nother process log\n" +
+				"  main.writeMap()\nother process log\n    /app/main.go:11 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
 			name: "incomplete_race_report_does_not_confirm_fatal",
 			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
 				"not a complete report\n\ngoroutine 5 [running]:\n",
@@ -137,7 +147,8 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 		{
 			name: "race_report_without_access_stacks_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
-				"Read at 0x1 by goroutine 7:\nPrevious write at 0x2 by goroutine 9:\n" +
+				"Read at 0x1 by goroutine 7:\nother process log\n" +
+				"Previous write at 0x2 by goroutine 9:\n" +
 				"==================\n\ngoroutine 5 [running]:\n",
 			want: "",
 		},
@@ -145,7 +156,7 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			name: "race_report_without_previous_access_stack_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
 				"Read at 0x1 by goroutine 7:\n  [failed to restore the stack]\n" +
-				"Previous write at 0x2 by goroutine 9:\n" +
+				"Previous write at 0x2 by goroutine 9:\nother process log\n" +
 				"==================\n\ngoroutine 5 [running]:\n",
 			want: "",
 		},

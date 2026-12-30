@@ -177,6 +177,10 @@ func (l *stderrCrashLines) rememberRaceAccess(line []byte) bool {
 }
 
 func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
+	if isRaceStackBoundary(line) {
+		l.discardPendingFatal()
+		return true
+	}
 	switch l.fatalState {
 	case stderrFatalRaceAccessFunction:
 		switch {
@@ -184,15 +188,10 @@ func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
 			l.fatalState = stderrFatalRaceAccessStack
 		case isRaceStackFunctionLine(line):
 			l.fatalState = stderrFatalRaceAccessLocation
-		default:
-			l.discardPendingFatal()
 		}
 	case stderrFatalRaceAccessLocation:
-		switch {
-		case isRaceStackRestoreFailureLine(line), isRaceStackLocationLine(line):
+		if isRaceStackRestoreFailureLine(line) || isRaceStackLocationLine(line) {
 			l.fatalState = stderrFatalRaceAccessStack
-		default:
-			l.discardPendingFatal()
 		}
 	}
 	return true
@@ -202,13 +201,17 @@ func (l *stderrCrashLines) rememberPreviousRaceAccess(line []byte) bool {
 	switch {
 	case isPreviousRaceAccessLine(line):
 		l.fatalState = stderrFatalRacePreviousFunction
-	case bytes.Equal(line, []byte(stderrRaceReportSeparator)):
+	case isRaceStackBoundary(line):
 		l.discardPendingFatal()
 	}
 	return true
 }
 
 func (l *stderrCrashLines) rememberPreviousRaceAccessFrame(line []byte) bool {
+	if isRaceStackBoundary(line) {
+		l.discardPendingFatal()
+		return true
+	}
 	switch l.fatalState {
 	case stderrFatalRacePreviousFunction:
 		switch {
@@ -216,18 +219,21 @@ func (l *stderrCrashLines) rememberPreviousRaceAccessFrame(line []byte) bool {
 			l.fatalState = stderrFatalRaceBody
 		case isRaceStackFunctionLine(line):
 			l.fatalState = stderrFatalRacePreviousLocation
-		default:
-			l.discardPendingFatal()
 		}
 	case stderrFatalRacePreviousLocation:
-		switch {
-		case isRaceStackRestoreFailureLine(line), isRaceStackLocationLine(line):
+		if isRaceStackRestoreFailureLine(line) || isRaceStackLocationLine(line) {
 			l.fatalState = stderrFatalRaceBody
-		default:
-			l.discardPendingFatal()
 		}
 	}
 	return true
+}
+
+func isRaceStackBoundary(line []byte) bool {
+	return bytes.Equal(line, []byte(stderrRaceReportSeparator)) ||
+		bytes.HasPrefix(line, []byte("Read at 0x")) ||
+		bytes.HasPrefix(line, []byte("Write at 0x")) ||
+		bytes.HasPrefix(line, []byte("Previous read at 0x")) ||
+		bytes.HasPrefix(line, []byte("Previous write at 0x"))
 }
 
 func (l *stderrCrashLines) discardPendingFatal() {
