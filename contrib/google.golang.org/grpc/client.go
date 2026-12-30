@@ -172,6 +172,7 @@ func StreamClientInterceptor(opts ...Option) grpc.StreamClientInterceptor {
 			// it's possible there's already a span on the context even though
 			// we're not tracing calls, so inject it if it's there
 			ctx = injectSpanIntoContext(ctx)
+			ctx = dsmUntracedClient(ctx, cc, method)
 
 			var err error
 			stream, err = streamer(ctx, desc, cc, method, opts...)
@@ -203,6 +204,7 @@ func UnaryClientInterceptor(opts ...Option) grpc.UnaryClientInterceptor {
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring UnaryClientInterceptor: %#v", cfg)
 	return func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if _, ok := cfg.untracedMethods[method]; ok {
+			ctx = dsmUntracedClient(ctx, cc, method)
 			return invoker(ctx, method, req, reply, cc, opts...)
 		}
 		span, _, err := doClientRequest(ctx, cfg, method, methodKindUnary, cc, opts,
@@ -244,7 +246,9 @@ func doClientRequest(
 	opts = append(opts, grpc.Peer(&p))
 
 	handlerCtx := injectSpanIntoContext(ctx)
+	handlerCtx, dsmDone := dsmClient(handlerCtx, span, cc, method)
 	err := handler(handlerCtx, opts)
+	dsmDone()
 
 	setSpanTargetFromPeer(span, p)
 

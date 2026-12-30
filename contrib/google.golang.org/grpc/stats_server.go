@@ -37,7 +37,7 @@ func (h *serverStatsHandler) TagRPC(ctx context.Context, rti *stats.RPCTagInfo) 
 		tracer.Tag(ext.SpanKind, ext.SpanKindServer)},
 		h.cfg.spanOpts...,
 	)
-	_, ctx = startSpanFromContext(
+	span, ctx := startSpanFromContext(
 		ctx,
 		rti.FullMethodName,
 		h.cfg.spanName,
@@ -45,6 +45,7 @@ func (h *serverStatsHandler) TagRPC(ctx context.Context, rti *stats.RPCTagInfo) 
 		h.cfg.serviceSource,
 		spanOpts...,
 	)
+	ctx = dsmServer(ctx, span, rti.FullMethodName)
 	ctx = context.WithValue(ctx, fullMethodNameKey{}, rti.FullMethodName)
 	return ctx
 }

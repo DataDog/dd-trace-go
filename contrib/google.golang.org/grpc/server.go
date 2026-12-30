@@ -166,6 +166,7 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 					tracer.Tag(ext.Component, componentName),
 					tracer.Tag(ext.SpanKind, ext.SpanKindServer))...,
 			)
+			ctx = dsmServer(ctx, span, info.FullMethod)
 			if unknown {
 				span.SetTag(tagMethodOriginal, info.FullMethod)
 			}
@@ -218,6 +219,7 @@ func UnaryServerInterceptor(opts ...Option) grpc.UnaryServerInterceptor {
 				tracer.Tag(ext.Component, componentName),
 				tracer.Tag(ext.SpanKind, ext.SpanKindServer))...,
 		)
+		ctx = dsmServer(ctx, span, info.FullMethod)
 		span.SetTag(tagMethodKind, methodKindUnary)
 		withMetadataTags(ctx, cfg, span)
 		withRequestTags(cfg, req, span)

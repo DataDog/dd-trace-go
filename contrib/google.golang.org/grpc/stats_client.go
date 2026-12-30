@@ -32,7 +32,7 @@ type clientStatsHandler struct{ cfg *config }
 // TagRPC starts a new span for the initiated RPC request.
 func (h *clientStatsHandler) TagRPC(ctx context.Context, rti *stats.RPCTagInfo) context.Context {
 	spanOpts := append([]tracer.StartSpanOption{tracer.Tag(ext.SpanKind, ext.SpanKindClient)}, h.cfg.spanOpts...)
-	_, ctx = startSpanFromContext(
+	span, ctx := startSpanFromContext(
 		ctx,
 		rti.FullMethodName,
 		h.cfg.spanName,
@@ -42,6 +42,8 @@ func (h *clientStatsHandler) TagRPC(ctx context.Context, rti *stats.RPCTagInfo) 
 	)
 	ctx = context.WithValue(ctx, fullMethodNameKey{}, rti.FullMethodName)
 	ctx = injectSpanIntoContext(ctx)
+	ctx, dsmDone := dsmClient(ctx, span, nil, rti.FullMethodName)
+	dsmDone()
 	return ctx
 }
 
