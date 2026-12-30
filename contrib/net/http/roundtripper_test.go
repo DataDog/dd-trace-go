@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1256,4 +1257,27 @@ func httptraceDefaultQueryStringRegexp(t *testing.T) string {
 	entries := file.SupportedConfigurations[internal.EnvQueryStringRegexp]
 	require.Len(t, entries, 1)
 	return entries[0].Default
+}
+
+// BenchmarkWrapRoundTripper sends requests over a transport that reuses one
+// connection to a local server.
+func BenchmarkWrapRoundTripper(b *testing.B) {
+	require.NoError(b, tracer.Start(tracer.WithLogger(testutils.DiscardLogger())))
+	defer tracer.Stop()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "response")
+	}))
+	defer srv.Close()
+	client := WrapClient(&http.Client{Transport: &http.Transport{}})
+	defer client.CloseIdleConnections()
+
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := client.Get(srv.URL)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+	}
 }
