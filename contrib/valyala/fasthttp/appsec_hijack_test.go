@@ -1799,10 +1799,15 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 			appValue := &hijackContextCloser{}
 			started := make(chan struct{})
 			finished := make(chan struct{})
+			detached := make(chan struct{})
+			readerReady := make(chan struct{})
 			check := make(chan struct{})
 			release := make(chan struct{})
+			var detachOnce sync.Once
+			var readerReadyOnce sync.Once
 			var releaseOnce sync.Once
 			t.Cleanup(func() {
+				detachOnce.Do(func() { close(detached) })
 				releaseOnce.Do(func() { close(release) })
 				select {
 				case <-started:
@@ -1815,8 +1820,12 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 				}
 			})
 
+			type postWrapperObservation struct {
+				val     any
+				hasSpan bool
+			}
 			hijacked := make(chan error, 1)
-			observed := make(chan any, 1)
+			observed := make(chan postWrapperObservation, 1)
 			var mismatch atomic.Bool
 			var spanMissing atomic.Bool
 			adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1837,8 +1846,16 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 					}
 					_ = appsec.SetUser(r.Context(), "hijack-reader-user")
 					select {
+					case <-detached:
+						readerReadyOnce.Do(func() { close(readerReady) })
+					default:
+					}
+					select {
 					case <-check:
-						observed <- r.Context().Value(appKey)
+						val := r.Context().Value(appKey)
+						_, hasSpan := tracer.SpanFromContext(r.Context())
+						_ = appsec.SetUser(r.Context(), "hijack-reader-user")
+						observed <- postWrapperObservation{val: val, hasSpan: hasSpan}
 						<-release
 						return
 					case <-release:
@@ -1864,6 +1881,13 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 
 			handler := func(ctx *fasthttp.RequestCtx) {
 				first(ctx)
+				detachOnce.Do(func() { close(detached) })
+				select {
+				case <-readerReady:
+				case <-release:
+				case <-time.After(hijackWait):
+					t.Error("adapted handler did not reach post-detach read loop")
+				}
 				laterWrap(ctx)
 				laterTimeout(ctx)
 			}
@@ -1894,8 +1918,9 @@ func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
 
 			close(check)
 			select {
-			case got := <-observed:
-				require.Same(t, appValue, got)
+			case obs := <-observed:
+				require.Same(t, appValue, obs.val)
+				require.True(t, obs.hasSpan, "active span must remain present after later wrappers")
 			case <-time.After(hijackWait):
 				t.Fatal("adapted handler did not read its context")
 			}
