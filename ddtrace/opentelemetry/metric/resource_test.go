@@ -46,6 +46,33 @@ func TestBuildDatadogResource_DDService(t *testing.T) {
 	assert.Equal(t, "v1.2.3", version)
 }
 
+// TestBuildDatadogResource_CallerSchemaURL verifies that a caller schema URL
+// different from the SDK's does not conflict with the telemetry SDK attributes.
+func TestBuildDatadogResource_CallerSchemaURL(t *testing.T) {
+	const schemaURL = "https://opentelemetry.io/schemas/1.43.0"
+
+	res, err := buildDatadogResource(context.Background(), resource.WithSchemaURL(schemaURL))
+	require.NoError(t, err)
+
+	assert.Equal(t, schemaURL, res.SchemaURL())
+	v, ok := res.Set().Value(semconv.TelemetrySDKLanguageKey)
+	assert.True(t, ok)
+	assert.Equal(t, "go", v.AsString())
+}
+
+// TestBuildDatadogResource_DefaultSchemaURL verifies that the SDK schema URL
+// is used when the caller does not provide one.
+func TestBuildDatadogResource_DefaultSchemaURL(t *testing.T) {
+	sdkResource, err := resource.New(context.Background(), resource.WithTelemetrySDK())
+	require.NoError(t, err)
+	require.NotEmpty(t, sdkResource.SchemaURL())
+
+	res, err := buildDatadogResource(context.Background())
+	require.NoError(t, err)
+
+	assert.Equal(t, sdkResource.SchemaURL(), res.SchemaURL())
+}
+
 // TestBuildDatadogResource_DDTags verifies that DD_TAGS are parsed and mapped
 // to OTel resource attributes, including reserved tags (service, env, version).
 func TestBuildDatadogResource_DDTags(t *testing.T) {
