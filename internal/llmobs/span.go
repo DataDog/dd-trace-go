@@ -229,6 +229,7 @@ type Span struct {
 	llmTraceID string
 	name       string
 	mlApp      string
+	stashedIPs clientIPs // client IPs of the inbound request, see ContextWithClientIP
 	spanKind   SpanKind
 	sessionID  string
 

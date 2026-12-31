@@ -13,7 +13,21 @@ import (
 type (
 	ctxKeyActiveLLMSpan     struct{}
 	ctxKeyPropagatedLLMSpan struct{}
+	ctxKeyClientIP          struct{}
 )
+
+// clientIPs holds the client IP tags of an inbound HTTP request.
+type clientIPs struct{ clientIP, peerIP string }
+
+// ContextWithClientIP stashes the resolved client IP (http.client_ip) and the peer IP
+// (network.client.ip) of an inbound HTTP request, so that LLMObs spans started from the
+// returned context can carry them. It is a no-op when LLMObs is disabled or both are empty.
+func ContextWithClientIP(ctx context.Context, clientIP, peerIP string) context.Context {
+	if !Enabled() || (clientIP == "" && peerIP == "") {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxKeyClientIP{}, clientIPs{clientIP, peerIP})
+}
 
 // PropagatedLLMSpan represents LLMObs span context that can be propagated across process boundaries.
 type PropagatedLLMSpan struct {
