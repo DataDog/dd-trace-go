@@ -620,3 +620,25 @@ func (contextOnlyConn) DoContext(context.Context, string, ...any) (any, error) {
 	return nil, nil
 }
 func (contextOnlyConn) ReceiveContext(context.Context) (any, error) { return nil, nil }
+
+func TestDialURLError(t *testing.T) {
+	// Nothing listens here once the listener is closed.
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	unreachable := "redis://" + listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	for name, url := range map[string]string{
+		"unreachable": unreachable,
+		"bad-url":     "redis://%",
+		"bad-scheme":  "http://127.0.0.1",
+	} {
+		for _, opt := range []DialOption{WithTimeoutConnection(), WithContextConnection(), WithDefaultConnection()} {
+			t.Run(name, func(t *testing.T) {
+				conn, err := DialURL(url, opt)
+				assert.Error(t, err)
+				assert.Nil(t, conn)
+			})
+		}
+	}
+}
