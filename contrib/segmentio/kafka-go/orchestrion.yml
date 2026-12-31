@@ -223,7 +223,14 @@ aspects:
             }
 
             defer func() {
+              // A partial failure is a WriteErrors with one entry per message,
+              // nil for the messages that were written.
+              werrs, ok := {{ $err }}.(WriteErrors)
               for i, span := range spans {
-                {{ $w }}.__dd_tracer.FinishProduceSpan(span, {{ $msgs }}[i].Partition, {{ $msgs }}[i].Offset, {{ $err }})
+                msgErr := {{ $err }}
+                if ok && len(werrs) == len({{ $msgs }}) {
+                  msgErr = werrs[i]
+                }
+                {{ $w }}.__dd_tracer.FinishProduceSpan(span, {{ $msgs }}[i].Partition, {{ $msgs }}[i].Offset, msgErr)
               }
             }()

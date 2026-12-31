@@ -96,6 +96,20 @@ func TestWriteMessagesHooks(t *testing.T) {
 	}
 }
 
+func TestWriteMessagesHooksWriteErrors(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	w := &kafka.Writer{Addr: kafka.TCP("broker:9092"), Topic: "topic"}
+	err := kafka.WriteErrors{nil, errors.New("boom")}
+	writeMessages(context.Background(), w, err, kafka.Message{Value: []byte("a")}, kafka.Message{Value: []byte("b")})
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+	assert.Nil(t, spans[0].Tag(ext.ErrorMsg), "the first message was written")
+	assert.Equal(t, "boom", spans[1].Tag(ext.ErrorMsg))
+}
+
 func TestWriteMessagesHooksNilAddr(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
