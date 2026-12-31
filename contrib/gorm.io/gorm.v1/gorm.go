@@ -33,20 +33,11 @@ const (
 // querySpan records, in a statement's context, the span started for a query.
 type querySpan struct {
 	span *tracer.Span
-	// spanCtx identifies the span. The *Span itself can be recycled.
-	spanCtx *tracer.SpanContext
-	// ctx is the context given to the statement for the query, and base the one
-	// ctx was built on. parent is the context the query span was started from.
-	// The last two differ when the caller derived base from a finished query.
-	ctx, base, parent context.Context
+	// ctx is the context given to the statement for the query, and parent the
+	// one it had before.
+	ctx, parent context.Context
 	// finished is atomic because a callback can hand ctx to another goroutine.
 	finished atomic.Bool
-}
-
-// isActive reports whether the query span is still the active span of ctx.
-func (q *querySpan) isActive(ctx context.Context) bool {
-	span, _ := tracer.SpanFromContext(ctx)
-	return span.Context() == q.spanCtx
 }
 
 type querySpanKey struct{}
@@ -178,22 +169,15 @@ func before(db *gorm.DB, operationName string, cfg *config) {
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 	}
-	// A statement keeps the context of its last query, so that the GORM logger
-	// can see the query span. A finished query span must not parent the next one,
-	// whether the statement still has that context or the caller derived one from
-	// it. A derived context is kept for its deadline and values.
-	base, parent := db.Statement.Context, db.Statement.Context
-	for q := querySpanFrom(parent); q != nil && q.finished.Load() && q.isActive(parent); q = querySpanFrom(parent) {
-		if base == q.ctx {
-			base = q.base
-		}
+	// A statement can be reused, and keeps the context of its last query so that
+	// the GORM logger can see the query span. Do not start the next one under it.
+	// q.ctx is a pointer, so comparing it with any context does not panic.
+	parent := db.Statement.Context
+	for q := querySpanFrom(parent); q != nil && q.finished.Load() && q.ctx == parent; q = querySpanFrom(parent) {
 		parent = q.parent
 	}
 	span, ctx := tracer.StartSpanFromContext(parent, operationName, opts...)
-	if base != parent {
-		ctx = tracer.ContextWithSpan(base, span)
-	}
-	q := &querySpan{span: span, spanCtx: span.Context(), base: base, parent: parent}
+	q := &querySpan{span: span, parent: parent}
 	q.ctx = context.WithValue(ctx, querySpanKey{}, q)
 	db.Statement.Context = q.ctx
 }

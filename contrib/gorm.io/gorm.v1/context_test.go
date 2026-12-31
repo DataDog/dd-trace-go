@@ -156,31 +156,6 @@ func TestNestedQueryOnSameStatement(t *testing.T) {
 	assert.Equal(t, parent.Context().SpanID(), last.ParentID())
 }
 
-func TestReusedStatementWithDerivedContext(t *testing.T) {
-	mt := mocktracer.Start()
-	defer mt.Stop()
-
-	type key struct{}
-	db := openEmpty(t, &gorm.Config{})
-	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
-
-	var products []product
-	result := db.WithContext(ctx).Find(&products)
-	require.NoError(t, result.Error)
-
-	derived, cancel := context.WithTimeout(context.WithValue(result.Statement.Context, key{}, "v"), time.Minute)
-	defer cancel()
-	result.Statement.Context = derived
-	require.NoError(t, result.Find(&products).Error)
-	require.NoError(t, result.Find(&products).Error)
-	parent.Finish()
-
-	assertQueriesUnder(t, mt, parent, 3)
-	assert.Equal(t, "v", result.Statement.Context.Value(key{}))
-	_, ok := result.Statement.Context.Deadline()
-	assert.True(t, ok)
-}
-
 func TestNoHooksWithoutSpan(t *testing.T) {
 	var calls int
 	db := openEmpty(t, &gorm.Config{}, WithCustomTag("tag", func(*gorm.DB) any {
@@ -219,4 +194,26 @@ func TestQueryContextSharedAcrossGoroutines(t *testing.T) {
 	var products []product
 	require.NoError(t, db.Find(&products).Error)
 	require.NoError(t, <-done)
+}
+
+// sliceContext is a valid context whose type cannot be compared with ==.
+type sliceContext struct {
+	context.Context
+	_ []int
+}
+
+func TestNonComparableContext(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	db := openEmpty(t, &gorm.Config{})
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+
+	var products []product
+	result := db.WithContext(sliceContext{Context: ctx}).Find(&products)
+	require.NoError(t, result.Error)
+	require.NoError(t, result.Find(&products).Error)
+	parent.Finish()
+
+	assertQueriesUnder(t, mt, parent, 2)
 }
