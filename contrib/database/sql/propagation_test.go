@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,7 +128,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:            "postgres://postgres:postgres@127.0.0.1:5432/fakequerydb?sslmode=disable",
-			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakequerydb',ddprs='test-peer-service'\\*/ SELECT 1 from DUAL")},
+			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakequerydb',ddprs='test-peer-service'\\*/ SELECT 1 from DUAL")},
 			peerServiceCtx: "test-peer-service",
 		},
 		{
@@ -165,7 +166,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:            "postgres://postgres:postgres@127.0.0.1:5432/fakeexecdb?sslmode=disable",
-			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service'\\*/ SELECT 1 from DUAL")},
+			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service'\\*/ SELECT 1 from DUAL")},
 			peerServiceCtx: "test-peer-service",
 		},
 		{
@@ -176,7 +177,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:            "postgres://postgres:postgres@127.0.0.1:5432/fakeexecdb?sslmode=disable",
-			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-tag'\\*/ SELECT 1 from DUAL")},
+			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-tag'\\*/ SELECT 1 from DUAL")},
 			peerServiceTag: "test-peer-service-tag",
 		},
 		{
@@ -187,7 +188,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:                      "postgres://postgres:postgres@127.0.0.1:5432/fakeexecdb?sslmode=disable",
-			executed:                 []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-custom-tag'\\*/ SELECT 1 from DUAL")},
+			executed:                 []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-custom-tag'\\*/ SELECT 1 from DUAL")},
 			peerServiceCustomOpenTag: "test-peer-service-custom-tag",
 		},
 		{
@@ -198,7 +199,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:            "postgres://postgres:postgres@127.0.0.1:5432/fakeexecdb?sslmode=disable",
-			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-tag'\\*/ SELECT 1 from DUAL")},
+			executed:       []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-tag'\\*/ SELECT 1 from DUAL")},
 			peerServiceCtx: "test-peer-service-ctx",
 			peerServiceTag: "test-peer-service-tag",
 		},
@@ -210,7 +211,7 @@ func TestDBMPropagation(t *testing.T) {
 				return err
 			},
 			dsn:                      "postgres://postgres:postgres@127.0.0.1:5432/fakeexecdb?sslmode=disable",
-			executed:                 []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-00000000000000000000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-ctx'\\*/ SELECT 1 from DUAL")},
+			executed:                 []*regexp.Regexp{regexp.MustCompile("/\\*dddbs='test.db',dde='test-env',ddps='test-service',ddpv='1.0.0',traceparent='00-[\\da-f]{16}0000000000000001-[\\da-f]{16}-01',ddh='127.0.0.1',dddb='fakeexecdb',ddprs='test-peer-service-ctx'\\*/ SELECT 1 from DUAL")},
 			peerServiceCtx:           "test-peer-service-ctx",
 			peerServiceCustomOpenTag: "test-peer-service-custom-tag",
 		},
@@ -297,7 +298,10 @@ func TestDBMPropagation(t *testing.T) {
 			for i, e := range tc.executed {
 				assert.Regexp(t, e, d.Executed[i])
 				// the injected span ID should not be the parent's span ID
-				assert.NotContains(t, d.Executed[i], "traceparent='00-00000000000000000000000000000001-0000000000000001")
+				assert.NotContains(t, d.Executed[i], "traceparent='00-"+s.Context().TraceID()+"-0000000000000001")
+				if strings.Contains(d.Executed[i], "traceparent=") {
+					assert.Contains(t, d.Executed[i], "traceparent='00-"+s.Context().TraceID()+"-")
+				}
 			}
 			if tc.assertExecuted != nil {
 				tc.assertExecuted(t, d)
