@@ -32,6 +32,25 @@ func TestStderrLineScannerKeepsLastCrashLines(t *testing.T) {
 	}
 }
 
+func TestStderrLineScannerRaceReportAcrossChunks(t *testing.T) {
+	var scanner stderrLineScanner
+	chunks := []string{
+		"fatal error: concurrent map writes\n" + stderrRaceReportSeparator[:8],
+		stderrRaceReportSeparator[8:] + "\nWARNING: DATA ",
+		"RACE\nRead at 0x1 by goroutine",
+		" 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+			"Previous write at 0x2 by goroutine ",
+		"9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+			stderrRaceReportSeparator + "\n\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+	}
+	for _, chunk := range chunks {
+		scanner.scan([]byte(chunk))
+	}
+	if got, want := scanner.snapshot().fatal, "fatal error: concurrent map writes"; got != want {
+		t.Errorf("fatal = %q, want %q", got, want)
+	}
+}
+
 func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
@@ -62,6 +81,133 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			name:  "signal_header_then_goroutine",
 			input: "fatal error: unexpected signal during runtime execution\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1]\n\ngoroutine 7 [running]:\n",
 			want:  "fatal error: unexpected signal during runtime execution",
+		},
+		{
+			name: "race_report_before_fatal_traceback",
+			input: "fatal error: concurrent map writes\n" +
+				"==================\nWARNING: DATA RACE\nWrite at 0x0 by goroutine 7:\n" +
+				"  main.writeMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x1 by goroutine 9:\n" +
+				"  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "race_report_real_go_layout_before_fatal_traceback",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x00c000012345 by goroutine 7:\n" +
+				"  main.store()\n      /tmp/race/main.go:14 +0x3c\n" +
+				"  main.racer()\n      /tmp/race/main.go:23 +0x50\n\n" +
+				"Previous write at 0x00c000012345 by main goroutine:\n" +
+				"  main.store()\n      /tmp/race/main.go:14 +0x3c\n" +
+				"  main.main()\n      /tmp/race/main.go:10 +0x7c\n\n" +
+				"Goroutine 7 (running) created at:\n" +
+				"  main.startRacer()\n      /tmp/race/main.go:19 +0x8c\n" +
+				"  main.main()\n      /tmp/race/main.go:9 +0x6c\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "race_report_after_traceback_blank",
+			input: "fatal error: concurrent map writes\n\n" +
+				"==================\nWARNING: DATA RACE\nRead at 0x2 by main goroutine:\n" +
+				"  main.readMap()\n    /app/main.go:12 +0x1\n" +
+				"Previous write at 0x3 by goroutine 9:\n" +
+				"  main.writeMap()\n    /app/main.go:13 +0x1\n" +
+				"==================\ngoroutine 5 [running]:\nruntime.mapassign_fast64()\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "race_report_with_stack_restore_failure_markers",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  [failed to restore the stack]\n" +
+				"Previous write at 0x2 by goroutine 9:\n  [failed to restore the stack]\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "race_report_with_interleaved_logs_before_access_stacks",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\nother process log\n" +
+				"  main.readMap()\nother process log\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\nother process log\n" +
+				"  main.writeMap()\nother process log\n    /app/main.go:11 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
+			name: "incomplete_race_report_does_not_confirm_fatal",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"not a complete report\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_boundary_discards_incomplete_previous_access",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x1 by goroutine 7:\n  main.writeMap()\n    /app/main.go:10 +0x1\n" +
+				"==================\nWARNING: DATA RACE\n" +
+				"Previous write at 0x2 by goroutine 9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "empty_race_report_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_conflicting_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x1 by goroutine 7:\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "invalid_race_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0xinvalid by goroutine 7:\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_access_stacks_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\nother process log\n" +
+				"Previous write at 0x2 by goroutine 9:\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_previous_access_stack_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  [failed to restore the stack]\n" +
+				"Previous write at 0x2 by goroutine 9:\nother process log\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_does_not_use_creation_stack_as_access_stack",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\n" +
+				"Goroutine 9 (running) created at:\n  main.startWorker()\n" +
+				"    /app/main.go:20 +0x1\n==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "race_report_without_closing_separator_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0x2 by goroutine 9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+				"\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
+			name: "invalid_previous_race_access_does_not_confirm_fatal",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Read at 0x1 by goroutine 7:\n  main.readMap()\n    /app/main.go:10 +0x1\n" +
+				"Previous write at 0xinvalid by goroutine 9:\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
 		},
 		{
 			name:  "long_prefix_does_not_leak_across_newline",
