@@ -27,6 +27,10 @@ func TestClients(t *testing.T) {
 	harness.Run(t, new(TestCaseClients))
 }
 
+func TestClusterClient(t *testing.T) {
+	harness.Run(t, new(TestCaseClusterClient))
+}
+
 func TestCustomNewClient(t *testing.T) {
 	harness.Run(t, new(TestCaseCustomNewClient))
 }

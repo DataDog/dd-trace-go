@@ -25,3 +25,18 @@ aspects:
               trace.WrapClient(client)
               return
             }()
+
+  - id: NewClusterClient
+    join-point:
+      function-call: github.com/redis/go-redis/v9.NewClusterClient
+    advice:
+      - wrap-expression:
+          imports:
+            redis: github.com/redis/go-redis/v9
+            trace: github.com/DataDog/dd-trace-go/contrib/redis/go-redis.v9/v2
+          template: |-
+            func() (client *redis.ClusterClient) {
+              client = {{ . }}
+              trace.WrapClient(client)
+              return
+            }()
