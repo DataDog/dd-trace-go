@@ -147,7 +147,7 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 				next = withAppSec(next, span, cfg.echoInstance)
 			}
 			// serve the request to the next middleware
-			err := next(c)
+			err := serve(cfg, c, next, span, finishSpans, finishOpts)
 			var echoStatus int
 			// errIgnored is set when WithErrorCheck excludes err. The status is still
 			// the one err produces, only the error is not reported.
@@ -185,6 +185,57 @@ func Middleware(opts ...Option) echo.MiddlewareFunc {
 			return err
 		}
 	}
+}
+
+// serve calls next. If next panics or calls runtime.Goexit, it finishes the
+// request span while the stack unwinds, because the caller never gets to do it.
+func serve(cfg *config, c *echo.Context, next echo.HandlerFunc, span *tracer.Span, finishSpans httptrace.FinishSpanFunc, finishOpts []tracer.FinishOption) (err error) {
+	var (
+		returned, panicked bool
+		recovered          any
+	)
+	defer func() {
+		if returned {
+			return
+		}
+		status, committed := http.StatusOK, false
+		if r, err := echo.UnwrapResponse(c.Response()); err == nil {
+			status, committed = r.Status, r.Committed
+		}
+		if panicked && recovered != http.ErrAbortHandler {
+			if !committed {
+				status = http.StatusInternalServerError
+			}
+			if recovered == nil {
+				httptrace.RecordPanic(span, recovered)
+			}
+		}
+		finishSpans(status, func(status int) bool {
+			return cfg.isStatusError(status) && !shouldIgnoreError(cfg, errorFromStatusCode(status))
+		}, finishOpts...)
+		if panicked && recovered == nil {
+			panic(recovered)
+		}
+	}()
+	func() {
+		defer func() {
+			if returned {
+				return
+			}
+			// recover returns nil for runtime.Goexit and, with GODEBUG=panicnil=1,
+			// for panic(nil). Goexit keeps unwinding past this function.
+			if recovered = recover(); recovered != nil {
+				panicked = true
+				httptrace.RecordPanic(span, recovered)
+				panic(recovered)
+			}
+		}()
+		err = next(c)
+		returned = true
+	}()
+	// Only a return or a hidden panic(nil) gets here.
+	panicked = !returned
+	return err
 }
 
 // responseStatus extracts the HTTP status code from the echo response.
