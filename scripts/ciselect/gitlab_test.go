@@ -298,7 +298,7 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 	pipeline := readMacroBenchPipeline(t)
 	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
 
-	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	const sameCPUTag = "runner:apm-k8s-m7i-metal"
 	// One group for the jobs that check-slo-breaches needs, and one group
 	// that the Envoy and HAProxy suites share.
 	const maxResourceGroups = 2

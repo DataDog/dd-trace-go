@@ -19,7 +19,7 @@ configuration.
   SUT with the candidate `dd-trace-go` and exercise it under realistic load
   scenarios (`io-bound`, `cpu-bound`, `cgo-cpu-bound`, etc.). Runs
   automatically on `main` and release branches, and on-demand (manual) on
-  feature branches. Jobs targeting `runner:apm-k8s-same-cpu` use fixed GitLab
+  feature branches. Jobs targeting `runner:apm-k8s-m7i-metal` use fixed GitLab
   `resource_group` locks to cap concurrent runs across all pipelines. Runs on
   `main` are interruptible so newer commits cancel superseded queues, while
   `release-v*` runs stay non-interruptible.
