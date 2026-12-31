@@ -6,6 +6,7 @@
 package profiler
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,12 +14,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/httpmem"
 	maininternal "github.com/DataDog/dd-trace-go/v2/internal"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 	"github.com/DataDog/dd-trace-go/v2/internal/processtags"
+	"github.com/DataDog/dd-trace-go/v2/internal/statsdtest"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 
 	"github.com/stretchr/testify/assert"
@@ -112,6 +115,35 @@ func TestOldAgent(t *testing.T) {
 		t.Errorf("didn't see log message containing %s, got: %s", want, logs)
 	}
 }
+
+func TestUploadNoBackoffAfterLastAttempt(t *testing.T) {
+	// The bubble's fake clock only advances while upload is sleeping, so the
+	// backoff can be measured exactly and without waiting for it.
+	synctest.Test(t, func(t *testing.T) {
+		defer log.UseLogger(&log.RecordLogger{})()
+		defer log.Flush()
+
+		var attempts []time.Time
+		client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			attempts = append(attempts, time.Now())
+			return nil, errors.New("agent is down")
+		})}
+		var stats statsdtest.TestStatsdClient
+		p, err := newProfiler(WithHTTPClient(client), WithStatsd(&stats), WithPeriod(time.Hour))
+		require.NoError(t, err)
+
+		require.ErrorContains(t, p.upload(testBatch), "agent is down")
+
+		require.Len(t, attempts, maxRetries)
+		assert.Positive(t, attempts[1].Sub(attempts[0]), "upload should back off between attempts")
+		assert.Zero(t, time.Since(attempts[maxRetries-1]), "upload should return right after the last attempt")
+		assert.Equal(t, int64(maxRetries-1), stats.Counts()["datadog.profiling.go.upload_retry"])
+	})
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func setContainerEntityIDs(t *testing.T, cid, eid string) {
 	t.Helper()

@@ -45,7 +45,7 @@ var errOldAgent = errors.New("Datadog Agent is not accepting profiles. Agent-bas
 func (p *profiler) upload(bat batch) error {
 	statsd := p.cfg.statsd
 	var err error
-	for range maxRetries {
+	for attempt := range maxRetries {
 		select {
 		case <-p.exit:
 			if !p.cfg.flushOnExit {
@@ -56,6 +56,9 @@ func (p *profiler) upload(bat batch) error {
 
 		err = p.doRequest(bat)
 		if rerr, ok := err.(*retriableError); ok {
+			if attempt == maxRetries-1 {
+				break // no attempt left to wait for
+			}
 			statsd.Count("datadog.profiling.go.upload_retry", 1, nil, 1)
 			wait := time.Duration(rand.Int63n(p.cfg.period.Nanoseconds())) * time.Nanosecond
 			log.Error("Uploading profile failed: %s. Trying again in %s...", rerr.Error(), wait)
