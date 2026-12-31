@@ -185,6 +185,28 @@ func TestStart(t *testing.T) {
 
 		assert.False(t, traceprof.ProfilerEnabled())
 	})
+
+	t.Run("failed-restart-keeps-running-profiler", func(t *testing.T) {
+		require.NoError(t, Start())
+		defer Stop()
+
+		mu.Lock()
+		running := activeProfiler
+		mu.Unlock()
+		require.NotNil(t, running)
+
+		require.Error(t, Start(WithUploadTimeout(0)))
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Same(t, running, activeProfiler)
+		assert.True(t, traceprof.ProfilerEnabled())
+		select {
+		case <-running.exit:
+			t.Error("the running profiler was stopped")
+		default:
+		}
+	})
 }
 
 // TestStartWithoutStopReconfigures verifies that calling Start while the
