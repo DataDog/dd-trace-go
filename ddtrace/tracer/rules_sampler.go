@@ -48,8 +48,16 @@ func EqualsFalseNegative(a, b []SamplingRule) bool {
 }
 
 // matchSamplingRule reports whether the span matches all criteria in the rule.
-// +checklocksignore — Called from Finish() before s.finish(); span fields read-only at this point.
 func matchSamplingRule(sr *SamplingRule, s *Span) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return matchSamplingRuleLocked(sr, s)
+}
+
+// matchSamplingRuleLocked is matchSamplingRule for a caller that already holds
+// s.mu for reading. It reads the span fields without taking any lock.
+// +checklocksread:s.mu
+func matchSamplingRuleLocked(sr *SamplingRule, s *Span) bool {
 	if sr.Service != nil && !sr.Service.MatchString(s.service) {
 		return false
 	}
@@ -68,7 +76,7 @@ func matchSamplingRule(sr *SamplingRule, s *Span) bool {
 			r := regex
 			tagMatchers[k] = func(v string) bool { return r.MatchString(v) }
 		}
-		if !s.matchTagsForSampling(tagMatchers) {
+		if !s.matchTagsForSamplingLocked(tagMatchers) {
 			return false
 		}
 	}
@@ -94,6 +102,24 @@ func (r *rulesSampler) SampleTrace(s *Span) bool {
 		return false
 	}
 	return r.traces.sampleRules(s)
+}
+
+// sampleTraceOf applies trace rules to span s, which belongs to trace t.
+// Use it when s came from t, because s may be a root that another trace reuses.
+// It returns false when t is flushed.
+func (r *rulesSampler) sampleTraceOf(s *Span, t *trace) bool {
+	if s == nil || t == nil {
+		return false
+	}
+	return r.traces.sampleRulesFor(s, t)
+}
+
+// spanTrace returns the trace of s, or nil when s has no context.
+func spanTrace(s *Span) *trace {
+	if s == nil || s.context == nil {
+		return nil
+	}
+	return s.context.trace
 }
 
 func (r *rulesSampler) SampleTraceGlobalRate(s *Span) bool {
@@ -173,24 +199,42 @@ func (rs *traceRulesSampler) sampleGlobalRate(span *Span) bool {
 	if math.IsNaN(rate) {
 		return false
 	}
-	span.applyTraceRuleSampling(nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
+	span.applyTraceRuleSampling(spanTrace(span), nil, rate, samplernames.RuleRate, rs.limiter, time.Now())
 	return true
 }
 
 func (rs *traceRulesSampler) sampleRules(span *Span) bool {
+	return rs.sampleRulesFor(span, spanTrace(span))
+}
+
+// sampleRulesFor applies trace rules to span, which belongs to trace t. It returns
+// false when t is flushed, because the root of t may be reused by another trace.
+func (rs *traceRulesSampler) sampleRulesFor(span *Span, t *trace) bool {
+	if span == nil || t.isFlushed() {
+		return false
+	}
 	rs.mu.RLock()
 	rules := rs.rules
 	rs.mu.RUnlock()
-	if len(rules) == 0 {
+	if len(rules) == 0 || t.isFlushed() {
 		return false
 	}
 	var matched *SamplingRule
+	// Match under span.mu for reading. The root cannot be released while the
+	// lock is held, because releasing a span needs span.mu. The flushed check
+	// under the same lock tells us whether the root fields are still valid.
+	span.mu.RLock()
+	if t.isFlushed() {
+		span.mu.RUnlock()
+		return false
+	}
 	for i := range rules {
-		if matchSamplingRule(&rules[i], span) {
+		if matchSamplingRuleLocked(&rules[i], span) {
 			matched = &rules[i]
 			break
 		}
 	}
+	span.mu.RUnlock()
 	if matched == nil {
 		return false
 	}
@@ -203,7 +247,9 @@ func (rs *traceRulesSampler) sampleRules(span *Span) bool {
 	case Dynamic:
 		sampler = samplernames.RemoteDynamicRule
 	}
-	span.applyTraceRuleSampling(matched, matched.Rate, sampler, rs.limiter, time.Now())
+	if !span.applyTraceRuleSampling(t, matched, matched.Rate, sampler, rs.limiter, time.Now()) && t.isFlushed() {
+		return false
+	}
 	return true
 }
 
@@ -238,7 +284,7 @@ func (rs *singleSpanRulesSampler) enabled() bool {
 	return len(rs.rules) > 0
 }
 
-// +checklocksignore — Called on finished spans during trace flushing.
+// +checklocksignore — Reads span.spanID on finished spans during trace flushing.
 func (rs *singleSpanRulesSampler) apply(span *Span) bool {
 	for _, rule := range rs.rules {
 		if matchSamplingRule(&rule, span) {

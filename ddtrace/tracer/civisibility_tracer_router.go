@@ -167,8 +167,8 @@ func ciVisibilityRoutingForContext(context *SpanContext) (tracerType, fallbackSp
 		return "", ""
 	}
 	tracerType = ciVisibilityTracerType(context.trace)
-	if tracerType == "" && context.trace.root != nil {
-		fallbackSpanType = context.trace.root.spanTypeForRouting()
+	if root := context.trace.root.Load(); tracerType == "" && root != nil {
+		fallbackSpanType = rootStartSnapshotOf(root, context.trace).spanType
 	}
 	return tracerType, fallbackSpanType
 }

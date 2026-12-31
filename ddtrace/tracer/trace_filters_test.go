@@ -462,7 +462,8 @@ func TestTraceFilterComputeSpanStatsCSSOffClearsStaleValue(t *testing.T) {
 	require.NoError(t, err)
 	defer tracer.statsd.Close()
 	span := &Span{statSpan: &tracerStatSpan{}}
-	trace := &trace{root: span}
+	trace := &trace{}
+	trace.root.Store(span)
 	agentFeatures := tracer.config.agent.load()
 	agentFeatures.Stats = false
 	agentFeatures.DropP0s = false
@@ -495,7 +496,8 @@ func TestComputeSpanStatsOTLPWithoutCapableAgent(t *testing.T) {
 		duration: int64(50 * time.Millisecond),
 		metrics:  map[string]float64{keyMeasured: 1},
 	}
-	trace := &trace{root: span}
+	trace := &trace{}
+	trace.root.Store(span)
 	tracer.computeSpanStats(trace, span)
 	assert.NotNil(t, span.statSpan, "OTLP span metrics must be computed even without a capable agent")
 
@@ -543,7 +545,7 @@ func TestTraceFilterLargeChunkBatchesStats(t *testing.T) {
 		span := &Span{context: &SpanContext{trace: trace}, statSpan: &tracerStatSpan{}}
 		chunk.spans[i] = span
 	}
-	trace.root = chunk.spans[0]
+	trace.root.Store(chunk.spans[0])
 	tracer.submitChunk(chunk)
 
 	require.Len(t, concentrator.In, 1, "one chunk must consume one channel slot")

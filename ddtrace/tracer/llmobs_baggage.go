@@ -337,7 +337,7 @@ func (c *SpanContext) llmobsDistributedContext() (illmobs.DistributedContext, bo
 	}
 	// An extracted context that is injected without a local span (a relay) still
 	// forwards what it received. It has no local root, so nothing decoded it yet.
-	if (c.trace == nil || c.trace.root == nil) && illmobs.Enabled() { // +checklocksignore - root is write-once at init.
+	if (c.trace == nil || c.trace.root.Load() == nil) && illmobs.Enabled() {
 		if p, _, _ := propagatedLLMSpan(c); p != nil {
 			return p.DistributedContext(), true
 		}
