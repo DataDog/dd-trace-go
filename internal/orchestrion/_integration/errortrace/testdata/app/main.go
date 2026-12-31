@@ -60,6 +60,7 @@ func main() {
 	report("open", store.Open(""), "store.Open")
 	_, err := store.DB{}.Get()
 	report("get", err, "store.DB.Get")
+	report("close", (&store.DB{}).Close(), "store.(*DB).Close")
 	_, err = store.First[int](nil)
 	report("first", err, "store.First")
 	report("check", store.Check(), "store.init")

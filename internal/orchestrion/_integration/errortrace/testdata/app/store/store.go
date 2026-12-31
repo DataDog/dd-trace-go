@@ -29,6 +29,10 @@ func (DB) Get() (string, error) {
 	return "", errors.New("no rows")
 }
 
+func (*DB) Close() error {
+	return errors.New("closed")
+}
+
 func First[T any](xs []T) (T, error) {
 	var zero T
 	if len(xs) == 0 {
@@ -65,7 +69,8 @@ func Concrete() *NotFoundError {
 	return &NotFoundError{}
 }
 
-// Parse returns the error of a function outside the application unchanged.
+// Parse returns the error of a function outside the application. The error is
+// wrapped in Parse.
 func Parse(s string) (int, error) {
 	return strconv.Atoi(s)
 }

@@ -8,6 +8,7 @@
 package errortrace
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -30,6 +31,7 @@ import (
 // ("concrete") stay as they are.
 const wantWrapped = `open: *errortrace.TracerError: empty name: stack names store.Open
 get: *errortrace.TracerError: no rows: stack names store.DB.Get
+close: *errortrace.TracerError: closed: stack names store.(*DB).Close
 first: *errortrace.TracerError: no elements: stack names store.First
 check: *errortrace.TracerError: check failed: stack names store.init
 run: *errortrace.TracerError: inner failed: stack names store.Run.func
@@ -50,6 +52,7 @@ ignored closure: *errors.errorString: ignored closure failed: no stack
 // wantPlain is what testdata/app prints without error tracking.
 const wantPlain = `open: *errors.errorString: empty name: no stack
 get: *errors.errorString: no rows: no stack
+close: *errors.errorString: closed: no stack
 first: *errors.errorString: no elements: no stack
 check: *errors.errorString: check failed: no stack
 run: *errors.errorString: inner failed: no stack
@@ -140,8 +143,10 @@ func appModule(t *testing.T) string {
 	cmd := exec.Command("go", "mod", "edit", "-json")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOWORK=off")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	data, err := cmd.Output()
-	require.NoError(t, err)
+	require.NoErrorf(t, err, "go mod edit -json failed:\n%s", &stderr)
 	var mod struct {
 		Replace []struct {
 			Old struct{ Path string }
