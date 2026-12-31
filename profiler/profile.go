@@ -202,7 +202,6 @@ var profileTypes = map[ProfileType]profileType{
 		Name:     "execution-trace",
 		Filename: "go.trace",
 		Collect: func(p *profiler) ([]byte, error) {
-			p.lastTrace = time.Now()
 			buf := new(bytes.Buffer)
 			outBuf := new(bytes.Buffer)
 			lt := newLimitedTraceCollector(outBuf, int64(p.cfg.traceConfig.Limit))

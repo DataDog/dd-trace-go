@@ -142,9 +142,6 @@ type profiler struct {
 	compressionBuilder compressionPipelineBuilder
 	seq                uint64         // seq is the value of the profile_seq tag
 	pendingProfiles    sync.WaitGroup // signal that profile collection is done, for stopping CPU profiling
-
-	// lastTrace is the last time an execution trace was collected
-	lastTrace time.Time
 }
 
 func (p *profiler) lookupProfile(name string, w io.Writer, debug int) error {
