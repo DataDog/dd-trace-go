@@ -36,7 +36,7 @@ func resetCIVisibilityStateForTesting() {
 	preCloseActions = nil
 	ciVisibilityShutdownDone = nil
 
-	ciVisibilityClient = nil
+	setCIVisibilityClient(nil)
 	ciVisibilitySettings = net.SettingsResponseData{}
 	ciVisibilityBackendSlowTestRetries = [4]int{}
 	ciVisibilityKnownTests = net.KnownTestsResponseData{}
