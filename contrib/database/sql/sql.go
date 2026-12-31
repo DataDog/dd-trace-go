@@ -19,6 +19,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"io"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -189,10 +190,14 @@ func (t *tracedConnector) Driver() driver.Driver {
 	return t.connector.Driver()
 }
 
-// Close closes the dbClose channel
+// Close closes the dbClose channel, and the wrapped connector if it is an io.Closer, as sql.DB would
+// have done without tracing.
 // This method will be invoked when DB.Close() is called, which we expect to occur only once: https://cs.opensource.google/go/go/+/refs/tags/go1.23.4:src/database/sql/sql.go;l=918-950
 func (t *tracedConnector) Close() error {
 	close(t.dbClose)
+	if c, ok := t.connector.(io.Closer); ok {
+		return c.Close()
+	}
 	return nil
 }
 
