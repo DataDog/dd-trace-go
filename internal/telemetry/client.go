@@ -6,10 +6,12 @@
 package telemetry
 
 import (
+	"context"
 	"errors"
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
 
@@ -117,10 +119,19 @@ type client struct {
 
 	// flushTicker is the ticker that triggers a call to client.Flush every flush interval
 	flushTicker *internal.Ticker
+	// startFlushDone is closed when the app-started flush goroutine returns.
+	// It stays nil until StartApp marks that flush pending, so a Close before
+	// StartApp never waits.
+	startFlushMu           sync.Mutex
+	startFlushDone         chan struct{}
+	startFlushReservations int
+	// startFlushClaimed reports that the installed winner owns startFlushDone.
+	startFlushClaimed bool
 	// flushMu is used to ensure that only one flush is happening at a time
 	flushMu sync.Mutex
-	// startAppFlush tracks the asynchronous flush launched by StartApp so Close can wait for it.
-	startAppFlush sync.WaitGroup
+	// appClosingSent reports that the app-closing event was delivered. Later
+	// flushes send nothing, so no payload follows app-closing.
+	appClosingSent bool // guarded by flushMu
 
 	// writer is the writer to use to send the payloads to the backend or the agent
 	writer internal.Writer
@@ -232,9 +243,13 @@ func (c *client) Flush() {
 		} else {
 			log.Warn("panic while flushing telemetry data, stopping telemetry!")
 		}
-		telemetryClientEnabled = false
-		if gc, ok := GlobalClient().(*client); ok && gc == c {
-			SwapClient(nil)
+		// Turn telemetry off only if c is still the global client. A retired
+		// client must not turn off the client that replaced it.
+		if old := disableGlobalClient(c); old != nil {
+			// Close joins the goroutine that runs this Flush, so Close must not
+			// run here. A new goroutine closes the client after this Flush
+			// returns, which is also when the ticker goroutine can exit.
+			go old.Close()
 		}
 	}()
 
@@ -259,7 +274,11 @@ func (c *client) Flush() {
 			}
 		}
 		if dependenciesFound {
-			log.Warn("appsec: error while flushing SCA Security Data: %s", err.Error())
+			if errors.Is(err, context.Canceled) {
+				log.Debug("appsec: error while flushing SCA Security Data: %s", err.Error())
+			} else {
+				log.Warn("appsec: error while flushing SCA Security Data: %s", err.Error())
+			}
 		} else {
 			log.Debug("telemetry: error while flushing telemetry data: %s", err.Error())
 		}
@@ -270,6 +289,22 @@ func (c *client) Flush() {
 	if c.clientConfig.Debug {
 		log.Debug("telemetry: flushed %d bytes of data", nbBytes)
 	}
+}
+
+// containsAppClosing reports whether payload carries the app-closing event,
+// alone or inside a message batch.
+func containsAppClosing(payload transport.Payload) bool {
+	switch p := payload.(type) {
+	case transport.AppClosing:
+		return true
+	case transport.MessageBatch:
+		for _, m := range p {
+			if m.RequestType == transport.RequestTypeAppClosing {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (c *client) transform(payloads []transport.Payload) []transport.Payload {
@@ -284,6 +319,9 @@ func (c *client) transform(payloads []transport.Payload) []transport.Payload {
 func (c *client) flush(payloads []transport.Payload) (int, error) {
 	c.flushMu.Lock()
 	defer c.flushMu.Unlock()
+	if c.appClosingSent {
+		return 0, nil
+	}
 	payloads = c.transform(payloads)
 
 	if c.payloadQueue.IsEmpty() && len(payloads) == 0 {
@@ -316,6 +354,13 @@ func (c *client) flush(payloads []transport.Payload) (int, error) {
 
 		failedCalls = append(failedCalls, results[:len(results)-1]...)
 		successfulCall := results[len(results)-1]
+		if containsAppClosing(payload) {
+			// A retried app-closing can sit in the queue ahead of newer
+			// payloads. Drop them, so nothing follows app-closing.
+			c.appClosingSent = true
+			nbBytes += successfulCall.PayloadByteSize
+			break
+		}
 
 		if successfulCall.RequestAttempted && !speedIncreased && successfulCall.PayloadByteSize > c.clientConfig.EarlyFlushPayloadSize {
 			// We increase the speed of the flushTicker to try to flush the remaining bodies faster as we are at risk of sending too large bodies to the backend
@@ -407,21 +452,127 @@ func (c *client) AppStop() {
 	c.flushMapper = mapper.NewAppClosingMapper(c.flushMapper)
 }
 
+// markStartFlushPending records that an app-started flush is about to run
+// and returns the channel that the flush goroutine closes when it returns.
+// Close joins the flush through that channel. The channel exists before the
+// client becomes globally visible, so a close that races the installation
+// still observes it. Concurrent StartApp calls on the same client share one
+// channel, so a losing call cannot replace the channel of the winner. A nil
+// result means another client became visible before the marker was recorded.
+func (c *client) markStartFlushPending() chan struct{} {
+	c.startFlushMu.Lock()
+	defer c.startFlushMu.Unlock()
+	if GlobalClient() != nil {
+		return nil
+	}
+	if c.startFlushDone == nil {
+		c.startFlushDone = make(chan struct{})
+		c.startFlushClaimed = false
+	}
+	c.startFlushReservations++
+	return c.startFlushDone
+}
+
+// claimStartFlush records that done belongs to the client published by the
+// winning start attempt. It runs before publication so a losing same-client
+// attempt cannot clear the winner's shared marker.
+func (c *client) claimStartFlush(done chan struct{}) bool {
+	c.startFlushMu.Lock()
+	defer c.startFlushMu.Unlock()
+	if c.startFlushDone != done || c.startFlushReservations == 0 {
+		return false
+	}
+	c.startFlushReservations--
+	c.startFlushClaimed = true
+	return true
+}
+
+// completeUnclaimedStartFlush releases a losing attempt's marker reservation.
+// The marker remains pending while another attempt can still claim it or a
+// same-client winner owns it.
+func (c *client) completeUnclaimedStartFlush(done chan struct{}) {
+	c.startFlushMu.Lock()
+	defer c.startFlushMu.Unlock()
+	if c.startFlushDone != done || c.startFlushReservations == 0 {
+		return
+	}
+	c.startFlushReservations--
+	if c.startFlushReservations != 0 || c.startFlushClaimed {
+		return
+	}
+	c.startFlushDone = nil
+	close(done)
+}
+
+// completeStartFlush clears and closes done when the winning flush returns.
+func (c *client) completeStartFlush(done chan struct{}) {
+	c.startFlushMu.Lock()
+	defer c.startFlushMu.Unlock()
+	if c.startFlushDone != done {
+		return
+	}
+	c.startFlushDone = nil
+	c.startFlushReservations = 0
+	c.startFlushClaimed = false
+	close(done)
+}
+
 func (c *client) Close() error {
 	c.flushTicker.Stop()
-	// Owners close their HTTP client's idle connections right after Close. A
-	// StartApp flush still in flight would otherwise return its keep-alive
-	// connection to the idle pool afterwards, where nothing ever closes it.
-	c.startAppFlush.Wait()
+	c.joinBounded(c.flushTicker.Done(), "the ticker flush")
+
+	c.startFlushMu.Lock()
+	done := c.startFlushDone
+	c.startFlushMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	c.joinBounded(done, "the app-started flush")
 	return nil
 }
 
-// trackStartAppFlush registers the flush StartApp is about to launch, so that
-// Close waits for it, and returns the function that marks it done.
-func trackStartAppFlush(c Client) (done func()) {
-	if c, ok := c.(*client); ok {
-		c.startAppFlush.Add(1)
-		return c.startAppFlush.Done
+// flushDeliveryGrace is how long Close allows an in-flight flush to deliver
+// before canceling it.
+const flushDeliveryGrace = 2 * time.Second
+
+// joinBounded gives a flush a fixed delivery grace before canceling its
+// requests. Callers close idle HTTP connections right after Close returns,
+// and a flush still in flight at that point leaves its connection orphaned in
+// the idle pool until the transport IdleConnTimeout elapses.
+//
+// A canceled request closes its connection, so no orphan remains. A Close
+// called from inside the flush, such as from a flush ticker callback, is not
+// released by the cancel, because the flush waits for that caller. The second
+// bounded wait below lets that Close return.
+func (c *client) joinBounded(done <-chan struct{}, what string) {
+	select {
+	case <-done:
+		return
+	case <-time.After(flushDeliveryGrace):
 	}
-	return func() {}
+	c.writer.Cancel()
+	log.Debug("telemetry: %s did not finish within %s of Close; canceled it", what, flushDeliveryGrace)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		// The flush did not unwind after the cancel. Leave it; the cancel
+		// prevents any new request from this client. The caller closes idle
+		// connections when this returns, but the late request can return its
+		// connection to the idle pool afterwards. Close them again when the
+		// flush ends.
+		log.Debug("telemetry: %s did not unwind after the cancel; Close continues without it", what)
+		go func() {
+			<-done
+			c.closeIdleConnections()
+		}()
+	}
+}
+
+// closeIdleConnections closes the idle connections of the configured HTTP
+// client. The writer copies that client but keeps its transport, so this
+// reaches the pool the writer uses.
+func (c *client) closeIdleConnections() {
+	if c.clientConfig.HTTPClient != nil {
+		c.clientConfig.HTTPClient.CloseIdleConnections()
+	}
 }
