@@ -41,6 +41,10 @@ const (
 var errOldAgent = errors.New("Datadog Agent is not accepting profiles. Agent-based profiling deployments " +
 	"require Datadog Agent >= 7.20")
 
+// errFlushTimeout is returned by upload for batches that are given up because
+// the time limit for flushing on exit has expired.
+var errFlushTimeout = errors.New("flush on exit timed out")
+
 // upload tries to upload a batch of profiles. It has retry and backoff mechanisms.
 func (p *profiler) upload(bat batch) error {
 	statsd := p.cfg.statsd
@@ -50,6 +54,9 @@ func (p *profiler) upload(bat batch) error {
 		case <-p.exit:
 			if !p.cfg.flushOnExit {
 				return nil
+			}
+			if p.uploadCtx.Err() != nil {
+				return errFlushTimeout
 			}
 		default:
 		}
@@ -90,20 +97,9 @@ func (p *profiler) doRequest(bat batch) error {
 	if err != nil {
 		return err
 	}
-	funcExit := make(chan struct{})
-	defer close(funcExit)
 	// uploadTimeout is guaranteed to be >= 0, see newProfiler.
-	ctx, cancel := context.WithTimeout(context.Background(), p.cfg.uploadTimeout)
-	go func() {
-		select {
-		case <-p.exit:
-			if p.cfg.flushOnExit {
-				return
-			}
-		case <-funcExit:
-		}
-		cancel()
-	}()
+	ctx, cancel := context.WithTimeout(p.uploadCtx, p.cfg.uploadTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", p.cfg.targetURL, body)
 	if err != nil {
 		return err
