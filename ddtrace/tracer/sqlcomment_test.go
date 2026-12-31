@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
@@ -193,8 +194,8 @@ func TestSQLCommentCarrier(t *testing.T) {
 			}
 
 			carrier := SQLCommentCarrier{Query: tc.query, Mode: tc.mode, DBServiceName: "whiskey-db", PeerDBHostname: tc.peerDBHostname, PeerDBName: tc.peerDBName, PeerService: tc.peerServiceName}
-			err = carrier.Inject(spanCtx)
-			require.NoError(t, err)
+			// A start at the Unix epoch keeps the no-parent fixture deterministic.
+			carrier.InjectForSpan(spanCtx, time.Unix(0, 0))
 			expected := strings.ReplaceAll(tc.expectedQuery, "<span_id>", fmt.Sprintf("%016s", strconv.FormatUint(carrier.SpanID, 16)))
 			assert.Equal(t, expected, carrier.Query)
 			if !tc.injectSpan {
@@ -545,4 +546,30 @@ func setupBenchmark() (*tracer, *SpanContext, SQLCommentCarrier) {
 	spanCtx := root.Context()
 	carrier := SQLCommentCarrier{Query: "SELECT 1 FROM dual", Mode: DBMPropagationModeFull, DBServiceName: "whiskey-db"}
 	return tracer, spanCtx, carrier
+}
+
+func TestSQLCommentRootTraceID(t *testing.T) {
+	tr, err := newTracer()
+	require.NoError(t, err)
+	defer tr.Stop()
+	for _, enabled := range []bool{true, false} {
+		t.Run("128bit="+strconv.FormatBool(enabled), func(t *testing.T) {
+			old := traceID128BitEnabled.Swap(enabled)
+			defer traceID128BitEnabled.Store(old)
+
+			// Inject and create the span well after the operation started.
+			start := time.Unix(1700000000, 999999999)
+			carrier := SQLCommentCarrier{Query: "SELECT 1", Mode: DBMPropagationModeFull, DBServiceName: "db"}
+			ids := carrier.InjectForSpan(nil, start)
+			// A tracer restart can change ID generation while the driver is running.
+			traceID128BitEnabled.Store(!enabled)
+			span := tr.StartSpan("sql.query", StartTime(start), ids)
+			defer span.Finish()
+			ctx, err := carrier.Extract()
+			require.NoError(t, err)
+			assert.Equal(t, enabled, ctx.traceID.Upper() != 0)
+			assert.Equal(t, span.Context().TraceID(), ctx.TraceID())
+			assert.Equal(t, span.Context().SpanID(), ctx.SpanID())
+		})
+	}
 }
