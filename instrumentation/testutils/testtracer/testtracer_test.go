@@ -15,6 +15,7 @@ import (
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/instrumentation/testutils/testtracer"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 	"github.com/DataDog/dd-trace-go/v2/llmobs"
 )
 
@@ -49,6 +50,7 @@ func TestLLMObsToolSpan(t *testing.T) {
 }
 
 func TestAPMSpans(t *testing.T) {
+	testenv.UnsetCI(t)
 	tt := testtracer.Start(t)
 	t.Cleanup(tt.Stop)
 
@@ -85,6 +87,7 @@ func TestEvaluationMetrics(t *testing.T) {
 }
 
 func TestWaitForAndSentPayloads(t *testing.T) {
+	testenv.UnsetCI(t)
 	tt := startLLMObs(t)
 
 	for _, name := range []string{"first", "second"} {

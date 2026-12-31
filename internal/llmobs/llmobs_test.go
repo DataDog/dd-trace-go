@@ -28,6 +28,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/x/tracertest"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	llmobstransport "github.com/DataDog/dd-trace-go/v2/internal/llmobs/transport"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 	"github.com/DataDog/dd-trace-go/v2/internal/version"
 )
 
@@ -37,6 +38,7 @@ const (
 )
 
 func TestStartSpan(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("simple", func(t *testing.T) {
 		ag, coll, ll := testTracer(t)
 		ctx := context.Background()
@@ -2406,6 +2408,7 @@ func TestSubmitEvaluationDefaultsTimestamp(t *testing.T) {
 }
 
 func TestLLMObsLifecycle(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("start-stop", func(t *testing.T) {
 		// Ensure no active LLMObs initially
 		_, err := llmobs.ActiveLLMObs()
@@ -3031,6 +3034,7 @@ func ptrFromVal[T any](v T) *T {
 }
 
 func TestDDAttributes(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("regular-span", func(t *testing.T) {
 		ag, coll, ll := testTracer(t)
 		ctx := context.Background()

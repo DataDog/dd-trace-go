@@ -15,6 +15,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -256,6 +257,8 @@ func TestTracerSetUser(t *testing.T) {
 }
 
 func TestTracerReset(t *testing.T) {
+	// With CI Visibility on, Start returns the CI Visibility mock tracer.
+	testenv.UnsetCI(t)
 	assert := assert.New(t)
 	mt := Start().(*mocktracer)
 	t.Cleanup(func() {

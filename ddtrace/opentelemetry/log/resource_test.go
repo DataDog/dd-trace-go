@@ -17,9 +17,12 @@ import (
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.34.0"
+
+	"github.com/DataDog/dd-trace-go/v2/internal/testenv"
 )
 
 func TestBuildResource(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("empty environment returns resource with telemetry SDK", func(t *testing.T) {
 		res, err := buildResource(context.Background())
 		require.NoError(t, err)
@@ -121,6 +124,7 @@ func TestBuildResource(t *testing.T) {
 }
 
 func TestPrecedence(t *testing.T) {
+	testenv.UnsetCI(t)
 	t.Run("DD_SERVICE wins over OTEL service.name", func(t *testing.T) {
 		t.Setenv("DD_SERVICE", "dd-service")
 		t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "service.name=otel-service")
