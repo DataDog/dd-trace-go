@@ -68,6 +68,10 @@ var (
 // MakeListener initializes a new metrics lambda listener
 func MakeListener(config Config, extensionManager *extension.ExtensionManager) Listener {
 
+	if config.HTTPClientTimeout <= 0 {
+		config.HTTPClientTimeout = defaultHttpClientTimeout
+	}
+
 	var apiClient *APIClient
 	if !config.FIPSMode {
 		apiClient = MakeAPIClient(context.Background(), APIClientOptions{
@@ -79,9 +83,6 @@ func MakeListener(config Config, extensionManager *extension.ExtensionManager) L
 		})
 	}
 
-	if config.HTTPClientTimeout <= 0 {
-		config.HTTPClientTimeout = defaultHttpClientTimeout
-	}
 	if config.CircuitBreakerInterval <= 0 {
 		config.CircuitBreakerInterval = defaultCircuitBreakerInterval
 	}

@@ -43,6 +43,14 @@ func TestHandlerAddsItselfToContext(t *testing.T) {
 	assert.NotNil(t, pr)
 }
 
+func TestMakeListenerHTTPClientTimeout(t *testing.T) {
+	listener := MakeListener(Config{}, &extension.ExtensionManager{})
+	assert.Equal(t, defaultHttpClientTimeout, listener.apiClient.httpClient.Timeout)
+
+	listener = MakeListener(Config{HTTPClientTimeout: time.Second}, &extension.ExtensionManager{})
+	assert.Equal(t, time.Second, listener.apiClient.httpClient.Timeout)
+}
+
 func TestHandlerFinishesProcessing(t *testing.T) {
 	listener := MakeListener(Config{}, &extension.ExtensionManager{})
 	ctx, _ := listener.HandlerStarted(context.Background(), json.RawMessage{})
