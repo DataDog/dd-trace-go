@@ -545,6 +545,29 @@ func TestHTTPClientGzipResponseCaseInsensitiveEncoding(t *testing.T) {
 	assert.Equal(t, errBody, span.Tag(ext.ErrorMsg))
 }
 
+// TestHTTPClientEmptyErrorBody checks that an error response without a body still gets an
+// error message.
+func TestHTTPClientEmptyErrorBody(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodHead, srv.URL+"/twitter", nil)
+	require.NoError(t, err)
+
+	res, err := NewHTTPClient().Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, http.StatusText(http.StatusNotFound), spans[0].Tag(ext.ErrorMsg))
+}
+
 func TestAnalyticsSettings(t *testing.T) {
 	assertRate := func(t *testing.T, mt mocktracer.Tracer, rate interface{}, opts ...ClientOption) {
 		tc := NewHTTPClient(opts...)
