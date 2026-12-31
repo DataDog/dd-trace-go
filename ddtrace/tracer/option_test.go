@@ -536,7 +536,9 @@ func TestAgentIntegration(t *testing.T) {
 		defer clearIntegrationsForTests()
 
 		cfg.loadContribIntegrations(nil)
-		assert.Equal(t, 63, len(cfg.integrations))
+		assert.Len(t, cfg.integrations, 64)
+		assert.Contains(t, cfg.integrations, "Connect RPC v2")
+		assert.Contains(t, cfg.integrations, "Kratos v3")
 		for integrationName, v := range cfg.integrations {
 			assert.False(t, v.Instrumented, "integrationName=%s", integrationName)
 		}

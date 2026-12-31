@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"runtime/pprof"
 	rt "runtime/trace"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -168,6 +167,8 @@ type Span struct {
 	spanEvents []spanEvent `msg:"span_events,omitempty"` // events produced related to this span
 	// +checklocks:mu
 	statSpan *tracerStatSpan `msg:"-"`
+	// +checklocks:mu
+	ruleDecision samplingrules.Decision `msg:"-"`
 
 	goExecTraced bool         `msg:"-"`
 	noDebugStack bool         `msg:"-"` // disables debug stack traces
@@ -218,6 +219,7 @@ func (s *Span) clear() {
 	s.spanLinks = nil
 	s.spanEvents = nil
 	s.statSpan = nil
+	s.ruleDecision.Commit()
 	s.goExecTraced = false
 	s.noDebugStack = false
 	s.finished = false
@@ -244,6 +246,17 @@ func (s *Span) Context() *SpanContext {
 	// self-deadlock when called transitively from Span.finish() via
 	// mocktracer.FinishSpan inside s.context.finish().
 	return s.context
+}
+
+// DebugStackEnabled reports whether the tracer enabled error stack collection
+// when it created this span. Individual integrations may also opt out.
+func (s *Span) DebugStackEnabled() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.noDebugStack
 }
 
 type spanSnapshot struct {
@@ -305,7 +318,7 @@ func (s *Span) getAndRemoveMeta(key string) string {
 // If trace sampling is already decided, it reuses the existing decision and limiter rate.
 // A nil rule uses the global rate path.
 // Returns false if span is already finished, true otherwise.
-func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) bool {
+func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time, staged bool) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -319,17 +332,17 @@ func (s *Span) applyTraceRuleSampling(rule *SamplingRule, rate float64, sampler 
 	if s.context.trace == nil {
 		s.context.trace = newTrace()
 	}
-	s.applyTraceRuleSamplingLocked(s.context.trace, rule, rate, sampler, limiter, now)
+	s.applyTraceRuleSamplingLocked(s.context.trace, rule, rate, sampler, limiter, now, staged)
 	return true
 }
 
 // +checklocks:s.mu
-func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time) {
+func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate float64, sampler samplernames.SamplerName, limiter *samplingrules.RateLimiter, now time.Time, staged bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	reuse := rule != nil && t.matchedSamplingRule == rule
-	if t.locked || reuse {
+	if t.locked || t.staged || reuse {
 		if reuse {
 			s.setMetricLocked(keyRulesSamplerAppliedRate, rate)
 			delete(s.metrics, keySamplingPriorityRate)
@@ -351,17 +364,31 @@ func (s *Span) applyTraceRuleSamplingLocked(t *trace, rule *SamplingRule, rate f
 		limiterRateSet bool
 		setOtel        bool
 	)
+	// A staged handoff may select a different rule. Share the root's
+	// provisional draw across that handoff, but never refund an ordinary
+	// (already committed) evaluation.
+	provisional := staged && s.ruleDecision.From(limiter)
+	if !provisional {
+		s.ruleDecision.Commit()
+	}
 	if !sampledByRate(s.traceID, rate) {
+		if provisional {
+			s.ruleDecision.Cancel()
+		}
+		delete(s.metrics, keyRulesSamplerLimiterRate)
 		priority = ext.PriorityUserReject
 		setOtel = true
 	} else if limiter == nil {
 		priority = ext.PriorityUserKeep
 		setOtel = true
 	} else {
-		var sampled bool
-		sampled, limiterRate = limiter.AllowOne(now)
+		if provisional {
+			limiterRate = s.ruleDecision.EffectiveRate
+		} else {
+			s.ruleDecision, limiterRate = limiter.Decide(now)
+		}
 		limiterRateSet = true
-		if sampled {
+		if s.ruleDecision.Allowed {
 			priority = ext.PriorityUserKeep
 			setOtel = true
 		} else {
@@ -571,9 +598,54 @@ func (s *Span) SetTag(key string, value any) {
 	if s == nil {
 		return
 	}
+	// Resolve the same mapping and service-specific version as at span
+	// start before taking the span lock.
+	var mainService, version string
+	var globalVersion any
+	var hasGlobalVersion bool
+	if key == ext.KeyServiceSource {
+		if override, ok := value.(sharedinternal.ServiceOverride); ok {
+			if t, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok {
+				cfg := t.config.internalConfig.SpanStartSnapshot()
+				if override.Name == "" {
+					override.Name = cfg.ServiceName
+				}
+				if mapped, ok := t.config.internalConfig.ServiceMapping(override.Name); ok {
+					override.Name, override.Source = mapped, ext.ServiceSourceMapping
+				}
+				value = override
+				if !cfg.UniversalVersion {
+					mainService, version = cfg.ServiceName, cfg.Version
+					globalVersion, hasGlobalVersion = cfg.GlobalTags[ext.Version]
+				}
+			}
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// A live integration override can cross a service boundary after
+	// markChildTopLevel ran. Keep the span eligible for stats without
+	// changing the top-level classification of an already running span.
+	if key == ext.KeyServiceSource && !s.finished {
+		if override, ok := value.(sharedinternal.ServiceOverride); ok && override.Name != s.service {
+			if s.metrics[keyTopLevel] != 1 {
+				s.setMetricLocked(keyMeasured, 1)
+			}
+			if version != "" {
+				if override.Name == mainService {
+					s.setMetaLocked(ext.Version, version)
+				} else if current, _ := s.meta.Get(ext.Version); s.service == mainService && current == version {
+					// The service version masked any global tag applied at start.
+					s.meta.Delete(ext.Version)
+					s.context.setSpanSnapshotMeta(ext.Version, "")
+					if hasGlobalVersion {
+						s.setTagLocked(ext.Version, globalVersion)
+					}
+				}
+			}
+		}
+	}
 	s.setTagLocked(key, value)
 }
 
@@ -642,7 +714,7 @@ func (s *Span) setTagLocked(key string, value any) {
 	switch key {
 	case ext.Error:
 		if p, ok := value.(sharedinternal.PanicError); ok {
-			s.setTagPanicLocked(p.Value, p.NoStack)
+			s.setTagPanicLocked(p)
 			return
 		}
 		s.setTagErrorLocked(value, errorConfig{
@@ -892,8 +964,31 @@ func (s *Span) forceSetSamplingPriorityLocked(priority int, sampler samplernames
 	if s.finished {
 		return
 	}
+	// A manual drop during a staged root handoff supersedes the provisional
+	// draw. Never refund a decision already propagated by another RPC.
+	if root := s.Root(); priority == ext.PriorityUserReject && root != nil {
+		if _, staged := s.context.trace.samplingLockedForInjection(false, false); staged {
+			// A descendant can force the trace-wide drop. The provisional
+			// draw belongs to the root, even when the tag does not.
+			if root == s {
+				s.cancelRuleDecisionLocked()
+			} else {
+				root.mu.Lock()
+				root.cancelRuleDecisionLocked()
+				root.mu.Unlock()
+			}
+		}
+	}
 	s.setMetricLocked(keySamplingPriority, float64(priority))
 	s.context.forceSetSamplingPriority(priority, sampler)
+}
+
+// +checklocks:s.mu
+func (s *Span) cancelRuleDecisionLocked() {
+	if !s.finished {
+		s.ruleDecision.Cancel()
+		delete(s.metrics, keyRulesSamplerLimiterRate)
+	}
 }
 
 // setErrorFlagLocked sets the error flag on the span and adjusts the trace error count.
@@ -981,52 +1076,27 @@ func takeStacktrace(depth uint, skip uint) string {
 	return stacktrace.Format(stack)
 }
 
-// setTagPanicLocked sets the value v of a recovered panic as the span error.
+// setTagPanicLocked sets a recovered panic as the span error.
 // +checklocks:s.mu
-func (s *Span) setTagPanicLocked(v any, noStack bool) {
+func (s *Span) setTagPanicLocked(p sharedinternal.PanicError) {
 	assert.RWMutexLocked(&s.mu)
 	s.setErrorFlagLocked(true)
-	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(v))
-	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", v))
-	if noStack || s.noDebugStack {
+	s.setMetaLocked(ext.ErrorMsg, safePanicMessage(p.Value))
+	s.setMetaLocked(ext.ErrorType, fmt.Sprintf("%T", p.Value))
+	if p.NoStack || s.noDebugStack {
+		// The handler may have already recorded a different error on this span.
+		for _, key := range []string{ext.ErrorStack, ext.ErrorHandlingStack} {
+			s.meta.Delete(key)
+			delete(s.metrics, key)
+		}
 		return
 	}
-	stack := panicStack()
+	stack := p.Stack
+	if stack == "" {
+		stack = stacktrace.CapturePanic()
+	}
 	s.setMetaLocked(ext.ErrorStack, stack)
 	s.setMetaLocked(ext.ErrorHandlingStack, stack)
-}
-
-// panicStack returns the stack of the panicking goroutine, starting at the
-// function that raised the first panic, or at the caller of RecordPanic
-// outside of a panic.
-func panicStack() string {
-	// A capture keeps only the innermost and outermost frames of a stack
-	// deeper than its depth, so the first runtime.gopanic boundary is located
-	// before the reported stack is limited.
-	stack := stacktrace.SkipAndCaptureWithInternalFrames(1024, 1)
-	panicking := false
-	for i, f := range slices.Backward(stack) {
-		if f.Namespace == "runtime" && f.Function == "gopanic" {
-			stack, panicking = stack[i+1:], true
-			break
-		}
-	}
-	for len(stack) > 0 && isPanicMachinery(stack[0].Namespace, panicking) {
-		stack = stack[1:]
-	}
-	// Cap the reported stack at the default depth, like takeStacktrace.
-	if len(stack) > 32 {
-		stack = stack[:32]
-	}
-	return stacktrace.Format(stack)
-}
-
-func isPanicMachinery(pkg string, panicking bool) bool {
-	if pkg == "runtime" || strings.HasPrefix(pkg, "internal/runtime/") {
-		return true
-	}
-	return !panicking && (pkg == "github.com/DataDog/dd-trace-go/v2/ddtrace/tracer" ||
-		pkg == "github.com/DataDog/dd-trace-go/v2/instrumentation/httptrace")
 }
 
 // setMeta sets a string tag during span initialization (before the span is published).
@@ -1330,7 +1400,7 @@ func (s *Span) Finish(opts ...FinishOption) {
 
 	if s.Root() == s {
 		if tr, ok := concreteTracerForSpan(getGlobalTracer(), s).(*tracer); ok && tr.rulesSampling.traces.enabled() {
-			if !s.context.trace.isLocked() && s.context.trace.propagatingTag(keyDecisionMaker) != "-4" {
+			if !s.context.trace.isLocked() && !s.context.trace.forcedKeep() {
 				tr.rulesSampling.SampleTrace(s)
 			}
 		}
@@ -1380,6 +1450,7 @@ func (s *Span) finish(finishTime int64) {
 		return
 	}
 
+	s.ruleDecision.Commit()
 	s.serializeSpanLinksInMeta()
 	s.serializeSpanEvents()
 	s.serializeFFEEvaluations()

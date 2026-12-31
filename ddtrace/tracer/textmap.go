@@ -630,16 +630,55 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	} else if ctx.trace != nil && ctx.trace.hasPropagatingTag(keyTraceID128) {
 		ctx.trace.unsetPropagatingTag(keyTraceID128)
 	}
-	writer.Set(p.cfg.TraceHeader, strconv.FormatUint(ctx.traceID.Lower(), 10))
+	traceID := strconv.FormatUint(ctx.traceID.Lower(), 10)
+	var config *samplingConfig
+	if ctx.samplingOnly {
+		if slot, ok := samplingConfigs.Load(ctx); ok {
+			config = slot.(*samplingConfig)
+			config.last.Store(p.cfg)
+			// Even the same propagator can be delegated to twice with
+			// different writer adapters during one snapshot.
+			config.sequence.Add(1)
+			config.writing.Store(p.cfg)
+		}
+	}
+	// A staged writer must recognize a custom trace header when checking
+	// whether an intervening interceptor replaced the outgoing trace.
+	if w, ok := writer.(interface{ SetDatadogTraceID(string, string) }); ok {
+		w.SetDatadogTraceID(p.cfg.TraceHeader, traceID)
+	} else {
+		writer.Set(p.cfg.TraceHeader, traceID)
+	}
+	if config != nil {
+		config.writing.Store(nil)
+	}
 	writer.Set(p.cfg.ParentHeader, strconv.FormatUint(ctx.spanID, 10))
 	if sp, ok := ctx.SamplingPriority(); ok {
-		writer.Set(p.cfg.PriorityHeader, strconv.Itoa(sp))
+		if config != nil {
+			if config.priorityProbe != nil {
+				sp = config.priorityProbe(p.cfg.PriorityHeader, sp)
+			}
+			config.writingPriority.Store(true)
+		}
+		// An interceptor refreshing an already injected context must distinguish
+		// the configured priority key from custom IDs and baggage headers.
+		if w, ok := writer.(interface{ SetDatadogSamplingPriority(string, string) }); ok {
+			w.SetDatadogSamplingPriority(p.cfg.PriorityHeader, strconv.Itoa(sp))
+		} else {
+			writer.Set(p.cfg.PriorityHeader, strconv.Itoa(sp))
+		}
+		if config != nil {
+			config.writingPriority.Store(false)
+		}
 	}
 	if ctx.origin != "" { // +checklocksignore - Read-only after init.
 		writer.Set(originHeader, ctx.origin) // +checklocksignore - Read-only after init.
 	}
 	baggageItems, baggageBytes := 0, 0
 	ctx.ForeachBaggageItem(func(k, v string) bool {
+		if ctx.samplingOnly {
+			return false
+		}
 		// Cap at baggageMaxItems/baggageMaxBytes the same way
 		// propagatorBaggage.injectTextMap already does for the "baggage"
 		// header -- this prefix path had no such limit.
@@ -669,7 +708,12 @@ func (p *propagator) injectTextMap(spanCtx *SpanContext, writer TextMapWriter) e
 	if p.cfg.MaxTagsHeaderLen <= 0 {
 		return nil
 	}
-	if s := p.marshalPropagatingTags(ctx); len(s) > 0 {
+	s := p.marshalPropagatingTags(ctx)
+	// A merging carrier needs the budget even when a manual drop
+	// leaves no new tags, since it may still combine existing fields.
+	if w, ok := writer.(interface{ SetDatadogTraceTags(string, string, int) }); ok {
+		w.SetDatadogTraceTags(traceTagsHeader, s, p.cfg.MaxTagsHeaderLen)
+	} else if s != "" {
 		writer.Set(traceTagsHeader, s)
 	}
 	return nil
@@ -1962,6 +2006,9 @@ func urlEncode(input string, safeCharacters string) string {
 type propagatorBaggage struct{}
 
 func (p *propagatorBaggage) Inject(spanCtx *SpanContext, carrier any) error {
+	if spanCtx != nil && spanCtx.samplingOnly {
+		return nil
+	}
 	switch c := carrier.(type) {
 	case TextMapWriter:
 		return p.injectTextMap(spanCtx, c)
@@ -2029,17 +2076,23 @@ func (*propagatorBaggage) injectTextMap(ctx *SpanContext, writer TextMapWriter) 
 		}
 		return b.add(encodeKey(k), encodeValue(v))
 	})
-	// Without LLMObs, a caller's baggage header is replaced as it always was. With
-	// LLMObs enabled, its members are kept after ours, except the llmobs.* members,
-	// so a carrier reused for another request does not keep an earlier parent.
-	callerHeader := false
-	if llmobsOn {
+	// A transport that replaces its trace headers can supply the original
+	// baggage separately. Other carriers keep their existing LLMObs behavior.
+	var caller string
+	if c, ok := writer.(interface{ CallerBaggage() string }); ok {
+		caller = c.CallerBaggage()
+	} else if llmobsOn {
 		if reader, ok := writer.(TextMapReader); ok {
-			callerHeader = mergeCallerBaggage(&b, ctx, reader)
+			if header, err := callerBaggageHeader(reader); err == nil {
+				caller = header
+			}
 		}
 	}
+	if caller != "" {
+		mergeCallerBaggage(&b, ctx, caller, llmobsOn)
+	}
 	if b.Len() == 0 {
-		if callerHeader {
+		if caller != "" {
 			deleteBaggageHeader(writer)
 		}
 		return nil
@@ -2081,30 +2134,25 @@ func (b *baggageHeaderBuilder) addMember(member string) bool {
 	return true
 }
 
-// mergeCallerBaggage appends the members of a baggage header that the caller
-// already set on the carrier, and reports whether there was such a header. A
+// mergeCallerBaggage appends members of the caller's baggage header. A
 // member whose key was already written loses: the span context wins, as in
 // dd-trace-py. Members keep their raw text, so W3C properties survive.
-func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, reader TextMapReader) bool {
-	header, err := callerBaggageHeader(reader)
-	if err != nil || header == "" {
-		return false
-	}
+func mergeCallerBaggage(b *baggageHeaderBuilder, ctx *SpanContext, header string, llmobsOn bool) {
 	for member := range strings.SplitSeq(header, ",") {
 		member = strings.TrimSpace(member)
-		k, _, ok := strings.Cut(member, "=")
-		if !ok {
+		k, v, ok := strings.Cut(member, "=")
+		// The extractor rejects the entire header for one empty value.
+		if !ok || strings.TrimSpace(v) == "" {
 			continue
 		}
 		key := strings.TrimSpace(k)
-		if key == "" || isLLMObsBaggageKey(key) || ctx.baggageItem(key) != "" {
+		if key == "" || (llmobsOn && isLLMObsBaggageKey(key)) || ctx.baggageItem(key) != "" {
 			continue
 		}
 		if !b.addMember(member) {
 			break
 		}
 	}
-	return true
 }
 
 func (p *propagatorBaggage) Extract(carrier any) (*SpanContext, error) {

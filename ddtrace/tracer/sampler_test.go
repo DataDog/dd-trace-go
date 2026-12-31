@@ -1666,7 +1666,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert := assert.New(t)
 		now := time.Now()
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 0.0, samplernames.RuleRate, nil, now)
+		span.applyTraceRuleSampling(nil, 0.0, samplernames.RuleRate, nil, now, false)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		assert.Equal(float64(0), rate)
 		_, ok := getMetric(span, keyRulesSamplerLimiterRate)
@@ -1685,11 +1685,27 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 1
 
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now, false)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
 		limiterRate, _ := getMetric(span, keyRulesSamplerLimiterRate)
 		assert.Equal(1.0, rate)
 		assert.Equal(1.0, limiterRate)
+	})
+
+	t.Run("staged-root-after-child", func(t *testing.T) {
+		limiter := samplingrules.NewRateLimiter(1)
+		now := time.Now()
+		root := makeSpanAt("root", "test-service", now)
+		child := makeSpanAt("child", "test-service", now)
+		child.context.trace = root.context.trace
+		root.applyTraceRuleSampling(nil, 1, samplernames.RuleRate, limiter, now, false)
+		child.applyTraceRuleSampling(nil, 0, samplernames.RuleRate, limiter, now, false)
+		root.applyTraceRuleSampling(nil, 1, samplernames.RuleRate, limiter, now, true)
+		priority, _ := getMetric(root, keySamplingPriority)
+		assert.EqualValues(t, ext.PriorityUserKeep, priority)
+		effective, ok := getMetric(root, keyRulesSamplerLimiterRate)
+		require.True(t, ok)
+		assert.Equal(t, 1.0, effective)
 	})
 
 	t.Run("limited-rate", func(t *testing.T) {
@@ -1705,7 +1721,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		rs.traces.limiter.Seen = 2
 		// first span kept, second dropped
 		span := makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now, false)
 		priority, _ := getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserKeep, priority)
 		rate, _ := getMetric(span, keyRulesSamplerAppliedRate)
@@ -1713,7 +1729,7 @@ func TestRulesSamplerInternals(t *testing.T) {
 		assert.Equal(1.0, rate)
 		assert.Equal(1.0, limiterRate)
 		span = makeSpanAt("http.request", "test-service", now)
-		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now)
+		span.applyTraceRuleSampling(nil, 1.0, samplernames.RuleRate, rs.traces.limiter, now, false)
 		priority, _ = getMetric(span, keySamplingPriority)
 		assert.EqualValues(ext.PriorityUserReject, priority)
 		rate, _ = getMetric(span, keyRulesSamplerAppliedRate)

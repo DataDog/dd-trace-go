@@ -1450,6 +1450,9 @@ func TestSpanPanicError(t *testing.T) {
 			defer stop()
 
 			span := tracer.StartSpan("web.request")
+			assert.Equal(t, debugStack, span.DebugStackEnabled())
+			span.SetTag(ext.ErrorStack, "previous error")
+			span.SetTag(ext.ErrorHandlingStack, "previous handler")
 			func() {
 				defer func() {
 					span.SetTag(ext.Error, sharedinternal.PanicError{Value: recover()})
@@ -1483,6 +1486,8 @@ func TestSpanPanicErrorNoStack(t *testing.T) {
 	defer stop()
 
 	span := tracer.StartSpan("web.request")
+	span.SetTag(ext.ErrorStack, "previous error")
+	span.SetTag(ext.ErrorHandlingStack, "previous handler")
 	span.SetTag(ext.Error, sharedinternal.PanicError{Value: "boom", NoStack: true})
 
 	assert.Equal(t, int32(1), span.error)

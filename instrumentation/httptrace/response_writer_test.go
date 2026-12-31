@@ -59,6 +59,24 @@ func (w opaqueFlush) Flush() {
 // *responseWriter.
 type onlyWriter struct{ http.ResponseWriter }
 
+func TestResponseWriterInformationalHeaders(t *testing.T) {
+	w := newResponseWriter(nopHeaderWriter{})
+	for _, code := range []int{http.StatusContinue, http.StatusEarlyHints, http.StatusEarlyHints} {
+		w.WriteHeader(code)
+		assert.False(t, w.Committed())
+		assert.Zero(t, w.Status())
+	}
+	w.WriteHeader(http.StatusCreated)
+	assert.True(t, w.Committed())
+	assert.Equal(t, http.StatusCreated, w.Status())
+
+	w = newResponseWriter(nopHeaderWriter{})
+	w.WriteHeader(http.StatusSwitchingProtocols)
+	w.WriteHeader(http.StatusInternalServerError)
+	assert.True(t, w.Committed())
+	assert.Equal(t, http.StatusSwitchingProtocols, w.Status())
+}
+
 func TestResponseWriterResetStatusCode(t *testing.T) {
 	t.Run("base writer", func(t *testing.T) {
 		w, rw := wrapResponseWriter(onlyWriter{httptest.NewRecorder()})
