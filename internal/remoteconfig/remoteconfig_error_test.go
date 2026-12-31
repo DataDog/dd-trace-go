@@ -38,7 +38,7 @@ func TestConfigStatesPreservedDuringError(t *testing.T) {
 	client.lastError = assert.AnError
 
 	// Build a new update request
-	buf, err := client.newUpdateRequest()
+	buf, _, err := client.newUpdateRequest()
 	require.NoError(t, err)
 
 	// Parse the request
@@ -80,7 +80,7 @@ func TestConfigStatesNotOmittedWithError(t *testing.T) {
 	}
 	client.lastError = assert.AnError
 
-	buf, err := client.newUpdateRequest()
+	buf, _, err := client.newUpdateRequest()
 	require.NoError(t, err)
 
 	// Parse as raw JSON to verify the field is present
