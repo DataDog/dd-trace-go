@@ -10,7 +10,10 @@ import (
 
 	"github.com/DataDog/orchestrion/runtime/built"
 
+	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/otelc"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry"
+	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 )
 
 // TestBuiltWithOtelc asserts that otelc wove something into this binary. It
@@ -28,4 +31,22 @@ func TestBuiltWithOtelc(t *testing.T) {
 			"A plain `go test` cannot prove anything here, and a failure means " +
 			"the assign_value rule in ddtrace/tracer/otelc.yaml did not apply")
 	}
+}
+
+// TestTelemetryReportsOtelc asserts that the tracer reports an otelc build as
+// otelc and not as orchestrion.
+func TestTelemetryReportsOtelc(t *testing.T) {
+	if !otelc.Enabled() {
+		t.Skip("not built with otelc")
+	}
+	client := new(telemetrytest.RecordClient)
+	defer telemetry.MockClient(client)()
+
+	if err := tracer.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer tracer.Stop()
+
+	telemetrytest.CheckConfig(t, client.Configuration, "otelc_enabled", true)
+	telemetrytest.CheckConfig(t, client.Configuration, "orchestrion_enabled", false)
 }
