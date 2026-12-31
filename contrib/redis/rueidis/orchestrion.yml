@@ -11,7 +11,14 @@ meta:
 aspects:
   - id: NewClient
     join-point:
-      function-call: github.com/redis/rueidis.NewClient
+      all-of:
+        - function-call: github.com/redis/rueidis.NewClient
+        # rueidisotel clients already emit their own OpenTelemetry command
+        # spans, so wrapping them would report every command twice.
+        # import-path matches this exact package because rueidisotel has no
+        # subpackages.
+        - not:
+            import-path: github.com/redis/rueidis/rueidisotel
     advice:
       - wrap-expression:
           imports:
