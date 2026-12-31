@@ -259,11 +259,13 @@ type condition struct {
 	// - Numeric operators (LT, LTE, GT, GTE): number (int64 or float64)
 	// - Semantic version operators (SEMVER_EQ, SEMVER_NEQ, SEMVER_LT, SEMVER_LTE, SEMVER_GT, SEMVER_GTE): string
 	// - Regex operators (MATCHES, NOT_MATCHES): string (regex pattern)
-	// - List operators (ONE_OF, NOT_ONE_OF): []any or []string
+	// - List operators (ONE_OF, NOT_ONE_OF): []any or []string; nil once membership indexes it
 	// - Null check (IS_NULL): bool
 	Value any `json:"value"`
 	// semverComparand is the validated, parsed SemVer condition value.
 	semverComparand *parsedSemver
+	// membership indexes a ONE_OF or NOT_ONE_OF list; nil means isOneOf scans it.
+	membership *membershipIndex
 }
 
 // split defines how traffic should be distributed for a specific variant.
