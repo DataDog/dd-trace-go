@@ -931,12 +931,33 @@ func (c *samplingSnapshot) prefixedCopy(key, value string, next map[string]strin
 }
 
 type filteredCopies struct {
-	lower baggageValues
-	upper map[[2]string]bool
+	lower                     baggageValues
+	upper                     map[[2]string]bool
+	addedUpper, fallbackUpper baggageValues
+}
+
+func (copies *filteredCopies) add(value, old string, existed bool) {
+	lower := strings.ToLower(value)
+	copies.lower[lower] = true
+	upper := strings.ToUpper(value)
+	if strings.ToLower(upper) == lower {
+		return
+	}
+	if !existed {
+		if copies.addedUpper == nil {
+			copies.addedUpper = make(baggageValues)
+		}
+		copies.addedUpper[upper] = true
+		return
+	}
+	if copies.upper == nil {
+		copies.upper = make(map[[2]string]bool)
+	}
+	copies.upper[[2]string{strings.ToUpper(old), upper}] = true
 }
 
 // Uppercasing yeſ yields YES, but YES can also be a literal keep.
-// Require the same uppercasing on the staged marker for that item.
+// Require the staged marker to show the same transformation.
 func (copies filteredCopies) decision(staged []string, value string, priority int, failed bool) bool {
 	if value == "" {
 		return !copies.lower[""]
@@ -948,15 +969,18 @@ func (copies filteredCopies) decision(staged []string, value string, priority in
 		if copies.lower[strings.ToLower(label)] {
 			return true
 		}
-		if len(staged) == 0 || len(copies.upper) == 0 {
+		if len(staged) == 0 || (len(copies.upper) == 0 && !copies.addedUpper[label]) {
 			return false
 		}
+		matches := func(old string) bool {
+			return copies.upper[[2]string{old, label}] || (copies.addedUpper[label] && copies.fallbackUpper[old])
+		}
 		old := staged[len(staged)-1]
-		if copies.upper[[2]string{old, label}] {
+		if matches(old) {
 			return true
 		}
 		decoded, err := url.PathUnescape(old)
-		return err == nil && decoded != old && copies.upper[[2]string{decoded, label}]
+		return err == nil && decoded != old && matches(decoded)
 	}
 	if isCopy(value) {
 		return false
@@ -986,16 +1010,17 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 	for key, value := range next {
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
-			lower := strings.ToLower(value)
-			copies.lower[lower] = true
-			if upper := strings.ToUpper(value); ok && strings.ToLower(upper) != lower {
-				if copies.upper == nil {
-					copies.upper = make(map[[2]string]bool)
-				}
-				copies.upper[[2]string{strings.ToUpper(old), upper}] = true
-			}
+			copies.add(value, old, ok)
 			label := foldLabel(value)
 			labels[label] = append(labels[label], key)
+		}
+	}
+	// A newly introduced selector can displace a fallback (tenant over
+	// region). Index the possible staged labels once, not per selector.
+	if len(copies.addedUpper) != 0 {
+		copies.fallbackUpper = make(baggageValues, len(c.items))
+		for _, old := range c.items {
+			copies.fallbackUpper[strings.ToUpper(old)] = true
 		}
 	}
 	type evidence struct {

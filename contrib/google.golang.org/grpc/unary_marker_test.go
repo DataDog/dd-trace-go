@@ -3153,6 +3153,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
 		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
 		"lower-rejected", "prefix-rejected", "literal-fold", "upper-fold", "literal-upper-fold",
+		"upper-fold-added", "literal-upper-fold-added",
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
@@ -3160,6 +3161,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"append-incomplete", "append-mixed", "append-reversed", "opposite-b3", "opposite-b3multi", "opposite-unrelated",
 	} {
 		t.Run(mode, func(t *testing.T) {
+			mode, added := strings.CutSuffix(mode, "-added")
 			p := forwardedAudit{tracer.NewPropagator(&tracer.PropagatorConfig{InjectStyle: "datadog,tracecontext"}), mode}
 			writer := composedDecisions{p, "audit-id", "audit-parent", "", true}
 			opts := []tracer.StartOption{tracer.WithTestDefaults(nil), tracer.WithLogStartup(false), tracer.WithPropagator(writer)}
@@ -3181,7 +3183,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				span.SetTag(ext.ManualKeep, true)
 			}
 			selector := "tenant"
-			if mode == "added" || mode == "legacy" {
+			if added || mode == "added" || mode == "legacy" {
 				selector = "region"
 			}
 			span.SetBaggageItem(selector, "blue")
