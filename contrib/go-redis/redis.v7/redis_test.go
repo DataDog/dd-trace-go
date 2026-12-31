@@ -325,6 +325,34 @@ func TestPipeline(t *testing.T) {
 	assert.Equal(float64(0), span.Tag(ext.RedisDatabaseIndex))
 }
 
+func TestPipelineErrorBeforeSuccess(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var checked []error
+	cfg := new(clientConfig)
+	defaults(cfg)
+	WithErrorCheck(func(err error) bool {
+		checked = append(checked, err)
+		return true
+	}).apply(cfg)
+	hook := &datadogHook{params: &params{config: cfg, spanCfg: newSpanConfig(cfg, nil)}}
+
+	ctx := context.Background()
+	failed := redis.NewStatusCmd("set", "a", "1")
+	failed.SetErr(errors.New("boom"))
+	cmds := []redis.Cmder{failed, redis.NewStatusCmd("set", "b", "2")}
+
+	ctx, err := hook.BeforeProcessPipeline(ctx, cmds)
+	require.NoError(t, err)
+	require.NoError(t, hook.AfterProcessPipeline(ctx, cmds))
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	assert.Equal(t, "boom", spans[0].Tag(ext.ErrorMsg))
+	assert.Equal(t, []error{failed.Err()}, checked)
+}
+
 func TestChildSpan(t *testing.T) {
 	opts := &redis.Options{Addr: "127.0.0.1:6379"}
 	assert := assert.New(t)
