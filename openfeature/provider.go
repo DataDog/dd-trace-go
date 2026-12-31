@@ -594,7 +594,14 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 		deadline, _ := ctx.Deadline()
 		logOnboarding("waiting for provider initialization... (timeout %s)", time.Until(deadline).Round(time.Millisecond).String())
 	}
+	// timedOut is set under p.mu and logged here, after the deferred unlock
+	// below has released it: an application logger may evaluate a flag, which
+	// needs p.mu.
+	var timedOut bool
 	defer func() {
+		if timedOut {
+			log.Warn("openfeature: init did not receive configuration before its deadline; the provider will become ready once configuration arrives") //errtrack:ignore remote configuration timeout
+		}
 		if err != nil {
 			// Routine initialization failures stay in local logs, without telemetry.
 			logOnboarding("provider failed to initialize: %s", err.Error())
@@ -646,7 +653,7 @@ func (p *DatadogProvider) InitWithContext(ctx context.Context, _ openfeature.Eva
 			// handoff complete so a later configuration emits ProviderReady and
 			// recovers the SDK from this not-ready initialization result.
 			p.initialReadyHandoffComplete = true
-			log.Warn("openfeature: init did not receive configuration before its deadline; the provider will become ready once configuration arrives") //errtrack:ignore remote configuration timeout
+			timedOut = true
 			return &openfeature.ProviderInitError{
 				ErrorCode: openfeature.ProviderNotReadyCode,
 				Message:   "initialization timed out before configuration arrived",
@@ -720,7 +727,13 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 			}
 		}
 
-		p.mu.Lock()
+		// The writers are stopped and flushed without p.mu: the final sends
+		// can take a network round trip, and the writers' stop paths log, so
+		// holding it would block evaluations, Init and a second Shutdown for
+		// that long, and deadlock if an application logger evaluates a flag.
+		// No lock is needed: these fields are set at construction, and
+		// setConfiguration starts the writers only under p.mu before
+		// shutdownCalled is set, so nothing can start them again from here on.
 		// Stop the exposure writer
 		var flushed int
 		var flushErr, metricsErr error
@@ -737,10 +750,9 @@ func (p *DatadogProvider) ShutdownWithContext(ctx context.Context) error {
 		if p.flagEvalMetricsHook != nil && p.flagEvalMetricsHook.metrics != nil {
 			metricsErr = p.flagEvalMetricsHook.metrics.shutdown(ctx)
 		}
-		p.mu.Unlock()
 
-		// Logged after p.mu is released, and even if the outer select already
-		// gave up on ctx, since this goroutine still finishes the final flush.
+		// Logged even if the outer select already gave up on ctx, since this
+		// goroutine still finishes the final flush.
 		if hasExposureWriter {
 			switch {
 			case flushErr != nil:
