@@ -7,6 +7,8 @@ use (
 	./contrib/99designs/gqlgen/otelc
 	./contrib/aerospike/aerospike-client-go.v7
 	./contrib/aerospike/aerospike-client-go.v7/otelc
+	./contrib/ClickHouse/clickhouse-go.v2
+	./contrib/ClickHouse/clickhouse-go.v2/otelc
 	./contrib/IBM/sarama
 	./contrib/IBM/sarama/otelc
 	./contrib/Shopify/sarama
