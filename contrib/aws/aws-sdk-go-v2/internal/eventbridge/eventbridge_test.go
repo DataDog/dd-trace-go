@@ -121,6 +121,19 @@ func TestInjectTraceContext(t *testing.T) {
 			},
 		},
 		{
+			name: "Inject into empty detail with whitespace",
+			entry: types.PutEventsRequestEntry{
+				Detail:       aws.String(`{ }`),
+				EventBusName: aws.String("test-bus"),
+			},
+			expected: func(t *testing.T, entry *types.PutEventsRequestEntry) {
+				var detail map[string]interface{}
+				err := json.Unmarshal([]byte(*entry.Detail), &detail)
+				require.NoError(t, err)
+				assert.Contains(t, detail, datadogKey)
+			},
+		},
+		{
 			name: "Inject into existing detail",
 			entry: types.PutEventsRequestEntry{
 				Detail:       aws.String(`{"existing": "data"}`),

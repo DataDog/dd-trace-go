@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/v2/internal"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
@@ -85,6 +86,10 @@ func injectTraceContext(span *tracer.Span, input *string) *string {
 	}
 
 	modifiedInput := (*input)[:len(*input)-1] // remove closing bracket
-	modifiedInput += fmt.Sprintf(",\"_datadog\": %s }", string(traceCtxJSON))
+	separator := ""
+	if strings.TrimSpace(modifiedInput) != "{" {
+		separator = ","
+	}
+	modifiedInput = modifiedInput + separator + fmt.Sprintf("\"_datadog\": %s }", string(traceCtxJSON))
 	return &modifiedInput
 }
