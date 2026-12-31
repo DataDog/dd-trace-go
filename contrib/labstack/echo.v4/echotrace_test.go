@@ -1446,3 +1446,50 @@ func TestSelectiveErrorCheckAfterCommittedServerError(t *testing.T) {
 		})
 	}
 }
+
+func TestPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		opts   []Option
+		value  any
+		status string
+		errMsg string
+	}{
+		{name: "panic", value: "boom", status: "500", errMsg: "handler panicked"},
+		{name: "no debug stack", opts: []Option{NoDebugStack()}, value: "boom", status: "500", errMsg: "handler panicked"},
+		{name: "abort handler", value: http.ErrAbortHandler, status: "200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			var recovered any
+			router := echo.New()
+			// The recoverer sits outside the tracing middleware.
+			router.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(c echo.Context) error {
+					defer func() { recovered = recover() }()
+					return next(c)
+				}
+			})
+			router.Use(Middleware(tc.opts...))
+			router.GET("/panic", func(echo.Context) error { panic(tc.value) })
+			router.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/panic", nil))
+
+			assert.Equal(t, tc.value, recovered)
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			assert.Equal(t, tc.status, spans[0].Tag(ext.HTTPCode))
+			if tc.errMsg == "" {
+				assert.Nil(t, spans[0].Tag(ext.ErrorMsg))
+				return
+			}
+			assert.Equal(t, tc.errMsg, spans[0].Tag(ext.ErrorMsg))
+			if len(tc.opts) > 0 {
+				assert.Empty(t, spans[0].Tag(ext.ErrorStack))
+				return
+			}
+			assert.NotEmpty(t, spans[0].Tag(ext.ErrorStack))
+		})
+	}
+}
