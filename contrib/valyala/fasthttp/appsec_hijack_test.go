@@ -1776,3 +1776,173 @@ func TestTimeoutHandlerCompletedHijackDoesNotDisableLaterWrappers(t *testing.T) 
 		require.False(t, ran.Load())
 	})
 }
+
+// TestDetachedBlockConcurrentContextReadersAfterPlainWrap checks that when a
+// hijacked net/http handler concurrently reads tracer.SpanFromContext,
+// appsec.SetUser, and an application user value key, later WrapHandler and
+// TimeoutHandler calls after a plain WrapHandler detached a block do not write
+// to RequestCtx user values or race with the hijacked handler.
+func TestDetachedBlockConcurrentContextReadersAfterPlainWrap(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		withOuter bool
+	}{
+		{name: "plain-wrap-then-later-wrappers", withOuter: false},
+		{name: "outer-wrap-then-later-wrappers", withOuter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startAppSecRules(t, appSecHijackRules)
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			const appKey = "detached-concurrent-app-key"
+			appValue := &hijackContextCloser{}
+			started := make(chan struct{})
+			finished := make(chan struct{})
+			check := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() {
+				releaseOnce.Do(func() { close(release) })
+				select {
+				case <-started:
+					select {
+					case <-finished:
+					case <-time.After(hijackWait):
+						t.Error("adapted handler did not finish")
+					}
+				default:
+				}
+			})
+
+			type postWrapperObservation struct {
+				val     any
+				hasSpan bool
+			}
+			hijacked := make(chan error, 1)
+			observed := make(chan postWrapperObservation, 1)
+			var mismatch atomic.Bool
+			var spanMissing atomic.Bool
+			adapted := fasthttpadaptor.NewFastHTTPHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				close(started)
+				defer close(finished)
+				conn, _, err := w.(http.Hijacker).Hijack()
+				hijacked <- err
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				for {
+					if r.Context().Value(appKey) != appValue {
+						mismatch.Store(true)
+					}
+					if _, ok := tracer.SpanFromContext(r.Context()); !ok {
+						spanMissing.Store(true)
+					}
+					_ = appsec.SetUser(r.Context(), "hijack-reader-user")
+					select {
+					case <-check:
+						val := r.Context().Value(appKey)
+						_, hasSpan := tracer.SpanFromContext(r.Context())
+						_ = appsec.SetUser(r.Context(), "hijack-reader-user")
+						observed <- postWrapperObservation{val: val, hasSpan: hasSpan}
+						<-release
+						return
+					case <-release:
+						return
+					default:
+						runtime.Gosched()
+					}
+				}
+			}))
+
+			first := WrapHandler(func(ctx *fasthttp.RequestCtx) {
+				ctx.Response.Header.Set("X-Block", "attack")
+				adapted(ctx)
+			}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "first" }))
+
+			var laterWrapRan, laterTimeoutRan atomic.Bool
+			laterWrap := WrapHandler(func(*fasthttp.RequestCtx) {
+				laterWrapRan.Store(true)
+			}, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "later-wrap" }))
+			laterTimeout := TimeoutHandler(func(*fasthttp.RequestCtx) {
+				laterTimeoutRan.Store(true)
+			}, 20*time.Millisecond, "later timeout")
+
+			handler := func(ctx *fasthttp.RequestCtx) {
+				first(ctx)
+				laterWrap(ctx)
+				laterTimeout(ctx)
+			}
+			if tc.withOuter {
+				handler = WrapHandler(handler, WithResourceNamer(func(*fasthttp.RequestCtx) string { return "outer" }))
+			}
+
+			srv := &fasthttp.Server{Handler: func(ctx *fasthttp.RequestCtx) {
+				ctx.SetUserValue(appKey, appValue)
+				handler(ctx)
+			}}
+
+			conn, done := servePipe(t, srv)
+			writeRequest(t, conn, "/case")
+
+			res, body, rest := parseFirstResponse(t, readUntilClose(t, conn))
+			requireBlockResponse(t, "response", res, body)
+			require.True(t, res.Close)
+			require.Empty(t, rest)
+			require.Equal(t, fasthttp.StateClosed, waitConnState(t, done))
+
+			select {
+			case err := <-hijacked:
+				require.NoError(t, err)
+			case <-time.After(hijackWait):
+				t.Fatal("adapted handler did not hijack")
+			}
+
+			close(check)
+			select {
+			case obs := <-observed:
+				require.Same(t, appValue, obs.val)
+				require.True(t, obs.hasSpan, "active span must remain present after later wrappers")
+			case <-time.After(hijackWait):
+				t.Fatal("adapted handler did not read its context")
+			}
+
+			require.False(t, laterWrapRan.Load())
+			require.False(t, laterTimeoutRan.Load())
+			require.False(t, mismatch.Load())
+			require.False(t, spanMissing.Load())
+			require.False(t, appValue.closed.Load())
+		})
+	}
+}
+
+// BenchmarkDetachedRequestSkip measures the fast path of WrapHandler and
+// TimeoutHandler when called on a RequestCtx that already detached an AppSec
+// block.
+func BenchmarkDetachedRequestSkip(b *testing.B) {
+	var fctx fasthttp.RequestCtx
+	var req fasthttp.Request
+	req.SetRequestURI("http://example.test/detached")
+	fctx.Init(&req, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, nil)
+
+	detachedScope := &handlerScope{ctx: &fctx}
+	detachedScope.detached.Store(true)
+	fctx.SetUserValue(handlerScopeKey{}, detachedScope)
+
+	wrapped := WrapHandler(func(*fasthttp.RequestCtx) {})
+	timed := TimeoutHandler(func(*fasthttp.RequestCtx) {}, time.Minute, "timeout")
+
+	b.Run("wrap", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			wrapped(&fctx)
+		}
+	})
+	b.Run("timeout", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			timed(&fctx)
+		}
+	})
+}
