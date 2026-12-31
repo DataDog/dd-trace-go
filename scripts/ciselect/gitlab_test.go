@@ -289,16 +289,16 @@ func checkSLOBreachesNeeds(t *testing.T, pipeline map[string]any) []string {
 	return gitlabNeeds(slo["needs"])
 }
 
-// Jobs on the shared same-CPU pool must hold a fixed resource_group lock, so
+// Jobs on the shared m7i-metal pool must hold a fixed resource_group lock, so
 // the pool runs a bounded number of pods across all pipelines. The jobs that
 // check-slo-breaches needs must not share a lock with other jobs, so the gate
 // never queues behind them. Runs on main must be interruptible so bursts cancel
 // superseded queues, while release-v* runs stay non-interruptible.
-func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
+func TestMacrobenchmarksThrottleM7iMetalRunner(t *testing.T) {
 	pipeline := readMacroBenchPipeline(t)
 	sloNeeds := checkSLOBreachesNeeds(t, pipeline)
 
-	const sameCPUTag = "runner:apm-k8s-same-cpu"
+	const macroRunnerTag = "runner:apm-k8s-m7i-metal"
 	// One group for the jobs that check-slo-breaches needs, and one group
 	// that the Envoy and HAProxy suites share.
 	const maxResourceGroups = 2
@@ -306,7 +306,7 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 	groups := map[string]int{}
 	sloGroups := map[string]bool{}
 	otherGroups := map[string]bool{}
-	sameCPUJobs := 0
+	macroRunnerJobs := 0
 	for name, raw := range pipeline {
 		if strings.HasPrefix(name, ".") {
 			continue
@@ -319,10 +319,10 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 			continue
 		}
 		tags := needsList(resolveGitlabJobField(pipeline, name, "tags"))
-		if !slices.Contains(tags, sameCPUTag) {
+		if !slices.Contains(tags, macroRunnerTag) {
 			continue
 		}
-		sameCPUJobs++
+		macroRunnerJobs++
 		rawRG := resolveGitlabJobField(pipeline, name, "resource_group")
 		rg, ok := rawRG.(string)
 		if rawRG != nil && !ok {
@@ -330,7 +330,7 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 			continue
 		}
 		if rg == "" {
-			t.Errorf("%s targets %s without a resource_group", name, sameCPUTag)
+			t.Errorf("%s targets %s without a resource_group", name, macroRunnerTag)
 			continue
 		}
 		if strings.Contains(rg, "$") {
@@ -346,11 +346,11 @@ func TestMacrobenchmarksThrottleSameCPURunner(t *testing.T) {
 		}
 	}
 
-	if sameCPUJobs == 0 {
-		t.Fatalf("no jobs targeting %s found in %s", sameCPUTag, macroBenchPath)
+	if macroRunnerJobs == 0 {
+		t.Fatalf("no jobs targeting %s found in %s", macroRunnerTag, macroBenchPath)
 	}
 	if len(groups) > maxResourceGroups {
-		t.Errorf("jobs targeting %s use %d distinct resource_groups (%v), want at most %d", sameCPUTag, len(groups), groups, maxResourceGroups)
+		t.Errorf("jobs targeting %s use %d distinct resource_groups (%v), want at most %d", macroRunnerTag, len(groups), groups, maxResourceGroups)
 	}
 	for rg := range sloGroups {
 		if otherGroups[rg] {
