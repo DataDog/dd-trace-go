@@ -317,6 +317,9 @@ func CPUProfileRate(hz int) Option {
 // On average, 1/rate events are reported.
 // Setting an aggressive rate can hurt performance.
 // For more information on this value, check runtime.SetMutexProfileFraction.
+//
+// Stopping the profiler restores the previous fraction, unless the application
+// changed it while the profiler was running.
 func MutexProfileFraction(rate int) Option {
 	return func(cfg *config) {
 		cfg.addProfileType(MutexProfile)
@@ -328,6 +331,10 @@ func MutexProfileFraction(rate int) Option {
 // recommend enabling this profile type, see DefaultBlockRate for more
 // information. The rate is given in nanoseconds and a block event with a given
 // duration has a min(duration/rate, 1) chance of getting sampled.
+//
+// Stopping the profiler sets the rate to 0, which turns off block profiling.
+// The runtime provides no way to read the rate, so a rate that the application
+// set with runtime.SetBlockProfileRate is not restored.
 func BlockProfileRate(rate int) Option {
 	return func(cfg *config) {
 		cfg.addProfileType(BlockProfile)

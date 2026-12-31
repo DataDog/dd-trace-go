@@ -145,6 +145,9 @@ type profiler struct {
 
 	// lastTrace is the last time an execution trace was collected
 	lastTrace time.Time
+
+	// prevMutexFraction is the mutex profile fraction to restore on stop
+	prevMutexFraction int
 }
 
 func (p *profiler) lookupProfile(name string, w io.Writer, debug int) error {
@@ -320,7 +323,7 @@ func (p *profiler) run() {
 		return ok
 	}
 	if profileEnabled(MutexProfile) {
-		runtime.SetMutexProfileFraction(p.cfg.mutexFraction)
+		p.prevMutexFraction = runtime.SetMutexProfileFraction(p.cfg.mutexFraction)
 	}
 	if profileEnabled(BlockProfile) {
 		runtime.SetBlockProfileRate(p.cfg.blockRate)
@@ -583,8 +586,26 @@ func (p *profiler) stop() {
 		close(p.exit)
 	})
 	p.wg.Wait()
+	p.resetProfileRates()
 	if p.cfg.logStartup {
 		log.Info("Profiling stopped")
+	}
+}
+
+// resetProfileRates undoes the changes that run made to the global profile
+// rates of the runtime.
+func (p *profiler) resetProfileRates() {
+	if _, ok := p.cfg.types[MutexProfile]; ok {
+		// A different value means that the host application changed it while
+		// the profiler was running. Keep it in that case.
+		if runtime.SetMutexProfileFraction(-1) == p.cfg.mutexFraction {
+			runtime.SetMutexProfileFraction(p.prevMutexFraction)
+		}
+	}
+	if _, ok := p.cfg.types[BlockProfile]; ok {
+		// The runtime has no getter for this rate, so we can't restore the
+		// previous value or detect changes by the host application.
+		runtime.SetBlockProfileRate(0)
 	}
 }
 

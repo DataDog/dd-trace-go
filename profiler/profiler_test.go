@@ -26,6 +26,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -333,6 +334,119 @@ func TestSetProfileFraction(t *testing.T) {
 		startTestProfiler(t, 0, WithProfileTypes())
 		assert.Zero(t, runtime.SetMutexProfileFraction(-1))
 	})
+}
+
+func TestStopRestoresMutexProfileFraction(t *testing.T) {
+	const hostFraction = 7
+	setup := func(t *testing.T) {
+		original := runtime.SetMutexProfileFraction(hostFraction)
+		t.Cleanup(func() { runtime.SetMutexProfileFraction(original) })
+	}
+	current := func() int { return runtime.SetMutexProfileFraction(-1) }
+
+	t.Run("stop", func(t *testing.T) {
+		setup(t)
+		startTestProfiler(t, 0, WithProfileTypes(), MutexProfileFraction(5))
+		require.Equal(t, 5, current())
+		Stop()
+		assert.Equal(t, hostFraction, current())
+	})
+
+	t.Run("restart", func(t *testing.T) {
+		setup(t)
+		startTestProfiler(t, 0, WithProfileTypes(), MutexProfileFraction(5))
+		startTestProfiler(t, 0, WithProfileTypes(), MutexProfileFraction(6))
+		require.Equal(t, 6, current())
+		Stop()
+		assert.Equal(t, hostFraction, current())
+	})
+
+	t.Run("restart without mutex profile", func(t *testing.T) {
+		setup(t)
+		startTestProfiler(t, 0, WithProfileTypes(), MutexProfileFraction(5))
+		startTestProfiler(t, 0, WithProfileTypes())
+		assert.Equal(t, hostFraction, current())
+	})
+
+	t.Run("changed by host while running", func(t *testing.T) {
+		setup(t)
+		startTestProfiler(t, 0, WithProfileTypes(), MutexProfileFraction(5))
+		runtime.SetMutexProfileFraction(3)
+		Stop()
+		assert.Equal(t, 3, current())
+	})
+
+	t.Run("mutex profile not enabled", func(t *testing.T) {
+		setup(t)
+		runtime.SetMutexProfileFraction(DefaultMutexFraction)
+		startTestProfiler(t, 0, WithProfileTypes())
+		Stop()
+		assert.Equal(t, DefaultMutexFraction, current())
+	})
+}
+
+func TestStopDisablesBlockProfile(t *testing.T) {
+	defer runtime.SetBlockProfileRate(0)
+
+	// The runtime has no getter for the block profile rate, so check if
+	// blocking events are recorded instead. A rate of 1 records all of them.
+	t.Run("enabled", func(t *testing.T) {
+		startTestProfiler(t, 0, WithProfileTypes(), BlockProfileRate(1))
+		require.True(t, recordsBlockEvent(t), "block profiling is off while the profiler is running")
+		Stop()
+		assert.False(t, recordsBlockEvent(t), "block profiling is still on after Stop")
+	})
+
+	t.Run("restart without block profile", func(t *testing.T) {
+		startTestProfiler(t, 0, WithProfileTypes(), BlockProfileRate(1))
+		startTestProfiler(t, 0, WithProfileTypes())
+		assert.False(t, recordsBlockEvent(t), "block profiling is still on after restart")
+	})
+
+	t.Run("not enabled", func(t *testing.T) {
+		runtime.SetBlockProfileRate(1)
+		startTestProfiler(t, 0, WithProfileTypes())
+		Stop()
+		assert.True(t, recordsBlockEvent(t), "Stop changed a rate that the profiler did not set")
+	})
+}
+
+// recordsBlockEvent blocks a goroutine and reports whether the runtime added
+// that event to the block profile.
+func recordsBlockEvent(t *testing.T) bool {
+	before := blockedReceiveCount()
+	synctest.Test(t, func(*testing.T) {
+		ch := make(chan struct{})
+		go blockedReceive(ch)
+		synctest.Wait() // blockedReceive is now blocked
+		close(ch)
+	})
+	return blockedReceiveCount() > before
+}
+
+//go:noinline
+func blockedReceive(ch chan struct{}) { <-ch }
+
+// blockedReceiveCount returns how many blocking events in blockedReceive are
+// in the block profile.
+func blockedReceiveCount() (count int64) {
+	n, _ := runtime.BlockProfile(nil)
+	records := make([]runtime.BlockProfileRecord, n+100)
+	n, ok := runtime.BlockProfile(records)
+	if !ok {
+		panic("block profile grew too fast")
+	}
+	for _, r := range records[:n] {
+		frames := runtime.CallersFrames(r.Stack())
+		for more := true; more; {
+			var f runtime.Frame
+			f, more = frames.Next()
+			if strings.HasSuffix(f.Function, ".blockedReceive") {
+				count += r.Count
+			}
+		}
+	}
+	return count
 }
 
 type profileMeta struct {
