@@ -7,7 +7,9 @@
 package gorm
 
 import (
+	"context"
 	"math"
+	"sync/atomic"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
@@ -27,6 +29,23 @@ type key string
 const (
 	gormSpanStartTimeKey = key("dd-trace-go:span")
 )
+
+// querySpan records, in a statement's context, the span started for a query.
+type querySpan struct {
+	span *tracer.Span
+	// ctx is the context given to the statement for the query, and parent the
+	// one it had before.
+	ctx, parent context.Context
+	// finished is atomic because a callback can hand ctx to another goroutine.
+	finished atomic.Bool
+}
+
+type querySpanKey struct{}
+
+func querySpanFrom(ctx context.Context) *querySpan {
+	q, _ := ctx.Value(querySpanKey{}).(*querySpan)
+	return q
+}
 
 type tracePlugin struct {
 	options []Option
@@ -150,8 +169,17 @@ func before(db *gorm.DB, operationName string, cfg *config) {
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 	}
-	_, ctx := tracer.StartSpanFromContext(db.Statement.Context, operationName, opts...)
-	db.Statement.Context = ctx
+	// A statement can be reused, and keeps the context of its last query so that
+	// the GORM logger can see the query span. Do not start the next one under it.
+	// q.ctx is a pointer, so comparing it with any context does not panic.
+	parent := db.Statement.Context
+	for q := querySpanFrom(parent); q != nil && q.finished.Load() && q.ctx == parent; q = querySpanFrom(parent) {
+		parent = q.parent
+	}
+	span, ctx := tracer.StartSpanFromContext(parent, operationName, opts...)
+	q := &querySpan{span: span, parent: parent}
+	q.ctx = context.WithValue(ctx, querySpanKey{}, q)
+	db.Statement.Context = q.ctx
 }
 
 func after(db *gorm.DB, cfg *config) {
@@ -161,22 +189,33 @@ func after(db *gorm.DB, cfg *config) {
 	if db.Config == nil || db.Config.DryRun {
 		return
 	}
-	span, ok := tracer.SpanFromContext(db.Statement.Context)
-	if ok {
+	q := querySpanFrom(db.Statement.Context)
+	// A query run on the same statement from a callback leaves its own context
+	// behind, so look past it for the query that is ending.
+	for q != nil && q.finished.Load() {
+		q = querySpanFrom(q.parent)
+	}
+	if q != nil {
+		// The span is nil when the tracer is not running. Do not call the hooks then.
+		if q.span == nil {
+			q.finished.Store(true)
+			return
+		}
 		var dbErr error
 		if cfg.errCheck(db.Error) {
 			dbErr = db.Error
 		}
-		span.SetTag(ext.ResourceName, db.Statement.SQL.String())
+		q.span.SetTag(ext.ResourceName, db.Statement.SQL.String())
 
 		// process tagFns after setting the resource name to allow the resource
 		// name to be overridden
 		for key, tagFn := range cfg.tagFns {
 			if tagFn != nil {
-				span.SetTag(key, tagFn(db))
+				q.span.SetTag(key, tagFn(db))
 			}
 		}
 
-		span.Finish(tracer.WithError(dbErr))
+		q.span.Finish(tracer.WithError(dbErr))
+		q.finished.Store(true)
 	}
 }
