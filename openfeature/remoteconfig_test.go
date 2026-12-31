@@ -6,12 +6,14 @@
 package openfeature
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
 	rc "github.com/DataDog/datadog-agent/pkg/remoteconfig/state"
+	of "github.com/open-feature/go-sdk/openfeature"
 	"github.com/stretchr/testify/require"
 
 	"github.com/DataDog/dd-trace-go/v2/internal/remoteconfig"
@@ -943,4 +945,64 @@ func TestConfigurationPersistence(t *testing.T) {
 			t.Errorf("expected flag %s after update %d", expectedFlagKey, i)
 		}
 	}
+}
+
+// TestAllInvalidPayloadKeepsLastGoodConfiguration checks that a payload whose
+// every flag is rejected is reported as an error and leaves the last good
+// configuration in place, while a payload with at least one valid flag is
+// still applied.
+func TestAllInvalidPayloadKeepsLastGoodConfiguration(t *testing.T) {
+	payload := func(flags string) []byte {
+		return []byte(`{"createdAt":"2026-01-01T00:00:00Z","format":"SERVER","environment":{"name":"test"},"flags":{` + flags + `}}`)
+	}
+	const good = `"good":{"key":"good","enabled":true,"variationType":"STRING",
+		"variations":{"v":{"key":"v","value":"v1"}},
+		"allocations":[{"key":"a","rules":[],"splits":[{"variationKey":"v","shards":[]}],"doLog":false}]}`
+	const badType = `"bad-type":{"key":"bad-type","enabled":true,"variationType":"NOT_A_TYPE","variations":{},"allocations":[]}`
+	const badShape = `"bad-shape":{"key":"bad-shape","enabled":"yes"}`
+
+	for name, flags := range map[string]string{
+		"unknown variation type": badType,
+		"undecodable flag":       badShape,
+		"two kinds of bad flags": badType + "," + badShape,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newDatadogProvider(ProviderConfig{})
+			cleanupProvider(t, p)
+
+			st := p.rcCallback(remoteconfig.ProductUpdate{"path": payload(good)})
+			require.Equal(t, rc.ApplyStateAcknowledged, st["path"].State)
+			lastGood := p.getConfiguration()
+			require.NotNil(t, lastGood)
+
+			st = p.rcCallback(remoteconfig.ProductUpdate{"path": payload(flags)})
+			require.Equal(t, rc.ApplyStateError, st["path"].State)
+			require.Contains(t, st["path"].Error, "all flags are invalid")
+			require.Same(t, lastGood, p.getConfiguration())
+
+			res := p.StringEvaluation(context.Background(), "good", "DEFAULT", of.FlattenedContext{of.TargetingKey: "alice"})
+			require.Equal(t, "v1", res.Value)
+		})
+	}
+
+	t.Run("partially valid payload is still applied", func(t *testing.T) {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+
+		st := p.rcCallback(remoteconfig.ProductUpdate{"path": payload(good + "," + badType)})
+		require.Equal(t, rc.ApplyStateAcknowledged, st["path"].State)
+		cfg := p.getConfiguration()
+		require.NotNil(t, cfg)
+		require.Contains(t, cfg.Flags, "good")
+		require.Contains(t, cfg.invalidFlags, "bad-type")
+	})
+
+	t.Run("payload without flags is still applied", func(t *testing.T) {
+		p := newDatadogProvider(ProviderConfig{})
+		cleanupProvider(t, p)
+
+		st := p.rcCallback(remoteconfig.ProductUpdate{"path": payload("")})
+		require.Equal(t, rc.ApplyStateAcknowledged, st["path"].State)
+		require.NotNil(t, p.getConfiguration())
+	})
 }
