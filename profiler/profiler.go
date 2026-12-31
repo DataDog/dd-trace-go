@@ -501,7 +501,19 @@ func (p *profiler) enabledProfileTypes() []ProfileType {
 
 // enqueueUpload pushes a batch of profiles onto the queue to be uploaded. If there is no room, it will
 // evict the oldest profile to make some. Typically a batch would be one of each enabled profile.
+//
+// When flushing on exit, it waits for room instead, so that no batch is dropped.
 func (p *profiler) enqueueUpload(bat batch) {
+	if p.cfg.flushOnExit {
+		select {
+		case <-p.exit:
+			// This can't deadlock: send keeps draining the queue until collect
+			// closes it, and each upload is bounded by the upload timeout.
+			p.out <- bat
+			return
+		default:
+		}
+	}
 	for {
 		select {
 		case p.out <- bat:
