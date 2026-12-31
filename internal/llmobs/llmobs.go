@@ -198,19 +198,25 @@ func newLLMObs(cfg *config.Config, tracer Tracer) (*LLMObs, error) {
 
 // ResolveAgentlessEnabled resolves the tri-state agentless configuration
 // (nil = not explicitly set) against the agent's advertised LLMObs support.
+// agentUnreachable reports that an agent is expected but did not answer at
+// startup. It may come up later, so agent mode is kept in that case.
 // Callers should invoke this before constructing a config.Config to pass
 // into Start.
-func ResolveAgentlessEnabled(agentlessEnabled *bool, agentSupportsLLMObs bool) (bool, error) {
-	if !agentSupportsLLMObs {
+func ResolveAgentlessEnabled(agentlessEnabled *bool, agentSupportsLLMObs, agentUnreachable bool) (bool, error) {
+	if agentUnreachable {
+		log.Debug("llmobs: agent not reachable at startup")
+	} else if !agentSupportsLLMObs {
 		log.Debug("llmobs: agent not available or does not support llmobs")
 	}
+	// Only a reachable agent without the EVP proxy rules out agent mode.
+	agentModeAvailable := agentSupportsLLMObs || agentUnreachable
 	if agentlessEnabled != nil {
-		if !*agentlessEnabled && !agentSupportsLLMObs {
+		if !*agentlessEnabled && !agentModeAvailable {
 			return false, errAgentModeNotSupported
 		}
 		return *agentlessEnabled, nil
 	}
-	resolved := !agentSupportsLLMObs
+	resolved := !agentModeAvailable
 	if resolved {
 		log.Debug("llmobs: DD_LLMOBS_AGENTLESS_ENABLED not set, defaulting to agentless mode")
 	} else {
