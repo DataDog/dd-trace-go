@@ -93,6 +93,21 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want: "fatal error: concurrent map writes",
 		},
 		{
+			name: "race_report_real_go_layout_before_fatal_traceback",
+			input: "fatal error: concurrent map writes\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x00c000012345 by goroutine 7:\n" +
+				"  main.store()\n      /tmp/race/main.go:14 +0x3c\n" +
+				"  main.racer()\n      /tmp/race/main.go:23 +0x50\n\n" +
+				"Previous write at 0x00c000012345 by main goroutine:\n" +
+				"  main.store()\n      /tmp/race/main.go:14 +0x3c\n" +
+				"  main.main()\n      /tmp/race/main.go:10 +0x7c\n\n" +
+				"Goroutine 7 (running) created at:\n" +
+				"  main.startRacer()\n      /tmp/race/main.go:19 +0x8c\n" +
+				"  main.main()\n      /tmp/race/main.go:9 +0x6c\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "fatal error: concurrent map writes",
+		},
+		{
 			name: "race_report_after_traceback_blank",
 			input: "fatal error: concurrent map writes\n\n" +
 				"==================\nWARNING: DATA RACE\nRead at 0x2 by main goroutine:\n" +

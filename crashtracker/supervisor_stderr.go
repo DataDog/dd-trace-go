@@ -151,12 +151,9 @@ func (l *stderrCrashLines) rememberRaceReport(line []byte) bool {
 		return true
 	case stderrFatalRaceAccess:
 		return l.rememberRaceAccess(line)
-	case stderrFatalRaceAccessFunction, stderrFatalRaceAccessLocation:
+	case stderrFatalRaceAccessFunction, stderrFatalRaceAccessLocation,
+		stderrFatalRaceAccessStack, stderrFatalRacePreviousFunction, stderrFatalRacePreviousLocation:
 		return l.rememberRaceAccessFrame(line)
-	case stderrFatalRaceAccessStack:
-		return l.rememberPreviousRaceAccess(line)
-	case stderrFatalRacePreviousFunction, stderrFatalRacePreviousLocation:
-		return l.rememberPreviousRaceAccessFrame(line)
 	case stderrFatalRaceBody:
 		if bytes.Equal(line, []byte(stderrRaceReportSeparator)) {
 			l.fatalState = l.raceResumeState
@@ -177,6 +174,12 @@ func (l *stderrCrashLines) rememberRaceAccess(line []byte) bool {
 }
 
 func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
+	if l.fatalState == stderrFatalRaceAccessStack {
+		if isPreviousRaceAccessLine(line) {
+			l.fatalState = stderrFatalRacePreviousFunction
+		}
+		return true
+	}
 	if isRaceStackBoundary(line) {
 		l.discardPendingFatal()
 		return true
@@ -193,26 +196,6 @@ func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
 		if isRaceStackRestoreFailureLine(line) || isRaceStackLocationLine(line) {
 			l.fatalState = stderrFatalRaceAccessStack
 		}
-	}
-	return true
-}
-
-func (l *stderrCrashLines) rememberPreviousRaceAccess(line []byte) bool {
-	switch {
-	case isPreviousRaceAccessLine(line):
-		l.fatalState = stderrFatalRacePreviousFunction
-	case isRaceStackBoundary(line):
-		l.discardPendingFatal()
-	}
-	return true
-}
-
-func (l *stderrCrashLines) rememberPreviousRaceAccessFrame(line []byte) bool {
-	if isRaceStackBoundary(line) {
-		l.discardPendingFatal()
-		return true
-	}
-	switch l.fatalState {
 	case stderrFatalRacePreviousFunction:
 		switch {
 		case isRaceStackRestoreFailureLine(line):
@@ -248,35 +231,27 @@ func (l *stderrCrashLines) discardPendingFatal() {
 	l.raceResumeState = stderrFatalNone
 }
 
-type raceAccess struct {
-	address     []byte
-	goroutineID []byte
-}
-
 func isRaceAccessLine(line []byte) bool {
-	_, ok := parseRaceAccessLine(line, "Read at 0x", "Write at 0x")
-	return ok
+	return parseRaceAccessLine(line, "Read at 0x", "Write at 0x")
 }
 
 func isPreviousRaceAccessLine(line []byte) bool {
-	_, ok := parseRaceAccessLine(line, "Previous read at 0x", "Previous write at 0x")
-	return ok
+	return parseRaceAccessLine(line, "Previous read at 0x", "Previous write at 0x")
 }
 
-func parseRaceAccessLine(line []byte, readPrefix, writePrefix string) (raceAccess, bool) {
+func parseRaceAccessLine(line []byte, readPrefix, writePrefix string) bool {
 	if !bytes.HasPrefix(line, []byte(readPrefix)) && !bytes.HasPrefix(line, []byte(writePrefix)) {
-		return raceAccess{}, false
+		return false
 	}
 	_, rest, ok := bytes.Cut(line, []byte("0x"))
 	if !ok {
-		return raceAccess{}, false
+		return false
 	}
 	address, goroutine, ok := bytes.Cut(rest, []byte(" by "))
-	access := raceAccess{address: address, goroutineID: goroutine}
-	if !ok || !isHexAddress(access.address) || !isRaceGoroutine(access.goroutineID) {
-		return raceAccess{}, false
+	if !ok || !isHexAddress(address) || !isRaceGoroutine(goroutine) {
+		return false
 	}
-	return access, true
+	return true
 }
 
 func isHexAddress(address []byte) bool {
