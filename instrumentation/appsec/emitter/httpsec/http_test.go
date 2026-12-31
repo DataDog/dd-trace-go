@@ -109,6 +109,8 @@ type blockTest struct {
 	onRequest  []wafAction
 	onResponse []wafAction
 	onBlock    []func()
+	// handle runs in the protected handler, before the response is reported.
+	handle func(http.ResponseWriter)
 }
 
 // serve serves a request on w. It returns true when the protected handler ran,
@@ -139,8 +141,11 @@ func (bt blockTest) serve(t *testing.T, w http.ResponseWriter) (handlerRan bool,
 		}
 	})
 
-	handler := WrapHandler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	handler := WrapHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		handlerRan = true
+		if bt.handle != nil {
+			bt.handle(w)
+		}
 	}), tracelib.NoopTagSetter{}, &Config{OnBlock: bt.onBlock})
 	func() {
 		defer func() { panicked = recover() }()
@@ -262,6 +267,74 @@ func TestPanickingLateBlockFinishesRequest(t *testing.T) {
 	}
 
 	requireBlockOutcome(t, client, false, true)
+}
+
+// TestBlockResponseDropsHeadersSetBeforeBlock checks that a block response
+// does not carry the headers that were already set on the response writer.
+func TestBlockResponseDropsHeadersSetBeforeBlock(t *testing.T) {
+	setHeaders := func(w http.ResponseWriter) {
+		w.Header().Set("Set-Cookie", "session=secret")
+		w.Header().Add("X-Custom", "one")
+		w.Header().Add("X-Custom", "two")
+	}
+	requireNoLeakedHeaders := func(t *testing.T, w *httptest.ResponseRecorder) {
+		t.Helper()
+		for _, name := range []string{"Set-Cookie", "X-Custom"} {
+			if got := w.Header().Values(name); len(got) != 0 {
+				t.Errorf("header %s leaked on the block response: %q", name, got)
+			}
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		action     wafAction
+		wantStatus int
+		wantHeader string
+	}{
+		"block":    {action: wafBlock, wantStatus: http.StatusForbidden, wantHeader: "Content-Type"},
+		"redirect": {action: wafRedirect, wantStatus: http.StatusSeeOther, wantHeader: "Location"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Run("set before the request block", func(t *testing.T) {
+				w := httptest.NewRecorder()
+				setHeaders(w)
+
+				handlerRan, panicked := blockTest{onRequest: []wafAction{tc.action}}.serve(t, w)
+				if panicked != nil {
+					t.Fatalf("unexpected panic: %v", panicked)
+				}
+				if handlerRan {
+					t.Fatal("the blocked handler ran")
+				}
+				if w.Code != tc.wantStatus {
+					t.Fatalf("response status = %d, want %d", w.Code, tc.wantStatus)
+				}
+				if w.Header().Get(tc.wantHeader) == "" {
+					t.Errorf("block response has no %s header", tc.wantHeader)
+				}
+				requireNoLeakedHeaders(t, w)
+			})
+
+			t.Run("set by the handler", func(t *testing.T) {
+				w := httptest.NewRecorder()
+
+				handlerRan, panicked := blockTest{onResponse: []wafAction{tc.action}, handle: setHeaders}.serve(t, w)
+				if panicked != nil {
+					t.Fatalf("unexpected panic: %v", panicked)
+				}
+				if !handlerRan {
+					t.Fatal("the handler did not run before the response block")
+				}
+				if w.Code != tc.wantStatus {
+					t.Fatalf("response status = %d, want %d", w.Code, tc.wantStatus)
+				}
+				if w.Header().Get(tc.wantHeader) == "" {
+					t.Errorf("block response has no %s header", tc.wantHeader)
+				}
+				requireNoLeakedHeaders(t, w)
+			})
+		})
+	}
 }
 
 type committedResponseWriter struct {
