@@ -7,14 +7,13 @@ package spanpointers
 
 import (
 	"context"
-	"net/http"
-	"net/url"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/middleware"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -167,32 +166,10 @@ func TestHandleS3Operation(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(ctx, "test.s3.operation")
 			ctx = awsmiddleware.SetServiceID(ctx, "S3")
 
-			// Create request
-			reqURL, _ := url.Parse("https://" + tt.bucket + ".s3.region.amazonaws.com/" + tt.key)
-			req := &smithyhttp.Request{
-				Request: &http.Request{
-					URL: reqURL,
-				},
-			}
+			ctx = SetS3ParamsOnContext(ctx, &s3.PutObjectInput{Bucket: aws.String(tt.bucket), Key: aws.String(tt.key)})
+			out := middleware.DeserializeOutput{Result: &s3.PutObjectOutput{ETag: aws.String(tt.etag)}}
 
-			// Create response
-			header := http.Header{}
-			header.Set("ETag", tt.etag)
-			res := &smithyhttp.Response{
-				Response: &http.Response{
-					Header: header,
-				},
-			}
-
-			// Create input/output
-			in := middleware.DeserializeInput{
-				Request: req,
-			}
-			out := middleware.DeserializeOutput{
-				RawResponse: res,
-			}
-
-			AddSpanPointers(ctx, in, out, span)
+			AddSpanPointers(ctx, out, span)
 			span.Finish()
 			spans := mt.FinishedSpans()
 			if tt.expectSuccess {
@@ -319,8 +296,6 @@ func TestHandleDynamoDbOperation(t *testing.T) {
 			span, ctx := tracer.StartSpanFromContext(ctx, "test.dynamodb.operation")
 			ctx = awsmiddleware.SetServiceID(ctx, "DynamoDB")
 
-			// Create input/output. TODO(@nhulston) after refactoring S3, in/out can be removed
-			in := middleware.DeserializeInput{}
 			out := middleware.DeserializeOutput{}
 
 			// Set table name and keys
@@ -345,7 +320,7 @@ func TestHandleDynamoDbOperation(t *testing.T) {
 
 			ctx = context.WithValue(ctx, DynamoDbKeyMap{}, keyMap)
 
-			AddSpanPointers(ctx, in, out, span)
+			AddSpanPointers(ctx, out, span)
 			span.Finish()
 			spans := mt.FinishedSpans()
 			if tt.expectSuccess {

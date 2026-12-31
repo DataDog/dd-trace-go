@@ -12,11 +12,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go/middleware"
-	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/DataDog/dd-trace-go/contrib/aws/aws-sdk-go-v2/v2/internal"
 
@@ -41,12 +42,14 @@ type DynamoDbTableName struct{}
 // DynamoDbKeyMap is a context key for storing DynamoDB key map
 type DynamoDbKeyMap struct{}
 
-func AddSpanPointers(context context.Context, in middleware.DeserializeInput, out middleware.DeserializeOutput, span *tracer.Span) {
-	// TODO(@nhulston) after refactoring S3, in/out can be removed
+// s3ParamsKey is a context key for storing the S3 operation input
+type s3ParamsKey struct{}
+
+func AddSpanPointers(context context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
 	serviceID := awsmiddleware.GetServiceID(context)
 	switch serviceID {
 	case "S3":
-		handleS3Operation(in, out, span)
+		handleS3Operation(context, out, span)
 	case "DynamoDB":
 		handleDynamoDbOperation(context, span)
 	}
@@ -65,21 +68,58 @@ func SetDynamoDbParamsOnContext(spanctx context.Context, params interface{}) con
 	return spanctx
 }
 
-func handleS3Operation(in middleware.DeserializeInput, out middleware.DeserializeOutput, span *tracer.Span) {
-	req, ok := in.Request.(*smithyhttp.Request)
-	if !ok {
-		return
-	}
-	res, ok := out.RawResponse.(*smithyhttp.Response)
-	if !ok {
-		return
-	}
+// SetS3ParamsOnContext stores the operation input. The bucket and key are read from it only after
+// the request, because an SDK interceptor can still change them before the input is serialized.
+func SetS3ParamsOnContext(spanctx context.Context, params interface{}) context.Context {
+	return context.WithValue(spanctx, s3ParamsKey{}, params)
+}
 
-	// URL format: https://BUCKETNAME.s3.REGION.amazonaws.com/KEYNAME?x-id=OPERATIONNAME
-	key := strings.TrimPrefix(req.URL.Path, "/")
-	bucket := strings.Split(req.URL.Host, ".")[0]
-	// the AWS SDK sometimes wraps the eTag in quotes
-	etag := strings.Trim(res.Header.Get("ETag"), "\"")
+type s3Object struct {
+	bucket, key string
+}
+
+// s3Destination returns where an S3 operation writes, or the zero value if it writes no object.
+func s3Destination(params interface{}) s3Object {
+	switch params := params.(type) {
+	case s3Object:
+		return params
+	case *s3.PutObjectInput:
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
+	case *s3.CopyObjectInput:
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
+	case *s3.CompleteMultipartUploadInput:
+		return s3Object{aws.ToString(params.Bucket), aws.ToString(params.Key)}
+	}
+	return s3Object{}
+}
+
+// SnapshotS3Destination copies the bucket and key just before the request is sent, so that an
+// interceptor that changes the input while handling the response does not affect the span pointer.
+func SnapshotS3Destination(ctx context.Context) context.Context {
+	return context.WithValue(ctx, s3ParamsKey{}, s3Destination(ctx.Value(s3ParamsKey{})))
+}
+
+func handleS3Operation(ctx context.Context, out middleware.DeserializeOutput, span *tracer.Span) {
+	object := s3Destination(ctx.Value(s3ParamsKey{}))
+	if object == (s3Object{}) {
+		// Only the operations that write an object have a span pointer.
+		return
+	}
+	bucket, key := object.bucket, object.key
+
+	var etag string
+	switch result := out.Result.(type) {
+	case *s3.PutObjectOutput:
+		etag = aws.ToString(result.ETag)
+	case *s3.CopyObjectOutput:
+		if result.CopyObjectResult != nil {
+			etag = aws.ToString(result.CopyObjectResult.ETag)
+		}
+	case *s3.CompleteMultipartUploadOutput:
+		etag = aws.ToString(result.ETag)
+	}
+	// S3 wraps the ETag in quotes.
+	etag = strings.Trim(etag, "\"")
 	if key == "" || bucket == "" || etag == "" {
 		internal.Instr.Logger().Debug("Unable to create S3 span pointer because required fields could not be found.")
 		return

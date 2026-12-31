@@ -28,6 +28,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -2171,6 +2172,114 @@ func TestHTTPURLQueryString(t *testing.T) {
 			tc.check(t, server, url)
 		})
 	}
+}
+
+func TestS3SpanPointers(t *testing.T) {
+	bucket, key := aws.String("some-bucket"), aws.String("some-key.data")
+	for _, tc := range []struct {
+		name string
+		call func(*s3.Client) error
+		want bool
+	}{
+		{name: "PutObject", want: true, call: func(c *s3.Client) error {
+			_, err := c.PutObject(context.Background(), &s3.PutObjectInput{Bucket: bucket, Key: key})
+			return err
+		}},
+		{name: "CopyObject", want: true, call: func(c *s3.Client) error {
+			_, err := c.CopyObject(context.Background(), &s3.CopyObjectInput{Bucket: bucket, Key: key, CopySource: aws.String("other/key")})
+			return err
+		}},
+		{name: "CompleteMultipartUpload", want: true, call: func(c *s3.Client) error {
+			_, err := c.CompleteMultipartUpload(context.Background(), &s3.CompleteMultipartUploadInput{Bucket: bucket, Key: key, UploadId: aws.String("id")})
+			return err
+		}},
+		{name: "GetObject", call: func(c *s3.Client) error {
+			_, err := c.GetObject(context.Background(), &s3.GetObjectInput{Bucket: bucket, Key: key})
+			return err
+		}},
+		{name: "HeadObject", call: func(c *s3.Client) error {
+			_, err := c.HeadObject(context.Background(), &s3.HeadObjectInput{Bucket: bucket, Key: key})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mt := mocktracer.Start()
+			defer mt.Stop()
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Header.Get("X-Amz-Copy-Source") != "":
+					w.Write([]byte(`<CopyObjectResult><ETag>"ab12ef34"</ETag></CopyObjectResult>`))
+				case r.Method == http.MethodPost:
+					w.Write([]byte(`<CompleteMultipartUploadResult><ETag>"ab12ef34"</ETag></CompleteMultipartUploadResult>`))
+				default:
+					w.Header().Set("ETag", `"ab12ef34"`)
+				}
+			}))
+			defer server.Close()
+
+			awsCfg := aws.Config{
+				Region:       "eu-west-1",
+				Credentials:  aws.AnonymousCredentials{},
+				BaseEndpoint: aws.String(server.URL),
+			}
+			AppendMiddleware(&awsCfg)
+			require.NoError(t, tc.call(s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true })))
+
+			spans := mt.FinishedSpans()
+			require.Len(t, spans, 1)
+			if !tc.want {
+				assert.Empty(t, spans[0].Links())
+				return
+			}
+			require.Len(t, spans[0].Links(), 1)
+			// Hash of some-bucket, some-key.data and ab12ef34 in the span pointer rules.
+			assert.Equal(t, "e721375466d4116ab551213fdea08413", spans[0].Links()[0].Attributes["ptr.hash"])
+		})
+	}
+}
+
+type rewriteS3Destination struct {
+	bucket, key *string
+}
+
+func (r rewriteS3Destination) BeforeSerialization(_ context.Context, in *smithyhttp.InterceptorContext) error {
+	params := in.Input.(*s3.PutObjectInput)
+	params.Bucket, params.Key = r.bucket, r.key
+	return nil
+}
+
+func (r rewriteS3Destination) AfterDeserialization(_ context.Context, in *smithyhttp.InterceptorContext) error {
+	in.Input.(*s3.PutObjectInput).Key = nil // as a redacting interceptor would
+	return nil
+}
+
+func TestS3SpanPointersInterceptor(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"ab12ef34"`)
+	}))
+	defer server.Close()
+
+	awsCfg := aws.Config{
+		Region:       "eu-west-1",
+		Credentials:  aws.AnonymousCredentials{},
+		BaseEndpoint: aws.String(server.URL),
+	}
+	awsCfg.Interceptors.AddBeforeSerialization(rewriteS3Destination{aws.String("some-bucket"), aws.String("some-key.data")})
+	awsCfg.Interceptors.AddAfterDeserialization(rewriteS3Destination{})
+	AppendMiddleware(&awsCfg)
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) { o.UsePathStyle = true })
+	_, err := client.PutObject(context.Background(), &s3.PutObjectInput{Bucket: aws.String("original"), Key: aws.String("original")})
+	require.NoError(t, err)
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 1)
+	require.Len(t, spans[0].Links(), 1)
+	// Hash of the rewritten destination: some-bucket, some-key.data and ab12ef34.
+	assert.Equal(t, "e721375466d4116ab551213fdea08413", spans[0].Links()[0].Attributes["ptr.hash"])
 }
 
 func TestRedactURLQuery(t *testing.T) {
