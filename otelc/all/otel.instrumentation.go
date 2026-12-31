@@ -10,6 +10,9 @@
 // github.com/DataDog/dd-trace-go/orchestrion/all/v2 does for orchestrion.
 //
 // Each import contributes the rule files sitting next to that package.
+//
+// Two packages are opt-in and must not be imported here: crashtracker and
+// instrumentation/errortrace. An application imports them itself.
 package all
 
 import (

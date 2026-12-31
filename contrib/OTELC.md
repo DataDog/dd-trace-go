@@ -70,6 +70,10 @@ a rule. Use the rule kind that fits otelc best:
 - **Code that must run inside the library package**, for example to read an unexported field:
   `inject_code`, with `add_struct_fields` and `add_file` when it needs new fields or functions. See
   [net/http](./net/http/otelc/otelc.yaml).
+- **Every function of the application with a given signature**: `inject_code` with
+  `signature_contains` and no `func`. Target `[$root, main]`: `$root` is the module being built, and
+  it does not match package `main`. `{{ .FuncReturnOfType "error" }}` gives the name of the first
+  result of that type. See [errortrace](../instrumentation/errortrace/otelc.yaml).
 - **A struct literal**: `set_fields` to set or wrap one field, `wrap_literal` to wrap the whole
   literal.
 - **A directive in user code**: `expand_directive`, as `//dd:span` does.

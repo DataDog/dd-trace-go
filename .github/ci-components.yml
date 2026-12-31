@@ -90,6 +90,7 @@ integration-suites:
     - otel_api_provider
     - otelhttp
     - profiler-autostart
+    - errortrace
     # These fail tests on purpose, so otelc.yml runs them outside gotestsum.
     # civisibility_failnow_benchmark needs -bench and is in neither lane.
     - civisibility
@@ -476,9 +477,10 @@ components:
   - id: orchestrion-generators
     why: >-
       Generates orchestrion's aspect aggregate. Nothing otelc consumes it, so
-      it keeps the orchestrion gate only.
+      it keeps the orchestrion gate. Lives in the root module with a unit test,
+      so pull-request-tests stays on.
     paths: [internal/orchestrion/generator/**]
-    gates: ["@go-hygiene", orchestrion]
+    gates: ["@go-hygiene", orchestrion, pull-request-tests]
 
   - id: orchestrion-public
     why: >-

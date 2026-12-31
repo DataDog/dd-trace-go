@@ -1,0 +1,44 @@
+# Unless explicitly stated otherwise all files in this repository are licensed
+# under the Apache License Version 2.0.
+# This product includes software developed at Datadog (https://www.datadoghq.com/).
+# Copyright 2026-present Datadog, Inc.
+---
+# otelc/all does not import this package, so error tracking is opt-in: an
+# application enables it by importing this package from its
+# otel.instrumentation.go.
+#
+# The rule has no `func`, so it reaches every function, method and function
+# literal of the application whose results include an `error`.
+#
+# `order: 100` puts this code above the code of the other rules, the same as
+# crashtracker_start, so its deferred function runs last: a //dd:span on the
+# same function finishes its span with the error before it is wrapped.
+#
+# `main` is listed too, because `$root` does not match package main.
+#
+# FIXME: when a function returns several errors, this wraps the first one, and
+# Orchestrion wraps the last one. Once otelc can select the last result of a
+# type, use that in place of FuncReturnOfType below. See
+# https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/2030
+#
+# FIXME: this also changes the Unwrap methods of the application, so a stack
+# trace can start at Unwrap and not at the function that returned the error.
+# Skip methods with the signature Unwrap() error, here and in orchestrion.yml.
+error_tracking:
+  target: [$root, main]
+  where:
+    signature_contains:
+      returns: [error]
+  do:
+    - inject_code:
+        order: 100
+        raw: |-
+          {{- with .FuncReturnOfType "error" }}
+          defer func() {
+            if {{ . }} != nil {
+              {{ . }} = __dd_errortrace.WrapN({{ . }}, 2)
+            }
+          }()
+          {{- end }}
+  imports:
+    __dd_errortrace: github.com/DataDog/dd-trace-go/v2/instrumentation/errortrace

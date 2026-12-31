@@ -8,9 +8,8 @@
 // there, and go test never builds one.
 //
 // Each otelc build here recompiles most of the dependency closure, which takes
-// minutes in CI. Only otelc-autostart and profiler-autostart use it, for the
-// rules that apply to a package main. Check a rule that applies to every package with a harness test
-// case instead.
+// minutes in CI. Use it only for a rule that needs a package main, or a module
+// of its own as errortrace does. Check any other rule with a harness test case.
 package maintest
 
 import (
@@ -121,14 +120,24 @@ func RequireOtelc(t *testing.T) {
 // such as -tags, are passed to go build.
 func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string {
 	t.Helper()
+	return BuildIn(t, moduleDir(t), pkg, withOtelc, buildArgs...)
+}
+
+// moduleDir returns the root directory of this module. The test runs in its
+// package directory, inside this module.
+func moduleDir(t *testing.T) string {
+	t.Helper()
+	gomod, err := exec.Command("go", "env", "GOMOD").Output()
+	require.NoError(t, err)
+	return filepath.Dir(strings.TrimSpace(string(gomod)))
+}
+
+// BuildIn is Build for pkg, a path relative to the root of the module in dir.
+func BuildIn(t *testing.T, dir, pkg string, withOtelc bool, buildArgs ...string) string {
+	t.Helper()
 	if withOtelc {
 		RequireOtelc(t)
 	}
-
-	// The test runs in its package directory, inside this module.
-	gomod, err := exec.Command("go", "env", "GOMOD").Output()
-	require.NoError(t, err)
-	moduleDir := filepath.Dir(strings.TrimSpace(string(gomod)))
 
 	bin := filepath.Join(t.TempDir(), "app")
 	if runtime.GOOS == "windows" {
@@ -143,7 +152,7 @@ func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string
 	} else {
 		build = exec.Command(args[0], args[1:]...)
 	}
-	build.Dir = moduleDir
+	build.Dir = dir
 	// Workspace mode resolves modules differently from the module graph otelc
 	// analyzes, so both builds are pinned to module mode.
 	build.Env = append(os.Environ(), "GOWORK=off")
@@ -164,10 +173,14 @@ func Build(t *testing.T, pkg string, withOtelc bool, buildArgs ...string) string
 // passed to go build.
 func BuildWithOrchestrion(t *testing.T, pkg string, buildArgs ...string) string {
 	t.Helper()
-	gomod, err := exec.Command("go", "env", "GOMOD").Output()
-	require.NoError(t, err)
-	moduleDir := filepath.Dir(strings.TrimSpace(string(gomod)))
+	return BuildWithOrchestrionIn(t, moduleDir(t), pkg, buildArgs...)
+}
 
+// BuildWithOrchestrionIn is BuildWithOrchestrion for pkg, a path relative to
+// the root of the module in dir. The integrations woven in are the ones
+// that module's orchestrion.tool.go enables.
+func BuildWithOrchestrionIn(t *testing.T, dir, pkg string, buildArgs ...string) string {
+	t.Helper()
 	bin := filepath.Join(t.TempDir(), "app")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
@@ -181,7 +194,7 @@ func BuildWithOrchestrion(t *testing.T, pkg string, buildArgs ...string) string 
 	} else {
 		build = exec.Command("go", append([]string{"run", "github.com/DataDog/orchestrion"}, args...)...)
 	}
-	build.Dir = moduleDir
+	build.Dir = dir
 	build.Env = append(os.Environ(), "GOWORK=off")
 	t.Log("building (slow with orchestrion: it recompiles the dependency closure)")
 	out, err := build.CombinedOutput()
