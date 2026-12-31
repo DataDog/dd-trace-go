@@ -11,15 +11,19 @@ import (
 	"database/sql/driver"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/mocktracer"
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 )
+
+type product struct{ ID int }
 
 // emptyConnector is a database/sql driver that answers every query with no rows.
 type emptyConnector struct{}
@@ -42,16 +46,102 @@ func (emptyRows) Columns() []string         { return []string{"id"} }
 func (emptyRows) Close() error              { return nil }
 func (emptyRows) Next([]driver.Value) error { return io.EOF }
 
+func openEmpty(t *testing.T, cfg *gorm.Config, opts ...Option) *gorm.DB {
+	sqlDB := sql.OpenDB(emptyConnector{})
+	t.Cleanup(func() { sqlDB.Close() })
+	cfg.DisableAutomaticPing = true
+	db, err := Open(postgres.New(postgres.Config{Conn: sqlDB}), cfg, opts...)
+	require.NoError(t, err)
+	return db
+}
+
+// assertQueriesUnder checks that n gorm spans were all started under parent.
+func assertQueriesUnder(t *testing.T, mt mocktracer.Tracer, parent *tracer.Span, n int) {
+	var queries int
+	for _, span := range mt.FinishedSpans() {
+		if span.OperationName() == "gorm.query" {
+			queries++
+			assert.Equal(t, parent.Context().SpanID(), span.ParentID())
+		}
+	}
+	assert.Equal(t, n, queries)
+}
+
 func TestReusedStatementKeepsParent(t *testing.T) {
 	mt := mocktracer.Start()
 	defer mt.Stop()
 
-	sqlDB := sql.OpenDB(emptyConnector{})
-	defer sqlDB.Close()
-	db, err := Open(postgres.New(postgres.Config{Conn: sqlDB}), &gorm.Config{DisableAutomaticPing: true})
-	require.NoError(t, err)
+	db := openEmpty(t, &gorm.Config{})
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+	query := db.WithContext(ctx).Model(&product{}).Where("id > ?", 0)
 
-	type product struct{ ID int }
+	var products []product
+	require.NoError(t, query.Find(&products).Error)
+	require.NoError(t, query.Find(&products).Error)
+	require.NoError(t, query.Find(&products).Error)
+	parent.Finish()
+
+	assertQueriesUnder(t, mt, parent, 3)
+}
+
+func TestReusedStatementAfterScopeSession(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	db := openEmpty(t, &gorm.Config{})
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+	scope := func(tx *gorm.DB) *gorm.DB { return tx.Session(&gorm.Session{Logger: tx.Logger}) }
+
+	var products []product
+	result := db.WithContext(ctx).Scopes(scope).Find(&products)
+	require.NoError(t, result.Error)
+	require.NoError(t, result.Find(&products).Error)
+	parent.Finish()
+
+	assertQueriesUnder(t, mt, parent, 2)
+}
+
+type spanLogger struct {
+	logger.Interface
+	spanIDs *[]uint64
+}
+
+func (l spanLogger) Trace(ctx context.Context, _ time.Time, _ func() (string, int64), _ error) {
+	if span, ok := tracer.SpanFromContext(ctx); ok {
+		*l.spanIDs = append(*l.spanIDs, span.Context().SpanID())
+	}
+}
+
+func TestLoggerSeesQuerySpan(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var logged []uint64
+	db := openEmpty(t, &gorm.Config{Logger: spanLogger{logger.Discard, &logged}})
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+
+	var products []product
+	require.NoError(t, db.WithContext(ctx).Find(&products).Error)
+	parent.Finish()
+
+	spans := mt.FinishedSpans()
+	require.Len(t, spans, 2)
+	assert.Equal(t, []uint64{spans[0].SpanID()}, logged)
+}
+
+func TestNestedQueryOnSameStatement(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var nested bool
+	db := openEmpty(t, &gorm.Config{}, WithCustomTag("nested", func(db *gorm.DB) any {
+		if !nested {
+			nested = true
+			var products []product
+			db.Find(&products)
+		}
+		return nil
+	}))
 	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
 	query := db.WithContext(ctx).Model(&product{}).Where("id > ?", 0)
 
@@ -61,9 +151,7 @@ func TestReusedStatementKeepsParent(t *testing.T) {
 	parent.Finish()
 
 	spans := mt.FinishedSpans()
-	require.Len(t, spans, 3)
-	for _, span := range spans[:2] {
-		assert.Equal(t, "gorm.query", span.OperationName())
-		assert.Equal(t, parent.Context().SpanID(), span.ParentID())
-	}
+	require.Len(t, spans, 4) // parent, two queries and the nested one
+	last := spans[len(spans)-2]
+	assert.Equal(t, parent.Context().SpanID(), last.ParentID())
 }

@@ -27,8 +27,23 @@ type key string
 
 const (
 	gormSpanStartTimeKey = key("dd-trace-go:span")
-	gormParentContextKey = "dd-trace-go:parent_context"
 )
+
+// querySpan records, in a statement's context, the span started for a query.
+type querySpan struct {
+	span *tracer.Span
+	// ctx is the context given to the statement for the query, and parent the
+	// one it had before.
+	ctx, parent context.Context
+	finished    bool
+}
+
+type querySpanKey struct{}
+
+func querySpanFrom(ctx context.Context) *querySpan {
+	q, _ := ctx.Value(querySpanKey{}).(*querySpan)
+	return q
+}
 
 type tracePlugin struct {
 	options []Option
@@ -152,9 +167,16 @@ func before(db *gorm.DB, operationName string, cfg *config) {
 	if !math.IsNaN(cfg.analyticsRate) {
 		opts = append(opts, tracer.Tag(ext.EventSampleRate, cfg.analyticsRate))
 	}
-	db.InstanceSet(gormParentContextKey, db.Statement.Context)
-	_, ctx := tracer.StartSpanFromContext(db.Statement.Context, operationName, opts...)
-	db.Statement.Context = ctx
+	// A statement can be reused, and keeps the context of its last query so that
+	// the GORM logger can see the query span. Do not start the next one under it.
+	parent := db.Statement.Context
+	for q := querySpanFrom(parent); q != nil && q.finished && q.ctx == parent; q = querySpanFrom(parent) {
+		parent = q.parent
+	}
+	span, ctx := tracer.StartSpanFromContext(parent, operationName, opts...)
+	q := &querySpan{span: span, parent: parent}
+	q.ctx = context.WithValue(ctx, querySpanKey{}, q)
+	db.Statement.Context = q.ctx
 }
 
 func after(db *gorm.DB, cfg *config) {
@@ -164,26 +186,28 @@ func after(db *gorm.DB, cfg *config) {
 	if db.Config == nil || db.Config.DryRun {
 		return
 	}
-	span, ok := tracer.SpanFromContext(db.Statement.Context)
-	if ok {
+	q := querySpanFrom(db.Statement.Context)
+	// A query run on the same statement from a callback leaves its own context
+	// behind, so look past it for the query that is ending.
+	for q != nil && q.finished {
+		q = querySpanFrom(q.parent)
+	}
+	if q != nil {
 		var dbErr error
 		if cfg.errCheck(db.Error) {
 			dbErr = db.Error
 		}
-		span.SetTag(ext.ResourceName, db.Statement.SQL.String())
+		q.span.SetTag(ext.ResourceName, db.Statement.SQL.String())
 
 		// process tagFns after setting the resource name to allow the resource
 		// name to be overridden
 		for key, tagFn := range cfg.tagFns {
 			if tagFn != nil {
-				span.SetTag(key, tagFn(db))
+				q.span.SetTag(key, tagFn(db))
 			}
 		}
 
-		span.Finish(tracer.WithError(dbErr))
-	}
-	// A statement can be reused, so the finished span must not stay in its context.
-	if parent, ok := db.InstanceGet(gormParentContextKey); ok {
-		db.Statement.Context = parent.(context.Context)
+		q.span.Finish(tracer.WithError(dbErr))
+		q.finished = true
 	}
 }
