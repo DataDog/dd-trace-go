@@ -931,9 +931,10 @@ func (c *samplingSnapshot) prefixedCopy(key, value string, next map[string]strin
 }
 
 type filteredCopies struct {
-	lower                     baggageValues
-	upper                     map[[2]string]bool
-	addedUpper, fallbackUpper baggageValues
+	lower         baggageValues
+	upper         map[[2]string]bool
+	addedUpper    map[string]string
+	fallbackUpper map[string][]string
 }
 
 func (copies *filteredCopies) add(value, old string, existed bool) {
@@ -945,9 +946,11 @@ func (copies *filteredCopies) add(value, old string, existed bool) {
 	}
 	if !existed {
 		if copies.addedUpper == nil {
-			copies.addedUpper = make(baggageValues)
+			copies.addedUpper = make(map[string]string)
 		}
-		copies.addedUpper[upper] = true
+		if prev, ok := copies.addedUpper[upper]; !ok || value < prev {
+			copies.addedUpper[upper] = value
+		}
 		return
 	}
 	if copies.upper == nil {
@@ -969,11 +972,11 @@ func (copies filteredCopies) decision(staged []string, value string, priority in
 		if copies.lower[strings.ToLower(label)] {
 			return true
 		}
-		if len(staged) == 0 || (len(copies.upper) == 0 && !copies.addedUpper[label]) {
+		if len(staged) == 0 || len(copies.upper) == 0 {
 			return false
 		}
 		matches := func(old string) bool {
-			return copies.upper[[2]string{old, label}] || (copies.addedUpper[label] && copies.fallbackUpper[old])
+			return copies.upper[[2]string{old, label}]
 		}
 		old := staged[len(staged)-1]
 		if matches(old) {
@@ -989,6 +992,29 @@ func (copies filteredCopies) decision(staged []string, value string, priority in
 		return false
 	}
 	return failed || matchesDecision(value, priority, true)
+}
+
+func markerLabel[T any](labels map[string]T, value string) (string, bool) {
+	if _, ok := labels[value]; ok {
+		return value, true
+	}
+	decoded, err := url.PathUnescape(value)
+	_, ok := labels[decoded]
+	return decoded, err == nil && ok
+}
+
+// Matching labels only identify candidates. A literal marker may coincide
+// with an unrelated baggage item, even on both sides of the rewrite.
+func (copies filteredCopies) fallback(staged []string, value string) ([2]string, bool) {
+	if len(staged) == 0 || len(copies.addedUpper) == 0 {
+		return [2]string{}, false
+	}
+	label, ok := markerLabel(copies.addedUpper, value)
+	if !ok {
+		return [2]string{}, false
+	}
+	old, ok := markerLabel(copies.fallbackUpper, staged[len(staged)-1])
+	return [2]string{old, copies.addedUpper[label]}, ok && old != label
 }
 
 // A literal at one priority can coincide with a copied label at another.
@@ -1018,9 +1044,10 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 	// A newly introduced selector can displace a fallback (tenant over
 	// region). Index the possible staged labels once, not per selector.
 	if len(copies.addedUpper) != 0 {
-		copies.fallbackUpper = make(baggageValues, len(c.items))
-		for _, old := range c.items {
-			copies.fallbackUpper[strings.ToUpper(old)] = true
+		copies.fallbackUpper = make(map[string][]string, len(c.items))
+		for name, old := range c.items {
+			label := strings.ToUpper(old)
+			copies.fallbackUpper[label] = append(copies.fallbackUpper[label], name)
 		}
 	}
 	type evidence struct {
@@ -1052,6 +1079,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 		preferred := known && p == forwarded
 		var varied metadata.MD
 		var isolated map[[2]string][]string
+		var fallbacks map[[2]string][]string
 		probed := false
 		record := func(key string, values []string) {
 			value := rewritten[key]
@@ -1061,10 +1089,15 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 			}
 			switch {
 			case len(values) == 0:
-				if copies.decision(before[key], value, p, varied == nil) && !(varied == nil && c.prefixedCopy(key, value, next)) {
-					e.decision = true
-				} else {
+				if !copies.decision(before[key], value, p, varied == nil) || (varied == nil && c.prefixedCopy(key, value, next)) {
 					e.copied = true
+				} else if pair, ok := copies.fallback(before[key], value); ok {
+					if fallbacks == nil {
+						fallbacks = make(map[[2]string][]string)
+					}
+					fallbacks[pair] = append(fallbacks[pair], key)
+				} else {
+					e.decision = true
 				}
 			case values[len(values)-1] != value:
 				e.copied = true
@@ -1100,6 +1133,24 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 			result := labels.inject(span, priority, next, probe, selected, keys)
 			for _, key := range keys {
 				record(key, result[key])
+			}
+		}
+		// Replay the staged selector with the real, allowlisted value.
+		// Only count a copy if this same marker follows the substitution.
+		for pair, keys := range fallbacks {
+			items := maps.Clone(c.items)
+			for _, name := range copies.fallbackUpper[pair[0]] {
+				items[name] = pair[1]
+			}
+			result := injectSnapshot(span, items, priority, keys...)
+			for _, key := range keys {
+				e := matches[key]
+				if values := result[key]; len(values) != 0 && values[0] == rewritten[key] {
+					e.copied = true
+				} else {
+					e.decision = true
+				}
+				matches[key] = e
 			}
 		}
 	})

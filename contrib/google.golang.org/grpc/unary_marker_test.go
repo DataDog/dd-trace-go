@@ -2873,6 +2873,15 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		}
 		return true
 	})
+	if p.mode == "fallback-blue" || p.mode == "fallback-keep" {
+		switch {
+		case tenant == "" && region == "blue":
+			w.Set("audit-keep", strings.ToUpper(strings.TrimPrefix(p.mode, "fallback-")))
+		case tenant == "yeſ":
+			w.Set("audit-keep", "YES")
+		}
+		return nil
+	}
 	if tenant == "" {
 		tenant = region
 	}
@@ -3153,7 +3162,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
 		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
 		"lower-rejected", "prefix-rejected", "literal-fold", "upper-fold", "literal-upper-fold",
-		"upper-fold-added", "literal-upper-fold-added",
+		"upper-fold-added", "literal-upper-fold-added", "fallback-blue-added", "fallback-keep-added",
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
@@ -3186,7 +3195,13 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			if added || mode == "added" || mode == "legacy" {
 				selector = "region"
 			}
-			span.SetBaggageItem(selector, "blue")
+			items := map[string]string{selector: "blue"}
+			if mode == "fallback-keep" {
+				items["auxiliary"] = "keep"
+			}
+			for key, value := range items {
+				span.SetBaggageItem(key, value)
+			}
 			staged := metadata.MD{}
 			require.NoError(t, tracer.Inject(span.Context(), stagedCarrier{MDCarrier: grpcutil.MDCarrier(staged)}))
 			priority, _ := span.Context().SamplingPriority()
@@ -3208,7 +3223,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				}
 			}
 			call := injectedCall{&testKratosCall{key: ext.SpanKindClient + ":" + method}, priority, staged}
-			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, map[string]string{selector: "blue"}})
+			ctx = context.WithValue(ctx, instrumentation.PackageGoKratosV3, baggageCall{call, items})
 			md := staged.Copy()
 			md.Set("baggage", "tenant=green")
 			if strings.HasPrefix(mode, "append") {
@@ -3234,8 +3249,11 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				if mode == "prefix-rejected" {
 					initial = "team-blue"
 				}
-				if mode == "upper" || mode == "upper-filtered" || mode == "upper-fold" {
+				if mode == "upper" || mode == "upper-filtered" || mode == "upper-fold" || mode == "fallback-blue" {
 					initial = "BLUE"
+				}
+				if mode == "fallback-keep" {
+					initial = "KEEP"
 				}
 				if independent {
 					require.Empty(t, staged.Get("audit-keep"))
@@ -3299,7 +3317,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				case "upper-filtered":
 					md.Set("baggage", "tenant=yes")
 					md.Set("audit-keep", "YES")
-				case "upper-fold", "literal-upper-fold":
+				case "upper-fold", "literal-upper-fold", "fallback-blue", "fallback-keep":
 					md.Set("baggage", "tenant=ye%C5%BF")
 					md.Set("audit-keep", "YES")
 				case "orphan-priority", "last-state":
@@ -3386,6 +3404,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
 			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged", "literal-fold", "literal-upper-fold",
+				"fallback-blue", "fallback-keep",
 				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent",
 				"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-staged", "opposite-unrelated", "opposite-b3", "opposite-b3multi":
 				assert.Equal(t, md, out)
