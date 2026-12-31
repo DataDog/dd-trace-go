@@ -7,6 +7,7 @@ package kafka // import "github.com/DataDog/dd-trace-go/contrib/segmentio/kafka-
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -184,7 +185,19 @@ func (w *KafkaWriter) WriteMessages(ctx context.Context, msgs ...kafka.Message) 
 	}
 	err := w.Writer.WriteMessages(traceMark(ctx, w.Writer), msgs...)
 	for i, span := range spans {
-		w.tracer.FinishProduceSpan(span, msgs[i].Partition, msgs[i].Offset, err)
+		w.tracer.FinishProduceSpan(span, msgs[i].Partition, msgs[i].Offset, messageError(err, len(msgs), i))
+	}
+	return err
+}
+
+// messageError returns the error of message i in a batch of n messages, given
+// the error of the write. kafka-go reports a partial failure as
+// kafka.WriteErrors, with one entry per message that is nil for the messages it
+// wrote. Any other error applies to the whole batch.
+func messageError(err error, n, i int) error {
+	var werrs kafka.WriteErrors
+	if errors.As(err, &werrs) && len(werrs) == n {
+		return werrs[i]
 	}
 	return err
 }

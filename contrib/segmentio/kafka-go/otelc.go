@@ -109,7 +109,7 @@ func (wt *WriterTracer) StartProduceSpans(ctx context.Context, w *kafka.Writer, 
 	}
 	return func(err error) {
 		for i, span := range spans {
-			wt.tracer.FinishProduceSpan(span, msgs[i].Partition, msgs[i].Offset, err)
+			wt.tracer.FinishProduceSpan(span, msgs[i].Partition, msgs[i].Offset, messageError(err, len(msgs), i))
 		}
 	}
 }
