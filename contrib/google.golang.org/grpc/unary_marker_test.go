@@ -2914,9 +2914,9 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 		if priority == ext.PriorityAutoKeep && tenant != "blue" {
 			tenant = "yes"
 		}
-	case "lower-rejected", "prefix-rejected", "literal-fold":
+	case "lower-rejected", "prefix-rejected", "literal-fold", "literal-upper-fold":
 		if tenant != "blue" && tenant != "İ" && tenant != "yeſ" && tenant != "green" {
-			if p.mode == "literal-fold" {
+			if p.mode == "literal-fold" || p.mode == "literal-upper-fold" {
 				return nil
 			}
 			return errors.New("unsupported tenant")
@@ -2926,9 +2926,12 @@ func (p forwardedAudit) Inject(sc *tracer.SpanContext, carrier any) error {
 			tenant = strings.ToLower(tenant)
 		case "prefix-rejected":
 			tenant = "team-" + tenant
-		case "literal-fold":
+		case "literal-fold", "literal-upper-fold":
 			if tenant != "blue" {
 				tenant = "yes"
+				if p.mode == "literal-upper-fold" {
+					tenant = "YES"
+				}
 			}
 		}
 	case "upper", "upper-filtered", "upper-fold":
@@ -3149,7 +3152,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 		"literal", "collision", "added", "legacy", "cleared", "upper", "priority-copy", "manual", "intermediate",
 		"priority-keep", "presence", "append", "append-twice", "append-priorities", "append-single",
 		"literal-filtered", "presence-unchanged", "auto-yes", "manual-green",
-		"lower-rejected", "prefix-rejected", "literal-fold", "upper-fold",
+		"lower-rejected", "prefix-rejected", "literal-fold", "upper-fold", "literal-upper-fold",
 		"literal-two", "upper-filtered", "presence-filtered", "orphan-priority", "last-state", "stale-state",
 		"literal-bit", "empty-copy", "bad-state", "bad-orphan", "opposite", "opposite-word",
 		"vendor-only", "repeated-state", "reversed-state", "region-empty", "region-word", "independent",
@@ -3294,7 +3297,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 				case "upper-filtered":
 					md.Set("baggage", "tenant=yes")
 					md.Set("audit-keep", "YES")
-				case "upper-fold":
+				case "upper-fold", "literal-upper-fold":
 					md.Set("baggage", "tenant=ye%C5%BF")
 					md.Set("audit-keep", "YES")
 				case "orphan-priority", "last-state":
@@ -3380,7 +3383,7 @@ func TestUnaryMarkerForwardedAudit(t *testing.T) {
 			out, _ := metadata.FromOutgoingContext(got)
 			assert.Equal(t, md.Get("baggage"), out.Get("baggage"))
 			switch mode {
-			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged", "literal-fold",
+			case "literal", "collision", "presence", "priority-keep", "literal-filtered", "manual-green", "presence-unchanged", "literal-fold", "literal-upper-fold",
 				"literal-two", "presence-filtered", "orphan-priority", "last-state", "literal-bit", "bad-state", "region-empty", "region-word", "independent",
 				"independent-vendor", "invalid-hint", "conflicting-hint", "superseded", "opposite-staged", "opposite-unrelated", "opposite-b3", "opposite-b3multi":
 				assert.Equal(t, md, out)

@@ -930,19 +930,38 @@ func (c *samplingSnapshot) prefixedCopy(key, value string, next map[string]strin
 	return false
 }
 
-// Probe selection uses EqualFold, but a filtered label needs evidence
-// of an actual transformation. Uppercasing yeſ yields YES, not yes.
-func filteredDecision(value string, priority int, copies baggageValues, failed bool) bool {
+type filteredCopies struct {
+	lower baggageValues
+	upper map[[2]string]bool
+}
+
+// Uppercasing yeſ yields YES, but YES can also be a literal keep.
+// Require the same uppercasing on the staged marker for that item.
+func (copies filteredCopies) decision(staged []string, value string, priority int, failed bool) bool {
 	if value == "" {
-		return !copies[""]
+		return !copies.lower[""]
 	}
 	if value == strconv.Itoa(priority) || (value == "1" && priority > 0) || (value == "0" && priority <= 0) {
 		return true
 	}
-	if copies[value] || copies[strings.ToLower(value)] {
+	isCopy := func(label string) bool {
+		if copies.lower[strings.ToLower(label)] {
+			return true
+		}
+		if len(staged) == 0 || len(copies.upper) == 0 {
+			return false
+		}
+		old := staged[len(staged)-1]
+		if copies.upper[[2]string{old, label}] {
+			return true
+		}
+		decoded, err := url.PathUnescape(old)
+		return err == nil && decoded != old && copies.upper[[2]string{decoded, label}]
+	}
+	if isCopy(value) {
 		return false
 	}
-	if decoded, err := url.PathUnescape(value); err == nil && decoded != value && (copies[decoded] || copies[strings.ToLower(decoded)]) {
+	if decoded, err := url.PathUnescape(value); err == nil && decoded != value && isCopy(decoded) {
 		return false
 	}
 	return failed || matchesDecision(value, priority, true)
@@ -963,12 +982,18 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 	}
 	probe := maps.Clone(next)
 	labels := make(probeLabels)
-	copies := make(baggageValues)
+	copies := filteredCopies{lower: make(baggageValues)}
 	for key, value := range next {
 		if old, ok := c.items[key]; unchanged || !ok || old != value {
 			probe[key] = variedValue(value)
-			copies[strings.ToLower(value)] = true
-			copies[strings.ToUpper(value)] = true
+			lower := strings.ToLower(value)
+			copies.lower[lower] = true
+			if upper := strings.ToUpper(value); ok && strings.ToLower(upper) != lower {
+				if copies.upper == nil {
+					copies.upper = make(map[[2]string]bool)
+				}
+				copies.upper[[2]string{strings.ToUpper(old), upper}] = true
+			}
 			label := foldLabel(value)
 			labels[label] = append(labels[label], key)
 		}
@@ -1011,7 +1036,7 @@ func (c *samplingSnapshot) forwardedDecision(span *tracer.Span, before, out meta
 			}
 			switch {
 			case len(values) == 0:
-				if filteredDecision(value, p, copies, varied == nil) && !(varied == nil && c.prefixedCopy(key, value, next)) {
+				if copies.decision(before[key], value, p, varied == nil) && !(varied == nil && c.prefixedCopy(key, value, next)) {
 					e.decision = true
 				} else {
 					e.copied = true
