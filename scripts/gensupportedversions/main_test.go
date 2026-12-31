@@ -70,7 +70,7 @@ func TestGenerate(t *testing.T) {
 		"contrib/aws/datadog-lambda-go/test/hello/go.mod": goMod("github.com/DataDog/dd-trace-go/v2/contrib/aws/datadog-lambda-go/test/hello"),
 	})
 
-	entries, err := generate(root, testGoVersions, fakeStdlib)
+	entries, err := generate(root, testGoVersions, nil, fakeStdlib)
 	require.NoError(t, err)
 
 	runtimes := map[string][]string{"go": testGoVersions}
@@ -135,7 +135,7 @@ func TestGenerateErrors(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()
 			writeFiles(t, root, files)
-			_, err := generate(root, testGoVersions, fakeStdlib)
+			_, err := generate(root, testGoVersions, nil, fakeStdlib)
 			assert.Error(t, err)
 		})
 	}
@@ -144,7 +144,7 @@ func TestGenerateErrors(t *testing.T) {
 // TestGenerateRepo runs the generator on the repository, so a manifest or go.mod change
 // that breaks it fails here and not only in the GitLab pipeline.
 func TestGenerateRepo(t *testing.T) {
-	entries, err := generate(filepath.Join("..", ".."), testGoVersions, isStdlib)
+	entries, err := generate(filepath.Join("..", ".."), testGoVersions, nil, isStdlib)
 	require.NoError(t, err)
 	assert.NotEmpty(t, entries)
 	seen := map[[2]string]bool{}

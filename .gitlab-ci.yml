@@ -68,9 +68,40 @@ update_central_configurations_version_range_v2:
     LANGUAGE_NAME: "golang"
     SEND_ALIASES: "true"
 
+# Downloads the versions the GitHub go get -u smoke tests passed with. On a release tag
+# it waits for the smoke run on the same commit. It never fails the pipeline: without the
+# file, supported_versions.json keeps only the go.mod versions.
+fetch-smoke-versions:
+  stage: shared-pipeline-build
+  image: registry.ddbuild.io/images/dd-octo-sts-ci-base:2025.06-1
+  tags: ["arch:amd64"]
+  timeout: 1h
+  allow_failure: true
+  needs: []
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/'
+  id_tokens:
+    DDOCTOSTS_ID_TOKEN:
+      aud: dd-octo-sts
+  before_script:
+    - dd-octo-sts token --scope DataDog/dd-trace-go --policy gitlab.github-access.smoke-versions > token.txt
+  script:
+    - GITHUB_TOKEN="$(cat token.txt)" .gitlab/fetch_smoke_versions.sh
+  after_script:
+    - dd-octo-sts revoke -t "$(cat token.txt)"
+  artifacts:
+    paths:
+      - smoke-versions.zip
+    expire_in: 1 day
+
 # The one-pipeline packaging image has no Go toolchain.
 generate-supported-versions:
   image: registry.ddbuild.io/images/mirror/golang:1.27@sha256:2920bb124f1a2e12a1d39f0cab756ae0068441ee1da7655dec7f5e374944095b
+  needs:
+    - job: fetch-smoke-versions
+      artifacts: true
+      optional: true
   variables:
     # The golang image defaults to GOTOOLCHAIN=local. Download a newer Go when go.mod needs one.
     GOTOOLCHAIN: auto

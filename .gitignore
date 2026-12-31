@@ -42,3 +42,4 @@ coverage-*.txt
 
 # Written in CI by .gitlab/generate_supported_versions.sh
 /supported_versions.json
+/smoke-versions.zip
