@@ -149,7 +149,8 @@ func (t *transport) trace(req *http.Request, perform func(*http.Request) (*http.
 		snip := http.StatusText(resp.StatusCode)
 		if !streaming {
 			body, rc, err := peek(resp.Body, resp.Header.Get("Content-Encoding"), int(resp.ContentLength), bodyCutoff)
-			if err == nil {
+			// An empty body would give an error with no message.
+			if err == nil && body != "" {
 				snip = body
 			}
 			resp.Body = rc

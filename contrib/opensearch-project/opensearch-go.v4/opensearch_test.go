@@ -107,6 +107,16 @@ func TestPerform(t *testing.T) {
 				assert.Equal(t, `{"error":"index_not_found_exception"}`, span.Tag(ext.ErrorMsg))
 			},
 		},
+		{
+			name:   "error status without body",
+			status: http.StatusNotFound,
+			method: http.MethodHead,
+			path:   "/missing-index",
+			assertSpan: func(t *testing.T, span *mocktracer.Span) {
+				assert.Equal(t, "404", span.Tag(ext.HTTPCode))
+				assert.Equal(t, http.StatusText(http.StatusNotFound), span.Tag(ext.ErrorMsg))
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

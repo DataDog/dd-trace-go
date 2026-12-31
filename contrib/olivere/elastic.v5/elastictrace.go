@@ -92,7 +92,8 @@ func (t *httpTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	} else if res.StatusCode < 200 || res.StatusCode > 299 {
 		// HTTP error
 		snip, rc, err := peek(res.Body, res.Header.Get("Content-Encoding"), int(res.ContentLength), bodyCutoff)
-		if err != nil {
+		if err != nil || snip == "" {
+			// An empty body would give an error with no message.
 			snip = http.StatusText(res.StatusCode)
 		}
 		span.SetTag(ext.Error, errors.New(snip))
