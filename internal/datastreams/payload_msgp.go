@@ -845,6 +845,102 @@ func (z *StatsPoint) DecodeMsg(dc *msgp.Reader) (err error) {
 				}
 				z.TimestampType = TimestampType(zb0003)
 			}
+		case "UpstreamHops":
+			var zb0004 uint32
+			zb0004, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "UpstreamHops")
+				return
+			}
+			if cap(z.UpstreamHops) >= int(zb0004) {
+				z.UpstreamHops = (z.UpstreamHops)[:zb0004]
+			} else {
+				z.UpstreamHops = make([]UpstreamHop, zb0004)
+			}
+			for za0002 := range z.UpstreamHops {
+				var zb0005 uint32
+				zb0005, err = dc.ReadMapHeader()
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamHops", za0002)
+					return
+				}
+				for zb0005 > 0 {
+					zb0005--
+					field, err = dc.ReadMapKeyPtr()
+					if err != nil {
+						err = msgp.WrapError(err, "UpstreamHops", za0002)
+						return
+					}
+					switch msgp.UnsafeString(field) {
+					case "HopsBack":
+						z.UpstreamHops[za0002].HopsBack, err = dc.ReadUint8()
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamHops", za0002, "HopsBack")
+							return
+						}
+					case "Sketch":
+						z.UpstreamHops[za0002].Sketch, err = dc.ReadBytes(z.UpstreamHops[za0002].Sketch)
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamHops", za0002, "Sketch")
+							return
+						}
+					default:
+						err = dc.Skip()
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamHops", za0002)
+							return
+						}
+					}
+				}
+			}
+		case "UpstreamCumulative":
+			var zb0006 uint32
+			zb0006, err = dc.ReadArrayHeader()
+			if err != nil {
+				err = msgp.WrapError(err, "UpstreamCumulative")
+				return
+			}
+			if cap(z.UpstreamCumulative) >= int(zb0006) {
+				z.UpstreamCumulative = (z.UpstreamCumulative)[:zb0006]
+			} else {
+				z.UpstreamCumulative = make([]UpstreamHop, zb0006)
+			}
+			for za0003 := range z.UpstreamCumulative {
+				var zb0007 uint32
+				zb0007, err = dc.ReadMapHeader()
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamCumulative", za0003)
+					return
+				}
+				for zb0007 > 0 {
+					zb0007--
+					field, err = dc.ReadMapKeyPtr()
+					if err != nil {
+						err = msgp.WrapError(err, "UpstreamCumulative", za0003)
+						return
+					}
+					switch msgp.UnsafeString(field) {
+					case "HopsBack":
+						z.UpstreamCumulative[za0003].HopsBack, err = dc.ReadUint8()
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamCumulative", za0003, "HopsBack")
+							return
+						}
+					case "Sketch":
+						z.UpstreamCumulative[za0003].Sketch, err = dc.ReadBytes(z.UpstreamCumulative[za0003].Sketch)
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamCumulative", za0003, "Sketch")
+							return
+						}
+					default:
+						err = dc.Skip()
+						if err != nil {
+							err = msgp.WrapError(err, "UpstreamCumulative", za0003)
+							return
+						}
+					}
+				}
+			}
 		default:
 			err = dc.Skip()
 			if err != nil {
@@ -858,83 +954,173 @@ func (z *StatsPoint) DecodeMsg(dc *msgp.Reader) (err error) {
 
 // EncodeMsg implements msgp.Encodable
 func (z *StatsPoint) EncodeMsg(en *msgp.Writer) (err error) {
-	// map header, size 7
-	// write "EdgeTags"
-	err = en.Append(0x87, 0xa8, 0x45, 0x64, 0x67, 0x65, 0x54, 0x61, 0x67, 0x73)
+	// check for omitted fields
+	zb0001Len := uint32(9)
+	var zb0001Mask uint16 /* 9 bits */
+	_ = zb0001Mask
+	if z.UpstreamHops == nil {
+		zb0001Len--
+		zb0001Mask |= 0x80
+	}
+	if z.UpstreamCumulative == nil {
+		zb0001Len--
+		zb0001Mask |= 0x100
+	}
+	// variable map header, size zb0001Len
+	err = en.Append(0x80 | uint8(zb0001Len))
 	if err != nil {
 		return
 	}
-	err = en.WriteArrayHeader(uint32(len(z.EdgeTags)))
-	if err != nil {
-		err = msgp.WrapError(err, "EdgeTags")
-		return
-	}
-	for za0001 := range z.EdgeTags {
-		err = en.WriteString(z.EdgeTags[za0001])
+
+	// skip if no fields are to be emitted
+	if zb0001Len != 0 {
+		// write "EdgeTags"
+		err = en.Append(0xa8, 0x45, 0x64, 0x67, 0x65, 0x54, 0x61, 0x67, 0x73)
 		if err != nil {
-			err = msgp.WrapError(err, "EdgeTags", za0001)
 			return
 		}
-	}
-	// write "Hash"
-	err = en.Append(0xa4, 0x48, 0x61, 0x73, 0x68)
-	if err != nil {
-		return
-	}
-	err = en.WriteUint64(z.Hash)
-	if err != nil {
-		err = msgp.WrapError(err, "Hash")
-		return
-	}
-	// write "ParentHash"
-	err = en.Append(0xaa, 0x50, 0x61, 0x72, 0x65, 0x6e, 0x74, 0x48, 0x61, 0x73, 0x68)
-	if err != nil {
-		return
-	}
-	err = en.WriteUint64(z.ParentHash)
-	if err != nil {
-		err = msgp.WrapError(err, "ParentHash")
-		return
-	}
-	// write "PathwayLatency"
-	err = en.Append(0xae, 0x50, 0x61, 0x74, 0x68, 0x77, 0x61, 0x79, 0x4c, 0x61, 0x74, 0x65, 0x6e, 0x63, 0x79)
-	if err != nil {
-		return
-	}
-	err = en.WriteBytes(z.PathwayLatency)
-	if err != nil {
-		err = msgp.WrapError(err, "PathwayLatency")
-		return
-	}
-	// write "EdgeLatency"
-	err = en.Append(0xab, 0x45, 0x64, 0x67, 0x65, 0x4c, 0x61, 0x74, 0x65, 0x6e, 0x63, 0x79)
-	if err != nil {
-		return
-	}
-	err = en.WriteBytes(z.EdgeLatency)
-	if err != nil {
-		err = msgp.WrapError(err, "EdgeLatency")
-		return
-	}
-	// write "PayloadSize"
-	err = en.Append(0xab, 0x50, 0x61, 0x79, 0x6c, 0x6f, 0x61, 0x64, 0x53, 0x69, 0x7a, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteBytes(z.PayloadSize)
-	if err != nil {
-		err = msgp.WrapError(err, "PayloadSize")
-		return
-	}
-	// write "TimestampType"
-	err = en.Append(0xad, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70, 0x54, 0x79, 0x70, 0x65)
-	if err != nil {
-		return
-	}
-	err = en.WriteString(string(z.TimestampType))
-	if err != nil {
-		err = msgp.WrapError(err, "TimestampType")
-		return
+		err = en.WriteArrayHeader(uint32(len(z.EdgeTags)))
+		if err != nil {
+			err = msgp.WrapError(err, "EdgeTags")
+			return
+		}
+		for za0001 := range z.EdgeTags {
+			err = en.WriteString(z.EdgeTags[za0001])
+			if err != nil {
+				err = msgp.WrapError(err, "EdgeTags", za0001)
+				return
+			}
+		}
+		// write "Hash"
+		err = en.Append(0xa4, 0x48, 0x61, 0x73, 0x68)
+		if err != nil {
+			return
+		}
+		err = en.WriteUint64(z.Hash)
+		if err != nil {
+			err = msgp.WrapError(err, "Hash")
+			return
+		}
+		// write "ParentHash"
+		err = en.Append(0xaa, 0x50, 0x61, 0x72, 0x65, 0x6e, 0x74, 0x48, 0x61, 0x73, 0x68)
+		if err != nil {
+			return
+		}
+		err = en.WriteUint64(z.ParentHash)
+		if err != nil {
+			err = msgp.WrapError(err, "ParentHash")
+			return
+		}
+		// write "PathwayLatency"
+		err = en.Append(0xae, 0x50, 0x61, 0x74, 0x68, 0x77, 0x61, 0x79, 0x4c, 0x61, 0x74, 0x65, 0x6e, 0x63, 0x79)
+		if err != nil {
+			return
+		}
+		err = en.WriteBytes(z.PathwayLatency)
+		if err != nil {
+			err = msgp.WrapError(err, "PathwayLatency")
+			return
+		}
+		// write "EdgeLatency"
+		err = en.Append(0xab, 0x45, 0x64, 0x67, 0x65, 0x4c, 0x61, 0x74, 0x65, 0x6e, 0x63, 0x79)
+		if err != nil {
+			return
+		}
+		err = en.WriteBytes(z.EdgeLatency)
+		if err != nil {
+			err = msgp.WrapError(err, "EdgeLatency")
+			return
+		}
+		// write "PayloadSize"
+		err = en.Append(0xab, 0x50, 0x61, 0x79, 0x6c, 0x6f, 0x61, 0x64, 0x53, 0x69, 0x7a, 0x65)
+		if err != nil {
+			return
+		}
+		err = en.WriteBytes(z.PayloadSize)
+		if err != nil {
+			err = msgp.WrapError(err, "PayloadSize")
+			return
+		}
+		// write "TimestampType"
+		err = en.Append(0xad, 0x54, 0x69, 0x6d, 0x65, 0x73, 0x74, 0x61, 0x6d, 0x70, 0x54, 0x79, 0x70, 0x65)
+		if err != nil {
+			return
+		}
+		err = en.WriteString(string(z.TimestampType))
+		if err != nil {
+			err = msgp.WrapError(err, "TimestampType")
+			return
+		}
+		if (zb0001Mask & 0x80) == 0 { // if not omitted
+			// write "UpstreamHops"
+			err = en.Append(0xac, 0x55, 0x70, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d, 0x48, 0x6f, 0x70, 0x73)
+			if err != nil {
+				return
+			}
+			err = en.WriteArrayHeader(uint32(len(z.UpstreamHops)))
+			if err != nil {
+				err = msgp.WrapError(err, "UpstreamHops")
+				return
+			}
+			for za0002 := range z.UpstreamHops {
+				// map header, size 2
+				// write "HopsBack"
+				err = en.Append(0x82, 0xa8, 0x48, 0x6f, 0x70, 0x73, 0x42, 0x61, 0x63, 0x6b)
+				if err != nil {
+					return
+				}
+				err = en.WriteUint8(z.UpstreamHops[za0002].HopsBack)
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamHops", za0002, "HopsBack")
+					return
+				}
+				// write "Sketch"
+				err = en.Append(0xa6, 0x53, 0x6b, 0x65, 0x74, 0x63, 0x68)
+				if err != nil {
+					return
+				}
+				err = en.WriteBytes(z.UpstreamHops[za0002].Sketch)
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamHops", za0002, "Sketch")
+					return
+				}
+			}
+		}
+		if (zb0001Mask & 0x100) == 0 { // if not omitted
+			// write "UpstreamCumulative"
+			err = en.Append(0xb2, 0x55, 0x70, 0x73, 0x74, 0x72, 0x65, 0x61, 0x6d, 0x43, 0x75, 0x6d, 0x75, 0x6c, 0x61, 0x74, 0x69, 0x76, 0x65)
+			if err != nil {
+				return
+			}
+			err = en.WriteArrayHeader(uint32(len(z.UpstreamCumulative)))
+			if err != nil {
+				err = msgp.WrapError(err, "UpstreamCumulative")
+				return
+			}
+			for za0003 := range z.UpstreamCumulative {
+				// map header, size 2
+				// write "HopsBack"
+				err = en.Append(0x82, 0xa8, 0x48, 0x6f, 0x70, 0x73, 0x42, 0x61, 0x63, 0x6b)
+				if err != nil {
+					return
+				}
+				err = en.WriteUint8(z.UpstreamCumulative[za0003].HopsBack)
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamCumulative", za0003, "HopsBack")
+					return
+				}
+				// write "Sketch"
+				err = en.Append(0xa6, 0x53, 0x6b, 0x65, 0x74, 0x63, 0x68)
+				if err != nil {
+					return
+				}
+				err = en.WriteBytes(z.UpstreamCumulative[za0003].Sketch)
+				if err != nil {
+					err = msgp.WrapError(err, "UpstreamCumulative", za0003, "Sketch")
+					return
+				}
+			}
+		}
 	}
 	return
 }
@@ -945,7 +1131,14 @@ func (z *StatsPoint) Msgsize() (s int) {
 	for za0001 := range z.EdgeTags {
 		s += msgp.StringPrefixSize + len(z.EdgeTags[za0001])
 	}
-	s += 5 + msgp.Uint64Size + 11 + msgp.Uint64Size + 15 + msgp.BytesPrefixSize + len(z.PathwayLatency) + 12 + msgp.BytesPrefixSize + len(z.EdgeLatency) + 12 + msgp.BytesPrefixSize + len(z.PayloadSize) + 14 + msgp.StringPrefixSize + len(string(z.TimestampType))
+	s += 5 + msgp.Uint64Size + 11 + msgp.Uint64Size + 15 + msgp.BytesPrefixSize + len(z.PathwayLatency) + 12 + msgp.BytesPrefixSize + len(z.EdgeLatency) + 12 + msgp.BytesPrefixSize + len(z.PayloadSize) + 14 + msgp.StringPrefixSize + len(string(z.TimestampType)) + 13 + msgp.ArrayHeaderSize
+	for za0002 := range z.UpstreamHops {
+		s += 1 + 9 + msgp.Uint8Size + 7 + msgp.BytesPrefixSize + len(z.UpstreamHops[za0002].Sketch)
+	}
+	s += 19 + msgp.ArrayHeaderSize
+	for za0003 := range z.UpstreamCumulative {
+		s += 1 + 9 + msgp.Uint8Size + 7 + msgp.BytesPrefixSize + len(z.UpstreamCumulative[za0003].Sketch)
+	}
 	return
 }
 
@@ -976,5 +1169,78 @@ func (z TimestampType) EncodeMsg(en *msgp.Writer) (err error) {
 // Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
 func (z TimestampType) Msgsize() (s int) {
 	s = msgp.StringPrefixSize + len(string(z))
+	return
+}
+
+// DecodeMsg implements msgp.Decodable
+func (z *UpstreamHop) DecodeMsg(dc *msgp.Reader) (err error) {
+	var field []byte
+	_ = field
+	var zb0001 uint32
+	zb0001, err = dc.ReadMapHeader()
+	if err != nil {
+		err = msgp.WrapError(err)
+		return
+	}
+	for zb0001 > 0 {
+		zb0001--
+		field, err = dc.ReadMapKeyPtr()
+		if err != nil {
+			err = msgp.WrapError(err)
+			return
+		}
+		switch msgp.UnsafeString(field) {
+		case "HopsBack":
+			z.HopsBack, err = dc.ReadUint8()
+			if err != nil {
+				err = msgp.WrapError(err, "HopsBack")
+				return
+			}
+		case "Sketch":
+			z.Sketch, err = dc.ReadBytes(z.Sketch)
+			if err != nil {
+				err = msgp.WrapError(err, "Sketch")
+				return
+			}
+		default:
+			err = dc.Skip()
+			if err != nil {
+				err = msgp.WrapError(err)
+				return
+			}
+		}
+	}
+	return
+}
+
+// EncodeMsg implements msgp.Encodable
+func (z *UpstreamHop) EncodeMsg(en *msgp.Writer) (err error) {
+	// map header, size 2
+	// write "HopsBack"
+	err = en.Append(0x82, 0xa8, 0x48, 0x6f, 0x70, 0x73, 0x42, 0x61, 0x63, 0x6b)
+	if err != nil {
+		return
+	}
+	err = en.WriteUint8(z.HopsBack)
+	if err != nil {
+		err = msgp.WrapError(err, "HopsBack")
+		return
+	}
+	// write "Sketch"
+	err = en.Append(0xa6, 0x53, 0x6b, 0x65, 0x74, 0x63, 0x68)
+	if err != nil {
+		return
+	}
+	err = en.WriteBytes(z.Sketch)
+	if err != nil {
+		err = msgp.WrapError(err, "Sketch")
+		return
+	}
+	return
+}
+
+// Msgsize returns an upper bound estimate of the number of bytes occupied by the serialized message
+func (z *UpstreamHop) Msgsize() (s int) {
+	s = 1 + 9 + msgp.Uint8Size + 7 + msgp.BytesPrefixSize + len(z.Sketch)
 	return
 }
