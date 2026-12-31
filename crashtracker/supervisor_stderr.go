@@ -174,10 +174,8 @@ func (l *stderrCrashLines) rememberRaceAccess(line []byte) bool {
 }
 
 func (l *stderrCrashLines) rememberRaceAccessFrame(line []byte) bool {
-	if l.fatalState == stderrFatalRaceAccessStack {
-		if isPreviousRaceAccessLine(line) {
-			l.fatalState = stderrFatalRacePreviousFunction
-		}
+	if l.fatalState == stderrFatalRaceAccessStack && isPreviousRaceAccessLine(line) {
+		l.fatalState = stderrFatalRacePreviousFunction
 		return true
 	}
 	if isRaceStackBoundary(line) {

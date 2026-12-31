@@ -142,6 +142,15 @@ func TestStderrLineScannerRejectsUnvalidatedFatalLines(t *testing.T) {
 			want: "",
 		},
 		{
+			name: "race_report_boundary_discards_incomplete_previous_access",
+			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
+				"Write at 0x1 by goroutine 7:\n  main.writeMap()\n    /app/main.go:10 +0x1\n" +
+				"==================\nWARNING: DATA RACE\n" +
+				"Previous write at 0x2 by goroutine 9:\n  main.writeMap()\n    /app/main.go:11 +0x1\n" +
+				"==================\n\ngoroutine 5 [running]:\n",
+			want: "",
+		},
+		{
 			name: "empty_race_report_does_not_confirm_fatal",
 			input: "fatal error: unrelated log\n==================\nWARNING: DATA RACE\n" +
 				"==================\n\ngoroutine 5 [running]:\n",
