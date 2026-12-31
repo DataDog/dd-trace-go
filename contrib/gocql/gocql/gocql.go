@@ -12,6 +12,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/ext"
@@ -167,9 +168,15 @@ func (tq *Query) WithContext(ctx context.Context) *Query {
 
 // WithWrapOptions applies the given set of options to the query.
 func (tq *Query) WithWrapOptions(opts ...WrapOption) *Query {
-	for _, fn := range opts {
-		fn.apply(tq.params.config)
+	if len(opts) == 0 {
+		return tq
 	}
+	// Iters that are still open keep the config they started with.
+	cfg := *tq.params.config
+	for _, fn := range opts {
+		fn.apply(&cfg)
+	}
+	tq.params.config = &cfg
 	return tq
 }
 
@@ -223,7 +230,9 @@ func (tq *Query) ScanCAS(dest ...interface{}) (applied bool, err error) {
 // native gocql types instead of wrapped types.
 type Iter struct {
 	*gocql.Iter
-	span *tracer.Span
+	span   *tracer.Span
+	params params
+	closed int32
 }
 
 // Iter starts a new span at query.Iter call.
@@ -237,7 +246,7 @@ func (tq *Query) Iter() *Iter {
 	if len(columns) > 0 {
 		span.SetTag(ext.CassandraKeyspace, columns[0].Keyspace)
 	}
-	tIter := &Iter{iter, span}
+	tIter := &Iter{Iter: iter, span: span, params: tq.params}
 	if tIter.Host() != nil {
 		tIter.span.SetTag(ext.TargetHost, tIter.Iter.Host().HostID())
 		tIter.span.SetTag(ext.TargetPort, strconv.Itoa(tIter.Iter.Host().Port()))
@@ -257,10 +266,10 @@ func (tq *Query) Iter() *Iter {
 // Close closes the Iter and finish the span created on Iter call.
 func (tIter *Iter) Close() error {
 	err := tIter.Iter.Close()
-	if err != nil {
-		tIter.span.SetTag(ext.Error, err)
+	// Close can be called more than once, the error check must run once per request.
+	if atomic.CompareAndSwapInt32(&tIter.closed, 0, 1) {
+		finishSpan(tIter.span, err, tIter.params)
 	}
-	tIter.span.Finish()
 	return err
 }
 
@@ -270,7 +279,8 @@ func (tIter *Iter) Close() error {
 // native gocql types instead of wrapped types.
 type Scanner struct {
 	gocql.Scanner
-	span *tracer.Span
+	span   *tracer.Span
+	params params
 }
 
 // Scanner returns a row Scanner which provides an interface to scan rows in a
@@ -280,16 +290,14 @@ func (tIter *Iter) Scanner() gocql.Scanner {
 	return &Scanner{
 		Scanner: tIter.Iter.Scanner(),
 		span:    tIter.span,
+		params:  tIter.params,
 	}
 }
 
 // Err calls the wrapped Scanner.Err, releasing the Scanner resources and closing the span.
 func (s *Scanner) Err() error {
 	err := s.Scanner.Err()
-	if err != nil {
-		s.span.SetTag(ext.Error, err)
-	}
-	s.span.Finish()
+	finishSpan(s.span, err, s.params)
 	return err
 }
 
@@ -443,7 +451,8 @@ func finishSpan(span *tracer.Span, err error, p params) {
 	if !p.finishTime.IsZero() {
 		opts = append(opts, tracer.FinishTime(p.finishTime))
 	}
-	if p.config.noDebugStack {
+	// Iter and Scanner values built outside this package have no config.
+	if p.config != nil && p.config.noDebugStack {
 		opts = append(opts, tracer.NoDebugStack())
 	}
 	span.Finish(opts...)
