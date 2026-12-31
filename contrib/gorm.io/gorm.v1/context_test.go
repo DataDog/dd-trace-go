@@ -155,3 +155,68 @@ func TestNestedQueryOnSameStatement(t *testing.T) {
 	last := spans[len(spans)-2]
 	assert.Equal(t, parent.Context().SpanID(), last.ParentID())
 }
+
+func TestReusedStatementWithDerivedContext(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	type key struct{}
+	db := openEmpty(t, &gorm.Config{})
+	parent, ctx := tracer.StartSpanFromContext(context.Background(), "parent")
+
+	var products []product
+	result := db.WithContext(ctx).Find(&products)
+	require.NoError(t, result.Error)
+
+	derived, cancel := context.WithTimeout(context.WithValue(result.Statement.Context, key{}, "v"), time.Minute)
+	defer cancel()
+	result.Statement.Context = derived
+	require.NoError(t, result.Find(&products).Error)
+	require.NoError(t, result.Find(&products).Error)
+	parent.Finish()
+
+	assertQueriesUnder(t, mt, parent, 3)
+	assert.Equal(t, "v", result.Statement.Context.Value(key{}))
+	_, ok := result.Statement.Context.Deadline()
+	assert.True(t, ok)
+}
+
+func TestNoHooksWithoutSpan(t *testing.T) {
+	var calls int
+	db := openEmpty(t, &gorm.Config{}, WithCustomTag("tag", func(*gorm.DB) any {
+		calls++
+		return nil
+	}))
+
+	var products []product
+	result := db.Find(&products)
+	require.NoError(t, result.Error)
+	assert.Zero(t, calls)
+	// The record must still be closed, or reusing the statement stacks contexts.
+	assert.True(t, querySpanFrom(result.Statement.Context).finished.Load())
+}
+
+// Run with -race.
+func TestQueryContextSharedAcrossGoroutines(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	done := make(chan error)
+	var started bool
+	var db *gorm.DB
+	db = openEmpty(t, &gorm.Config{}, WithCustomTag("async", func(tx *gorm.DB) any {
+		if !started {
+			started = true
+			ctx := tx.Statement.Context
+			go func() {
+				var products []product
+				done <- db.WithContext(ctx).Find(&products).Error
+			}()
+		}
+		return nil
+	}))
+
+	var products []product
+	require.NoError(t, db.Find(&products).Error)
+	require.NoError(t, <-done)
+}
