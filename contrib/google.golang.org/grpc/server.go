@@ -96,6 +96,22 @@ const (
 	tagMethodOriginal     = "rpc.method_original"
 )
 
+// registeredMethodsFunc builds the set of registered full method names once,
+// on first use. gRPC forbids RegisterService after Serve starts, so the set is
+// stable for the life of the server.
+func registeredMethodsFunc(serviceInfo func() map[string]grpc.ServiceInfo) func() map[string]struct{} {
+	return sync.OnceValue(func() map[string]struct{} {
+		info := serviceInfo()
+		methods := make(map[string]struct{})
+		for svc, si := range info {
+			for _, m := range si.Methods {
+				methods["/"+svc+"/"+m.Name] = struct{}{}
+			}
+		}
+		return methods
+	})
+}
+
 // isUnknownServiceCall reports whether grpc.UnknownServiceHandler serves the
 // call. gRPC invokes that handler with a nil server and a bidi stream. A
 // registered method with a nil implementation looks the same, so this function
@@ -128,18 +144,7 @@ func StreamServerInterceptor(opts ...Option) grpc.StreamServerInterceptor {
 	instr.Logger().Debug("contrib/google.golang.org/grpc: Configuring StreamServerInterceptor: %#v", cfg)
 	var registeredMethods func() map[string]struct{}
 	if cfg.serviceInfo != nil {
-		// gRPC forbids RegisterService after Serve starts. Build the set of
-		// registered full method names once on the first nil-server bidi call.
-		registeredMethods = sync.OnceValue(func() map[string]struct{} {
-			info := cfg.serviceInfo()
-			methods := make(map[string]struct{})
-			for svc, si := range info {
-				for _, m := range si.Methods {
-					methods["/"+svc+"/"+m.Name] = struct{}{}
-				}
-			}
-			return methods
-		})
+		registeredMethods = registeredMethodsFunc(cfg.serviceInfo)
 	}
 	return func(srv interface{}, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
 		ctx := ss.Context()

@@ -7,7 +7,9 @@ package grpc
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/DataDog/dd-trace-go/instrumentation/testutils/grpc/v2/fixturepb"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/instrumentation"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/stats"
@@ -129,4 +132,76 @@ func newServerStatsHandlerTestServer(statsHandler stats.Handler) (*rig, error) {
 			grpc.WithInsecure(),
 		},
 	)
+}
+
+// TestUnknownServiceHandlerStatsResourceName checks that calls served by
+// grpc.UnknownServiceHandler do not use the client-chosen method as the span
+// resource name of the call span created by NewServerStatsHandler, which would
+// make resource cardinality unbounded (#5813). The stream interceptor half was
+// fixed in #5888; the stats handler sees no handler information, so it can only
+// tell the two apart through WithServiceInfo.
+func TestUnknownServiceHandlerStatsResourceName(t *testing.T) {
+	mt := mocktracer.Start()
+	defer mt.Stop()
+
+	var serviceInfoCalls atomic.Int32
+	var server *grpc.Server
+	statsHandler := NewServerStatsHandler(WithServiceInfo(func() map[string]grpc.ServiceInfo {
+		serviceInfoCalls.Add(1)
+		return server.GetServiceInfo()
+	}))
+	rig, err := newRigWithInterceptors(
+		[]grpc.ServerOption{
+			grpc.StatsHandler(statsHandler),
+			grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+				return status.Error(codes.Unimplemented, "catch-all")
+			}),
+		},
+		[]grpc.DialOption{grpc.WithInsecure()},
+	)
+	require.NoError(t, err)
+	server = rig.server
+	defer rig.Close()
+
+	// A registered method keeps its own resource name.
+	_, err = rig.client.Ping(context.Background(), &fixturepb.FixtureRequest{Name: "name"})
+	require.NoError(t, err)
+
+	// Unregistered methods are served by the catch-all handler.
+	methods := []string{"/junk.A/One", "/junk.B/Two", "/junk.C/Three"}
+	for _, m := range methods {
+		_ = rig.conn.Invoke(context.Background(), m, &fixturepb.FixtureRequest{}, &fixturepb.FixtureReply{})
+	}
+
+	// The client can see the final status before the server records the span
+	// for the call, so wait for one span per call before reading them. The wait
+	// is bounded so a missing span fails the test instead of hanging it.
+	want := len(methods) + 1
+	var spans []*mocktracer.Span
+	require.Eventually(t, func() bool {
+		spans = spans[:0]
+		for _, s := range mt.FinishedSpans() {
+			if s.OperationName() == "grpc.server" {
+				spans = append(spans, s)
+			}
+		}
+		return len(spans) >= want
+	}, 5*time.Second, 10*time.Millisecond, "expected %d grpc.server spans", want)
+
+	resources := map[any]struct{}{}
+	originalMethods := map[string]struct{}{}
+	for _, s := range spans {
+		resources[s.Tag(ext.ResourceName)] = struct{}{}
+		if original, ok := s.Tag(tagMethodOriginal).(string); ok {
+			originalMethods[original] = struct{}{}
+		}
+	}
+	require.NotEmpty(t, resources)
+	for _, m := range methods {
+		assert.NotContains(t, resources, m, "client-chosen method must not become the resource name")
+		assert.Contains(t, originalMethods, m, "the requested method must stay in rpc.method_original")
+	}
+	assert.Contains(t, resources, "/grpc.Fixture/Ping", "a registered method keeps its own resource name")
+	assert.Contains(t, resources, resourceUnknownMethod, "unknown-service calls share one resource name")
+	assert.EqualValues(t, 1, serviceInfoCalls.Load(), "the WithServiceInfo callback runs once")
 }
