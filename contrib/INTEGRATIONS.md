@@ -88,6 +88,7 @@ step fails.
 - `example_test.go` holds the godoc examples, see [Testing](#10-testing).
 - `orchestrion.yml` and the `otelc/` module define auto-instrumentation, see
   [section 9](#9-auto-instrumentation).
+- `manifest.yaml` describes what the integration instruments, see [MANIFESTS.md](./MANIFESTS.md).
 - Keep the number of files small. Split further only along clear boundaries, for example a client and
   a server file (`net/http`), or producer and consumer files (messaging libraries).
 - Put tests next to the code they cover. Tests for `foo.go` go in `foo_test.go`.
@@ -440,7 +441,9 @@ Run these in order and commit every change they produce. CI fails on a non-clean
    `go.mod`, such as `contrib/os/otelc`, or to override the inherited list. Add suites outside
    `contrib/` without a `*/otelc` entry to `integration-suites.otelc-extra-suites`. Do not edit
    `.github/workflows/otelc.yml`. See [Wiring the module in](./OTELC.md#wiring-the-module-in).
-7. If a public module (such as `orchestrion/all` or `otelc/all`) requires your new module at the
+7. If you added or changed a `manifest.yaml`, validate it against the public v1 JSON Schema. CI does
+   not do this for you. See [Validate a manifest](./MANIFESTS.md#validate-a-manifest).
+8. If a public module (such as `orchestrion/all` or `otelc/all`) requires your new module at the
    base branch `version.Tag`, tag the new module and push the tag. The tag is `<module dir>/<version>`,
    for example `contrib/connectrpc.com/connect.v2/v2.N.0-dev` on `main`. The `Required Module Tags`
    check verifies that the tag exists on `origin` and that its module tree matches the pull request
