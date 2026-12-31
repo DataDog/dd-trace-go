@@ -234,6 +234,10 @@ func newProfiler(opts ...Option) (*profiler, error) {
 	if cfg.uploadTimeout <= 0 {
 		return nil, fmt.Errorf("invalid upload timeout, must be > 0: %s", cfg.uploadTimeout)
 	}
+	// time.NewTicker panics if the period is not positive.
+	if cfg.period <= 0 {
+		return nil, fmt.Errorf("invalid period, must be > 0: %s", cfg.period)
+	}
 	for pt := range cfg.types {
 		if _, ok := profileTypes[pt]; !ok {
 			return nil, fmt.Errorf("unknown profile type: %d", pt)
