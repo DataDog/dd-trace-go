@@ -9,6 +9,9 @@ meta:
   description: The entry point of a Go program with error tracking.
 
 aspects:
+  # FIXME: this also changes the Unwrap methods of the application, so a stack
+  # trace can start at Unwrap and not at the function that returned the error.
+  # Skip methods with the signature Unwrap() error, here and in otelc.yaml.
   - id: Error Tracking
     join-point:
       all-of:

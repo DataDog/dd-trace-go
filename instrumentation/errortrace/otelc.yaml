@@ -14,9 +14,16 @@
 # crashtracker_start, so its deferred function runs last: a //dd:span on the
 # same function finishes its span with the error before it is wrapped.
 #
-# Known gap: when a function returns several errors, this wraps the first one.
-# Orchestrion wraps the last one. See
+# `main` is listed too, because `$root` does not match package main.
+#
+# FIXME: when a function returns several errors, this wraps the first one, and
+# Orchestrion wraps the last one. Once otelc can select the last result of a
+# type, use that in place of FuncReturnOfType below. See
 # https://github.com/open-telemetry/opentelemetry-go-compile-instrumentation/issues/2030
+#
+# FIXME: this also changes the Unwrap methods of the application, so a stack
+# trace can start at Unwrap and not at the function that returned the error.
+# Skip methods with the signature Unwrap() error, here and in orchestrion.yml.
 error_tracking:
   target: [$root, main]
   where:
