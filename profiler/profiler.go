@@ -523,12 +523,16 @@ func (p *profiler) enqueueUpload(bat batch) {
 
 // send takes profiles from the output queue and uploads them.
 func (p *profiler) send() {
+	exit := p.exit
+	if p.cfg.flushOnExit {
+		// Keep going until collect has flushed the last batch and closed p.out.
+		// Selecting on p.exit would busy loop, as a closed channel is always ready.
+		exit = nil
+	}
 	for {
 		select {
-		case <-p.exit:
-			if !p.cfg.flushOnExit {
-				return
-			}
+		case <-exit:
+			return
 		case bat, ok := <-p.out:
 			if !ok {
 				return
