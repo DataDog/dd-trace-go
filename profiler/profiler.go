@@ -64,6 +64,21 @@ func init() {
 	containerID.Store(&cid)
 	eid := internal.EntityID()
 	entityID.Store(&eid)
+	traceprof.SetRemoteStarter(startFromRemoteConfig)
+}
+
+// startFromRemoteConfig starts the profiler with its default configuration,
+// unless it is already running.
+func startFromRemoteConfig() error {
+	mu.Lock()
+	running := activeProfiler != nil
+	mu.Unlock()
+
+	if running {
+		return nil
+	}
+
+	return Start()
 }
 
 // Start starts the profiler. If the profiler is already running, it will be
