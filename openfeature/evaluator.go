@@ -139,15 +139,14 @@ func evaluateFlag(flag *flag, defaultValue any, context map[string]any, now time
 
 			// Determine reason:
 			//   rules matched                         → TARGETING_MATCH
-			//   temporal allocation with one split   → DEFAULT
+			//   time-bounded, selected split unsharded → DEFAULT (split count does not matter)
 			//   no rules, shards used                 → SPLIT
 			//   no rules, no shards                   → STATIC
 			var reason of.Reason
 			switch {
 			case len(allocation.Rules) > 0:
 				reason = of.TargetingMatchReason
-			case (allocation.StartAt != nil || allocation.EndAt != nil) &&
-				len(allocation.Splits) == 1 && len(split.Shards) == 0:
+			case (allocation.StartAt != nil || allocation.EndAt != nil) && len(split.Shards) == 0:
 				reason = of.DefaultReason
 			case len(split.Shards) > 0:
 				reason = of.SplitReason
