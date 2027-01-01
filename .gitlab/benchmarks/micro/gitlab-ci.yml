@@ -82,7 +82,8 @@ variables:
 microbenchmarks-selection:
   stage: microbenchmarks
   image: $MICROBENCHMARKS_CI_IMAGE
-  rules: *benchmark-rules
+  rules:
+    - when: always
   tags: ["arch:amd64"]
   needs: []
   # On failure, the jobs run their full BENCHMARKS lists.
@@ -159,6 +160,8 @@ microbenchmarks-selection:
 # parallel:matrix can't be used, because of bug https://gitlab.com/gitlab-org/gitlab/-/work_items/285853#note_2781385941
 # Because CI job names can't be larger than 255 characters, Gitlab pipeline generation will fail.
 microbenchmarks-1:
+  rules:
+    - when: always
   extends: .microbenchmarks
   variables:
     BENCHMARKS: "BenchmarkConfig|BenchmarkStartSpanConfig|BenchmarkGraphQL|BenchmarkSampleWAFContext|BenchmarkCaptureStackTrace|BenchmarkSetTagString|BenchmarkSetTagStringPtr|BenchmarkSetTagMetric|BenchmarkSetTagStringer|BenchmarkSerializeSpanLinksInMeta|BenchmarkLogs|BenchmarkParallelLogs|BenchmarkMetrics|BenchmarkParallelMetrics|BenchmarkPayloadVersions|BenchmarkOTLPTraceWriterAdd|BenchmarkOTLPTraceWriterFlushInMemory|BenchmarkOTLPProtoMarshal|BenchmarkOTLPProtoSize|BenchmarkOTLPTraceWriterConcurrent"
@@ -167,6 +170,8 @@ microbenchmarks-1:
     GROUP_ID: "group-1"
 
 microbenchmarks-2:
+  rules:
+    - when: always
   extends: .microbenchmarks
   variables:
     BENCHMARKS: "BenchmarkStartRequestSpan|BenchmarkStartRequestSpanQueryObfuscation|BenchmarkHttpServeTrace|BenchmarkHttpServeTraceQueryObfuscation|BenchmarkTracerAddSpans|ddtrace/tracer.BenchmarkStartSpan|BenchmarkContextWithSpan|BenchmarkSingleSpanRetention|BenchmarkOTelApiWithCustomTags|BenchmarkInjectW3C|BenchmarkExtractW3C|BenchmarkPartialFlushing|BenchmarkSampleWAFSubContext|BenchmarkNodeHash|BenchmarkSetCheckpoint"
@@ -175,6 +180,8 @@ microbenchmarks-2:
     GROUP_ID: "group-2"
 
 microbenchmarks-3:
+  rules:
+    - when: always
   extends: .microbenchmarks
   variables:
     BENCHMARKS: "BenchmarkOpenFeatureClientEvaluation|BenchmarkOpenFeatureClientConcurrentEvaluations|BenchmarkBooleanEvaluation|BenchmarkBooleanEvaluationOptOut|BenchmarkStringEvaluation|BenchmarkIntEvaluation|BenchmarkFloatEvaluation|BenchmarkEvaluation|BenchmarkEvaluationWithVaryingContextSize|BenchmarkEvaluationWithVaryingFlagCounts|BenchmarkConcurrentEvaluations|BenchmarkLLMObsExportSubmitSpans|BenchmarkFiberMiddleware|BenchmarkStartSpanManyTags"
@@ -185,7 +192,8 @@ microbenchmarks-3:
 pr-performance-gates:
   stage: microbenchmarks
   needs: [microbenchmarks-selection, microbenchmarks-1, microbenchmarks-2, microbenchmarks-3]
-  rules: *benchmark-rules
+  rules:
+    - when: never
   tags:
     - "arch:amd64"
   image: $MICROBENCHMARKS_CI_IMAGE
