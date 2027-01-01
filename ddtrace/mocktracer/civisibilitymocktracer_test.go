@@ -22,6 +22,7 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/ddtrace/tracer"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/constants"
+	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
 	internaltelemetry "github.com/DataDog/dd-trace-go/v2/internal/telemetry"
 	"github.com/DataDog/dd-trace-go/v2/internal/telemetry/telemetrytest"
 
@@ -740,6 +741,27 @@ func TestCIVisibilityMockTracer_SentDSMBacklogs(t *testing.T) {
 	// Test after stop
 	cmt.Stop()
 	assert.Nil(t, cmt.SentDSMBacklogs(), "Should return nil after stop")
+}
+
+func TestCIVisibilityMockTracer_SentDSMPoints(t *testing.T) {
+	resetCIVisibilityMockTracerTestState(t)
+	t.Setenv(constants.CIVisibilityEnabledEnvironmentVariable, "parent")
+	mt := Start()
+	defer mt.Stop()
+	sent, ok := mt.(interface {
+		SentDSMPoints() []datastreams.StatsPoint
+	})
+	require.True(t, ok)
+	assert.Empty(t, sent.SentDSMPoints())
+
+	_, ok = tracer.SetDataStreamsCheckpoint(t.Context(), "direction:out", "type:http")
+	require.True(t, ok)
+	points := sent.SentDSMPoints()
+	require.NotEmpty(t, points)
+	assert.Equal(t, []string{"direction:out", "type:http"}, points[0].EdgeTags)
+
+	mt.Stop()
+	assert.Nil(t, sent.SentDSMPoints())
 }
 
 func TestCIVisibilityMockTracer_KeepsMockHandleGlobalWhenCIStartsAfterMockTracer(t *testing.T) {

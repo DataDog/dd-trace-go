@@ -22,6 +22,8 @@ import (
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility"
 	"github.com/DataDog/dd-trace-go/v2/internal/civisibility/envconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
+	"github.com/DataDog/dd-trace-go/v2/internal/stableconfig"
 
 	"github.com/DataDog/datadog-go/v5/statsd"
 )
@@ -101,6 +103,11 @@ func (t *mocktracer) SentDSMBacklogs() []DSMBacklog {
 	return t.dsmTransport.backlogs
 }
 
+func (t *mocktracer) SentDSMPoints() []datastreams.StatsPoint {
+	t.dsmProcessor.Flush()
+	return t.dsmTransport.points
+}
+
 func newMockTracer() *mocktracer {
 	var t mocktracer
 	t.openSpans = make(map[uint64]*Span)
@@ -110,6 +117,13 @@ func newMockTracer() *mocktracer {
 	}
 	t.dsmProcessor = datastreams.NewProcessor(&statsd.NoOpClientDirect{}, "env", "service", "v1", &url.URL{Scheme: "http", Host: "agent-address"}, client)
 	t.dsmProcessor.Start()
+	dataStreams, _, _ := stableconfig.Bool("DD_DATA_STREAMS_ENABLED", false)
+	dataStreamsHTTP, _, _ := stableconfig.Bool("DD_DATA_STREAMS_HTTP_ENABLED", true)
+	if dataStreams && dataStreamsHTTP {
+		propagator, ok := tracer.NewPropagator(nil).(interface{ Injects() bool })
+		dsmhttp.SetPropagation(!ok || propagator.Injects())
+	}
+	dsmhttp.SetEnabled(dataStreams && dataStreamsHTTP)
 	t.dsmProcessor.Flush()
 	return &t
 }
@@ -126,6 +140,7 @@ func (t *mocktracer) Stop() {
 	current := internal.SnapshotGlobalTracer[tracer.Tracer]()
 	if current.Tracer() == t {
 		current.Replace(&tracer.NoopTracer{})
+		dsmhttp.SetEnabled(false)
 	}
 	t.dsmProcessor.Stop()
 }

@@ -33,6 +33,7 @@ import (
 	internalconfig "github.com/DataDog/dd-trace-go/v2/internal/config"
 	"github.com/DataDog/dd-trace-go/v2/internal/crashtrackerstate"
 	"github.com/DataDog/dd-trace-go/v2/internal/datastreams"
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/globalconfig"
 	"github.com/DataDog/dd-trace-go/v2/internal/llmobs"
 	illmobs "github.com/DataDog/dd-trace-go/v2/internal/llmobs"
@@ -294,6 +295,9 @@ func start(ciVisibilityBootstrap bool, opts ...StartOption) error {
 	if t.dataStreams != nil {
 		t.dataStreams.Start()
 	}
+	propagator, ok := t.config.propagator.(*chainedPropagator)
+	dsmhttp.SetPropagation(!ok || propagator.Injects())
+	dsmhttp.SetEnabled(t.dataStreams != nil && t.config.internalConfig.DataStreamsHTTPEnabled())
 	if t.config.internalConfig.CIVisibilityAgentlessActive() {
 		// CI Visibility agentless mode doesn't require remote configuration.
 
@@ -506,6 +510,7 @@ func Stop() {
 
 	llmobs.Stop()
 	stopGlobalTracerPreservingCIVisibility()
+	dsmhttp.SetEnabled(false)
 	globalinternal.SetTracerInitialized(false)
 	log.Flush()
 }

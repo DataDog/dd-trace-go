@@ -167,6 +167,7 @@ type Config struct {
 	// Configured via DD_TRACE_STATS_ORIGIN_CARDINALITY_LIMIT.
 	statsOriginCardinalityLimit  int
 	dataStreamsMonitoringEnabled bool
+	dataStreamsHTTPEnabled       bool
 	// dataStreamsIntakeBufferSize is the number of slots in the Data Streams
 	// Monitoring processor's input ring buffer.
 	dataStreamsIntakeBufferSize int
@@ -515,6 +516,7 @@ func loadConfig() *Config {
 		cfg.statsOriginCardinalityLimit = defaultStatsOriginCardinalityLimit
 	}
 	cfg.dataStreamsMonitoringEnabled = p.GetBool("DD_DATA_STREAMS_ENABLED", false)
+	cfg.dataStreamsHTTPEnabled = p.GetBool("DD_DATA_STREAMS_HTTP_ENABLED", true)
 	cfg.dataStreamsIntakeBufferSize = p.GetIntWithValidator("DD_DATA_STREAMS_INTAKE_BUFFER_SIZE", defaultDataStreamsIntakeBufferSize, validateDataStreamsIntakeBufferSize)
 	cfg.injectKinesis = p.GetBool("DD_TRACE_KINESIS_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
 	cfg.injectEventBridge = p.GetBool("DD_TRACE_EVENTBRIDGE_INJECT_DATADOG_ATTRIBUTE_ENABLED", true)
@@ -1036,6 +1038,12 @@ func (c *Config) SetDataStreamsMonitoringEnabled(enabled bool, origin telemetry.
 	}
 	c.dataStreamsMonitoringEnabled = enabled
 	configtelemetry.Report("DD_DATA_STREAMS_ENABLED", enabled, origin)
+}
+
+func (c *Config) DataStreamsHTTPEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dataStreamsHTTPEnabled
 }
 
 func (c *Config) DataStreamsIntakeBufferSize() int {

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DataDog/dd-trace-go/v2/internal/dsmhttp"
 	"github.com/DataDog/dd-trace-go/v2/internal/log"
 
 	"github.com/stretchr/testify/assert"
@@ -25,6 +26,88 @@ const (
 	dsmTransactionIDTag         = "dsm.transaction.id"
 	dsmTransactionCheckpointTag = "dsm.transaction.checkpoint"
 )
+
+func TestDataStreamsHTTPSwitch(t *testing.T) {
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
+	for _, tc := range []struct {
+		name, dsm, http string
+		want            bool
+	}{
+		{name: "default"},
+		{name: "dsm on", dsm: "true", want: true},
+		{name: "http off", dsm: "true", http: "false"},
+		{name: "dsm off", dsm: "false", http: "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.dsm != "" {
+				t.Setenv("DD_DATA_STREAMS_ENABLED", tc.dsm)
+			}
+			if tc.http != "" {
+				t.Setenv("DD_DATA_STREAMS_HTTP_ENABLED", tc.http)
+			}
+			require.NoError(t, Start(withNoopStats()))
+			defer Stop()
+			assert.Equal(t, tc.want, dsmhttp.Enabled())
+			Stop()
+			assert.False(t, dsmhttp.Enabled())
+		})
+	}
+
+	t.Run("restart", func(t *testing.T) {
+		defer Stop()
+		t.Setenv("DD_DATA_STREAMS_ENABLED", "true")
+		require.NoError(t, Start(withNoopStats()))
+		require.NoError(t, Start(withNoopStats()))
+		assert.True(t, dsmhttp.Enabled())
+		t.Setenv("DD_DATA_STREAMS_HTTP_ENABLED", "false")
+		require.NoError(t, Start(withNoopStats()))
+		assert.False(t, dsmhttp.Enabled())
+	})
+}
+
+type injectingPropagator struct{}
+
+func (injectingPropagator) Inject(*SpanContext, any) error { return nil }
+
+func (injectingPropagator) Extract(any) (*SpanContext, error) { return nil, ErrSpanContextNotFound }
+
+func TestDataStreamsHTTPPropagation(t *testing.T) {
+	t.Setenv("DD_INSTRUMENTATION_TELEMETRY_ENABLED", "false")
+	t.Setenv("DD_DATA_STREAMS_ENABLED", "true")
+	const inject, both, otel = "DD_TRACE_PROPAGATION_STYLE_INJECT", "DD_TRACE_PROPAGATION_STYLE", "OTEL_PROPAGATORS"
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		opts []StartOption
+		want bool
+	}{
+		{name: "default", want: true},
+		{name: "inject none", env: map[string]string{inject: "none"}},
+		{name: "inject upper case", env: map[string]string{inject: "NONE"}},
+		{name: "style none", env: map[string]string{both: "none"}},
+		{name: "otel none", env: map[string]string{otel: "none"}},
+		{name: "inject none wins", env: map[string]string{inject: "none", both: "datadog"}},
+		{name: "inject set wins", env: map[string]string{inject: "datadog", both: "none"}, want: true},
+		{name: "none among others", env: map[string]string{inject: "none,datadog"}, want: true},
+		{name: "extract none", env: map[string]string{"DD_TRACE_PROPAGATION_STYLE_EXTRACT": "none"}, want: true},
+		{name: "none in code", opts: []StartOption{WithPropagator(NewPropagator(&PropagatorConfig{InjectStyle: "none"}))}},
+		{name: "own propagator", env: map[string]string{inject: "none"}, opts: []StartOption{WithPropagator(injectingPropagator{})}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			require.NoError(t, Start(append(tc.opts, withNoopStats())...))
+			defer Stop()
+			assert.True(t, dsmhttp.Enabled())
+			assert.Equal(t, tc.want, dsmhttp.Propagation())
+		})
+	}
+
+	require.NoError(t, Start(withNoopStats()))
+	defer Stop()
+	assert.True(t, dsmhttp.Propagation())
+}
 
 func TestTrackDataStreamsTransactionIsNoop(t *testing.T) {
 	t.Setenv("DD_DATA_STREAMS_ENABLED", "true")

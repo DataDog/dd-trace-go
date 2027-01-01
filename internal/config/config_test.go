@@ -535,6 +535,32 @@ func TestStatsAdditionalTagsCardinalityLimit(t *testing.T) {
 	}
 }
 
+func TestDataStreamsHTTPEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		envValue string
+		want     bool
+	}{
+		{name: "default", want: true},
+		{name: "on", envValue: "true", want: true},
+		{name: "off", envValue: "false", want: false},
+		{name: "zero", envValue: "0", want: false},
+		{name: "invalid", envValue: "maybe", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetGlobalState()
+			defer resetGlobalState()
+
+			if tc.envValue != "" {
+				t.Setenv("DD_DATA_STREAMS_HTTP_ENABLED", tc.envValue)
+			}
+			cfg := Get()
+			require.NotNil(t, cfg)
+			assert.Equal(t, tc.want, cfg.DataStreamsHTTPEnabled())
+		})
+	}
+}
+
 func TestDataStreamsIntakeBufferSize(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

@@ -471,6 +471,13 @@
         "default": "false"
       }
     ],
+    "DD_DATA_STREAMS_HTTP_ENABLED": [
+      {
+        "implementation": "A",
+        "type": "boolean",
+        "default": "true"
+      }
+    ],
     "DD_DATA_STREAMS_INTAKE_BUFFER_SIZE": [
       {
         "implementation": "A",

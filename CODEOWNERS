@@ -123,6 +123,9 @@ appsec_*.go                     @DataDog/asm-go
 # data streams monitoring
 /datastreams/                               @DataDog/data-streams-monitoring
 /internal/datastreams/                      @DataDog/data-streams-monitoring
+/internal/dsmhttp/                          @DataDog/data-streams-monitoring
+/instrumentation/dsm/                       @DataDog/data-streams-monitoring
+/instrumentation/testutils/dsmtest/         @DataDog/data-streams-monitoring
 /ddtrace/tracer/data_streams.go             @DataDog/data-streams-monitoring
 /contrib/IBM/sarama/                        @DataDog/apm-go @DataDog/apm-idm-go @DataDog/data-streams-monitoring
 /contrib/Shopify/sarama/                    @DataDog/apm-go @DataDog/apm-idm-go @DataDog/data-streams-monitoring

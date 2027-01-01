@@ -30,6 +30,10 @@ Contains Test Optimization internals, including Go `testing` instrumentation, CI
 
 Tells the tracer and the profiler that the current process is about to become the crashtracker supervisor. With the crashtracker Orchestrion integration, the supervisor does not start the tracer or the profiler, and the application does. See [./crashtrackerstate](./crashtrackerstate/) and the [crashtracker package documentation](../crashtracker/doc.go).
 
+### DSM HTTP
+
+Holds the switch for the HTTP and gRPC checkpoints of Data Streams Monitoring, and the context mark that keeps the library's own requests out of them. It imports nothing else from this repository, so that packages such as the profiler and telemetry can use it. See [./dsmhttp](./dsmhttp/). The checkpoints themselves are in [instrumentation/dsm](../instrumentation/dsm/).
+
 ### Env
 
 Contains important functions for getting and looking up environment variables. Whenever needed, use `env.Lookup` or `env.Get` instead of built in `os.Getenv` functions. This is also available at [instrumentation/env](../instrumentation/env/) for those packages that cannot import internal modules.
